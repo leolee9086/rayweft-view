@@ -1,3 +1,6 @@
+// stdio 会话独占 stdout，普通启动保留基准脚本依赖的输出。
+macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
+mod automation;
 mod benchmark;
 use rayweft_view::view_tools::{ViewTools, ViewToolsPlugin};
 fn fullscreen(window: &Window) {
@@ -58,6 +61,8 @@ struct Loaded {
     native: Option<rayweft_view::native::Snapshot>,
 }
 enum Message {
+    Execute(automation::Dispatch),
+    Disconnect,
     Material(u64, MaterialEdit),
     DropError(u64, String),
     Saved(u64, String),
@@ -80,6 +85,31 @@ struct ActiveModel {
     camera: Orbit,
     min: glam::Vec3,
     max: glam::Vec3,
+}
+impl ActiveModel {
+    fn sample_material(
+        &mut self,
+        p: PhysicalPosition<f64>,
+        size: winit::dpi::PhysicalSize<u32>,
+    ) -> Option<usize> {
+        let width = size.width.max(1) as f32;
+        let height = size.height.max(1) as f32;
+        let point = self
+            .camera
+            .matrix(width / height)
+            .inverse()
+            .project_point3(glam::Vec3::new(
+                2. * p.x as f32 / width - 1.,
+                1. - 2. * p.y as f32 / height,
+                0.,
+            ));
+        let origin = self.camera.eye();
+        rayweft_view::materials::pick(
+            &mut self._document.world,
+            origin,
+            (point - origin).normalize(),
+        )
+    }
 }
 #[derive(Default)]
 struct Pointer {
@@ -432,6 +462,14 @@ impl ApplicationHandler<Message> for App {
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
         match event {
+            Message::Execute(work) => {
+                work(self);
+                return;
+            }
+            Message::Disconnect => {
+                el.exit();
+                return;
+            }
             Message::Saved(id, msg) => {
                 if self.active.as_ref().is_some_and(|m| m.id == id)
                     && let Some(v) = &mut self.view
@@ -968,23 +1006,7 @@ impl ApplicationHandler<Message> for App {
                     && panel.material.picking
                     && let Some(p) = self.pointer.last
                 {
-                    let width = size.width.max(1) as f32;
-                    let height = size.height.max(1) as f32;
-                    let point = model
-                        .camera
-                        .matrix(width / height)
-                        .inverse()
-                        .project_point3(glam::Vec3::new(
-                            2. * p.x as f32 / width - 1.,
-                            1. - 2. * p.y as f32 / height,
-                            0.,
-                        ));
-                    let origin = model.camera.eye();
-                    let hit = rayweft_view::materials::pick(
-                        &mut model._document.world,
-                        origin,
-                        (point - origin).normalize(),
-                    );
+                    let hit = model.sample_material(p, size);
                     panel.material.select(hit);
                     view.window.request_redraw();
                     return;
@@ -1254,6 +1276,8 @@ impl ApplicationHandler<Message> for App {
     }
 }
 fn run(
+    ctx: &Context,
+    runtime: &tokio::runtime::Runtime,
     start: Instant,
     importer: Arc<Importers>,
     catalog: Arc<Catalog>,
@@ -1261,7 +1285,11 @@ fn run(
     materials: MaterialServices,
 ) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let first = args.next();
+    let mut first = args.next();
+    let stdio = first.as_deref() == Some(std::ffi::OsStr::new("--mcp"));
+    if stdio {
+        first = args.next();
+    }
 
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
     let stress = first.as_deref() == Some(std::ffi::OsStr::new("--stress-rt"));
@@ -1292,6 +1320,13 @@ fn run(
         );
     }
     let events = EventLoop::<Message>::with_user_event().build()?;
+    let providers = runtime.block_on(automation::install(
+        ctx,
+        events.create_proxy(),
+        stdio,
+        materials.bridge.is_some(),
+        materials.panel.is_some(),
+    ))?;
     if let Some(b) = &materials.bridge {
         let proxy = events.create_proxy();
         b.bind(Box::new(move |id, cmd| {
@@ -1383,7 +1418,11 @@ fn run(
         anyhow::ensure!(Panorama::accepts(&hdr), "expected HDR or EXR");
         app.open(hdr);
     }
-    events.run_app(&mut app)?;
+    let result = events.run_app(&mut app);
+    for handle in providers.into_iter().rev() {
+        runtime.block_on(handle.dispose())?;
+    }
+    result?;
     if smoke {
         println!("event_loop_exit={:?}", start.elapsed());
     }
@@ -1478,7 +1517,7 @@ fn material_file(
             });
         });
     } else {
-        let snapshot = b.snapshot().context("材质未就绪")?;
+        b.snapshot().context("材质未就绪")?;
         rayon::spawn(move || {
             let result = (|| -> Result<MaterialEdit> {
                 match cmd {
@@ -1486,25 +1525,11 @@ fn material_file(
                         i,
                         Box::new(archive::load_material(&path)?),
                     )),
-                    MaterialEdit::PickMap(i, k) => {
-                        let mut recipe = snapshot
-                            .entries
-                            .get(i)
-                            .context("材质已切换")?
-                            .recipe
-                            .clone();
-                        let pixels = image::open(path)?.into_rgba8();
-                        *recipe.maps.get_mut(k).context("通道不存在")? = Some(Arc::new(pixels));
-                        match k {
-                            0 => recipe.settings.base[..3].fill(1.),
-                            2 => recipe.settings.rough = 1.,
-                            3 => recipe.settings.metal = 1.,
-                            4 => recipe.settings.intensity = 1.,
-                            6 => recipe.settings.transmission = 1.,
-                            _ => {}
-                        }
-                        Ok(MaterialEdit::Replace(i, Box::new(recipe)))
-                    }
+                    MaterialEdit::PickMap(i, k) => Ok(MaterialEdit::Map(
+                        i,
+                        k,
+                        Arc::new(image::open(path)?.into_rgba8()),
+                    )),
                     _ => anyhow::bail!("未知材质命令"),
                 }
             })();
@@ -1520,6 +1545,7 @@ fn main() -> Result<(), BoxError> {
     let start = Instant::now();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .enable_all()
         .build()?;
     let ctx = Context::new();
     #[cfg(windows)]
@@ -1561,6 +1587,8 @@ fn main() -> Result<(), BoxError> {
         Ok(handle) => {
             let run_result = (|| -> Result<()> {
                 run(
+                    &ctx,
+                    &runtime,
                     start,
                     ctx.try_service::<Importers>()?,
                     ctx.try_service::<Catalog>()?,
@@ -1601,5 +1629,7 @@ fn main() -> Result<(), BoxError> {
     if let Some(handle) = shm {
         runtime.block_on(handle.dispose())?;
     }
+    // Windows 的标准输入阻塞读取不能被 Tokio 强制中止，关闭窗口不等客户端送 EOF。
+    runtime.shutdown_timeout(std::time::Duration::from_millis(300));
     result.map_err(Into::into)
 }

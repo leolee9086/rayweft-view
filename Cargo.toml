@@ -1,6 +1,6 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.19"
+version = "0.1.0-alpha.20"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
@@ -33,6 +33,9 @@ rfd = { version = "0.18", default-features = false }
 cordis-shm = { path = "src/plugins/shm" }
 
 [dependencies]
+cordis-commands={path="src/plugins/commands"}
+cordis-mcp={path="src/plugins/mcp"}
+schemars="1"
 rayweft-material-api={path="src/plugins/material-api"}
 rayweft-material-panel={path="src/plugins/material-panel"}
 rayweft-albedo-drop={path="src/plugins/albedo-drop"}

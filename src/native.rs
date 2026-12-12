@@ -189,6 +189,80 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 左侧斜灯板和右侧漫反射墙分区采样，避免只测到灯板本身。
+    #[test]
+    #[ignore = "需要硬件光追"]
+    fn emission_receiver() -> Result<()> {
+        use crate::{camera::Orbit, materials::Bridge, trace::Trace};
+        use rayweft_material_api::{Edit, MaterialService};
+        let header = serde_json::to_vec(
+            &serde_json::json!({"nodes":[{"name":"corner","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0}],"materials":[{"name":"lamp","double":true,"color":[0.25,0.25,0.25,1]},{"name":"wall","double":true,"color":[0.45,0.45,0.45,1]}],"images":0,"meshes":1}),
+        )?;
+        let mut buf = b"RWAS0001".to_vec();
+        buf.extend((header.len() as u64).to_le_bytes());
+        buf.extend(header);
+        buf.extend(2u32.to_le_bytes());
+        for (id, x, z, end, n) in [
+            (0, -1., 1., -0.4, [0.857, 0., 0.514]),
+            (1, -0.4, 0., 1., [0., 0., 1.]),
+        ] {
+            buf.extend(bytemuck::cast_slice::<u32, u8>(&[id, 4, 6]));
+            buf.extend(bytemuck::cast_slice::<f32, u8>(&[
+                x, -1., z, end, -1., 0., end, 1., 0., x, 1., z,
+            ]));
+            buf.extend(bytemuck::cast_slice::<[f32; 3], u8>(&[n; 4]));
+            buf.extend(bytemuck::cast_slice::<f32, u8>(&[
+                0., 0., 1., 0., 1., 1., 0., 1.,
+            ]));
+            buf.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2, 0, 2, 3]));
+        }
+        let mut doc = decode(&buf)?;
+        let native = doc.native_snapshot().unwrap();
+        let mut camera = Orbit::fit(glam::Vec3::splat(-1.), glam::Vec3::ONE, 1.);
+        camera.orient(0., 0.);
+        let mut t = Trace::open_asset(
+            threert_render::gpu::Gpu::new()?,
+            std::path::Path::new("./corner.skp"),
+            camera,
+            [160, 160],
+            Some(&native),
+        )?;
+        let b = Bridge::default();
+        b.start(1, &mut doc.world, &mut t)?;
+        let mut r = b.snapshot().unwrap().entries[0].recipe.clone();
+        r.settings.emission = [1., 0., 0.];
+        let mut samples = vec![];
+        for power in [0., 12., 0., 12.] {
+            r.settings.intensity = power;
+            b.execute(
+                1,
+                &mut doc.world,
+                &mut t,
+                Edit::Replace(0, Box::new(r.clone())),
+            )?;
+            for _ in 0..24 {
+                t.core.render(1, |_, _| {});
+            }
+            let im = t.snapshot()?;
+            let red = |start| {
+                let mut sum = 0;
+                for y in 60..100 {
+                    for x in start..start + 10 {
+                        let p = im.get_pixel(x, y);
+                        sum += i32::from(p[0]) - i32::from(p[2]);
+                    }
+                }
+                sum / 400
+            };
+            samples.push([red(44), red(79)]);
+        }
+        println!("lamp,wall red-blue: {samples:?}");
+        for pair in samples.as_chunks::<2>().0 {
+            assert!(pair[1][0] > pair[0][0] + 30);
+            assert!(pair[1][1] > pair[0][1] + 10);
+        }
+        Ok(())
+    }
     fn fixture() -> Vec<u8> {
         let header=serde_json::to_vec(&serde_json::json!({"nodes":[{"name":"root","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0,"children":[1]},{"name":"child","matrix":Mat4::from_translation(glam::Vec3::X).to_cols_array(),"mesh":0}],"materials":[{"name":"m","double":true,"color":[1,1,1,1]}],"images":0,"meshes":1})).unwrap();
         let mut bytes = b"RWAS0001".to_vec();

@@ -82,7 +82,7 @@ fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
         )?;
         w.set_matrix(id, *matrix)?;
     }
-    println!(
+    crate::diagnostic!(
         "native_rt_meshes={} instances={}",
         meshes.len(),
         src.instances.len()

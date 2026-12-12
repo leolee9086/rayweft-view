@@ -31,4 +31,6 @@ jobs:
         run: cargo +stable clippy --locked --release --all-targets -- -D warnings
       # 托管机器没有专用光追显卡。窗口和 GPU 质量回归在实体机器运行。
       - name: 运行离线单元测试与 GLB 导入测试
-        run: cargo +stable test --locked --release --lib --test glb --test formats
+        run: cargo +stable test --locked --release --lib --test glb --test formats --test commands --test material_api --test materials --test messages
+      - name: 独立验证 Calibur 集合代数
+        run: cargo +stable test --locked --manifest-path src/plugins/calibur-rs/Cargo.toml

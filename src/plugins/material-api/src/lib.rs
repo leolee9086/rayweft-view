@@ -81,7 +81,23 @@ pub struct Snapshot {
     pub enabled: bool,
     pub entries: Vec<Entry>,
 }
+impl Settings {
+    /// 仅在首次点亮时提供起始能量，换图不应覆盖已经调好的值。
+    pub fn light_up(&mut self, power: f32) {
+        if self.intensity == 0. {
+            self.intensity = power;
+        }
+        if self.emission == [0.; 3] {
+            self.emission = [1.; 3];
+        }
+    }
+}
 pub enum Edit {
+    Emission(usize, [f32; 3], f32),
+    /// 异步解码后只修改目标通道，避免回放过期的整个材质快照。
+    Map(usize, usize, Arc<image::RgbaImage>),
+    /// 一次指针手势只占一个撤销位置。
+    Drag(usize, u64, Box<Recipe>),
     Replace(usize, Box<Recipe>),
     Undo,
     Redo,

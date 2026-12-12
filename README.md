@@ -38,7 +38,7 @@
 
 ### 保存模型与材质（Alpha 19）
 
-光追就绪后在「材质调节」中打开「保存模型及材质」。Ctrl+Shift+S 直接另存 USDC，Ctrl+S 仍是截图。模型保存当前生效的材质，关闭覆盖时导出原材质；单材质保存编辑值。使用新文件名，不覆盖已有文件。导出在后台完成，等待窗口提示成功。
+光追就绪后在「材质调节 → 保存与导入」中选择模型或材质格式。Ctrl+Shift+S 直接另存 USDC，Ctrl+S 仍是截图。模型保存当前生效的材质，关闭覆盖时导出原材质；单材质保存编辑值。使用新文件名，不覆盖已有文件。导出在后台完成，等待窗口提示成功。
 
 | 用途 | 选择 | 交付内容 |
 |---|---|---|
@@ -61,13 +61,29 @@
 - 内置材质插件发布 [MaterialService 契约](src/plugins/material-api/src/lib.rs)（Cordis 服务 rayweft/materials/v2）。[参数面板](src/plugins/material-panel/src/lib.rs) 和 [固有色拖放](src/plugins/albedo-drop/src/lib.rs) 是独立的插件包，只注入契约，不链接内置实现、ECS 或 ThreeRT。消费者读取当前文档快照，并带文档代次提交命令；提交成功表示入队，应用时宿主再次检查文档。可用替代服务单独测试消费者。
 - 光追就绪后，将本地 PNG、JPEG 或 WebP 直接拖到模型表面，按最近几何交点选择材质，并在后台解码。替换时把底色乘数设为白色，可再染色。沿用模型 UV，不自动展开无 UV 的网格。影响所有共用该材质的实例，不改变仅共用原贴图的其他材质。还原当前或全部还原会一并移除替换贴图。图片不会写回模型。HDR、EXR 仍进入环境光插件。
 - 启动前设置 RAYWEFT_NO_MATERIAL_PANEL=1 仅禁用面板，仍能拖图；RAYWEFT_NO_ALBEDO_DROP=1 仅禁用图片替换；RAYWEFT_NO_MATERIALS=1 不加载内置服务及两个消费者。
-- 材质编辑器是独立的 Cordis 插件。硬件光追就绪后点击「材质调节」，按名称或编号筛选，也可以点击「吸取材质」再左击模型表面。按几何最近交点拾取，透明贴图的空洞也可能选中前景。底色与原贴图相乘；粗糙度、金属度调节 PBR 因子，保留原有贴图。共享该材质的实例一起变化。
+- 材质编辑器是独立的 Cordis 插件。硬件光追就绪后点击「材质调节」，点击材质名按名称或编号筛选，也可以点击「吸取材质」再左击模型表面。吸管未命中可重试，右键或 Esc 取消。自发光可独立开关，换图保留非零强度，首次设置非黑发光色自动点亮。按几何最近交点拾取，透明贴图的空洞也可能选中前景。底色与原贴图相乘；粗糙度、金属度调节 PBR 因子，保留原有贴图。共享该材质的实例一起变化。
 - 「启用材质覆盖」可对比原始效果和修改效果，关闭窗口不会撤销调整。「还原当前」只重置所选材质，「全部还原」清空本模型调整。修改不会自动写回源文件或缓存，需要另存为标准格式。R 切回光栅预览时显示原始材质。启动前设置 RAYWEFT_NO_MATERIALS=1 可完全不加载该插件。
 - 进程状态通信是可选插件。通用 [消息契约](src/plugins/messages/src/lib.rs) 不依赖 Windows、Go 或场景；[共享内存实现](src/plugins/shm/src/lib.rs) 在独立 Cordis 作用域发布服务，按任务分配、随任务释放。卸载后新任务不获取通道，已开始的任务继续完成。设置 `RAYWEFT_NO_SHM=1` 可不挂载该插件，SKP 仍可正常导入。缓存命中不启动子进程。
 - 跨语言范例：[Go 发送端](src/plugins/sketchup/shm/latest_windows.go) 通过环境变量 `CORDIS_SHM_LATEST_V1` 打开本地命名映射。Windows x64 单写者以一次原子写发布对齐的 64 位小端字，高 32 位是非零递增序号，低 32 位为状态值。接收端约每 40 ms 取最新快照，任务结束再取一次。短阶段可能被合并，不用于可靠命令、完成确认或模型数据。SKP 约定 1 读取、2 提取、3 传输；最终结果由退出状态和原生资产流校验决定。仅用于可信本地插件，不是安全沙箱。
 - Bevy ECS 文档拥有场景层级、组件和变换。共享几何以资源身份分组，不将实例烘焙为多份可编辑网格。
 - 提取层生成派生绘制快照，保留实体与实例的映射；窗口与离屏预览共用快照接口。预览按共享网格上传顶点和索引、按实例上传矩阵。相机移动只更新相机参数。
 - ThreeRT 当前仍通过模型资产建立独立渲染表示；未来动态编辑需要增量同步，不把预览快照当成第二份场景真相。
+
+## 命令系统与 MCP（可选）
+
+在 MCP 客户端中以 stdio 启动独立的查看器进程。示例（按实际位置改写绝对路径）：
+
+```json
+{"mcpServers":{"rayweft":{"command":"D:/Apps/Rayweft/rayweft-view.exe","args":["--mcp","D:/Models/demo.skp"]}}}
+```
+
+正常启动不监听网络、不接管已有窗口。只把此进程交给可信客户端，客户端可读取当前模型画面、材质及面板状态，修改相机和发光参数。标准输入关闭时该进程退出。截图不读取其他窗口，但包含 UI 时可能显示本地文件名等信息。
+
+- viewer_snapshot 返回窗口尺寸、文档代次、光追与检查器状态；等待 rt=true 且 samples>0 后再截图。camera_orbit 接收像素增量 dx、dy。
+- viewer_screenshot 的 ui 布尔参数选择纯视口或包含 egui 的 PNG。material_panel 接收 open、picking；material_pointer 按截图的 x、y 物理像素悬停，sample=true 执行场景拾取；不注入系统鼠标事件。
+- material_list 返回文档与材质，material_emission 接受 document、index、color（线性 RGB）、intensity；queued 仅表示入队。先调用 viewer_snapshot 经过主线程，再读取材质验证结果。
+- [calibur-rs](src/plugins/calibur-rs/README.md) 是独立集合代数库。[命令插件](src/plugins/commands/src/lib.rs) 按名称索引，在名称内部用来源与参数的结构集合证明分支互斥；未覆盖的状态拒绝执行。插件卸载恢复该子集。两个截图模式共享一项工具定义。[MCP 插件](src/plugins/mcp/src/lib.rs) 仅适配开放给 Automation 的命令，不包含业务名称。关闭对应材质插件后其工具不会注册。
+- 独立库测试：`cargo test --manifest-path src/plugins/calibur-rs/Cargo.toml`。协议回归：`python tools/check-mcp.py target/release/rayweft-view.exe <单材质花瓶.glb> target/check`。
 
 ## 快速重开与本地缓存
 

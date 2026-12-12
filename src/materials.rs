@@ -143,6 +143,7 @@ struct Row {
 type Change = Vec<(usize, Recipe)>;
 #[derive(Resource, Default)]
 struct Book {
+    gesture: Option<(usize, u64)>,
     rows: Vec<Row>,
     undo: Vec<Change>,
     redo: Vec<Change>,
@@ -284,13 +285,39 @@ impl Bridge {
             |world, mut book: bevy_ecs::world::Mut<Book>| -> Result<()> {
                 let mut layer = world.resource_mut::<Layer>();
                 let on = layer.enabled;
+                let last = book.gesture.take();
                 let current = |i: usize| {
                     book.rows
                         .get(i)
                         .map(|r| r.current.clone())
                         .context("未知材质")
                 };
+
+                let gesture = match &cmd {
+                    api::Edit::Drag(i, id, _) => Some((*i, *id)),
+                    _ => None,
+                };
                 let changes = match cmd {
+                    api::Edit::Emission(i, color, power) => {
+                        let mut r = current(i)?;
+                        r.settings.emission = color;
+                        r.settings.intensity = power;
+                        vec![(i, r)]
+                    }
+                    api::Edit::Map(i, k, pixels) => {
+                        let mut r = current(i)?;
+                        *r.maps.get_mut(k).context("通道不存在")? = Some(pixels);
+                        match k {
+                            0 => r.settings.base[..3].fill(1.),
+                            2 => r.settings.rough = 1.,
+                            3 => r.settings.metal = 1.,
+                            4 => r.settings.light_up(1.),
+                            6 => r.settings.transmission = 1.,
+                            _ => {}
+                        }
+                        vec![(i, r)]
+                    }
+                    api::Edit::Drag(i, _, r) => vec![(i, *r)],
                     api::Edit::Set(i, f) => {
                         let mut r = current(i)?;
                         r.settings.base[..3].copy_from_slice(&f.color);
@@ -365,7 +392,8 @@ impl Bridge {
                     _ => anyhow::bail!("文件命令需要宿主处理"),
                 };
                 let prev = book.swap(trace, &changes, on)?;
-                if !prev.is_empty() {
+                book.gesture = gesture;
+                if !prev.is_empty() && (gesture.is_none() || gesture != last) {
                     book.undo.push(prev);
                     if book.undo.len() > 32 {
                         book.undo.remove(0);

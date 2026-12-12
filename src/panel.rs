@@ -97,10 +97,32 @@ impl Panel {
     }
     pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
         let response = self.state.on_window_event(window, event);
+        if self.material.picking
+            && (matches!(event,WindowEvent::KeyboardInput{event,..} if event.state.is_pressed() && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
+                || matches!(
+                    event,
+                    WindowEvent::MouseInput {
+                        button: winit::event::MouseButton::Right,
+                        state: winit::event::ElementState::Pressed,
+                        ..
+                    } | WindowEvent::Focused(false)
+                ))
+        {
+            self.material.cancel();
+            window.request_redraw();
+            return true;
+        }
         if response.repaint {
             window.request_redraw();
         }
         response.consumed
+    }
+    // 只作用于 egui 的虚拟指针，不移动系统鼠标、不向其他进程发送输入。
+    pub fn hover(&mut self, position: egui::Pos2) {
+        self.state
+            .egui_input_mut()
+            .events
+            .push(egui::Event::PointerMoved(position));
     }
     pub fn paint(
         &mut self,
@@ -170,6 +192,9 @@ impl Panel {
                                     .clicked()
                             {
                                 self.material.open = !self.material.open;
+                                if self.material.open {
+                                    self.open = false;
+                                }
                             }
                             if ui
                                 .selectable_label(self.tools.visible, "查看工具")
@@ -179,12 +204,17 @@ impl Panel {
                             }
                             if ui.selectable_label(self.open, "环境参数  H").clicked() {
                                 self.open = !self.open;
+                                if self.open {
+                                    self.material.open = false;
+                                }
                             }
                         });
                     });
                 });
             if let Some((layer, rt)) = materials {
                 self.material.show(root.ctx(), layer, rt);
+            } else {
+                self.material.cancel();
             }
             self.tools.show(root.ctx());
             self.browser.show(root.ctx());

@@ -1,0 +1,12 @@
+[package]
+name="cordis-mcp"
+version="0.1.0"
+edition="2024"
+license="AGPL-3.0-only"
+[dependencies]
+cordis-rs="0.11"
+anyhow="1"
+cordis-commands={path="../commands"}
+rmcp={version="3.13",features=["transport-io"]}
+base64="0.22"
+tokio={version="1",features=["rt","time","macros"]}

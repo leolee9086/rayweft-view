@@ -49,7 +49,7 @@ impl ModelFormat for SketchUp {
                     .and_then(|bytes| crate::native::decode(&bytes))
                 {
                     Ok(doc) => {
-                        println!("skp_cache=hit");
+                        crate::diagnostic!("skp_cache=hit");
                         return Ok(doc);
                     }
                     Err(e) => {
@@ -92,7 +92,7 @@ impl ModelFormat for SketchUp {
                 3 => "传输网格与贴图",
                 _ => return,
             };
-            println!("skp_stage={code}");
+            crate::diagnostic!("skp_stage={code}");
             notify(label);
         })
         .context("无法启动 SKP 读取器")?;
@@ -102,7 +102,7 @@ impl ModelFormat for SketchUp {
             result.status,
             String::from_utf8_lossy(&result.stderr).trim()
         );
-        println!("skp={}", String::from_utf8_lossy(&result.stderr).trim());
+        crate::diagnostic!("skp={}", String::from_utf8_lossy(&result.stderr).trim());
         notify("解析场景与实例");
         let doc = crate::native::decode(&result.stdout)?;
         if let Some((root, key)) = cache
@@ -119,7 +119,7 @@ impl ModelFormat for SketchUp {
             };
             match store() {
                 Ok(()) => {
-                    println!("skp_cache=stored");
+                    crate::diagnostic!("skp_cache=stored");
                     if let Err(e) = crate::cache::trim(&root, &entry) {
                         eprintln!("SKP 缓存维护：{e}")
                     }

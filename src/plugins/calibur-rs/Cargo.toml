@@ -1,0 +1,10 @@
+[package]
+name = "calibur-rs"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Exact algebra and disjoint routing for structural JSON state spaces"
+
+[dependencies]
+serde_json = "1"
+thiserror = "2"

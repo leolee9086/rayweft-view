@@ -136,6 +136,16 @@ impl Viewport {
     }
     /// 仅用户请求截图时，使用与窗口相同的渲染通道重画至可读纹理。
     pub fn capture(&mut self, camera: &Orbit) -> Result<image::RgbaImage> {
+        self.capture_frame(camera, None)
+    }
+    pub fn capture_frame(
+        &mut self,
+        camera: &Orbit,
+        ui: Option<(
+            Option<&rayweft_view::environment::Lighting>,
+            Option<&rayweft_material_panel::PanelClient>,
+        )>,
+    ) -> Result<image::RgbaImage> {
         let size = extent(&self.config);
         let target = self.device.create_texture(&w::TextureDescriptor {
             label: Some("capture"),
@@ -171,6 +181,20 @@ impl Viewport {
                 &self.depth,
                 self.mesh.as_ref().context("no model")?,
             );
+        }
+        if let Some((sky, materials)) = ui
+            && let Some(panel) = &mut self.panel
+        {
+            self.queue.submit([encoder.finish()]);
+            panel.paint(
+                &self.window,
+                &self.device,
+                &self.queue,
+                &color,
+                sky,
+                materials.map(|m| (m, self.enabled)),
+            );
+            encoder = self.device.create_command_encoder(&Default::default());
         }
         crate::export::readback(&self.device, &self.queue, encoder, &target)
     }

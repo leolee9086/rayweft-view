@@ -12,7 +12,13 @@ pub(crate) fn directory(kind: &str) -> Option<PathBuf> {
     let path = PathBuf::from(custom.clone().or_else(|| env::var_os("LOCALAPPDATA"))?)
         .join("Rayweft")
         .join(kind);
-    match fs::create_dir_all(&path) {
+    // 目录存在并不意味着当前进程可以新建临时文件。用与实际缓存发布相同的
+    // 创建方式探测，关闭时删除探针；绝不把显式指定的缓存根重定向到别处。
+    let writable = |root: &Path| -> std::io::Result<()> {
+        fs::create_dir_all(root)?;
+        tempfile::NamedTempFile::new_in(root)?.close()
+    };
+    match writable(&path) {
         Ok(()) => Some(path),
         Err(e) => {
             eprintln!("缓存目录 {}：{e}", path.display());
@@ -20,7 +26,7 @@ pub(crate) fn directory(kind: &str) -> Option<PathBuf> {
                 return None;
             }
             let path = env::current_exe().ok()?.parent()?.join("cache").join(kind);
-            fs::create_dir_all(&path)
+            writable(&path)
                 .map_err(|e| eprintln!("便携缓存：{e}"))
                 .ok()?;
             Some(path)
@@ -34,7 +40,7 @@ pub fn gpu_options() -> GpuOptions {
         opts.pipeline_cache = directory("PipelineCache");
     }
     if let Some(path) = &opts.pipeline_cache {
-        println!("pipeline_cache_dir={}", path.display());
+        crate::diagnostic!("pipeline_cache_dir={}", path.display());
     }
     opts
 }

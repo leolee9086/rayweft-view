@@ -1,0 +1,358 @@
+//! 贡献者之间没有调用依赖。仅宿主桥负责把工作送回拥有 ECS 和 GPU 的线程。
+use super::{App, Message};
+use anyhow::{Context as _, Result, ensure};
+use cordis::{Context, FiberHandle, Plugin, PreparedPlugin};
+use cordis_commands::{CommandPlugin, Commands, Output, Source};
+use rayweft_material_api::{Edit, Materials};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+use tokio::sync::oneshot;
+use winit::event_loop::EventLoopProxy;
+pub(super) type Dispatch = Box<dyn FnOnce(&mut App) + Send>;
+#[derive(Clone)]
+struct Main(EventLoopProxy<Message>);
+impl Main {
+    async fn ask<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut App) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send_event(Message::Execute(Box::new(move |app| {
+                if !tx.is_closed() {
+                    let _ = tx.send(run(app));
+                }
+            })))
+            .map_err(|_| anyhow::anyhow!("窗口已关闭"))?;
+        tokio::time::timeout(std::time::Duration::from_secs(20), rx)
+            .await
+            .context("窗口响应超时")??
+    }
+}
+const SHARED: &[Source] = &[Source::Local, Source::Automation];
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Capture {
+    ui: bool,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Orbit {
+    dx: f32,
+    dy: f32,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Panel {
+    open: bool,
+    picking: bool,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Pointer {
+    x: u32,
+    y: u32,
+    sample: bool,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Light {
+    document: u64,
+    index: usize,
+    color: [f32; 3],
+    intensity: f32,
+}
+// 相同装配模板，不同 Fiber。任一贡献者卸载都只影响自己的命令。
+struct Provider<T>(fn(&Context, &Arc<Commands>, &T) -> Result<()>);
+impl<T: Send + Sync + 'static> Plugin for Provider<T> {
+    type Config = (Arc<Commands>, T);
+    type Input = Self::Config;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+    fn prepare(&self, c: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(c)
+    }
+    async fn apply(
+        &self,
+        ctx: Context,
+        (commands, host): &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        (self.0)(&ctx, commands, host).map_err(std::io::Error::other)
+    }
+}
+fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "viewer_snapshot",
+        "当前文档、光追采样和检查器状态",
+        SHARED,
+        move |_: Empty| {
+            let h = h.clone();
+            async move {
+                h.ask(|app|{
+        let view=app.view.as_ref();
+        let panel=view.and_then(|v|v.panel.as_ref());
+        let size=view.map(|v|v.window.inner_size());
+        let state=panel.map(|p|json!({
+            "open":p.material.open,"selected":p.material.selected,
+            "picking":p.material.picking,"error":p.material.error
+        }));
+        Ok(Output::Json(json!({
+            "loading":app.loading,"document":app.active.as_ref().map(|m|m.id),
+            "rt":view.is_some_and(|v|v.enabled&&v.trace.is_some()),
+            "samples":view.map(|v|v.samples),"size":size.map(|s|[s.width,s.height]),"panel":state
+        })))
+    }).await
+            }
+        },
+    )
+}
+fn camera(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "camera_orbit",
+        "相机轨道旋转，增量为像素",
+        SHARED,
+        move |p: Orbit| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    ensure!(p.dx.abs() <= 10000. && p.dy.abs() <= 10000., "旋转增量过大");
+                    app.active
+                        .as_mut()
+                        .context("等待模型")?
+                        .camera
+                        .rotate(p.dx, p.dy);
+                    app.view
+                        .as_ref()
+                        .context("等待窗口")?
+                        .window
+                        .request_redraw();
+                    Ok(Output::Json(json!({"updated":true})))
+                })
+                .await
+            }
+        },
+    )
+}
+fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    use cordis_commands::Space;
+    // 两个分支共享同一份工具契约，视口截图分支不会进入 UI 绘制。
+    for include_ui in [false, true] {
+        let h = host.clone();
+        let args = Space::object([("ui", Space::literal(include_ui).expect("布尔字面量"))]);
+        bus.split(
+            ctx,
+            "viewer_screenshot",
+            "抓取应用内容 PNG；ui=true 合成界面，不读取桌面",
+            (SHARED, args),
+            move |p: Capture| {
+                debug_assert_eq!(p.ui, include_ui);
+                let h = h.clone();
+                async move {
+                    let image = h
+                        .ask(move |app| {
+                            let view = app.view.as_mut().context("等待窗口")?;
+                            let camera = app.active.as_ref().context("等待模型")?.camera;
+                            if !include_ui {
+                                return view.capture(&camera);
+                            }
+                            let ui = Some((
+                                app.lighting.as_ref(),
+                                app.materials
+                                    .panel
+                                    .as_deref()
+                                    .filter(|_| view.trace.is_some()),
+                            ));
+                            view.capture_frame(&camera, ui)
+                        })
+                        .await?;
+                    tokio::task::spawn_blocking(move || {
+                        let mut png = std::io::Cursor::new(Vec::new());
+                        image.write_to(&mut png, image::ImageFormat::Png)?;
+                        Ok(Output::Png(png.into_inner()))
+                    })
+                    .await?
+                }
+            },
+        )?;
+    }
+    Ok(())
+}
+fn inspector(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "material_panel",
+        "打开或关闭材质检查器，设置吸管模式",
+        SHARED,
+        move |p: Panel| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    let view = app.view.as_mut().context("等待窗口")?;
+                    ensure!(view.trace.is_some(), "等待光追");
+                    let ui = view.panel.as_mut().context("等待面板")?;
+                    if p.open {
+                        ui.open = false;
+                    }
+                    ui.material.open = p.open;
+                    ui.material.cancel();
+                    ui.material.picking = p.open && p.picking;
+                    view.window.request_redraw();
+                    Ok(Output::Json(json!({"picking":ui.material.picking})))
+                })
+                .await
+            }
+        },
+    )?;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "material_pointer",
+        "按截图物理像素悬停或吸取，不移动系统鼠标",
+        SHARED,
+        move |p: Pointer| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    let view = app.view.as_mut().context("等待窗口")?;
+                    let ui = view.panel.as_mut().context("等待面板")?;
+                    let size = view.window.inner_size();
+                    ensure!(
+                        p.x < size.width && p.y < size.height && ui.material.picking,
+                        "必须在吸取状态且位于画面内"
+                    );
+                    let scale = view.window.scale_factor() as f32;
+                    ui.hover(egui::pos2(p.x as f32 / scale, p.y as f32 / scale));
+                    if p.sample {
+                        let hit = app.active.as_mut().context("等待模型")?.sample_material(
+                            winit::dpi::PhysicalPosition::new(p.x as f64, p.y as f64),
+                            size,
+                        );
+                        ui.material.select(hit);
+                    }
+                    view.window.request_redraw();
+                    Ok(Output::Json(
+                        json!({"picking":ui.material.picking,"selected":ui.material.selected}),
+                    ))
+                })
+                .await
+            }
+        },
+    )
+}
+fn material(ctx: &Context, bus: &Arc<Commands>, api: &Arc<Materials>) -> Result<()> {
+    let a = api.clone();
+    bus.register(
+        ctx,
+        "material_list",
+        "列出当前材质和参数",
+        SHARED,
+        move |_: Empty| {
+            let a = a.clone();
+            async move {
+                let layer = a.snapshot().context("等待材质")?;
+                let items = layer
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, e)| {
+                        json!({
+                            "index":index,"name":e.name,"settings":e.recipe.settings
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(Output::Json(
+                    json!({"document":layer.document,"enabled":layer.enabled,"items":items}),
+                ))
+            }
+        },
+    )?;
+    let a = api.clone();
+    bus.register(
+        ctx,
+        "material_emission",
+        "提交线性 RGB 发光颜色和强度，0 关闭",
+        SHARED,
+        move |p: Light| {
+            let a = a.clone();
+            async move {
+                let layer = a.snapshot().context("等待材质")?;
+                ensure!(
+                    layer.document == p.document && layer.enabled,
+                    "文档已变更或覆盖已关闭"
+                );
+                ensure!(
+                    p.color.iter().all(|v| (0.0..=1.).contains(v))
+                        && (0.0..=1e6).contains(&p.intensity),
+                    "发光参数越界"
+                );
+                layer.entries.get(p.index).context("材质不存在")?;
+                a.submit(p.document, Edit::Emission(p.index, p.color, p.intensity))?;
+                Ok(Output::Json(json!({"queued":true})))
+            }
+        },
+    )
+}
+pub(super) async fn install(
+    ctx: &Context,
+    proxy: EventLoopProxy<Message>,
+    stdio: bool,
+    materials: bool,
+    panel: bool,
+) -> Result<Vec<FiberHandle>> {
+    let mut handles = vec![
+        ctx.spawn(PreparedPlugin::from_input(CommandPlugin, ()))
+            .await?,
+    ];
+    let bus = ctx.try_service::<Commands>()?;
+    let mut providers = vec![
+        scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
+        camera,
+        capture,
+    ];
+    if panel {
+        providers.push(inspector);
+    }
+    for register in providers {
+        handles.push(
+            ctx.spawn(PreparedPlugin::from_input(
+                Provider(register),
+                (bus.clone(), Main(proxy.clone())),
+            ))
+            .await?,
+        );
+    }
+    if materials {
+        handles.push(
+            ctx.spawn(PreparedPlugin::from_input(
+                Provider(material),
+                (bus.clone(), ctx.try_service::<Materials>()?),
+            ))
+            .await?,
+        );
+    }
+    if stdio {
+        handles.push(
+            ctx.spawn(PreparedPlugin::from_input(
+                cordis_mcp::Stdio,
+                cordis_mcp::Options {
+                    commands: bus,
+                    disconnected: Arc::new(move || {
+                        let _ = proxy.send_event(Message::Disconnect);
+                    }),
+                },
+            ))
+            .await?,
+        );
+    }
+    Ok(handles)
+}
