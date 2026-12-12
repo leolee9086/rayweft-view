@@ -4,7 +4,65 @@ use egui_wgpu::{Renderer, ScreenDescriptor};
 use rayweft_view::environment::Lighting;
 use winit::{event::WindowEvent, window::Window};
 
+use rayweft_view::view_tools::{Direction, ExternalOptions};
+#[derive(Default)]
+pub struct ToolPanel {
+    pub direction: Option<Direction>,
+    pub fullscreen: bool,
+    pub launch: bool,
+    pub pick: bool,
+    pub options: ExternalOptions,
+    visible: bool,
+}
+impl ToolPanel {
+    fn show(&mut self, ctx: &egui::Context) {
+        egui::Window::new("查看工具")
+            .open(&mut self.visible)
+            .default_pos([12., 68.])
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.strong("光纬 · 标准视角");
+                ui.horizontal(|ui| {
+                    for (name, view) in Direction::ALL {
+                        if ui.button(name).clicked() {
+                            self.direction = Some(view);
+                        }
+                    }
+                });
+                if ui.button("切换全屏  F11").clicked() {
+                    self.fullscreen = true;
+                }
+                ui.separator();
+                ui.strong("F3D · 外部窗口");
+                ui.label("需已安装 F3D；这些选项仅影响新窗口。");
+                let o = &mut self.options;
+                egui::Grid::new("external-options").show(ui, |ui| {
+                    ui.checkbox(&mut o.grid, "网格");
+                    ui.checkbox(&mut o.axis, "坐标轴");
+                    ui.checkbox(&mut o.edges, "边线");
+                    ui.end_row();
+                    ui.checkbox(&mut o.orthographic, "正交投影");
+                    ui.checkbox(&mut o.metadata, "元数据");
+                    ui.checkbox(&mut o.fps, "帧率");
+                    ui.end_row();
+                    ui.checkbox(&mut o.ao, "环境光遮蔽");
+                    ui.checkbox(&mut o.aa, "FXAA");
+                    ui.checkbox(&mut o.tone, "色调映射");
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("用 F3D 查看当前模型").clicked() {
+                        self.launch = true;
+                    }
+                    if ui.button("选择其他格式…").clicked() {
+                        self.pick = true;
+                    }
+                });
+            });
+    }
+}
 pub struct Panel {
+    pub tools: ToolPanel,
     pub browser: crate::browser::Browser,
     state: egui_winit::State,
     renderer: Renderer,
@@ -49,6 +107,7 @@ impl Panel {
             open: true,
             pending: None,
             pick: false,
+            tools: ToolPanel::default(),
             browser: Default::default(),
         }
     }
@@ -89,12 +148,19 @@ impl Panel {
                                 self.pick = true;
                             }
                             self.browser.button(ui);
+                            if ui
+                                .selectable_label(self.tools.visible, "查看工具")
+                                .clicked()
+                            {
+                                self.tools.visible = !self.tools.visible;
+                            }
                             if ui.selectable_label(self.open, "环境参数  H").clicked() {
                                 self.open = !self.open;
                             }
                         });
                     });
                 });
+            self.tools.show(root.ctx());
             self.browser.show(root.ctx());
             egui::Window::new("环境光照")
                 .default_width(280.)

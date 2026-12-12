@@ -31,6 +31,25 @@
 
 素材来自 [Poly Haven](https://polyhaven.com/hdris)，遵循 [CC0 许可](https://polyhaven.com/license)，客户端使用其[官方 API](https://polyhaven.com/our-api)。仅访问资源服务，模型留在本机。目录缓存可点「更新目录」刷新。默认缓存位于 %LOCALAPPDATA%/Rayweft/PolyHaven；该目录只读时尝试程序旁的 cache/PolyHaven。可指定 RAYWEFT_CACHE 作为缓存根目录。缓存过的天球也能直接拖入查看器。
 
+## 查看工具插件
+
+打开模型后点击左上角「查看工具」。前、后、左、右、顶、底和等轴测方向直接控制光纬相机，保留当前焦点和距离；F11 切换全屏。等轴测方向仍使用透视投影。
+
+### 可选 F3D 后端（独立进程）
+
+光纬的 GLB/FBX 预览、硬件光追和标准视角无需 F3D。扩展格式与高级选项可交给本机 F3D，推荐 4.0.1。插件默认使用 Program Files 下 F3D/bin/f3d.exe，也可用环境变量 RAYWEFT_F3D 指向便携程序的绝对路径。查看工具面板可选择当前模型或其他格式，设置网格、坐标轴、边线、正交投影、元数据、帧率、环境光遮蔽、FXAA 和色调映射。外部窗口重新打开源文件，不共享光纬的相机或 HDR 状态。
+
+命令行以 --f3d 开头时，其余参数原样交给所选 F3D，支持直接查询该安装的读入器、绑定、视频编码器等；实际可用能力取决于该版本的插件和构建选项。示例（PowerShell）：
+
+```powershell
+./rayweft-view.exe --f3d --list-readers
+./rayweft-view.exe --f3d --list-bindings
+./rayweft-view.exe --f3d --help
+./rayweft-view.exe --f3d --grid --axis --edges --camera-orthographic --output=inspection.png model.glb
+```
+
+动画、点云、体渲染、科学数据着色、CAD 和视频输出等目前由外部 F3D 提供，不代表光纬已原生实现。不捆绑 F3D，也不自动安装或下载其他程序。
+
 ## FBX 与格式插件
 
 窗口、拖放和预览导出通过 Cordis 的 Importers 服务分发到独立 ModelFormat 实现。GLB 直接导入；FBX 使用内置 ufbx，无需安装 Blender。静态网格按节点世界变换展开，统一为米制、Y 向上，保留法线、第一组 UV 和材质分组。为兼容 ThreeRT，导入时写入临时 GLB，随文档和后台任务释放。系统临时目录不可写时尝试便携目录。

@@ -1,4 +1,12 @@
 mod benchmark;
+use rayweft_view::view_tools::{ViewTools, ViewToolsPlugin};
+fn fullscreen(window: &Window) {
+    let next = window
+        .fullscreen()
+        .is_none()
+        .then_some(winit::window::Fullscreen::Borderless(None));
+    window.set_fullscreen(next);
+}
 mod browser;
 mod export;
 use rayweft_view::catalog::{Catalog, CatalogPlugin};
@@ -67,6 +75,7 @@ struct App {
     proxy: EventLoopProxy<Message>,
     importer: Arc<Importers>,
     catalog: Arc<Catalog>,
+    tools: Arc<ViewTools>,
     window: Option<Arc<Window>>,
     view: Option<Viewport>,
     pending: Option<Loaded>,
@@ -545,6 +554,16 @@ impl ApplicationHandler<Message> for App {
                 }
                 return;
             }
+            WindowEvent::KeyboardInput { ref event, .. }
+                if event.state.is_pressed()
+                    && !event.repeat
+                    && event.logical_key == Key::Named(winit::keyboard::NamedKey::F11) =>
+            {
+                if let Some(window) = &self.window {
+                    fullscreen(window);
+                }
+                return;
+            }
             WindowEvent::CloseRequested => {
                 el.exit();
                 return;
@@ -809,6 +828,27 @@ impl ApplicationHandler<Message> for App {
                             println!("captured={}", path.display());
                         }
                         if let Some(panel) = &mut view.panel {
+                            if let Some(viewpoint) = panel.tools.direction.take() {
+                                self.tools.orient(&mut model.camera, viewpoint);
+                                view.window.request_redraw();
+                            }
+                            if std::mem::take(&mut panel.tools.fullscreen) {
+                                fullscreen(&view.window);
+                            }
+                            let mut external =
+                                std::mem::take(&mut panel.tools.launch).then(|| model.path.clone());
+                            #[cfg(windows)]
+                            if std::mem::take(&mut panel.tools.pick) {
+                                external = rfd::FileDialog::new()
+                                    .set_parent(view.window.as_ref())
+                                    .set_title("选择用 F3D 打开的文件")
+                                    .pick_file();
+                            }
+                            if let Some(path) = external
+                                && let Err(e) = self.tools.launch(&path, &panel.tools.options)
+                            {
+                                view.window.set_title(&format!("Rayweft View · {e}"));
+                            }
                             if let Some(req) = panel.browser.request.take() {
                                 self.request(req);
                                 return;
@@ -914,9 +954,17 @@ impl ApplicationHandler<Message> for App {
         }
     }
 }
-fn run(start: Instant, importer: Arc<Importers>, catalog: Arc<Catalog>) -> Result<()> {
+fn run(
+    start: Instant,
+    importer: Arc<Importers>,
+    catalog: Arc<Catalog>,
+    tools: Arc<ViewTools>,
+) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--f3d")) {
+        return tools.cli(args);
+    }
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
     let stress = first.as_deref() == Some(std::ffi::OsStr::new("--stress-rt"));
     let idle_test = first.as_deref() == Some(std::ffi::OsStr::new("--smoke-idle"));
@@ -972,6 +1020,7 @@ fn run(start: Instant, importer: Arc<Importers>, catalog: Arc<Catalog>) -> Resul
         proxy: events.create_proxy(),
         importer,
         catalog,
+        tools,
         window: None,
         view: None,
         pending: None,
@@ -1036,6 +1085,7 @@ fn main() -> Result<(), BoxError> {
         .worker_threads(2)
         .build()?;
     let ctx = Context::new();
+    let views = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ViewToolsPlugin, ())))?;
     let plugin = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ImportPlugin, ())))?;
     let catalog = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(CatalogPlugin, ())));
     let result = match catalog {
@@ -1045,6 +1095,7 @@ fn main() -> Result<(), BoxError> {
                     start,
                     ctx.try_service::<Importers>()?,
                     ctx.try_service::<Catalog>()?,
+                    ctx.try_service::<ViewTools>()?,
                 )
             })();
             let cleanup = runtime.block_on(handle.dispose());
@@ -1053,5 +1104,6 @@ fn main() -> Result<(), BoxError> {
         Err(e) => Err(e.into()),
     };
     runtime.block_on(plugin.dispose())?;
+    runtime.block_on(views.dispose())?;
     result.map_err(Into::into)
 }

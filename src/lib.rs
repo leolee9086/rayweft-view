@@ -7,3 +7,4 @@ pub mod import;
 pub mod preview;
 pub mod scene;
 pub mod trace;
+pub mod view_tools;

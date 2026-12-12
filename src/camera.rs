@@ -22,6 +22,10 @@ impl Orbit {
             pitch: -0.25,
         }
     }
+    pub(crate) fn orient(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = yaw;
+        self.pitch = pitch;
+    }
     pub fn rotation(&self) -> Quat {
         Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
     }
