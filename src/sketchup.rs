@@ -6,12 +6,12 @@ use std::{
     process::Command,
 };
 
-pub struct SketchUp(PathBuf);
+pub struct SketchUp(PathBuf, cordis::Context);
 impl SketchUp {
-    pub fn discover() -> Option<Self> {
+    pub fn discover(ctx: cordis::Context) -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         let reader = exe.parent()?.join("plugins/sketchup/rayweft-skp.exe");
-        reader.is_file().then_some(Self(reader))
+        reader.is_file().then_some(Self(reader, ctx))
     }
 }
 impl ModelFormat for SketchUp {
@@ -19,6 +19,13 @@ impl ModelFormat for SketchUp {
         &["skp"]
     }
     fn open(&self, path: &Path) -> Result<Document> {
+        self.open_reporting(path, &|_| {})
+    }
+    fn open_reporting(
+        &self,
+        path: &Path,
+        notify: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<Document> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("rayweft-skp-");
         let cache = if std::env::var_os("RAYWEFT_NO_SKP_CACHE").is_none() {
@@ -73,11 +80,23 @@ impl ModelFormat for SketchUp {
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
         // 直接传输入路径给 SDK，无文件大小预检、无原件复制、无固定解析超时。
-        let result = cmd
-            .arg(path)
-            .arg(dir.path().join("scene.glb"))
-            .output()
-            .context("无法启动 SKP 读取器")?;
+        cmd.arg(path).arg(dir.path().join("scene.glb"));
+        // 每次任务重新解析服务，卸载后不保留旧传输；进行中的任务持有独立租约。
+        let messages = self
+            .1
+            .try_service::<cordis_process_messages::Messages>()
+            .ok();
+        let result = cordis_process_messages::run(&mut cmd, messages.as_deref(), &|code| {
+            let label = match code {
+                1 => "读取 SketchUp 模型",
+                2 => "提取组件、材质与贴图",
+                3 => "打包模型资源",
+                _ => return,
+            };
+            println!("skp_stage={code}");
+            notify(label);
+        })
+        .context("无法启动 SKP 读取器")?;
         ensure!(
             result.status.success(),
             "SKP 读取失败（{}）：{}",
@@ -85,6 +104,7 @@ impl ModelFormat for SketchUp {
             String::from_utf8_lossy(&result.stderr).trim()
         );
         println!("skp={}", String::from_utf8_lossy(&result.stdout).trim());
+        notify("解析场景与实例");
         let source = dir.path().join("scene.glb");
         let doc = Document::from_sketchup(dir)?;
         if let Some((root, key)) = cache

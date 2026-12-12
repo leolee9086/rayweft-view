@@ -47,6 +47,7 @@ struct Loaded {
     raster: RasterData,
 }
 enum Message {
+    ImportStage(u64, &'static str),
     Warming(u64),
     Texture(u64, usize, Result<image::RgbaImage>),
     Browser(Result<browser::Reply>),
@@ -92,6 +93,7 @@ struct App {
     texture_logged: bool,
     sky_id: u64,
     lighting: Option<Lighting>,
+    import_stage: &'static str,
     loading: bool,
     queued: Option<PathBuf>,
     stress: Vec<PathBuf>,
@@ -170,6 +172,7 @@ impl App {
         }
         self.generation += 1;
         self.load_started = Instant::now();
+        self.import_stage = "读取模型与材质";
         self.warming = None;
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -198,7 +201,9 @@ impl App {
         }
         std::thread::spawn(move || {
             let load = || -> Result<Loaded> {
-                let mut document = importer.open(&path)?;
+                let mut document = importer.open_reporting(&path, &|label| {
+                    let _ = proxy.send_event(Message::ImportStage(generation, label));
+                })?;
                 let extraction = Instant::now();
                 let raster = document.extract()?;
                 println!(
@@ -536,6 +541,11 @@ impl ApplicationHandler<Message> for App {
                 }
                 return;
             }
+            Message::ImportStage(id, label) => {
+                if id == self.generation && self.loading {
+                    self.import_stage = label;
+                }
+            }
             Message::Loaded(id, result) => {
                 self.loading = false;
                 if let Some(path) = self.queued.take() {
@@ -697,7 +707,7 @@ impl ApplicationHandler<Message> for App {
             && let Some(view) = &mut self.view
         {
             let stage = if self.loading || self.pending.is_some() {
-                Some((0, "读取模型与材质"))
+                Some((0, self.import_stage))
             } else if self.warming == Some(self.generation) {
                 Some((3, "预热光追首帧"))
             } else if self.tracing {
@@ -1136,6 +1146,7 @@ fn run(
         texture_logged: false,
         sky_id: 0,
         lighting: None,
+        import_stage: "读取模型与材质",
         loading: false,
         queued: None,
         stress: models,
@@ -1188,6 +1199,15 @@ fn main() -> Result<(), BoxError> {
         .worker_threads(2)
         .build()?;
     let ctx = Context::new();
+    #[cfg(windows)]
+    let shm = if std::env::var_os("RAYWEFT_NO_SHM").is_none() {
+        Some(
+            runtime
+                .block_on(ctx.spawn(PreparedPlugin::from_input(cordis_shm::SharedMemory, ())))?,
+        )
+    } else {
+        None
+    };
     let views = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ViewToolsPlugin, ())))?;
     let plugin = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ImportPlugin, ())))?;
     let catalog = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(CatalogPlugin, ())));
@@ -1208,5 +1228,9 @@ fn main() -> Result<(), BoxError> {
     };
     runtime.block_on(plugin.dispose())?;
     runtime.block_on(views.dispose())?;
+    #[cfg(windows)]
+    if let Some(handle) = shm {
+        runtime.block_on(handle.dispose())?;
+    }
     result.map_err(Into::into)
 }

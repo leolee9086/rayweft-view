@@ -5,6 +5,8 @@
 package main
 
 import (
+	"github.com/leolee9086/rayweft-view/plugins/sketchup/shm"
+
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -112,6 +114,12 @@ func main() {
 	if len(os.Args) != 3 {
 		panic(fmt.Errorf("usage: rayweft-skp input.skp output.glb"))
 	}
+	updates, channelErr := shm.Connect()
+	if channelErr != nil {
+		fmt.Fprintln(os.Stderr, "Cordis:", channelErr)
+	}
+	defer updates.Close()
+	updates.Publish(1)
 	dllPath, err := filepath.Abs(findSDK())
 	must(err)
 	// LOAD_WITH_ALTERED_SEARCH_PATH resolves SDK dependencies beside the SDK DLL,
@@ -147,6 +155,7 @@ func main() {
 		e.warn("The installed SketchUp reader reported a newer model version; some data may be unavailable.")
 	}
 	loaded := time.Since(started)
+	updates.Publish(2)
 	var entities ref
 	api.check("SUModelGetEntities", model, &entities)
 	name := api.text("SUModelGetName", model)
@@ -170,6 +179,7 @@ func main() {
 		doc["textures"] = e.textures
 	}
 	walked := time.Since(started)
+	updates.Publish(3)
 	writeGLB(os.Args[2], doc, e.bin)
 	report, err := json.Marshal(obj{"sdk_ms": loaded.Milliseconds(), "geometry_ms": (walked - loaded - e.textureTime).Milliseconds(), "textures_ms": e.textureTime.Milliseconds(), "serialize_ms": (time.Since(started) - walked).Milliseconds(), "triangles": e.triangles, "sourceTriangles": e.sourceTriangles, "nodes": len(e.nodes), "meshes": len(e.meshes), "materials": len(e.materials), "textures": len(e.textures), "warnings": warnings})
 	must(err)

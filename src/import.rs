@@ -7,6 +7,13 @@ use std::{convert::Infallible, path::Path, sync::Arc};
 pub trait ModelFormat: Send + Sync + 'static {
     fn extensions(&self) -> &'static [&'static str];
     fn open(&self, path: &Path) -> Result<Document>;
+    fn open_reporting(
+        &self,
+        path: &Path,
+        _notify: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<Document> {
+        self.open(path)
+    }
 }
 #[derive(Default)]
 pub struct Glb;
@@ -65,6 +72,13 @@ impl Importers {
         self.0.iter().flat_map(|p| p.extensions().iter().copied())
     }
     pub fn open(&self, path: &Path) -> Result<Document> {
+        self.open_reporting(path, &|_| {})
+    }
+    pub fn open_reporting(
+        &self,
+        path: &Path,
+        notify: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<Document> {
         let ext = path
             .extension()
             .and_then(|x| x.to_str())
@@ -74,7 +88,7 @@ impl Importers {
             .iter()
             .find(|p| p.extensions().iter().any(|x| x.eq_ignore_ascii_case(ext)))
             .with_context(|| format!("不支持的模型格式：{ext}"))?;
-        plugin.open(path)
+        plugin.open_reporting(path, notify)
     }
 }
 // Cordis 持有完整的插件集合；加载失败不会发布半初始化的注册表。
@@ -96,7 +110,7 @@ impl Plugin for ImportPlugin {
         formats.register(Stl).expect("STL 插件冲突");
         formats.register(Ply).expect("PLY 插件冲突");
         // 便携目录中安装或移除插件后，重启即更新文件过滤器和所有导入入口。
-        if let Some(reader) = crate::sketchup::SketchUp::discover() {
+        if let Some(reader) = crate::sketchup::SketchUp::discover(ctx.clone()) {
             formats.register(reader).expect("SKP 插件冲突");
         }
         let _publication = ctx.provide(Arc::new(formats))?;

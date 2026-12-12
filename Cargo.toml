@@ -1,6 +1,6 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.14"
+version = "0.1.0-alpha.15"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
@@ -30,7 +30,10 @@ path = "tools/sky_probe.rs"
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.18", default-features = false }
 
+cordis-shm = { path = "src/plugins/shm" }
+
 [dependencies]
+cordis-process-messages = { path = "src/plugins/messages" }
 anyhow = "1"
 egui = "0.36"
 egui-wgpu = { version = "0.36", default-features = false }
