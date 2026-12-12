@@ -38,7 +38,7 @@ type sdk struct {
 
 // Pin all Go output buffers for the duration of the Windows ABI call. SU*Ref
 // structs contain exactly one pointer on x64; size_t is also pointer-sized.
-func (s *sdk) call(name string, args ...any) uintptr {
+func (s *sdk) proc(name string) *syscall.Proc {
 	p := s.procs[name]
 	if p == nil {
 		var err error
@@ -46,6 +46,31 @@ func (s *sdk) call(name string, args ...any) uintptr {
 		must(err)
 		s.procs[name] = p
 	}
+	return p
+}
+
+// 高频接口固定参数类型，避免每个面的每个属性都走反射和动态装箱。
+// 指针转换必须直接出现在 Proc.Call 的实参位置，Go 的 uintptrescapes
+// 规则保证同步调用期间的生命周期。SDK 不持有返回后的缓冲区地址。
+func output[T byte | uintptr](s *sdk, name string, input ref, dst *T) uintptr {
+	code, _, _ := s.proc(name).Call(input, uintptr(unsafe.Pointer(dst)))
+	return code
+}
+func checked(name string, code uintptr) {
+	if code != 0 {
+		panic(fmt.Errorf("%s: SDK code %d", name, code))
+	}
+}
+func attribute[T vec | uintptr](s *sdk, name string, helper ref, buf []T) {
+	var written uintptr
+	code, _, _ := s.proc(name).Call(helper, uintptr(len(buf)), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&written)))
+	checked(name, code)
+	if written != uintptr(len(buf)) {
+		panic(fmt.Errorf("%s: incomplete SDK mesh attribute", name))
+	}
+}
+func (s *sdk) call(name string, args ...any) uintptr {
+	p := s.proc(name)
 	var pins runtime.Pinner
 	defer pins.Unpin()
 	values := make([]uintptr, len(args))
@@ -210,6 +235,7 @@ type exporter struct {
 	faceIndices                []uintptr
 	scales                     map[ref][2]float64
 	textureTime                time.Duration
+	visibility                 map[ref]bool
 	s                          *sdk
 	work                       string
 	nodes, materials           []obj
@@ -240,14 +266,21 @@ func (e *exporter) list(entities ref, suffix string) []ref {
 }
 func (e *exporter) visible(draw ref) bool {
 	var hidden, visible byte
-	e.s.check("SUDrawingElementGetHidden", draw, &hidden)
+	checked("SUDrawingElementGetHidden", output(e.s, "SUDrawingElementGetHidden", draw, &hidden))
 	if hidden != 0 {
 		return false
 	}
 	var layer ref
-	if e.s.call("SUDrawingElementGetLayer", draw, &layer) == 0 && layer != 0 {
-		if e.s.call("SULayerGetVisibility", layer, &visible) == 0 && visible == 0 {
-			return false
+	if output(e.s, "SUDrawingElementGetLayer", draw, &layer) == 0 && layer != 0 {
+		if value, ok := e.visibility[layer]; ok {
+			return value
+		}
+		if output(e.s, "SULayerGetVisibility", layer, &visible) == 0 {
+			if e.visibility == nil {
+				e.visibility = make(map[ref]bool)
+			}
+			e.visibility[layer] = visible != 0
+			return visible != 0
 		}
 	}
 	return true
@@ -315,7 +348,8 @@ func (e *exporter) mesh(entities, inherited ref, name string) int {
 	}
 	batches := map[int]*batch{}
 	for _, face := range e.list(entities, "Faces") {
-		if !e.visible(e.s.call("SUFaceToDrawingElement", face)) {
+		draw, _, _ := e.s.proc("SUFaceToDrawingElement").Call(face)
+		if !e.visible(draw) {
 			continue
 		}
 		e.face(face, inherited, batches)
@@ -342,11 +376,12 @@ func (e *exporter) mesh(entities, inherited ref, name string) int {
 }
 func (e *exporter) face(face, inherited ref, batches map[int]*batch) {
 	var helper ref
-	e.s.check("SUMeshHelperCreate", &helper, face)
-	defer e.s.call("SUMeshHelperRelease", &helper)
+	code, _, _ := e.s.proc("SUMeshHelperCreate").Call(uintptr(unsafe.Pointer(&helper)), face)
+	checked("SUMeshHelperCreate", code)
+	defer func() { e.s.proc("SUMeshHelperRelease").Call(uintptr(unsafe.Pointer(&helper))) }()
 	var count, triangles uintptr
-	e.s.check("SUMeshHelperGetNumVertices", helper, &count)
-	e.s.check("SUMeshHelperGetNumTriangles", helper, &triangles)
+	checked("SUMeshHelperGetNumVertices", output(e.s, "SUMeshHelperGetNumVertices", helper, &count))
+	checked("SUMeshHelperGetNumTriangles", output(e.s, "SUMeshHelperGetNumTriangles", helper, &triangles))
 	if count == 0 || triangles == 0 {
 		return
 	}
@@ -356,22 +391,12 @@ func (e *exporter) face(face, inherited ref, batches map[int]*batch) {
 	positions := scratch(&e.positions, int(count))
 	normals := scratch(&e.normals, int(count))
 	indices := scratch(&e.faceIndices, int(triangles*3))
-	var written uintptr
-	e.s.check("SUMeshHelperGetVertices", helper, count, &positions[0], &written)
-	if written != uintptr(count) {
-		panic(fmt.Errorf("incomplete SDK mesh attribute"))
-	}
-	e.s.check("SUMeshHelperGetNormals", helper, count, &normals[0], &written)
-	if written != uintptr(count) {
-		panic(fmt.Errorf("incomplete SDK mesh attribute"))
-	}
-	e.s.check("SUMeshHelperGetVertexIndices", helper, len(indices), &indices[0], &written)
-	if written != uintptr(len(indices)) {
-		panic(fmt.Errorf("incomplete SDK mesh attribute"))
-	}
+	attribute(e.s, "SUMeshHelperGetVertices", helper, positions)
+	attribute(e.s, "SUMeshHelperGetNormals", helper, normals)
+	attribute(e.s, "SUMeshHelperGetVertexIndices", helper, indices)
 	var front, back ref
-	e.s.call("SUFaceGetFrontMaterial", face, &front)
-	e.s.call("SUFaceGetBackMaterial", face, &back)
+	output(e.s, "SUFaceGetFrontMaterial", face, &front)
+	output(e.s, "SUFaceGetBackMaterial", face, &back)
 	rawFront, rawBack := front, back
 	if front == 0 {
 		front = inherited
@@ -407,10 +432,7 @@ func (e *exporter) face(face, inherited ref, batches map[int]*batch) {
 			coordName = "SUMeshHelperGetBackSTQCoords"
 			direct = rawBack
 		}
-		e.s.check(coordName, helper, count, &coords[0], &written)
-		if written != uintptr(count) {
-			panic(fmt.Errorf("incomplete SDK mesh attribute"))
-		}
+		attribute(e.s, coordName, helper, coords)
 		scaleS, scaleT := 1.0, 1.0
 		if direct == 0 && material != 0 {
 			if v, ok := e.scales[material]; ok {
