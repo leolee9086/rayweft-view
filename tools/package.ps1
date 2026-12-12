@@ -16,6 +16,9 @@ $goRoot=go env GOROOT
 Copy-Item -LiteralPath "$goRoot/LICENSE" -Destination "$($skpDir.FullName)/Go-LICENSE.txt"
 Copy-Item -LiteralPath 'LICENSE' -Destination "$($skpDir.FullName)/LICENSE"
 Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "target/rayweft-skp-$tag-windows-x64.zip"
+# 单独的 SKP 包不包含 USD SDK，完整便携版才带标准交换插件。
+./tools/standards.ps1
+Copy-Item -LiteralPath 'target/release/plugins/standards' -Destination "$dest/plugins" -Recurse -Exclude '*.pyc','__pycache__','*.lib'
 $engine=$meta.packages | Where-Object name -eq 'threert-render'
 $root=Split-Path (Split-Path $engine.manifest_path)
 Copy-Item -LiteralPath "$root/THIRD_PARTY_NOTICES.md" -Destination "$dest/third-party/ThreeRT-NOTICES.md"

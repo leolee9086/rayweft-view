@@ -14,7 +14,7 @@ const CAMERA: u32 = 1;
 
 pub struct Trace {
     pub core: LiveCore,
-    world: World,
+    pub world: World,
     size: [u32; 2],
     pose: (Vec3, Quat),
 }

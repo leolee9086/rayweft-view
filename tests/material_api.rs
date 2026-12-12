@@ -20,6 +20,8 @@ impl MaterialService for Mock {
                 value: f,
                 original: f,
                 albedo: None,
+                recipe: Default::default(),
+                changed: false,
             }],
         }))
     }
@@ -73,7 +75,7 @@ fn gpu_albedo() -> anyhow::Result<()> {
     let camera = Orbit::fit(data.min, data.max, 1.);
     let mut trace = Trace::open(threert_render::gpu::Gpu::new()?, &path, camera, [160, 160])?;
     let b = Bridge::default();
-    b.start(1, &mut doc.world, &trace.core);
+    b.start(1, &mut doc.world, &mut trace)?;
     let snap = b.snapshot().unwrap();
     assert!(!snap.entries.is_empty());
     let sample = |trace: &mut Trace| -> anyhow::Result<i64> {
@@ -94,7 +96,7 @@ fn gpu_albedo() -> anyhow::Result<()> {
             b.execute(
                 1,
                 &mut doc.world,
-                &mut trace.core,
+                &mut trace,
                 Edit::Albedo {
                     index: i,
                     label: "test".into(),
@@ -105,7 +107,7 @@ fn gpu_albedo() -> anyhow::Result<()> {
         values.push(sample(&mut trace)?);
     }
     for edit in [Edit::Enable(false), Edit::Enable(true), Edit::ResetAll] {
-        b.execute(1, &mut doc.world, &mut trace.core, edit)?;
+        b.execute(1, &mut doc.world, &mut trace, edit)?;
         values.push(sample(&mut trace)?);
     }
     println!("red_minus_blue={values:?}");
@@ -114,5 +116,56 @@ fn gpu_albedo() -> anyhow::Result<()> {
     assert!((values[3] - orig).abs() < delta / 3);
     assert!((values[4] - values[2]).abs() < delta / 3);
     assert!((values[5] - orig).abs() < delta / 3);
+    use rayweft_view::{
+        archive::{Export, Usd},
+        import::ModelFormat,
+    };
+    let mut r = b.snapshot().unwrap().entries[0].recipe.clone();
+    r.settings.transmission = 0.8;
+    r.settings.thin = true;
+    r.settings.ior = 1.6;
+    r.settings.degrees = 37.;
+    r.settings.coat = 0.5;
+    r.settings.planar = true;
+    b.execute(
+        1,
+        &mut doc.world,
+        &mut trace,
+        Edit::Replace(0, Box::new(r.clone())),
+    )?;
+    let _ = sample(&mut trace)?;
+    r.settings.transmission = 0.;
+    r.settings.intensity = 3.;
+    r.settings.emission = [1., 0., 0.];
+    r.settings.ao = 0.6;
+    for map in &mut r.maps {
+        *map = Some(Arc::new(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([128, 128, 255, 255]),
+        )));
+    }
+    b.execute(
+        1,
+        &mut doc.world,
+        &mut trace,
+        Edit::Replace(0, Box::new(r.clone())),
+    )?;
+    let _ = sample(&mut trace)?;
+    b.execute(1, &mut doc.world, &mut trace, Edit::Undo)?;
+    b.execute(1, &mut doc.world, &mut trace, Edit::Redo)?;
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let target = dir.path().join("model.usdz");
+    let contents = b.export(&doc.world, None)?;
+    Export::capture(&mut doc.world, contents, true)?.save(&target)?;
+    let mut reopened = Usd.open(&target)?;
+    let native = reopened.native_snapshot().unwrap();
+    trace.reopen_asset(&target, camera, [160, 160], Some(&native))?;
+    b.start(2, &mut reopened.world, &mut trace)?;
+    let restored = b.snapshot().unwrap();
+    assert_eq!(restored.entries[0].recipe.settings, r.settings);
+    assert!(restored.entries[0].recipe.maps.iter().all(Option::is_some));
+    let _ = sample(&mut trace)?;
+
     Ok(())
 }

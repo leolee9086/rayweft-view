@@ -8,3 +8,4 @@ cordis-rs="0.11"
 anyhow="1"
 rayweft-material-api={path="../material-api"}
 egui = "0.36"
+image={version="0.25",default-features=false}

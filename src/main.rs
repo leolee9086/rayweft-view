@@ -60,6 +60,7 @@ struct Loaded {
 enum Message {
     Material(u64, MaterialEdit),
     DropError(u64, String),
+    Saved(u64, String),
     ImportStage(u64, &'static str),
     Warming(u64),
     Texture(u64, usize, Result<image::RgbaImage>),
@@ -122,6 +123,7 @@ struct App {
     frozen: Option<image::RgbaImage>,
     benchmark: Option<benchmark::OrbitRun>,
     ctrl: bool,
+    shift: bool,
     capture: bool,
     smoke_output: Option<PathBuf>,
     tracing: bool,
@@ -167,8 +169,7 @@ impl App {
             }
             if matches!(changed, Ok(true))
                 && let Some(model) = &mut self.active
-                && let Err(e) =
-                    rayweft_view::materials::rebind(&mut model._document.world, &mut trace.core)
+                && let Err(e) = rayweft_view::materials::rebind(&mut model._document.world, trace)
             {
                 eprintln!("恢复材质：{e}");
             }
@@ -431,6 +432,19 @@ impl ApplicationHandler<Message> for App {
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
         match event {
+            Message::Saved(id, msg) => {
+                if self.active.as_ref().is_some_and(|m| m.id == id)
+                    && let Some(v) = &mut self.view
+                {
+                    v.window.set_title(&msg);
+                    if let Some(p) = &mut v.panel {
+                        p.material.status = Some(msg);
+                        p.material.error = None;
+                    }
+                    v.window.request_redraw();
+                }
+                return;
+            }
             Message::DropError(id, msg) => {
                 if let Some(view) = &mut self.view
                     && self.active.as_ref().is_some_and(|m| m.id == id)
@@ -449,12 +463,32 @@ impl ApplicationHandler<Message> for App {
                     && model.id == id
                     && let Some(trace) = &mut view.trace
                 {
+                    #[cfg(windows)]
+                    if matches!(
+                        cmd,
+                        MaterialEdit::SaveModel
+                            | MaterialEdit::ExportBundle
+                            | MaterialEdit::ExportText
+                            | MaterialEdit::SaveMaterial(_)
+                            | MaterialEdit::LoadMaterial(_)
+                            | MaterialEdit::PickMap(_, _)
+                    ) {
+                        if let Err(e) =
+                            material_file(model, b, cmd, &view.window, self.proxy.clone())
+                        {
+                            view.window.set_title(&e.to_string());
+                            if let Some(p) = &mut view.panel {
+                                p.material.error = Some(e.to_string());
+                            }
+                        }
+                        return;
+                    }
                     let target = match &cmd {
                         MaterialEdit::Albedo { index, .. } => Some(*index),
                         _ => None,
                     };
                     let err = b
-                        .execute(id, &mut model._document.world, &mut trace.core, cmd)
+                        .execute(id, &mut model._document.world, trace, cmd)
                         .err()
                         .map(|e| e.to_string());
                     if let Some(msg) = &err {
@@ -512,14 +546,17 @@ impl ApplicationHandler<Message> for App {
                     return;
                 };
                 match result {
-                    Ok(trace) => {
+                    Ok(mut trace) => {
                         if model.id != id {
                             self.parked = Some(trace);
                             self.build_rt();
                             return;
                         }
-                        if let Some(b) = &self.materials.bridge {
-                            b.start(id, &mut model._document.world, &trace.core);
+                        if let Some(b) = &self.materials.bridge
+                            && let Err(e) = b.start(id, &mut model._document.world, &mut trace)
+                        {
+                            self.model_error(el, e);
+                            return;
                         }
                         view.trace = Some(trace);
                         view.invalidate();
@@ -813,7 +850,10 @@ impl ApplicationHandler<Message> for App {
                 self.open(path);
                 return;
             }
-            WindowEvent::ModifiersChanged(m) => self.ctrl = m.state().control_key(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.ctrl = m.state().control_key();
+                self.shift = m.state().shift_key();
+            }
             WindowEvent::Focused(false) => {
                 self.ctrl = false;
                 self.pointer = Pointer::default();
@@ -890,6 +930,18 @@ impl ApplicationHandler<Message> for App {
                     && !event.repeat
                     && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("s")) =>
             {
+                if self.shift {
+                    self.shift = false;
+                    self.ctrl = false;
+                    if self.materials.bridge.is_some() && view.trace.is_some() {
+                        let _ = self
+                            .proxy
+                            .send_event(Message::Material(model.id, MaterialEdit::SaveModel));
+                    } else {
+                        view.window.set_title("保存需要材质服务和已就绪的光追场景");
+                    }
+                    return;
+                }
                 self.capture = true;
                 view.window.request_redraw();
             }
@@ -1096,20 +1148,6 @@ impl ApplicationHandler<Message> for App {
                             if std::mem::take(&mut panel.tools.fullscreen) {
                                 fullscreen(&view.window);
                             }
-                            let mut external =
-                                std::mem::take(&mut panel.tools.launch).then(|| model.path.clone());
-                            #[cfg(windows)]
-                            if std::mem::take(&mut panel.tools.pick) {
-                                external = rfd::FileDialog::new()
-                                    .set_parent(view.window.as_ref())
-                                    .set_title("选择用 F3D 打开的文件")
-                                    .pick_file();
-                            }
-                            if let Some(path) = external
-                                && let Err(e) = self.tools.launch(&path, &panel.tools.options)
-                            {
-                                view.window.set_title(&format!("Rayweft View · {e}"));
-                            }
                             if let Some(req) = panel.browser.request.take() {
                                 self.request(req);
                                 return;
@@ -1224,9 +1262,7 @@ fn run(
 ) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
-    if first.as_deref() == Some(std::ffi::OsStr::new("--f3d")) {
-        return tools.cli(args);
-    }
+
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
     let stress = first.as_deref() == Some(std::ffi::OsStr::new("--stress-rt"));
     let idle_test = first.as_deref() == Some(std::ffi::OsStr::new("--smoke-idle"));
@@ -1327,6 +1363,7 @@ fn run(
         frozen: None,
         benchmark: bench.then(benchmark::OrbitRun::default),
         ctrl: false,
+        shift: false,
         capture: false,
         smoke_output: if smoke {
             args.next().map(PathBuf::from)
@@ -1379,6 +1416,105 @@ fn drop_position(
         }
     }
     last.map(|p| (p.x as f32, p.y as f32))
+}
+#[cfg(windows)]
+fn material_file(
+    model: &mut ActiveModel,
+    b: &Bridge,
+    cmd: MaterialEdit,
+    window: &Window,
+    proxy: EventLoopProxy<Message>,
+) -> Result<()> {
+    use rayweft_material_api::MaterialService;
+    use rayweft_view::archive::{self, Export};
+    let id = model.id;
+    let dialog = rfd::FileDialog::new().set_parent(window);
+    let (label, extension) = match cmd {
+        MaterialEdit::SaveModel => ("OpenUSD 二进制模型", "usdc"),
+        MaterialEdit::ExportText => ("OpenUSD 文本场景", "usda"),
+        MaterialEdit::ExportBundle => ("OpenUSD 单文件交付", "usdz"),
+        MaterialEdit::SaveMaterial(_) => ("MaterialX OpenPBR", "mtlx"),
+        _ => ("", ""),
+    };
+    let save = !extension.is_empty();
+    let path = if save {
+        let stem = model.path.file_stem().unwrap_or_default().to_string_lossy();
+        dialog
+            .add_filter(label, &[extension])
+            .set_file_name(format!(
+                "{stem}-{}.{extension}",
+                if extension == "mtlx" {
+                    "材质"
+                } else {
+                    "导出"
+                }
+            ))
+            .save_file()
+    } else if matches!(cmd, MaterialEdit::PickMap(..)) {
+        dialog
+            .add_filter("贴图", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+    } else {
+        dialog.add_filter("MaterialX", &["mtlx"]).pick_file()
+    };
+    let Some(mut path) = path else { return Ok(()) };
+    if save && path.extension().is_none() {
+        path.set_extension(extension);
+    }
+    if save {
+        let only = if let MaterialEdit::SaveMaterial(i) = cmd {
+            Some(i)
+        } else {
+            None
+        };
+        let contents = b.export(&model._document.world, only)?;
+        let export = Export::capture(&mut model._document.world, contents, only.is_none())?;
+        window.set_title("正在导出开放标准资产…");
+        rayon::spawn(move || {
+            let result = export.save(&path);
+            let _ = proxy.send_event(match result {
+                Ok(()) => Message::Saved(id, format!("已保存 {}", path.display())),
+                Err(e) => Message::DropError(id, format!("保存失败：{e:#}")),
+            });
+        });
+    } else {
+        let snapshot = b.snapshot().context("材质未就绪")?;
+        rayon::spawn(move || {
+            let result = (|| -> Result<MaterialEdit> {
+                match cmd {
+                    MaterialEdit::LoadMaterial(i) => Ok(MaterialEdit::Replace(
+                        i,
+                        Box::new(archive::load_material(&path)?),
+                    )),
+                    MaterialEdit::PickMap(i, k) => {
+                        let mut recipe = snapshot
+                            .entries
+                            .get(i)
+                            .context("材质已切换")?
+                            .recipe
+                            .clone();
+                        let pixels = image::open(path)?.into_rgba8();
+                        *recipe.maps.get_mut(k).context("通道不存在")? = Some(Arc::new(pixels));
+                        match k {
+                            0 => recipe.settings.base[..3].fill(1.),
+                            2 => recipe.settings.rough = 1.,
+                            3 => recipe.settings.metal = 1.,
+                            4 => recipe.settings.intensity = 1.,
+                            6 => recipe.settings.transmission = 1.,
+                            _ => {}
+                        }
+                        Ok(MaterialEdit::Replace(i, Box::new(recipe)))
+                    }
+                    _ => anyhow::bail!("未知材质命令"),
+                }
+            })();
+            let _ = proxy.send_event(match result {
+                Ok(c) => Message::Material(id, c),
+                Err(e) => Message::DropError(id, format!("载入失败：{e:#}")),
+            });
+        });
+    }
+    Ok(())
 }
 fn main() -> Result<(), BoxError> {
     let start = Instant::now();

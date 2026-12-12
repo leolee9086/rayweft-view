@@ -175,6 +175,7 @@ impl Document {
                 local,
                 global,
             });
+            entity.insert(crate::native::Label(node.name().unwrap_or("").into()));
             if let Some(mesh) = node.mesh() {
                 let geometry = match resources.entry(mesh.index()) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -248,8 +249,17 @@ impl Document {
                                     }
                                 }
                             }
+                            if uv.is_empty()
+                                && let Some(coords) = reader.read_tex_coords(0)
+                            {
+                                uv = coords.into_f32().collect();
+                            }
+                            let normals = reader
+                                .read_normals()
+                                .map(Iterator::collect)
+                                .unwrap_or_default();
                             primitives.push(Primitive {
-                                normals: Vec::new(),
+                                normals,
                                 uv,
                                 image,
                                 positions,

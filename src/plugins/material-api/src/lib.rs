@@ -6,7 +6,71 @@ pub struct Factors {
     pub metallic: f32,
     pub roughness: f32,
 }
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Settings {
+    pub base: [f32; 4],
+    pub metal: f32,
+    pub rough: f32,
+    pub spec: f32,
+    pub normal: f32,
+    pub ao: f32,
+    pub emission: [f32; 3],
+    pub intensity: f32,
+    pub transmission: f32,
+    pub ior: f32,
+    pub thin: bool,
+    pub double: bool,
+    pub cutoff: f32,
+    pub coat: f32,
+    pub coat_rough: f32,
+    pub repeat: [f32; 2],
+    pub offset: [f32; 2],
+    pub degrees: f32,
+    pub planar: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            base: [1.; 4],
+            metal: 0.,
+            rough: 0.6,
+            spec: 0.5,
+            normal: 1.,
+            ao: 1.,
+            emission: [1.; 3],
+            intensity: 0.,
+            transmission: 0.,
+            ior: 1.5,
+            thin: false,
+            double: true,
+            cutoff: 0.,
+            coat: 0.,
+            coat_rough: 0.15,
+            repeat: [1.; 2],
+            offset: [0.; 2],
+            degrees: 0.,
+            planar: false,
+        }
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct Recipe {
+    pub settings: Settings,
+    pub maps: [Option<Arc<image::RgbaImage>>; 8],
+}
+pub const CHANNELS: [&str; 8] = [
+    "基础色",
+    "法线",
+    "粗糙度 · G",
+    "金属度 · B",
+    "自发光",
+    "AO · R",
+    "透射 · R",
+    "高光 · R",
+];
 pub struct Entry {
+    pub recipe: Recipe,
+    pub changed: bool,
     pub name: String,
     pub value: Factors,
     pub original: Factors,
@@ -18,6 +82,15 @@ pub struct Snapshot {
     pub entries: Vec<Entry>,
 }
 pub enum Edit {
+    Replace(usize, Box<Recipe>),
+    Undo,
+    Redo,
+    SaveModel,
+    ExportText,
+    ExportBundle,
+    SaveMaterial(usize),
+    LoadMaterial(usize),
+    PickMap(usize, usize),
     Set(usize, Factors),
     Enable(bool),
     Reset(usize),
@@ -41,5 +114,5 @@ impl std::ops::Deref for Materials {
     }
 }
 impl cordis::Service for Materials {
-    const NAME: &'static str = "rayweft/materials/v1";
+    const NAME: &'static str = "rayweft/materials/v2";
 }

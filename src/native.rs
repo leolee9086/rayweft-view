@@ -31,7 +31,7 @@ pub(crate) struct Material {
 #[derive(Resource)]
 struct Palette(Arc<[Material]>);
 #[derive(Component)]
-struct Label(Arc<str>);
+pub(crate) struct Label(pub Arc<str>);
 struct Input<'a>(&'a [u8]);
 impl<'a> Input<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -201,6 +201,57 @@ mod tests {
         bytes.extend([0u8; 60]);
         bytes.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2]));
         bytes
+    }
+    #[test]
+    #[ignore = "需要随包标准插件"]
+    fn standard_roundtrip() -> Result<()> {
+        use crate::{
+            archive::{Contents, Export, Usd, load_material},
+            import::ModelFormat,
+        };
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let path = dir.path().join("材质.mtlx");
+        let mut r = rayweft_material_api::Recipe::default();
+        r.settings.degrees = 27.;
+        r.settings.intensity = 22.;
+        r.settings.repeat = [4., 5.];
+        let image = Arc::new(image::RgbaImage::from_pixel(
+            2,
+            3,
+            image::Rgba([10, 20, 30, 40]),
+        ));
+        r.maps.fill(Some(image.clone()));
+        let contents = Contents {
+            enabled: true,
+            items: vec![(0, "墙面".into(), r.clone())],
+        };
+        let mut doc = decode(&fixture())?;
+        let mat = Export::capture(&mut doc.world, contents.clone(), false)?;
+        mat.save(&path)?;
+        assert!(mat.save(&path).is_err());
+        let restored = load_material(&path)?;
+        assert_eq!(restored.settings, r.settings);
+        assert_eq!(restored.maps[7].as_ref(), Some(&image));
+        let model = Export::capture(&mut doc.world, contents, true)?;
+        let mut check = std::process::Command::new("target/release/plugins/standards/python.exe");
+        check
+            .args(["-I", "-B", "tools/check-standards.py"])
+            .arg(&path);
+        for ext in ["usda", "usdc", "usdz"] {
+            let p = dir.path().join(format!("场景.{ext}"));
+            model.save(&p)?;
+            check.arg(&p);
+            let mut reopened = Usd.open(&p)?;
+            let data = reopened.extract()?;
+            assert_eq!(data.transforms.len(), 2);
+            assert_eq!(data.vertices.len(), 3);
+            assert_eq!(
+                reopened.world.resource::<Contents>().items[0].2.settings,
+                r.settings
+            );
+        }
+        ensure!(check.status()?.success(), "独立 SDK 校验失败");
+        Ok(())
     }
     #[test]
     fn shared_mesh_survives_extraction() {

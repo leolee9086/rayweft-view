@@ -103,6 +103,9 @@ impl Plugin for ImportPlugin {
     }
     async fn apply(&self, ctx: Context, _: &()) -> Result<(), ServicePublishError> {
         let mut formats = Importers::default();
+        formats
+            .register(crate::archive::Usd)
+            .expect("OpenUSD 插件冲突");
         formats.register(Glb).expect("GLB 插件冲突");
         formats.register(Fbx).expect("FBX 插件冲突");
         formats.register(Obj).expect("OBJ 插件冲突");

@@ -8,7 +8,7 @@ use threert_render::live::{SurfaceFactors, SurfaceId};
 
 use rayweft_material_api as api;
 use std::sync::RwLock;
-use threert_render::live::{AlbedoLease, LiveCore};
+
 type Dispatch = Box<dyn Fn(u64, api::Edit) -> anyhow::Result<()> + Send + Sync>;
 /// 仅组合根能绑定事件循环。外部消费者只获取 Materials，不能越过调度直接修改 ECS。
 #[derive(Default)]
@@ -41,6 +41,140 @@ fn factors(f: SurfaceFactors) -> api::Factors {
         roughness: f.roughness,
     }
 }
+use crate::{archive::Contents, trace::Trace};
+use anyhow::{Context as _, Result, ensure};
+use api::{Recipe, Settings};
+use threert_render::live::{Coating, SurfaceState};
+pub fn validate(s: &Settings) -> Result<()> {
+    ensure!(
+        s.base
+            .iter()
+            .chain(&s.emission)
+            .all(|x| (0.0..=1.).contains(x))
+            && [
+                s.metal,
+                s.rough,
+                s.spec,
+                s.ao,
+                s.transmission,
+                s.cutoff,
+                s.coat,
+                s.coat_rough
+            ]
+            .into_iter()
+            .all(|v| (0.0..=1.).contains(&v)),
+        "材质系数越界"
+    );
+    ensure!(
+        (1.0..=5.).contains(&s.ior)
+            && (0.0..=1e6).contains(&s.intensity)
+            && (-10.0..=10.).contains(&s.normal)
+            && s.repeat
+                .iter()
+                .chain(&s.offset)
+                .chain([&s.degrees])
+                .all(|v| v.is_finite() && v.abs() <= 1e6),
+        "材质参数无效"
+    );
+    Ok(())
+}
+fn recipe(c: &Coating) -> Recipe {
+    let intensity = c.emissive.into_iter().fold(0f32, f32::max);
+    let emission = if intensity > 0. {
+        c.emissive.map(|v| v / intensity)
+    } else {
+        [1.; 3]
+    };
+    Recipe {
+        settings: Settings {
+            base: c.base,
+            rough: c.params[1],
+            metal: c.params[0],
+            spec: c.params[2],
+            normal: c.params[3],
+            ao: c.ao,
+            emission,
+            intensity,
+            transmission: c.layer[0],
+            ior: c.layer[1].max(1.),
+            coat: c.layer[2],
+            coat_rough: c.layer[3],
+            thin: c.thin,
+            double: c.double,
+            cutoff: c.cutoff,
+            repeat: [c.uv[0], c.uv[1]],
+            offset: [c.uv[2], c.uv[3]],
+            degrees: c.rotation.to_degrees(),
+            planar: c.planar,
+        },
+        maps: c.maps.clone(),
+    }
+}
+fn coating(r: &Recipe) -> Coating {
+    let s = &r.settings;
+    Coating {
+        base: s.base,
+        params: [s.metal, s.rough, s.spec, s.normal],
+        ao: s.ao,
+        layer: [s.transmission, s.ior, s.coat, s.coat_rough],
+        uv: [s.repeat[0], s.repeat[1], s.offset[0], s.offset[1]],
+        rotation: s.degrees.to_radians(),
+        thin: s.thin,
+        double: s.double,
+        cutoff: s.cutoff,
+        planar: s.planar,
+        emissive: s.emission.map(|v| v * s.intensity),
+        maps: r.maps.clone(),
+    }
+}
+fn same(a: &Recipe, b: &Recipe) -> bool {
+    a.settings == b.settings
+        && a.maps.iter().zip(&b.maps).all(|(x, y)| match (x, y) {
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            (None, None) => true,
+            _ => false,
+        })
+}
+struct Row {
+    state: SurfaceState,
+    original: Recipe,
+    current: Recipe,
+}
+type Change = Vec<(usize, Recipe)>;
+#[derive(Resource, Default)]
+struct Book {
+    rows: Vec<Row>,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+}
+impl Book {
+    fn swap(&mut self, trace: &mut Trace, changes: &Change, on: bool) -> Result<Change> {
+        for (i, r) in changes {
+            ensure!(*i < self.rows.len(), "未知材质");
+            validate(&r.settings)?;
+        }
+        let mut previous: Change = vec![];
+        for (i, r) in changes {
+            let row = &mut self.rows[*i];
+            if on
+                && let Err(err) = trace
+                    .core
+                    .set_coating(&trace.world, &mut row.state, &coating(r))
+            {
+                for (j, before) in previous.into_iter().rev() {
+                    let item = &mut self.rows[j];
+                    trace
+                        .core
+                        .set_coating(&trace.world, &mut item.state, &coating(&before))?;
+                    item.current = before;
+                }
+                return Err(err);
+            }
+            previous.push((*i, std::mem::replace(&mut row.current, r.clone())));
+        }
+        Ok(previous)
+    }
+}
 impl Bridge {
     pub fn bind(&self, dispatch: Dispatch) {
         *self.dispatch.write().unwrap() = Some(dispatch);
@@ -48,18 +182,28 @@ impl Bridge {
     pub fn clear(&self) {
         *self.snapshot.write().unwrap() = None;
     }
-    pub fn publish(&self, document: u64, world: &World) {
+    fn publish(&self, document: u64, world: &World) {
         let layer = world.resource::<Layer>();
-        let maps = world.resource::<Maps>();
+        let book = world.resource::<Book>();
         let entries = layer
             .entries
             .iter()
-            .enumerate()
-            .map(|(i, e)| api::Entry {
-                name: e.name.clone(),
-                original: factors(e.original),
-                value: factors(e.value),
-                albedo: maps.0.get(&i).map(|m| m.label.clone()),
+            .zip(&book.rows)
+            .map(|(e, row)| {
+                let r = &row.current;
+                let s = &r.settings;
+                api::Entry {
+                    name: e.name.clone(),
+                    original: factors(e.original),
+                    value: api::Factors {
+                        color: [s.base[0], s.base[1], s.base[2]],
+                        roughness: s.rough,
+                        metallic: s.metal,
+                    },
+                    albedo: None,
+                    recipe: r.clone(),
+                    changed: !same(&row.original, r),
+                }
             })
             .collect();
         *self.snapshot.write().unwrap() = Some(Arc::new(api::Snapshot {
@@ -68,116 +212,189 @@ impl Bridge {
             entries,
         }));
     }
-    pub fn start(&self, document: u64, world: &mut World, core: &LiveCore) {
-        Editor.attach(world, core.surface_factors());
-        world.insert_resource(Maps::default());
+    pub fn start(&self, document: u64, world: &mut World, trace: &mut Trace) -> Result<()> {
+        Editor.attach(world, trace.core.surface_factors());
+        let layer = world.resource::<Layer>();
+        let mut book = Book::default();
+        for e in &layer.entries {
+            let state = trace.core.surface_state(&e.id)?;
+            let original = recipe(&state.source);
+            book.rows.push(Row {
+                state,
+                current: original.clone(),
+                original,
+            });
+        }
+        let mut enabled = true;
+        if let Some(contents) = world.get_resource::<Contents>() {
+            enabled = contents.enabled;
+            let mut changes = vec![];
+            for (index, _, r) in &contents.items {
+                let i = layer
+                    .entries
+                    .binary_search_by_key(index, Entry::index)
+                    .map_err(|_| anyhow::anyhow!("模型材质编号不匹配"))?;
+                changes.push((i, r.clone()));
+            }
+            book.swap(trace, &changes, enabled)?;
+        }
+        world.resource_mut::<Layer>().enabled = enabled;
+        world.insert_resource(book);
+        world.remove_resource::<Contents>();
         self.publish(document, world);
+        Ok(())
+    }
+    pub fn export(&self, world: &World, only: Option<usize>) -> Result<Contents> {
+        let layer = world.get_resource::<Layer>().context("等待光追就绪")?;
+        let book = world.resource::<Book>();
+        let mut items = vec![];
+        for (i, (e, row)) in layer.entries.iter().zip(&book.rows).enumerate() {
+            if only.is_some_and(|n| n != i) {
+                continue;
+            }
+            let recipe = if only.is_some() || layer.enabled {
+                &row.current
+            } else {
+                &row.original
+            };
+            items.push((e.index(), e.name.clone(), recipe.clone()));
+        }
+        ensure!(only.is_none() || items.len() == 1, "未选择材质");
+        Ok(Contents {
+            enabled: layer.enabled,
+            items,
+        })
     }
     pub fn execute(
         &self,
         document: u64,
         world: &mut World,
-        core: &mut LiveCore,
+        trace: &mut Trace,
         cmd: api::Edit,
-    ) -> anyhow::Result<()> {
+    ) -> Result<()> {
+        ensure!(
+            self.snapshot
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.document == document),
+            "材质文档已切换"
+        );
         world.resource_scope(
-            |world, mut maps: bevy_ecs::world::Mut<Maps>| -> anyhow::Result<()> {
+            |world, mut book: bevy_ecs::world::Mut<Book>| -> Result<()> {
                 let mut layer = world.resource_mut::<Layer>();
-                let command = match cmd {
-                    api::Edit::Set(i, f) => Edit::Set(
-                        i,
-                        SurfaceFactors {
-                            color: f.color,
-                            metallic: f.metallic,
-                            roughness: f.roughness,
-                        },
-                    ),
-                    api::Edit::Enable(on) => {
-                        for map in maps.0.values() {
-                            core.enable_albedo(&map.lease, on)?;
-                        }
-                        Edit::Enable(on)
-                    }
-                    api::Edit::ResetAll => {
-                        for map in maps.0.values() {
-                            core.restore_albedo(&map.lease)?;
-                        }
-                        maps.0.clear();
-                        Edit::ResetAll
-                    }
-                    api::Edit::Reset(i) => {
-                        let e = layer
-                            .entries
-                            .get(i)
-                            .ok_or_else(|| anyhow::anyhow!("未知材质"))?;
-                        if let Some(m) = maps.0.get(&i) {
-                            core.restore_albedo(&m.lease)?;
-                            maps.0.remove(&i);
-                        }
-                        Edit::Set(i, e.original)
-                    }
-                    api::Edit::Albedo {
-                        index,
-                        label,
-                        pixels,
-                    } => {
-                        anyhow::ensure!(layer.enabled, "请先启用材质覆盖");
-                        let e = layer
-                            .entries
-                            .get(index)
-                            .ok_or_else(|| anyhow::anyhow!("未知材质"))?;
-                        let lease = core.replace_albedo(
-                            &e.id,
-                            pixels.clone(),
-                            maps.0.get(&index).map(|m| &m.lease),
-                        )?;
-                        maps.0.insert(
-                            index,
-                            Replacement {
-                                label,
-                                lease,
-                                pixels,
-                            },
-                        );
-                        // 第一次贴图替换使用白色乘数，避免被旧的纯色材质染黑；之后仍可在面板染色。
-                        Edit::Set(
-                            index,
-                            SurfaceFactors {
-                                color: [1.; 3],
-                                ..e.value
-                            },
-                        )
-                    }
+                let on = layer.enabled;
+                let current = |i: usize| {
+                    book.rows
+                        .get(i)
+                        .map(|r| r.current.clone())
+                        .context("未知材质")
                 };
-                layer.apply(command, |rows| core.edit_surfaces(rows))
+                let changes = match cmd {
+                    api::Edit::Set(i, f) => {
+                        let mut r = current(i)?;
+                        r.settings.base[..3].copy_from_slice(&f.color);
+                        r.settings.metal = f.metallic;
+                        r.settings.rough = f.roughness;
+                        vec![(i, r)]
+                    }
+                    api::Edit::Replace(i, r) => vec![(i, *r)],
+                    api::Edit::Reset(i) => {
+                        vec![(i, book.rows.get(i).context("未知材质")?.original.clone())]
+                    }
+                    api::Edit::ResetAll => book
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| !same(&r.original, &r.current))
+                        .map(|(i, r)| (i, r.original.clone()))
+                        .collect(),
+                    api::Edit::Enable(enabled) => {
+                        if on != enabled {
+                            let changes = book
+                                .rows
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, r)| !same(&r.original, &r.current))
+                                .map(|(i, r)| {
+                                    (
+                                        i,
+                                        if enabled {
+                                            r.current.clone()
+                                        } else {
+                                            r.original.clone()
+                                        },
+                                    )
+                                })
+                                .collect();
+                            let prev = book.swap(trace, &changes, true)?;
+                            if !enabled {
+                                for (i, r) in prev {
+                                    book.rows[i].current = r;
+                                }
+                            }
+                            layer.enabled = enabled;
+                        }
+                        return Ok(());
+                    }
+                    api::Edit::Albedo { index, pixels, .. } => {
+                        let mut r = current(index)?;
+                        r.maps[0] = Some(pixels);
+                        r.settings.base[..3].fill(1.);
+                        vec![(index, r)]
+                    }
+                    api::Edit::Undo | api::Edit::Redo => {
+                        let undo = matches!(cmd, api::Edit::Undo);
+                        let next = if undo {
+                            book.undo.last()
+                        } else {
+                            book.redo.last()
+                        }
+                        .context("没有更多记录")?
+                        .clone();
+                        let prev = book.swap(trace, &next, on)?;
+                        if undo {
+                            book.undo.pop();
+                            book.redo.push(prev);
+                        } else {
+                            book.redo.pop();
+                            book.undo.push(prev);
+                        }
+                        return Ok(());
+                    }
+                    _ => anyhow::bail!("文件命令需要宿主处理"),
+                };
+                let prev = book.swap(trace, &changes, on)?;
+                if !prev.is_empty() {
+                    book.undo.push(prev);
+                    if book.undo.len() > 32 {
+                        book.undo.remove(0);
+                    }
+                    book.redo.clear();
+                }
+                Ok(())
             },
         )?;
         self.publish(document, world);
         Ok(())
     }
 }
-#[derive(Resource, Default)]
-struct Maps(std::collections::HashMap<usize, Replacement>);
-struct Replacement {
-    label: String,
-    lease: AlbedoLease,
-    pixels: Arc<image::RgbaImage>,
-}
-/// 只有后端确实重建时才重新上传图片，旧槽位不能跨场景复用。
-pub fn rebind(world: &mut World, core: &mut LiveCore) -> anyhow::Result<()> {
-    if !world.contains_resource::<Maps>() {
+pub fn rebind(world: &mut World, trace: &mut Trace) -> Result<()> {
+    if !world.contains_resource::<Book>() {
         return Ok(());
     }
     world.resource_scope(
-        |world, mut maps: bevy_ecs::world::Mut<Maps>| -> anyhow::Result<()> {
+        |world, mut book: bevy_ecs::world::Mut<Book>| -> Result<()> {
             let layer = world.resource::<Layer>();
-            for (&i, m) in &mut maps.0 {
-                m.lease = core.replace_albedo(&layer.entries[i].id, m.pixels.clone(), None)?;
-                if !layer.enabled {
-                    core.enable_albedo(&m.lease, false)?;
+            for (row, e) in book.rows.iter_mut().zip(&layer.entries) {
+                row.state = trace.core.surface_state(&e.id)?;
+                if layer.enabled && !same(&row.original, &row.current) {
+                    trace
+                        .core
+                        .set_coating(&trace.world, &mut row.state, &coating(&row.current))?;
                 }
             }
-            core.edit_surfaces(&layer.overrides())
+            Ok(())
         },
     )
 }

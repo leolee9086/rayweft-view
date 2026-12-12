@@ -16,6 +16,7 @@
 | F / I | 重新取景 / 标题栏信息 |
 | R | 光追就绪后切换预览与光追 |
 | Ctrl+S | 在模型目录保存 PNG，保留同名旧图 |
+| Ctrl+Shift+S | 另存当前模型和生效材质为 USDC |
 | 拖入等距柱状 HDR 或 EXR | 替换光追天球，保留当前模型和相机 |
 | [ 和 ] | 天球旋转，每次 5° |
 | - 和 + | 天球曝光，每次 0.5 EV |
@@ -35,29 +36,33 @@
 
 打开模型后点击左上角「查看工具」。前、后、左、右、顶、底和等轴测方向直接控制光纬相机，保留当前焦点和距离；F11 切换全屏。等轴测方向仍使用透视投影。
 
-### 可选 F3D 后端（独立进程）
+### 保存模型与材质（Alpha 19）
 
-光纬的 GLB/FBX 预览、硬件光追和标准视角无需 F3D。扩展格式与高级选项可交给本机 F3D，推荐 4.0.1。插件默认使用 Program Files 下 F3D/bin/f3d.exe，也可用环境变量 RAYWEFT_F3D 指向便携程序的绝对路径。查看工具面板可选择当前模型或其他格式，设置网格、坐标轴、边线、正交投影、元数据、帧率、环境光遮蔽、FXAA 和色调映射。外部窗口重新打开源文件，不共享光纬的相机或 HDR 状态。
+光追就绪后在「材质调节」中打开「保存模型及材质」。Ctrl+Shift+S 直接另存 USDC，Ctrl+S 仍是截图。模型保存当前生效的材质，关闭覆盖时导出原材质；单材质保存编辑值。使用新文件名，不覆盖已有文件。导出在后台完成，等待窗口提示成功。
 
-命令行以 --f3d 开头时，其余参数原样交给所选 F3D，支持直接查询该安装的读入器、绑定、视频编码器等；实际可用能力取决于该版本的插件和构建选项。示例（PowerShell）：
+| 用途 | 选择 | 交付内容 |
+|---|---|---|
+| 可编辑二进制场景 | USDC | 模型及同目录 textures_… 贴图目录 |
+| 文本检查或版本管理 | USDA | 文本场景及相对路径贴图目录 |
+| 单文件传递 | USDZ | USDC 和 PNG 贴图全部装入一个标准包 |
+| 当前材质复用 | MaterialX | .mtlx 和相对路径贴图目录，在另一材质上点击「载入材质」应用 |
 
-```powershell
-./rayweft-view.exe --f3d --list-readers
-./rayweft-view.exe --f3d --list-bindings
-./rayweft-view.exe --f3d --help
-./rayweft-view.exe --f3d --grid --axis --edges --camera-orthographic --output=inspection.png model.glb
-```
+导出的是静态模型，不是源工程备份。保存当前 ECS 的网格、实例、节点变换、顶点法线与一组 UV。未导入的动画、约束、渲染器私有特效、相机、环境与编辑历史不随模型导出。SKP 不经过 GLB。OpenUSD 带 UsdPreviewSurface 和 MaterialX/OpenPBR 两个着色上下文；不支持 OpenPBR 的应用只能看到近似效果。盒式投影在 MaterialX 中映射为三向投影，USD 预览着色器使用原 UV，不能保证跨软件逐像素一致。
 
-动画、点云、体渲染、科学数据着色、CAD 和视频输出等目前由外部 F3D 提供，不代表光纬已原生实现。不捆绑 F3D，也不自动安装或下载其他程序。
+支持重开本程序写出的 USD 静态场景和 OpenPBR 材质，尚非任意 USD 层、外部引用或任意 MaterialX 图的通用导入器。贴图目录请和主文件一起移动。仅读取可信资产。标准读写插件独立使用 OpenUSD 26.11、MaterialX 1.39.6 和嵌入式 Python 3.13.7；完整便携包内置，不需要系统 Python。源码构建在仓库根目录执行 ./tools/standards.ps1 安装官方组件，然后可运行 cargo test --release --locked --lib standard_roundtrip -- --ignored。
+
+### 原生查看工具
+
+标准视角和全屏在本窗口执行。不调用外部查看器。F3D 仅用于开发时的功能参考和独立基准测试。
 
 ## 场景与插件的职责边界
 
 - Cordis 管理导入器、资源目录和查看工具的生命周期。格式插件不直接创建窗口、GPU 管线或持有事件循环。
-- 内置材质插件发布 [MaterialService 契约](src/plugins/material-api/src/lib.rs)（Cordis 服务 rayweft/materials/v1）。[参数面板](src/plugins/material-panel/src/lib.rs) 和 [固有色拖放](src/plugins/albedo-drop/src/lib.rs) 是独立的插件包，只注入契约，不链接内置实现、ECS 或 ThreeRT。消费者读取当前文档快照，并带文档代次提交命令；提交成功表示入队，应用时宿主再次检查文档。可用替代服务单独测试消费者。
+- 内置材质插件发布 [MaterialService 契约](src/plugins/material-api/src/lib.rs)（Cordis 服务 rayweft/materials/v2）。[参数面板](src/plugins/material-panel/src/lib.rs) 和 [固有色拖放](src/plugins/albedo-drop/src/lib.rs) 是独立的插件包，只注入契约，不链接内置实现、ECS 或 ThreeRT。消费者读取当前文档快照，并带文档代次提交命令；提交成功表示入队，应用时宿主再次检查文档。可用替代服务单独测试消费者。
 - 光追就绪后，将本地 PNG、JPEG 或 WebP 直接拖到模型表面，按最近几何交点选择材质，并在后台解码。替换时把底色乘数设为白色，可再染色。沿用模型 UV，不自动展开无 UV 的网格。影响所有共用该材质的实例，不改变仅共用原贴图的其他材质。还原当前或全部还原会一并移除替换贴图。图片不会写回模型。HDR、EXR 仍进入环境光插件。
 - 启动前设置 RAYWEFT_NO_MATERIAL_PANEL=1 仅禁用面板，仍能拖图；RAYWEFT_NO_ALBEDO_DROP=1 仅禁用图片替换；RAYWEFT_NO_MATERIALS=1 不加载内置服务及两个消费者。
 - 材质编辑器是独立的 Cordis 插件。硬件光追就绪后点击「材质调节」，按名称或编号筛选，也可以点击「吸取材质」再左击模型表面。按几何最近交点拾取，透明贴图的空洞也可能选中前景。底色与原贴图相乘；粗糙度、金属度调节 PBR 因子，保留原有贴图。共享该材质的实例一起变化。
-- 「启用材质覆盖」可对比原始效果和修改效果，关闭窗口不会撤销调整。「还原当前」只重置所选材质，「全部还原」清空本模型调整。修改仅在本次打开的文档中有效，不写回模型或缓存。R 切回光栅预览时显示原始材质。启动前设置 RAYWEFT_NO_MATERIALS=1 可完全不加载该插件。
+- 「启用材质覆盖」可对比原始效果和修改效果，关闭窗口不会撤销调整。「还原当前」只重置所选材质，「全部还原」清空本模型调整。修改不会自动写回源文件或缓存，需要另存为标准格式。R 切回光栅预览时显示原始材质。启动前设置 RAYWEFT_NO_MATERIALS=1 可完全不加载该插件。
 - 进程状态通信是可选插件。通用 [消息契约](src/plugins/messages/src/lib.rs) 不依赖 Windows、Go 或场景；[共享内存实现](src/plugins/shm/src/lib.rs) 在独立 Cordis 作用域发布服务，按任务分配、随任务释放。卸载后新任务不获取通道，已开始的任务继续完成。设置 `RAYWEFT_NO_SHM=1` 可不挂载该插件，SKP 仍可正常导入。缓存命中不启动子进程。
 - 跨语言范例：[Go 发送端](src/plugins/sketchup/shm/latest_windows.go) 通过环境变量 `CORDIS_SHM_LATEST_V1` 打开本地命名映射。Windows x64 单写者以一次原子写发布对齐的 64 位小端字，高 32 位是非零递增序号，低 32 位为状态值。接收端约每 40 ms 取最新快照，任务结束再取一次。短阶段可能被合并，不用于可靠命令、完成确认或模型数据。SKP 约定 1 读取、2 提取、3 传输；最终结果由退出状态和原生资产流校验决定。仅用于可信本地插件，不是安全沙箱。
 - Bevy ECS 文档拥有场景层级、组件和变换。共享几何以资源身份分组，不将实例烘焙为多份可编辑网格。

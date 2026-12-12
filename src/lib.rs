@@ -1,4 +1,5 @@
 //! Native rendering components for Rayweft View.
+pub mod archive;
 pub mod cache;
 pub mod camera;
 pub mod catalog;
