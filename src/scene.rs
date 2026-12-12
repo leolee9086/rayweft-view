@@ -1,0 +1,231 @@
+//! A document owns one ECS world. Decoded primitives are shared across instances.
+use crate::preview::Vertex;
+use anyhow::{Context, Result, bail, ensure};
+use bevy_ecs::prelude::{Component, Entity, World};
+use glam::{Mat4, Vec3};
+use gltf::{Gltf, buffer::Source, mesh::Mode};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+    path::Path,
+    sync::Arc,
+};
+
+const MAX_FILE: u64 = 1024 * 1024 * 1024;
+const MAX_VERTICES: usize = 12_000_000;
+const MAX_INDICES: usize = 48_000_000;
+
+#[derive(Component)]
+pub struct Node {
+    pub source_index: usize,
+    pub parent: Option<Entity>,
+    pub local: Mat4,
+    pub global: Mat4,
+}
+#[derive(Component, Clone)]
+pub struct Geometry(pub Arc<[Primitive]>);
+
+pub struct Primitive {
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+    pub color: [f32; 4],
+    pub material: Option<usize>,
+}
+pub struct Document {
+    pub world: World,
+}
+pub struct RasterData {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Document {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .with_context(|| format!("open {}", path.display()))?
+            .take(MAX_FILE + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_FILE,
+            "GLB exceeds 1 GiB input limit"
+        );
+        Self::parse(&bytes)
+    }
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        ensure!(bytes.starts_with(b"glTF"), "expected a binary GLB");
+        let gltf = Gltf::from_slice(bytes).context("invalid GLB")?;
+        let bin = gltf.blob.as_deref().context("missing GLB binary chunk")?;
+        for ext in gltf.extensions_required() {
+            ensure!(
+                matches!(
+                    ext,
+                    "KHR_materials_ior"
+                        | "KHR_materials_transmission"
+                        | "KHR_materials_emissive_strength"
+                        | "KHR_texture_transform"
+                ),
+                "unsupported required extension: {ext}"
+            );
+        }
+        for buffer in gltf.buffers() {
+            ensure!(
+                matches!(buffer.source(), Source::Bin)
+                    && buffer.index() == 0
+                    && buffer.length() <= bin.len(),
+                "expected a single embedded binary buffer"
+            );
+        }
+        for view in gltf.views() {
+            ensure!(
+                view.offset()
+                    .checked_add(view.length())
+                    .is_some_and(|end| end <= view.buffer().length()),
+                "buffer view exceeds embedded data"
+            );
+        }
+        for accessor in gltf.accessors() {
+            ensure!(
+                accessor.sparse().is_none(),
+                "sparse accessors are not yet supported"
+            );
+            let view = accessor.view().context("missing buffer view")?;
+            let stride = view.stride().unwrap_or(accessor.size());
+            let end = accessor
+                .count()
+                .checked_sub(1)
+                .and_then(|n| n.checked_mul(stride))
+                .and_then(|n| n.checked_add(accessor.offset()))
+                .and_then(|n| n.checked_add(accessor.size()));
+            ensure!(
+                stride >= accessor.size() && end.is_some_and(|n| n <= view.length()),
+                "invalid accessor range"
+            );
+        }
+        let scene = gltf
+            .default_scene()
+            .or_else(|| gltf.scenes().next())
+            .context("no scene")?;
+        let mut stack: Vec<_> = scene.nodes().map(|n| (n, None, Mat4::IDENTITY)).collect();
+        let mut world = World::new();
+        let mut seen = HashSet::new();
+        let mut resources = HashMap::<usize, Geometry>::new();
+        let (mut vertex_count, mut index_count) = (0usize, 0usize);
+        // 迭代遍历，限制实例展开后的总量；同一个 mesh 的多个节点只解码一次。
+        while let Some((node, parent, base)) = stack.pop() {
+            ensure!(
+                seen.insert(node.index()),
+                "duplicate or cyclic node {}",
+                node.index()
+            );
+            ensure!(seen.len() <= 500_000, "node budget exceeded");
+            let local = Mat4::from_cols_array_2d(&node.transform().matrix());
+            let global = base * local;
+            ensure!(global.is_finite(), "non-finite node transform");
+            let mut entity = world.spawn(Node {
+                source_index: node.index(),
+                parent,
+                local,
+                global,
+            });
+            if let Some(mesh) = node.mesh() {
+                let geometry = match resources.entry(mesh.index()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let mut primitives = Vec::new();
+                        let (mut nv, mut ni) = (vertex_count, index_count);
+                        for p in mesh.primitives() {
+                            ensure!(
+                                p.mode() == Mode::Triangles,
+                                "only triangle lists are supported"
+                            );
+                            let count = p
+                                .get(&gltf::Semantic::Positions)
+                                .context("missing POSITION")?
+                                .count();
+                            nv = nv.saturating_add(count);
+                            ni = ni.saturating_add(p.indices().map_or(count, |a| a.count()));
+                            ensure!(
+                                nv <= MAX_VERTICES && ni <= MAX_INDICES,
+                                "geometry budget exceeded"
+                            );
+                            let reader = p.reader(|_| Some(bin));
+                            let positions: Vec<_> = reader
+                                .read_positions()
+                                .context("invalid positions")?
+                                .collect();
+                            let indices: Vec<u32> = match reader.read_indices() {
+                                Some(it) => it.into_u32().collect(),
+                                None => (0..count as u32).collect(),
+                            };
+                            ensure!(
+                                indices.len().is_multiple_of(3)
+                                    && indices.iter().all(|&i| (i as usize) < positions.len()),
+                                "invalid triangle indices"
+                            );
+                            let material = p.material();
+                            primitives.push(Primitive {
+                                positions,
+                                indices,
+                                color: material.pbr_metallic_roughness().base_color_factor(),
+                                material: material.index(),
+                            });
+                        }
+                        e.insert(Geometry(primitives.into()))
+                    }
+                };
+                for p in geometry.0.iter() {
+                    vertex_count += p.positions.len();
+                    index_count += p.indices.len();
+                }
+                ensure!(
+                    vertex_count <= MAX_VERTICES && index_count <= MAX_INDICES,
+                    "instance budget exceeded"
+                );
+                entity.insert(geometry.clone());
+            }
+            stack.extend(
+                node.children()
+                    .map(|child| (child, Some(entity.id()), global)),
+            );
+        }
+        if index_count == 0 {
+            bail!("no drawable triangles in scene");
+        }
+        Ok(Self { world })
+    }
+    /// 仅加载或几何改变时执行。相机变化只需要更新预览 uniform。
+    pub fn extract(&mut self) -> Result<RasterData> {
+        let mut out = RasterData {
+            vertices: vec![],
+            indices: vec![],
+            min: Vec3::splat(f32::INFINITY),
+            max: Vec3::splat(f32::NEG_INFINITY),
+        };
+        let mut query = self.world.query::<(&Node, &Geometry)>();
+        for (node, geometry) in query.iter(&self.world) {
+            for p in geometry.0.iter() {
+                let base = u32::try_from(out.vertices.len())?;
+                let [r, g, b, _] = p.color;
+                for &position in &p.positions {
+                    let world = node.global.transform_point3(position.into());
+                    ensure!(world.is_finite(), "invalid transformed vertex");
+                    out.min = out.min.min(world);
+                    out.max = out.max.max(world);
+                    out.vertices.push(Vertex {
+                        position: world.into(),
+                        color: [r, g, b],
+                    });
+                }
+                out.indices.extend(p.indices.iter().map(|&i| i + base));
+            }
+        }
+        ensure!(
+            (out.max - out.min).length().is_finite() && out.max != out.min,
+            "invalid scene bounds"
+        );
+        Ok(out)
+    }
+}
