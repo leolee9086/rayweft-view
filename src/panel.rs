@@ -68,6 +68,7 @@ pub struct Progress {
     pub textures: (usize, usize),
 }
 pub struct Panel {
+    pub material: crate::material_panel::MaterialPanel,
     pub progress: Option<Progress>,
     pub tools: ToolPanel,
     pub browser: crate::browser::Browser,
@@ -114,6 +115,7 @@ impl Panel {
             open: true,
             pending: None,
             pick: false,
+            material: Default::default(),
             tools: ToolPanel::default(),
             progress: None,
             browser: Default::default(),
@@ -136,6 +138,7 @@ impl Panel {
         queue: &wgpu::Queue,
         color: &wgpu::TextureView,
         sky: Option<&Lighting>,
+        materials: Option<(&rayweft_view::materials::Layer, bool)>,
     ) {
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();
@@ -190,6 +193,13 @@ impl Panel {
                                 self.pick = true;
                             }
                             self.browser.button(ui);
+                            if materials.is_some()
+                                && ui
+                                    .selectable_label(self.material.open, "材质调节")
+                                    .clicked()
+                            {
+                                self.material.open = !self.material.open;
+                            }
                             if ui
                                 .selectable_label(self.tools.visible, "查看工具")
                                 .clicked()
@@ -202,6 +212,9 @@ impl Panel {
                         });
                     });
                 });
+            if let Some((layer, rt)) = materials {
+                self.material.show(root.ctx(), layer, rt);
+            }
             self.tools.show(root.ctx());
             self.browser.show(root.ctx());
             egui::Window::new("环境光照")

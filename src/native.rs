@@ -117,6 +117,13 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Document> {
     }
     ensure!(input.0.is_empty(), "资产尾部包含意外数据");
     let mut world = World::new();
+    world.insert_resource(crate::materials::Names(
+        h.materials
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (i, m.name.clone()))
+            .collect(),
+    ));
     world.insert_resource(Palette(h.materials.into()));
     // 写入端按父节点优先排列。前向引用与唯一父节点约束同时排除环和重复挂载。
     let mut parents = vec![None; h.nodes.len()];

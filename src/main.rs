@@ -10,8 +10,10 @@ fn fullscreen(window: &Window) {
 mod browser;
 mod export;
 use rayweft_view::catalog::{Catalog, CatalogPlugin};
+mod material_panel;
 mod panel;
 use rayweft_view::environment::{Lighting, Panorama};
+use rayweft_view::materials::{Editor, Layer, MaterialPlugin};
 mod present;
 mod viewport;
 fn save_png(path: &std::path::Path, img: image::RgbaImage) -> Result<()> {
@@ -80,6 +82,7 @@ struct App {
     importer: Arc<Importers>,
     catalog: Arc<Catalog>,
     tools: Arc<ViewTools>,
+    editor: Option<Arc<Editor>>,
     window: Option<Arc<Window>>,
     view: Option<Viewport>,
     pending: Option<Loaded>,
@@ -150,6 +153,15 @@ impl App {
                 }
                 view.window.set_title(&format!("Rayweft View · HDR: {e}"));
                 return;
+            }
+            // 环境变更可能重建底层材质表，从文档恢复覆盖层。
+            if let Some(layer) = self
+                .active
+                .as_ref()
+                .and_then(|m| m._document.world.get_resource::<Layer>())
+                && let Err(e) = trace.core.edit_surfaces(&layer.overrides())
+            {
+                eprintln!("材质恢复失败：{e}");
             }
             view.invalidate();
         }
@@ -338,6 +350,9 @@ impl App {
             path.file_name().unwrap_or_default().to_string_lossy(),
             raster.triangles
         );
+        if let Some(panel) = &mut view.panel {
+            panel.material = Default::default();
+        }
         self.active = Some(ActiveModel {
             id: self.generation,
             path: path.clone(),
@@ -439,7 +454,7 @@ impl ApplicationHandler<Message> for App {
             Message::Traced(id, result) => {
                 self.tracing = false;
                 self.warming = None;
-                let (Some(view), Some(model)) = (&mut self.view, &self.active) else {
+                let (Some(view), Some(model)) = (&mut self.view, &mut self.active) else {
                     return;
                 };
                 match result {
@@ -448,6 +463,9 @@ impl ApplicationHandler<Message> for App {
                             self.parked = Some(trace);
                             self.build_rt();
                             return;
+                        }
+                        if let Some(editor) = &self.editor {
+                            editor.attach(&mut model._document.world, trace.core.surface_factors());
                         }
                         view.trace = Some(trace);
                         view.invalidate();
@@ -794,6 +812,33 @@ impl ApplicationHandler<Message> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                if pressed
+                    && button == MouseButton::Left
+                    && let Some(panel) = &mut view.panel
+                    && panel.material.picking
+                    && let Some(p) = self.pointer.last
+                {
+                    let width = size.width.max(1) as f32;
+                    let height = size.height.max(1) as f32;
+                    let point = model
+                        .camera
+                        .matrix(width / height)
+                        .inverse()
+                        .project_point3(glam::Vec3::new(
+                            2. * p.x as f32 / width - 1.,
+                            1. - 2. * p.y as f32 / height,
+                            0.,
+                        ));
+                    let origin = model.camera.eye();
+                    let hit = rayweft_view::materials::pick(
+                        &mut model._document.world,
+                        origin,
+                        (point - origin).normalize(),
+                    );
+                    panel.material.select(hit);
+                    view.window.request_redraw();
+                    return;
+                }
                 match button {
                     MouseButton::Left => self.pointer.rotate = pressed,
                     MouseButton::Right => self.pointer.pan = pressed,
@@ -832,7 +877,11 @@ impl ApplicationHandler<Message> for App {
                 view.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                match view.present(&model.camera, self.lighting.as_ref()) {
+                match view.present(
+                    &model.camera,
+                    self.lighting.as_ref(),
+                    model._document.world.get_resource::<Layer>(),
+                ) {
                     Err(e) => self.fail(el, e),
                     Ok(false) => {}
                     Ok(true) => {
@@ -939,6 +988,17 @@ impl ApplicationHandler<Message> for App {
                             println!("captured={}", path.display());
                         }
                         if let Some(panel) = &mut view.panel {
+                            if let Some(edit) = panel.material.pending.take()
+                                && let Some(mut layer) =
+                                    model._document.world.get_resource_mut::<Layer>()
+                                && let Some(trace) = &mut view.trace
+                            {
+                                let result =
+                                    layer.apply(edit, |changes| trace.core.edit_surfaces(changes));
+                                panel.material.error = result.err().map(|e| e.to_string());
+                                view.invalidate();
+                                return;
+                            }
                             if let Some(viewpoint) = panel.tools.direction.take() {
                                 self.tools.orient(&mut model.camera, viewpoint);
                                 view.window.request_redraw();
@@ -1070,6 +1130,7 @@ fn run(
     importer: Arc<Importers>,
     catalog: Arc<Catalog>,
     tools: Arc<ViewTools>,
+    editor: Option<Arc<Editor>>,
 ) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
@@ -1138,6 +1199,7 @@ fn run(
         importer,
         catalog,
         tools,
+        editor,
         window: None,
         view: None,
         pending: None,
@@ -1215,6 +1277,11 @@ fn main() -> Result<(), BoxError> {
     } else {
         None
     };
+    let material = if std::env::var_os("RAYWEFT_NO_MATERIALS").is_none() {
+        Some(runtime.block_on(ctx.spawn(PreparedPlugin::from_input(MaterialPlugin, ())))?)
+    } else {
+        None
+    };
     let views = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ViewToolsPlugin, ())))?;
     let plugin = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ImportPlugin, ())))?;
     let catalog = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(CatalogPlugin, ())));
@@ -1226,6 +1293,10 @@ fn main() -> Result<(), BoxError> {
                     ctx.try_service::<Importers>()?,
                     ctx.try_service::<Catalog>()?,
                     ctx.try_service::<ViewTools>()?,
+                    material
+                        .as_ref()
+                        .map(|_| ctx.try_service::<Editor>())
+                        .transpose()?,
                 )
             })();
             let cleanup = runtime.block_on(handle.dispose());
@@ -1235,6 +1306,9 @@ fn main() -> Result<(), BoxError> {
     };
     runtime.block_on(plugin.dispose())?;
     runtime.block_on(views.dispose())?;
+    if let Some(handle) = material {
+        runtime.block_on(handle.dispose())?;
+    }
     #[cfg(windows)]
     if let Some(handle) = shm {
         runtime.block_on(handle.dispose())?;

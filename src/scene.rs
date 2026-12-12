@@ -149,6 +149,11 @@ impl Document {
             .context("no scene")?;
         let mut stack: Vec<_> = scene.nodes().map(|n| (n, None, Mat4::IDENTITY)).collect();
         let mut world = World::new();
+        world.insert_resource(crate::materials::Names(
+            gltf.materials()
+                .filter_map(|m| Some((m.index()?, m.name()?.to_owned())))
+                .collect(),
+        ));
         let mut seen = HashSet::new();
         let mut images = HashMap::new();
         let mut resources = HashMap::<usize, Geometry>::new();

@@ -226,7 +226,7 @@ impl Viewport {
         }
         self.queue.submit([encoder.finish()]);
         if let Some(panel) = &mut self.panel {
-            panel.paint(&self.window, &self.device, &self.queue, &color, None);
+            panel.paint(&self.window, &self.device, &self.queue, &color, None, None);
         }
         self.window.pre_present_notify();
         self.queue.present(frame);
@@ -236,6 +236,7 @@ impl Viewport {
         &mut self,
         camera: &Orbit,
         sky: Option<&rayweft_view::environment::Lighting>,
+        materials: Option<&rayweft_view::materials::Layer>,
     ) -> Result<bool> {
         let Some(frame) = self.acquire()? else {
             return Ok(false);
@@ -282,7 +283,14 @@ impl Viewport {
             self.queue.submit([encoder.finish()]);
         }
         if let Some(panel) = &mut self.panel {
-            panel.paint(&self.window, &self.device, &self.queue, &color, sky);
+            panel.paint(
+                &self.window,
+                &self.device,
+                &self.queue,
+                &color,
+                sky,
+                materials.map(|m| (m, self.enabled && self.trace.is_some())),
+            );
         }
         self.window.pre_present_notify();
         self.queue.present(frame);
