@@ -231,12 +231,12 @@ impl Trace {
         }
         Ok(())
     }
-    pub fn environment(&mut self, lighting: &crate::environment::Lighting) -> Result<()> {
+    pub fn environment(&mut self, lighting: &crate::environment::Lighting) -> Result<bool> {
         lighting.apply(&mut self.world)?;
         self.core.set_background_ev(lighting.background_ev);
-        self.core.commit(&mut self.world)?;
+        let rebuilt = self.core.commit(&mut self.world)?;
         self.core.reset_history();
-        Ok(())
+        Ok(rebuilt)
     }
     pub fn snapshot(&self) -> Result<image::RgbaImage> {
         let mut pixels = self.core.read_bgra()?;

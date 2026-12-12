@@ -6,11 +6,183 @@ use glam::Vec3;
 use std::{convert::Infallible, sync::Arc};
 use threert_render::live::{SurfaceFactors, SurfaceId};
 
+use rayweft_material_api as api;
+use std::sync::RwLock;
+use threert_render::live::{AlbedoLease, LiveCore};
+type Dispatch = Box<dyn Fn(u64, api::Edit) -> anyhow::Result<()> + Send + Sync>;
+/// 仅组合根能绑定事件循环。外部消费者只获取 Materials，不能越过调度直接修改 ECS。
+#[derive(Default)]
+pub struct Bridge {
+    snapshot: RwLock<Option<Arc<api::Snapshot>>>,
+    dispatch: RwLock<Option<Dispatch>>,
+}
+impl Service for Bridge {
+    const NAME: &'static str = "rayweft/internal/material-dispatch";
+}
+impl api::MaterialService for Bridge {
+    fn snapshot(&self) -> Option<Arc<api::Snapshot>> {
+        self.snapshot.read().unwrap().clone()
+    }
+    fn submit(&self, document: u64, cmd: api::Edit) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.snapshot().is_some_and(|s| s.document == document),
+            "材质文档已切换"
+        );
+        let dispatch = self.dispatch.read().unwrap();
+        dispatch
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("未连接材质宿主"))?(document, cmd)
+    }
+}
+fn factors(f: SurfaceFactors) -> api::Factors {
+    api::Factors {
+        color: f.color,
+        metallic: f.metallic,
+        roughness: f.roughness,
+    }
+}
+impl Bridge {
+    pub fn bind(&self, dispatch: Dispatch) {
+        *self.dispatch.write().unwrap() = Some(dispatch);
+    }
+    pub fn clear(&self) {
+        *self.snapshot.write().unwrap() = None;
+    }
+    pub fn publish(&self, document: u64, world: &World) {
+        let layer = world.resource::<Layer>();
+        let maps = world.resource::<Maps>();
+        let entries = layer
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| api::Entry {
+                name: e.name.clone(),
+                original: factors(e.original),
+                value: factors(e.value),
+                albedo: maps.0.get(&i).map(|m| m.label.clone()),
+            })
+            .collect();
+        *self.snapshot.write().unwrap() = Some(Arc::new(api::Snapshot {
+            document,
+            enabled: layer.enabled,
+            entries,
+        }));
+    }
+    pub fn start(&self, document: u64, world: &mut World, core: &LiveCore) {
+        Editor.attach(world, core.surface_factors());
+        world.insert_resource(Maps::default());
+        self.publish(document, world);
+    }
+    pub fn execute(
+        &self,
+        document: u64,
+        world: &mut World,
+        core: &mut LiveCore,
+        cmd: api::Edit,
+    ) -> anyhow::Result<()> {
+        world.resource_scope(
+            |world, mut maps: bevy_ecs::world::Mut<Maps>| -> anyhow::Result<()> {
+                let mut layer = world.resource_mut::<Layer>();
+                let command = match cmd {
+                    api::Edit::Set(i, f) => Edit::Set(
+                        i,
+                        SurfaceFactors {
+                            color: f.color,
+                            metallic: f.metallic,
+                            roughness: f.roughness,
+                        },
+                    ),
+                    api::Edit::Enable(on) => {
+                        for map in maps.0.values() {
+                            core.enable_albedo(&map.lease, on)?;
+                        }
+                        Edit::Enable(on)
+                    }
+                    api::Edit::ResetAll => {
+                        for map in maps.0.values() {
+                            core.restore_albedo(&map.lease)?;
+                        }
+                        maps.0.clear();
+                        Edit::ResetAll
+                    }
+                    api::Edit::Reset(i) => {
+                        let e = layer
+                            .entries
+                            .get(i)
+                            .ok_or_else(|| anyhow::anyhow!("未知材质"))?;
+                        if let Some(m) = maps.0.get(&i) {
+                            core.restore_albedo(&m.lease)?;
+                            maps.0.remove(&i);
+                        }
+                        Edit::Set(i, e.original)
+                    }
+                    api::Edit::Albedo {
+                        index,
+                        label,
+                        pixels,
+                    } => {
+                        anyhow::ensure!(layer.enabled, "请先启用材质覆盖");
+                        let e = layer
+                            .entries
+                            .get(index)
+                            .ok_or_else(|| anyhow::anyhow!("未知材质"))?;
+                        let lease = core.replace_albedo(
+                            &e.id,
+                            pixels.clone(),
+                            maps.0.get(&index).map(|m| &m.lease),
+                        )?;
+                        maps.0.insert(
+                            index,
+                            Replacement {
+                                label,
+                                lease,
+                                pixels,
+                            },
+                        );
+                        // 第一次贴图替换使用白色乘数，避免被旧的纯色材质染黑；之后仍可在面板染色。
+                        Edit::Set(
+                            index,
+                            SurfaceFactors {
+                                color: [1.; 3],
+                                ..e.value
+                            },
+                        )
+                    }
+                };
+                layer.apply(command, |rows| core.edit_surfaces(rows))
+            },
+        )?;
+        self.publish(document, world);
+        Ok(())
+    }
+}
+#[derive(Resource, Default)]
+struct Maps(std::collections::HashMap<usize, Replacement>);
+struct Replacement {
+    label: String,
+    lease: AlbedoLease,
+    pixels: Arc<image::RgbaImage>,
+}
+/// 只有后端确实重建时才重新上传图片，旧槽位不能跨场景复用。
+pub fn rebind(world: &mut World, core: &mut LiveCore) -> anyhow::Result<()> {
+    if !world.contains_resource::<Maps>() {
+        return Ok(());
+    }
+    world.resource_scope(
+        |world, mut maps: bevy_ecs::world::Mut<Maps>| -> anyhow::Result<()> {
+            let layer = world.resource::<Layer>();
+            for (&i, m) in &mut maps.0 {
+                m.lease = core.replace_albedo(&layer.entries[i].id, m.pixels.clone(), None)?;
+                if !layer.enabled {
+                    core.enable_albedo(&m.lease, false)?;
+                }
+            }
+            core.edit_surfaces(&layer.overrides())
+        },
+    )
+}
 pub struct MaterialPlugin;
 pub struct Editor;
-impl Service for Editor {
-    const NAME: &'static str = "rayweft/material/editor";
-}
 impl Plugin for MaterialPlugin {
     type Config = ();
     type Input = ();
@@ -20,7 +192,10 @@ impl Plugin for MaterialPlugin {
         Ok(())
     }
     async fn apply(&self, ctx: Context, _: &()) -> Result<(), ServicePublishError> {
-        let _publication = ctx.provide(Arc::new(Editor))?;
+        let bridge = Arc::new(Bridge::default());
+        let _host = ctx.provide(bridge.clone())?;
+        let _api = ctx.provide(Arc::new(api::Materials(bridge)))?;
+
         Ok(())
     }
 }

@@ -68,7 +68,7 @@ pub struct Progress {
     pub textures: (usize, usize),
 }
 pub struct Panel {
-    pub material: crate::material_panel::MaterialPanel,
+    pub material: rayweft_material_panel::MaterialPanel,
     pub progress: Option<Progress>,
     pub tools: ToolPanel,
     pub browser: crate::browser::Browser,
@@ -138,7 +138,7 @@ impl Panel {
         queue: &wgpu::Queue,
         color: &wgpu::TextureView,
         sky: Option<&Lighting>,
-        materials: Option<(&rayweft_view::materials::Layer, bool)>,
+        materials: Option<(&rayweft_material_panel::PanelClient, bool)>,
     ) {
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();

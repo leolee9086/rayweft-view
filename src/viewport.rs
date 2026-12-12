@@ -236,7 +236,7 @@ impl Viewport {
         &mut self,
         camera: &Orbit,
         sky: Option<&rayweft_view::environment::Lighting>,
-        materials: Option<&rayweft_view::materials::Layer>,
+        materials: Option<&rayweft_material_panel::PanelClient>,
     ) -> Result<bool> {
         let Some(frame) = self.acquire()? else {
             return Ok(false);

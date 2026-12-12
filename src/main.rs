@@ -9,11 +9,19 @@ fn fullscreen(window: &Window) {
 }
 mod browser;
 mod export;
+use rayweft_albedo_drop::{DropPlugin, ImageDrop};
+use rayweft_material_api::{Edit as MaterialEdit, Materials};
+use rayweft_material_panel::{PanelClient, PanelPlugin};
 use rayweft_view::catalog::{Catalog, CatalogPlugin};
-mod material_panel;
+#[derive(Default)]
+struct MaterialServices {
+    bridge: Option<Arc<Bridge>>,
+    panel: Option<Arc<PanelClient>>,
+    dropper: Option<Arc<ImageDrop>>,
+}
 mod panel;
 use rayweft_view::environment::{Lighting, Panorama};
-use rayweft_view::materials::{Editor, Layer, MaterialPlugin};
+use rayweft_view::materials::{Bridge, MaterialPlugin};
 mod present;
 mod viewport;
 fn save_png(path: &std::path::Path, img: image::RgbaImage) -> Result<()> {
@@ -50,6 +58,8 @@ struct Loaded {
     native: Option<rayweft_view::native::Snapshot>,
 }
 enum Message {
+    Material(u64, MaterialEdit),
+    DropError(u64, String),
     ImportStage(u64, &'static str),
     Warming(u64),
     Texture(u64, usize, Result<image::RgbaImage>),
@@ -82,7 +92,7 @@ struct App {
     importer: Arc<Importers>,
     catalog: Arc<Catalog>,
     tools: Arc<ViewTools>,
-    editor: Option<Arc<Editor>>,
+    materials: MaterialServices,
     window: Option<Arc<Window>>,
     view: Option<Viewport>,
     pending: Option<Loaded>,
@@ -147,21 +157,20 @@ impl App {
         if let Some(view) = &mut self.view
             && let Some(trace) = &mut view.trace
         {
-            if let Err(e) = trace.environment(&next) {
+            let changed = trace.environment(&next);
+            if let Err(e) = changed {
                 if let Some(previous) = &self.lighting {
                     let _ = trace.environment(previous);
                 }
                 view.window.set_title(&format!("Rayweft View · HDR: {e}"));
                 return;
             }
-            // 环境变更可能重建底层材质表，从文档恢复覆盖层。
-            if let Some(layer) = self
-                .active
-                .as_ref()
-                .and_then(|m| m._document.world.get_resource::<Layer>())
-                && let Err(e) = trace.core.edit_surfaces(&layer.overrides())
+            if matches!(changed, Ok(true))
+                && let Some(model) = &mut self.active
+                && let Err(e) =
+                    rayweft_view::materials::rebind(&mut model._document.world, &mut trace.core)
             {
-                eprintln!("材质恢复失败：{e}");
+                eprintln!("恢复材质：{e}");
             }
             view.invalidate();
         }
@@ -353,6 +362,9 @@ impl App {
         if let Some(panel) = &mut view.panel {
             panel.material = Default::default();
         }
+        if let Some(b) = &self.materials.bridge {
+            b.clear();
+        }
         self.active = Some(ActiveModel {
             id: self.generation,
             path: path.clone(),
@@ -419,6 +431,48 @@ impl ApplicationHandler<Message> for App {
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
         match event {
+            Message::DropError(id, msg) => {
+                if let Some(view) = &mut self.view
+                    && self.active.as_ref().is_some_and(|m| m.id == id)
+                {
+                    view.window.set_title(&msg);
+                    if let Some(p) = &mut view.panel {
+                        p.material.error = Some(msg);
+                    }
+                    view.window.request_redraw();
+                }
+                return;
+            }
+            Message::Material(id, cmd) => {
+                if let (Some(b), Some(view), Some(model)) =
+                    (&self.materials.bridge, &mut self.view, &mut self.active)
+                    && model.id == id
+                    && let Some(trace) = &mut view.trace
+                {
+                    let target = match &cmd {
+                        MaterialEdit::Albedo { index, .. } => Some(*index),
+                        _ => None,
+                    };
+                    let err = b
+                        .execute(id, &mut model._document.world, &mut trace.core, cmd)
+                        .err()
+                        .map(|e| e.to_string());
+                    if let Some(msg) = &err {
+                        view.window.set_title(msg);
+                    } else if target.is_some() {
+                        view.enabled = true;
+                        view.window.set_title("已替换固有色贴图");
+                    }
+                    if let Some(p) = &mut view.panel {
+                        if target.is_some() {
+                            p.material.select(target);
+                        }
+                        p.material.error = err;
+                    }
+                    view.invalidate();
+                }
+                return;
+            }
             Message::Warming(id) => {
                 if id == self.generation {
                     self.warming = Some(id);
@@ -464,8 +518,8 @@ impl ApplicationHandler<Message> for App {
                             self.build_rt();
                             return;
                         }
-                        if let Some(editor) = &self.editor {
-                            editor.attach(&mut model._document.world, trace.core.surface_factors());
+                        if let Some(b) = &self.materials.bridge {
+                            b.start(id, &mut model._document.world, &trace.core);
                         }
                         view.trace = Some(trace);
                         view.invalidate();
@@ -712,6 +766,50 @@ impl ApplicationHandler<Message> for App {
                 }
             }
             WindowEvent::DroppedFile(path) => {
+                if let Some(plugin) = self.materials.dropper.clone()
+                    && plugin.accepts(&path)
+                {
+                    if let (Some(view), Some(model)) = (&self.view, &mut self.active) {
+                        if view.trace.is_none() || self.loading {
+                            view.window.set_title("请等待光追材质就绪再拖放图片");
+                            return;
+                        }
+                        let size = view.window.inner_size();
+                        let width = size.width.max(1) as f32;
+                        let height = size.height.max(1) as f32;
+                        let Some((x, y)) = drop_position(&view.window, self.pointer.last) else {
+                            view.window.set_title("无法获取拖放位置");
+                            return;
+                        };
+                        let point = model
+                            .camera
+                            .matrix(width / height)
+                            .inverse()
+                            .project_point3(glam::Vec3::new(
+                                2. * x / width - 1.,
+                                1. - 2. * y / height,
+                                0.,
+                            ));
+                        let origin = model.camera.eye();
+                        let Some(index) = rayweft_view::materials::pick(
+                            &mut model._document.world,
+                            origin,
+                            (point - origin).normalize(),
+                        ) else {
+                            view.window.set_title("请将图片拖到模型表面");
+                            return;
+                        };
+                        let id = model.id;
+                        let proxy = self.proxy.clone();
+                        view.window.set_title("正在解码固有色贴图…");
+                        rayon::spawn(move || {
+                            if let Err(e) = plugin.load(id, index, &path) {
+                                let _ = proxy.send_event(Message::DropError(id, e.to_string()));
+                            }
+                        });
+                    }
+                    return;
+                }
                 self.open(path);
                 return;
             }
@@ -880,7 +978,10 @@ impl ApplicationHandler<Message> for App {
                 match view.present(
                     &model.camera,
                     self.lighting.as_ref(),
-                    model._document.world.get_resource::<Layer>(),
+                    self.materials
+                        .panel
+                        .as_deref()
+                        .filter(|_| view.trace.is_some()),
                 ) {
                     Err(e) => self.fail(el, e),
                     Ok(false) => {}
@@ -988,17 +1089,6 @@ impl ApplicationHandler<Message> for App {
                             println!("captured={}", path.display());
                         }
                         if let Some(panel) = &mut view.panel {
-                            if let Some(edit) = panel.material.pending.take()
-                                && let Some(mut layer) =
-                                    model._document.world.get_resource_mut::<Layer>()
-                                && let Some(trace) = &mut view.trace
-                            {
-                                let result =
-                                    layer.apply(edit, |changes| trace.core.edit_surfaces(changes));
-                                panel.material.error = result.err().map(|e| e.to_string());
-                                view.invalidate();
-                                return;
-                            }
                             if let Some(viewpoint) = panel.tools.direction.take() {
                                 self.tools.orient(&mut model.camera, viewpoint);
                                 view.window.request_redraw();
@@ -1130,7 +1220,7 @@ fn run(
     importer: Arc<Importers>,
     catalog: Arc<Catalog>,
     tools: Arc<ViewTools>,
-    editor: Option<Arc<Editor>>,
+    materials: MaterialServices,
 ) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
@@ -1166,6 +1256,14 @@ fn run(
         );
     }
     let events = EventLoop::<Message>::with_user_event().build()?;
+    if let Some(b) = &materials.bridge {
+        let proxy = events.create_proxy();
+        b.bind(Box::new(move |id, cmd| {
+            proxy
+                .send_event(Message::Material(id, cmd))
+                .map_err(|_| anyhow::anyhow!("窗口已关闭"))
+        }));
+    }
     let proxy = events.create_proxy();
     std::thread::spawn(move || {
         // GPU 就绪即启动预览；光追模块可在同一设备后台编译。
@@ -1199,7 +1297,7 @@ fn run(
         importer,
         catalog,
         tools,
-        editor,
+        materials,
         window: None,
         view: None,
         pending: None,
@@ -1262,6 +1360,26 @@ fn run(
     anyhow::ensure!(!smoke || app.frames >= 4, "smoke test interrupted");
     Ok(())
 }
+// OLE 文件拖放期间 winit 可能不发 CursorMoved；使用当前物理屏幕点减去客户区原点。
+fn drop_position(
+    window: &winit::window::Window,
+    last: Option<PhysicalPosition<f64>>,
+) -> Option<(f32, f32)> {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetCursorPos(point: *mut [i32; 2]) -> i32;
+        }
+        let mut p = [0; 2];
+        if unsafe { GetCursorPos(&mut p) } != 0
+            && let Ok(o) = window.inner_position()
+        {
+            return Some(((p[0] - o.x) as f32, (p[1] - o.y) as f32));
+        }
+    }
+    last.map(|p| (p.x as f32, p.y as f32))
+}
 fn main() -> Result<(), BoxError> {
     let start = Instant::now();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1282,6 +1400,24 @@ fn main() -> Result<(), BoxError> {
     } else {
         None
     };
+    let api = material
+        .as_ref()
+        .map(|_| ctx.try_service::<Materials>())
+        .transpose()?;
+    let panel_plugin = if let Some(api) = api
+        .clone()
+        .filter(|_| std::env::var_os("RAYWEFT_NO_MATERIAL_PANEL").is_none())
+    {
+        Some(runtime.block_on(ctx.spawn(PreparedPlugin::from_input(PanelPlugin, api)))?)
+    } else {
+        None
+    };
+    let drop_plugin =
+        if let Some(api) = api.filter(|_| std::env::var_os("RAYWEFT_NO_ALBEDO_DROP").is_none()) {
+            Some(runtime.block_on(ctx.spawn(PreparedPlugin::from_input(DropPlugin, api)))?)
+        } else {
+            None
+        };
     let views = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ViewToolsPlugin, ())))?;
     let plugin = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ImportPlugin, ())))?;
     let catalog = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(CatalogPlugin, ())));
@@ -1293,10 +1429,20 @@ fn main() -> Result<(), BoxError> {
                     ctx.try_service::<Importers>()?,
                     ctx.try_service::<Catalog>()?,
                     ctx.try_service::<ViewTools>()?,
-                    material
-                        .as_ref()
-                        .map(|_| ctx.try_service::<Editor>())
-                        .transpose()?,
+                    MaterialServices {
+                        bridge: material
+                            .as_ref()
+                            .map(|_| ctx.try_service::<Bridge>())
+                            .transpose()?,
+                        panel: panel_plugin
+                            .as_ref()
+                            .map(|_| ctx.try_service::<PanelClient>())
+                            .transpose()?,
+                        dropper: drop_plugin
+                            .as_ref()
+                            .map(|_| ctx.try_service::<ImageDrop>())
+                            .transpose()?,
+                    },
                 )
             })();
             let cleanup = runtime.block_on(handle.dispose());
@@ -1306,6 +1452,12 @@ fn main() -> Result<(), BoxError> {
     };
     runtime.block_on(plugin.dispose())?;
     runtime.block_on(views.dispose())?;
+    if let Some(h) = drop_plugin {
+        runtime.block_on(h.dispose())?;
+    }
+    if let Some(h) = panel_plugin {
+        runtime.block_on(h.dispose())?;
+    }
     if let Some(handle) = material {
         runtime.block_on(handle.dispose())?;
     }

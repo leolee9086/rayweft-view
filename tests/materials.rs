@@ -14,13 +14,19 @@ const BASE: SurfaceFactors = SurfaceFactors {
 #[tokio::test]
 async fn plugin_lifetime() -> Result<(), cordis::BoxError> {
     let ctx = Context::new();
-    assert!(ctx.try_service::<Editor>().is_err());
+    assert!(
+        ctx.try_service::<rayweft_material_api::Materials>()
+            .is_err()
+    );
     let plugin = ctx
         .spawn(PreparedPlugin::from_input(MaterialPlugin, ()))
         .await?;
-    assert!(ctx.try_service::<Editor>().is_ok());
+    assert!(ctx.try_service::<rayweft_material_api::Materials>().is_ok());
     plugin.dispose().await?;
-    assert!(ctx.try_service::<Editor>().is_err());
+    assert!(
+        ctx.try_service::<rayweft_material_api::Materials>()
+            .is_err()
+    );
     Ok(())
 }
 #[test]

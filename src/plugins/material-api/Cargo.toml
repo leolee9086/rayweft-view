@@ -1,0 +1,10 @@
+[package]
+name="rayweft-material-api"
+version="0.1.0"
+edition="2024"
+license="AGPL-3.0-only"
+[dependencies]
+cordis-rs="0.11"
+anyhow="1"
+image = {version="0.25", default-features=false}
+

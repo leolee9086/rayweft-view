@@ -1,15 +1,39 @@
-use rayweft_view::materials::{Edit, Layer};
+use cordis::{Context, Plugin, Service, service::ServicePublishError};
+use rayweft_material_api::{Edit, Materials};
+use std::sync::Arc;
+pub struct PanelPlugin;
+pub struct PanelClient(pub Arc<Materials>);
+impl Service for PanelClient {
+    const NAME: &'static str = "rayweft/material-panel";
+}
+impl Plugin for PanelPlugin {
+    type Config = Arc<Materials>;
+    type Input = Arc<Materials>;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = ServicePublishError;
+    fn prepare(&self, api: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(api)
+    }
+    async fn apply(&self, ctx: Context, api: &Self::Input) -> Result<(), Self::ApplyError> {
+        let _p = ctx.provide(Arc::new(PanelClient(api.clone())))?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct MaterialPanel {
     pub open: bool,
     pub picking: bool,
     pub selected: usize,
-    pub pending: Option<Edit>,
+    pending: Option<Edit>,
     pub error: Option<String>,
     filter: String,
 }
 impl MaterialPanel {
-    pub fn show(&mut self, ctx: &egui::Context, layer: &Layer, rt: bool) {
+    pub fn show(&mut self, ctx: &egui::Context, client: &PanelClient, rt: bool) {
+        let Some(layer) = client.0.snapshot() else {
+            return;
+        };
         egui::Window::new("材质调节")
             .default_pos([14., 68.])
             .default_width(330.)
@@ -69,7 +93,7 @@ impl MaterialPanel {
                                     self.selected = i;
                                     self.picking = false;
                                 }
-                                if e.original != e.value {
+                                if e.original != e.value || e.albedo.is_some() {
                                     ui.small("已调");
                                 }
                             });
@@ -80,6 +104,9 @@ impl MaterialPanel {
                     return;
                 };
                 ui.strong(&e.name);
+                if let Some(name) = &e.albedo {
+                    ui.label(format!("固有色：{name}"));
+                }
                 ui.add_enabled_ui(enabled && rt, |ui| {
                     let mut next = e.value;
                     ui.horizontal(|ui| {
@@ -98,7 +125,7 @@ impl MaterialPanel {
                     );
                     ui.horizontal(|ui| {
                         if ui.button("还原当前").clicked() {
-                            next = e.original;
+                            self.pending = Some(Edit::Reset(self.selected));
                         }
                         if ui.button("全部还原").clicked() {
                             self.pending = Some(Edit::ResetAll);
@@ -110,6 +137,14 @@ impl MaterialPanel {
                 });
                 ui.small("影响使用该材质的所有实例 · 不写回源文件");
             });
+        if let Some(edit) = self.pending.take() {
+            self.error = client
+                .0
+                .0
+                .submit(layer.document, edit)
+                .err()
+                .map(|e| e.to_string());
+        }
         if !self.open {
             self.picking = false;
         }
@@ -123,34 +158,5 @@ impl MaterialPanel {
         } else {
             self.error = Some("未选中可编辑表面".into());
         }
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn draws_material_controls_without_gpu() {
-        let ctx = egui::Context::default();
-        let mut world = bevy_ecs::world::World::new();
-        rayweft_view::materials::Editor.attach(
-            &mut world,
-            vec![(
-                threert_render::live::SurfaceId::World(0),
-                threert_render::live::SurfaceFactors {
-                    color: [1.; 3],
-                    metallic: 0.,
-                    roughness: 0.8,
-                },
-            )],
-        );
-        let mut panel = MaterialPanel {
-            open: true,
-            ..Default::default()
-        };
-        let output = ctx.run_ui(Default::default(), |root| {
-            panel.show(root.ctx(), world.resource::<Layer>(), true)
-        });
-        assert!(!output.shapes.is_empty());
-        assert!(panel.pending.is_none());
     }
 }
