@@ -67,7 +67,7 @@ impl Browser {
         let mut open = self.open;
         egui::Window::new("Poly Haven · 免费 HDR 天球")
             .open(&mut open)
-            .default_pos([16., 46.])
+            .default_pos([12., 66.])
             .default_width(338.)
             .resizable(false)
             .show(ctx, |ui| {

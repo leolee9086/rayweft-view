@@ -29,6 +29,18 @@
 
 素材来自 [Poly Haven](https://polyhaven.com/hdris)，遵循 [CC0 许可](https://polyhaven.com/license)，客户端使用其[官方 API](https://polyhaven.com/our-api)。仅访问资源服务，模型留在本机。目录缓存可点「更新目录」刷新。默认缓存位于 %LOCALAPPDATA%/Rayweft/PolyHaven；该目录只读时尝试程序旁的 cache/PolyHaven。可指定 RAYWEFT_CACHE 作为缓存根目录。缓存过的天球也能直接拖入查看器。
 
+## 添加 HDR 和环境照明
+
+打开 GLB 后，窗口左上角常驻「＋ 添加 HDR」「在线天球 · Poly Haven」「环境参数 H」。第一项选择本地 HDR/EXR，也可以直接拖入；在线目录按需联网。H 控制参数窗口，截图不包含工具栏。
+
+Alpha 8 保留间接光时空复用，在每帧交错更新约 1/16 的像素历史，并修正 1 spp 下可见性复查的帧序号。长时间测试可用 开发工具 trace_glb 的静置模式（输出目录必须是新目录）：
+
+```powershell
+cargo run --release --locked --bin trace_glb -- model.glb target/still-test --still
+```
+
+工具在 4、16、64、128、512、2048 帧保存图片并统计孤立亮像素，不启用窗口的静止暂停策略。真实高光也可能触发阈值，需结合图像判断。
+
 ## 贴图预览与基准
 
 在 Windows 上优先选择支持硬件光追的 Vulkan 设备，其余情况回退到默认适配器选择。可通过 WGPU_BACKEND 指定后端。命令行 / 参数：

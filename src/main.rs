@@ -707,6 +707,13 @@ impl ApplicationHandler<Message> for App {
                         if self.first {
                             self.first = false;
                             println!("first_present_submitted={:?}", self.start.elapsed());
+                            // 把字体和 GUI 管线的初始化放到首个模型帧提交之后。
+                            if view.panel.is_none() {
+                                view.toggle_panel(true);
+                                if let Some(panel) = &mut view.panel {
+                                    panel.open = false;
+                                }
+                            }
                         }
                         if view.trace.is_some() && view.enabled {
                             self.rt_frames += 1;

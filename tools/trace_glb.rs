@@ -13,6 +13,48 @@ fn main() -> Result<()> {
     let size = [960, 540];
     let mut trace = Trace::open(Gpu::new()?, &path, camera, size)?;
     println!("ready={:?}", start.elapsed());
+    // 同一相机长时间静置，区分随时间出现的离群点与固定材质高光。
+    if args.next().as_deref() == Some(std::path::Path::new("--still")) {
+        std::fs::create_dir(&output)?;
+        for frame in 1..=2048 {
+            trace.core.render(1, |_, _| {});
+            if [4, 16, 64, 128, 512, 2048].contains(&frame) {
+                let img = trace.snapshot()?;
+                let mut spots = Vec::new();
+                for y in 3..img.height() - 3 {
+                    for x in 3..img.width() - 3 {
+                        let brightness =
+                            |i, j| img.get_pixel(i, j).0[..3].iter().copied().max().unwrap();
+                        let peak = brightness(x, y);
+                        if peak < 220 {
+                            continue;
+                        }
+                        let mut ring = [0u8; 8];
+                        let mut i = 0;
+                        for j in [y - 3, y, y + 3] {
+                            for k in [x - 3, x, x + 3] {
+                                if (k, j) != (x, y) {
+                                    ring[i] = brightness(k, j);
+                                    i += 1;
+                                }
+                            }
+                        }
+                        ring.sort_unstable();
+                        if peak.saturating_sub(ring[5]) > 90 {
+                            spots.push((x, y));
+                        }
+                    }
+                }
+                println!(
+                    "frame={frame} isolated={} first={:?}",
+                    spots.len(),
+                    spots.first()
+                );
+                img.save(output.join(format!("{frame}.png")))?;
+            }
+        }
+        return Ok(());
+    }
     for frame in 0..48 {
         if frame < 16 {
             camera.rotate(2., 0.);

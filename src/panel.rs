@@ -73,6 +73,28 @@ impl Panel {
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();
         let output = ctx.run_ui(raw, |root| {
+            // 独立于环境窗口；关闭参数或资源浏览器后仍可直接添加天球。
+            egui::Area::new(egui::Id::new("environment-toolbar"))
+                .fixed_pos(egui::pos2(12., 12.))
+                .movable(false)
+                .show(root.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(9., 5.);
+                            if ui
+                                .button(egui::RichText::new("＋ 添加 HDR").strong())
+                                .on_hover_text("打开本地 HDR 或 EXR，也可以将文件拖进窗口")
+                                .clicked()
+                            {
+                                self.pick = true;
+                            }
+                            self.browser.button(ui);
+                            if ui.selectable_label(self.open, "环境参数  H").clicked() {
+                                self.open = !self.open;
+                            }
+                        });
+                    });
+                });
             self.browser.show(root.ctx());
             egui::Window::new("环境光照")
                 .default_width(280.)
@@ -80,7 +102,6 @@ impl Panel {
                 .resizable(false)
                 .open(&mut self.open)
                 .show(root.ctx(), |ui| {
-                    self.browser.button(ui);
                     if ui.button("打开 HDR / EXR…").clicked() {
                         self.pick = true;
                     }
@@ -149,6 +170,10 @@ impl Panel {
         });
         self.state
             .handle_platform_output(window, output.platform_output);
+        // egui 首次测量浮层后需要再绘一帧；静止时没有连续光追帧兜底。
+        if ctx.has_requested_repaint() {
+            window.request_redraw();
+        }
         let size = window.inner_size();
         let screen = ScreenDescriptor {
             size_in_pixels: [size.width, size.height],
