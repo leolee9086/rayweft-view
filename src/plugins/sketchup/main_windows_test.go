@@ -38,6 +38,12 @@ func TestNativeStream(t *testing.T) {
 		t.Fatal("layout")
 	}
 }
+func TestAsyncTransferFailure(t *testing.T) {
+	e := exporter{meshes: [][]*batch{{{}}}}
+	if result := e.transfer(&bytes.Buffer{}); result.err == nil {
+		t.Fatal("asynchronous error lost")
+	}
+}
 func TestInvalidLayout(t *testing.T) {
 	defer func() {
 		if recover() == nil {

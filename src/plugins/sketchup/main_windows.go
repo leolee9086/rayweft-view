@@ -172,7 +172,11 @@ func main() {
 	var status int32
 	code := api.call("SUModelCreateFromFileWithStatus", &model, cstr(os.Args[1]), &status)
 	if model != 0 {
-		defer api.call("SUModelRelease", &model)
+		defer func() {
+			if model != 0 {
+				api.call("SUModelRelease", &model)
+			}
+		}()
 	}
 	if code != 0 {
 		panic(fmt.Errorf("Cannot read SKP (SketchUp code %d): damaged, unsupported, or newer than the installed reader", code))
@@ -205,8 +209,18 @@ func main() {
 	sort.Strings(warnings)
 	walked := time.Since(started)
 	updates.Publish(3)
-	e.send(os.Stdout)
-	report, err := json.Marshal(obj{"vertices_in": e.vertices.before, "vertices_out": e.vertices.after, "sdk_ms": loaded.Milliseconds(), "geometry_ms": (walked - loaded - e.textureTime).Milliseconds(), "textures_ms": e.textureTime.Milliseconds(), "serialize_ms": (time.Since(started) - walked).Milliseconds(), "triangles": e.triangles, "sourceTriangles": e.sourceTriangles, "nodes": len(e.nodes), "meshes": len(e.meshes), "materials": len(e.materials), "textures": len(e.images), "warnings": warnings})
+	// 此时所有角点、材质及编码器输入都是独立 Go 数据。传输与 SDK 释放并行，
+	// 不把任何 SU 引用交给工作线程。两者均完成才报告成功并退出。
+	sent := make(chan transfer, 1)
+	go func() { sent <- e.transfer(os.Stdout) }()
+	releasedAt := time.Now()
+	releaseCode := api.call("SUModelRelease", &model)
+	releaseTime := time.Since(releasedAt)
+	model = 0
+	result := <-sent
+	checked("SUModelRelease", releaseCode)
+	must(result.err)
+	report, err := json.Marshal(obj{"vertices_in": e.vertices.before, "vertices_out": e.vertices.after, "sdk_ms": loaded.Milliseconds(), "geometry_ms": (walked - loaded - e.textureTime).Milliseconds(), "textures_ms": e.textureTime.Milliseconds(), "serialize_ms": result.elapsed.Milliseconds(), "release_ms": releaseTime.Milliseconds(), "tail_ms": (time.Since(started) - walked).Milliseconds(), "triangles": e.triangles, "sourceTriangles": e.sourceTriangles, "nodes": len(e.nodes), "meshes": len(e.meshes), "materials": len(e.materials), "textures": len(e.images), "warnings": warnings})
 	must(err)
 	fmt.Fprintln(os.Stderr, string(report))
 }
@@ -614,6 +628,24 @@ func raw[T uint32 | float32](out io.Writer, values []T) {
 	}
 	_, err := out.Write(unsafe.Slice((*byte)(unsafe.Pointer(&values[0])), len(values)*4))
 	must(err)
+}
+
+type transfer struct {
+	elapsed time.Duration
+	err     error
+}
+
+// 把异步写管道失败带回 SDK 所在的主线程，确保 SDK 及工作目录按栈顺序清理。
+func (e *exporter) transfer(dst io.Writer) (result transfer) {
+	start := time.Now()
+	defer func() {
+		result.elapsed = time.Since(start)
+		if failure := recover(); failure != nil {
+			result.err = fmt.Errorf("asset transfer: %v", failure)
+		}
+	}()
+	e.send(dst)
+	return
 }
 func (e *exporter) send(dst io.Writer) {
 	w := bufio.NewWriterSize(dst, 128<<10)
