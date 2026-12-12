@@ -1,0 +1,23 @@
+[package]
+name = "rayweft-view"
+version = "0.1.0-dev"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/leolee9086/rayweft-view"
+publish = false
+
+[dependencies]
+anyhow = "1"
+glam = "0.30"
+serde_json = "1"
+threert-render = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741", default-features = false }
+wgpu = "30"
+
+# Cargo 只采用根清单的补丁。保持与 renderer/Cargo.toml 一致，
+# 包括增量 TLAS 与定时呈现所需的 wgpu 扩展。
+[patch.crates-io]
+glamx = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
+parry3d = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
+wgpu = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
+wgpu-core = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
+wgpu-hal = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
