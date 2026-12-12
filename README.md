@@ -29,6 +29,17 @@
 
 素材来自 [Poly Haven](https://polyhaven.com/hdris)，遵循 [CC0 许可](https://polyhaven.com/license)，客户端使用其[官方 API](https://polyhaven.com/our-api)。仅访问资源服务，模型留在本机。目录缓存可点「更新目录」刷新。默认缓存位于 %LOCALAPPDATA%/Rayweft/PolyHaven；该目录只读时尝试程序旁的 cache/PolyHaven。可指定 RAYWEFT_CACHE 作为缓存根目录。缓存过的天球也能直接拖入查看器。
 
+## 贴图预览与基准
+
+在 Windows 上优先选择支持硬件光追的 Vulkan 设备，其余情况回退到默认适配器选择。可通过 WGPU_BACKEND 指定后端。命令行 / 参数：
+
+```powershell
+rayweft-view.exe --export-preview model.glb preview.png
+./tools/compare.ps1 -Model model.glb -F3D C:/path/to/f3d.exe -Rounds 5
+```
+
+对照从启动到完整 1100×720 PNG 可读，轮换顺序并排除首轮。Alpha 6 在 RTX 4070 上以扶手椅 1K 材质测试，5 次中位数 734 ms，F3D 4.0.1 为 582 ms。两者默认相机与着色不同，此数据仅衡量各自默认贴图预览导出的端到端耗时。窗口贴图首帧提交另行记录。
+
 ## 构建与验证
 
 安装稳定版 Rust、Windows MSVC 构建工具和显卡驱动。在仓库根目录执行：

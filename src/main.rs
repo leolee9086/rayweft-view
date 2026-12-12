@@ -85,6 +85,7 @@ struct App {
     pointer: Pointer,
     first: bool,
     smoke: bool,
+    export_preview: bool,
     rt_smoke: bool,
     idle_test: bool,
     frozen: Option<image::RgbaImage>,
@@ -323,7 +324,11 @@ impl ApplicationHandler<Message> for App {
                 .with_inner_size(if self.benchmark.is_some() {
                     winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
                 } else {
-                    LogicalSize::new(1100., 720.).into()
+                    if self.export_preview {
+                        winit::dpi::PhysicalSize::new(1100, 720).into()
+                    } else {
+                        LogicalSize::new(1100., 720.).into()
+                    }
                 }),
         ) {
             Ok(w) => self.window = Some(Arc::new(w)),
@@ -774,6 +779,21 @@ impl ApplicationHandler<Message> for App {
                         if self.smoke && !self.rt_smoke && self.remaining > 0 {
                             return;
                         }
+                        if self.export_preview && self.remaining == 0 {
+                            let result = (|| -> Result<()> {
+                                let path = self
+                                    .smoke_output
+                                    .take()
+                                    .context("--export-preview requires output.png")?;
+                                save_png(&path, view.capture(&model.camera)?)
+                            })();
+                            if let Err(e) = result {
+                                return self.fail(el, e);
+                            }
+                            self.frames = 4;
+                            el.exit();
+                            return;
+                        }
                         if self.smoke
                             && self.frames == 3
                             && let Some(path) = self.smoke_output.take()
@@ -902,7 +922,9 @@ fn run(start: Instant, importer: Arc<GlbImporter>, catalog: Arc<Catalog>) -> Res
         || stress
         || bench
         || first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
-    let smoke = rt_smoke || first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
+    let export_preview = first.as_deref() == Some(std::ffi::OsStr::new("--export-preview"));
+    let smoke =
+        export_preview || rt_smoke || first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
     let file = if smoke {
         Some(args.next().context("--smoke requires a GLB path")?)
     } else {
@@ -963,6 +985,7 @@ fn run(start: Instant, importer: Arc<GlbImporter>, catalog: Arc<Catalog>) -> Res
         pointer: Pointer::default(),
         first: false,
         smoke,
+        export_preview,
         rt_smoke,
         idle_test,
         frozen: None,
