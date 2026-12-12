@@ -145,6 +145,15 @@ cargo run --release --locked --bin trace_glb -- model.glb target/still-test --st
 
 ## 贴图预览与基准
 
+Alpha 29 起，退出事件先隐藏窗口，释放交换链后再释放视口的窗口引用和 GPU 设备。驱动清理可能滞后于窗口消失。Windows 下可运行以下验收（模型路径替换为本地文件）：
+
+```powershell
+rayweft-view.exe --stress-rt 'D:/Models/house.skp' 'D:/Models/chair.skp'
+rayweft-view.exe --bench-rt 'D:/Models/house.skp'
+```
+
+前者初次打开后交替换模 50 次，每一代提交 4 帧光追；后者执行 30 秒轨道运动，统计呈现提交间隔。private_bytes 是进程私有提交量，working_set 和 peak_working_set 是当前与峰值工作集，均以字节计，不是显存。仅验收模式采集。
+
 Alpha 28 起，预览绘制不再自行触发下一帧，建场进度按约 100 ms 唤醒；输入和光追采样仍独立触发。后台加速结构提交及回读期间预览尝试非阻塞获取设备许可，忙时推迟绘制。退出时分阶段释放场景、预览、交换链与设备。
 
 Alpha 27 起，可先用同一可执行文件和导入插件打开样本预热，再执行：

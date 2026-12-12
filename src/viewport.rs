@@ -137,6 +137,8 @@ impl Viewport {
             println!("preview_dropped={:?}", start.elapsed());
         }
         drop(self.surface);
+        // 交换链不再引用窗口，先交还视口的窗口引用，再销毁设备。
+        drop(self.window);
         if log {
             println!("surface_dropped={:?}", start.elapsed());
         }

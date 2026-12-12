@@ -1,6 +1,6 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.29"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
@@ -28,6 +28,7 @@ name = "sky_probe"
 path = "tools/sky_probe.rs"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 rfd = { version = "0.18", default-features = false }
 
 cordis-shm = { path = "src/plugins/shm" }

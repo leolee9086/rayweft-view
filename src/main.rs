@@ -441,6 +441,15 @@ impl App {
     }
 }
 impl ApplicationHandler<Message> for App {
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        // 此时事件线程仍可操作原生窗口。不要等 Cordis 服务和 GPU 驱动析构完才响应关闭。
+        if let Some(window) = self.window.take() {
+            window.set_visible(false);
+            if self.smoke {
+                println!("window_hidden={:?}", self.start.elapsed());
+            }
+        }
+    }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         // 不让等待驱动的阶段停在一张静态预览，也不在就绪后持续轮询。
         let busy = self.loading
@@ -1291,6 +1300,8 @@ impl ApplicationHandler<Message> for App {
                                 );
                             }
                             if bench.tick() {
+                                #[cfg(windows)]
+                                benchmark::memory();
                                 self.frames = self.rt_frames;
                                 el.exit();
                                 return;
@@ -1313,6 +1324,8 @@ impl ApplicationHandler<Message> for App {
                                 model.path.file_name(),
                                 self.start.elapsed()
                             );
+                            #[cfg(windows)]
+                            benchmark::memory();
                             if self.switches == 50 {
                                 self.frames = 4;
                                 el.exit();
