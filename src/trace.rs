@@ -148,7 +148,7 @@ impl Trace {
     }
     pub fn snapshot(&self) -> Result<image::RgbaImage> {
         let mut pixels = self.core.read_bgra()?;
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
             p[3] = 255;
         }

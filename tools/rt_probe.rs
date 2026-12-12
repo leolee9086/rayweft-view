@@ -73,7 +73,7 @@ fn center_x(bgra: &[u8]) -> Result<f64> {
     );
     let mut sum = 0usize;
     let mut count = 0usize;
-    for (i, p) in bgra.chunks_exact(4).enumerate() {
+    for (i, p) in bgra.as_chunks::<4>().0.iter().enumerate() {
         if p[2].saturating_sub(p[0].max(p[1])) > 40 {
             count += 1;
             sum += i % WIDTH as usize;
