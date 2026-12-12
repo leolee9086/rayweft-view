@@ -16,6 +16,7 @@ gltf = { version = "1.4", default-features = false, features = ["utils", "names"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 winit = "0.30"
 serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 threert-render = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741", default-features = false }
 wgpu = "30"
 

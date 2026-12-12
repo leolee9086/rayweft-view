@@ -78,6 +78,18 @@ impl Document {
                 "expected a single embedded binary buffer"
             );
         }
+        for image in gltf.images() {
+            ensure!(
+                matches!(
+                    image.source(),
+                    gltf::image::Source::View {
+                        mime_type: "image/png" | "image/jpeg",
+                        ..
+                    }
+                ),
+                "expected embedded PNG/JPEG images"
+            );
+        }
         for view in gltf.views() {
             ensure!(
                 view.offset()
