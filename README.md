@@ -87,7 +87,7 @@
 
 ## 快速重开与本地缓存
 
-默认将可复用的 Vulkan 管线保存到 %LOCALAPPDATA%/Rayweft/PipelineCache，按设备隔离。驱动变更、首次使用某种材质组合仍可能触发编译。可用 THREERT_PIPELINE_CACHE 指定管线缓存目录。
+默认将可复用的 Vulkan 管线保存到 %LOCALAPPDATA%/Rayweft/PipelineCache，按设备隔离。驱动变更、首次使用某种材质组合仍可能触发编译。可用 THREERT_PIPELINE_CACHE 指定管线缓存目录。设置 THREERT_CACHE_LOG=1 可输出通过完整性校验的输入字节数和实际写回字节数；这不是底层驱动逐条管线命中率。运行 `./tools/check-cache.ps1 -Model <带贴图的建筑.skp>` 在 target 下使用独立目录启动两个进程，验证首次写入和重开读取，不清空原有缓存；保留用于检查的截图与缓存。
 
 SKP 缓存位于同一根目录下的 AssetCache/skp-v2，存有含几何和贴图的模型转换结果。仅在模型、读取器和 SDK 的路径、长度及修改时间一致时复用，避免逐次扫描大文件内容。因此保留时间戳且等长替换模型时请设置 RAYWEFT_NO_SKP_CACHE=1 绕过缓存，涉密模型也建议提前设置。缓存约 4 GiB，按写入时间淘汰旧项。关闭程序后可自行清理缓存。
 
