@@ -145,6 +145,8 @@ cargo run --release --locked --bin trace_glb -- model.glb target/still-test --st
 
 ## 贴图预览与基准
 
+Alpha 32 起，Windows Vulkan 层和扩展直接用预分配缓冲区查询，遇到 INCOMPLETE 仍按 ash 的动态枚举流程读取完整结果。设置 THREERT_STANDARD_ENUM=1 可对照原始枚举；--gpu-timing 中 driver_extensions 与 driver_layers 均已包含在 instance 内。
+
 Alpha 31 起，可给下方测量脚本追加 --gpu-timing，或设置 THREERT_GPU_TIMING=1 在标准错误输出 GPU 初始化分段。duration_ 前缀是各自的宿主调用耗时（毫秒），不含外部启动偏移。Windows Vulkan 下 driver_create_instance 包含在 instance 中，不可重复求和；driver_create_device、driver_create_swapchain、driver_destroy_device 测量对应 Vulkan API 调用，可能包含加载层和驱动等待，不是 GPU 执行时间。多次配置取首次，普通启动不额外等待 GPU。
 
 Alpha 30 起，GPU 初始化与命令提供者注册并行。SKP 缓存目录的可写性探测按导入插件生命周期复用，目录消失后重新探测。文件、读取器和 SDK 的版本键仍逐次计算；读取失败不会直接删除已有缓存，只有解码判定损坏才清理。
