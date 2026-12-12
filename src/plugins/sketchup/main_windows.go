@@ -8,8 +8,11 @@ import (
 	"github.com/leolee9086/rayweft-view/plugins/sketchup/shm"
 
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"math"
 	"os"
@@ -211,7 +214,8 @@ type exporter struct {
 	work                       string
 	nodes, materials           []obj
 	meshes                     [][]*batch
-	images                     [][]byte
+	images                     []<-chan []byte
+	encoders                   chan struct{}
 	materialCache              map[materialKey]int
 	textureCache               map[ref]int
 	meshCache                  map[meshKey]int
@@ -526,14 +530,57 @@ func (e *exporter) texture(texture ref) (id int, err error) {
 	e.s.check("SUImageRepCreate", &image)
 	defer e.s.call("SUImageRepRelease", &image)
 	e.s.check("SUTextureGetColorizedImageRep", texture, &image)
-	path := filepath.Join(e.work, fmt.Sprintf("texture-%d.png", len(e.images)))
-	e.s.check("SUImageRepSaveToFile", image, cstr(path))
-	data, err := os.ReadFile(path)
-	must(err)
+	result := make(chan []byte, 1)
+	var w, h uintptr
+	e.s.check("SUImageRepGetPixelDimensions", image, &w, &h)
+	if w == 0 || h == 0 || w > math.MaxInt/4/h {
+		return 0, fmt.Errorf("invalid image size %d x %d", w, h)
+	}
+	if e.encoders == nil {
+		e.encoders = make(chan struct{}, min(4, runtime.GOMAXPROCS(0)))
+	}
+	e.encoders <- struct{}{}
+	started := false
+	defer func() {
+		if !started {
+			<-e.encoders
+		}
+	}()
+	pixels := make([]byte, int(w*h*4))
+	// 旧 SDK 若无该入口，也能正常读取。
+	proc := e.s.procs["SUImageRepGetDataAsColors"]
+	if proc == nil {
+		proc, _ = e.s.dll.FindProc("SUImageRepGetDataAsColors")
+		e.s.procs["SUImageRepGetDataAsColors"] = proc
+	}
+	if proc == nil || e.s.call("SUImageRepGetDataAsColors", image, &pixels[0]) != 0 {
+		// 旧图像类型保留 SDK 编码通路。
+		path := filepath.Join(e.work, fmt.Sprintf("texture-%d.png", len(e.images)))
+		e.s.check("SUImageRepSaveToFile", image, cstr(path))
+		data, err := os.ReadFile(path)
+		must(err)
+		result <- data
+	} else {
+		// GetDataAsColors 返回逐行 SUColor (RGBA)，含调色后的非预乘透明通道。
+		started = true
+		go func() { defer func() { <-e.encoders }(); result <- encodeTexture(pixels, int(w), int(h)) }()
+	}
 	id = len(e.images)
-	e.images = append(e.images, data)
+	e.images = append(e.images, result)
 	e.textureCache[texture] = id
 	return id, nil
+}
+
+// SDK 仅由导入线程访问，编码工作者只接管已复制的 Go 字节。
+func encodeTexture(pixels []byte, w, h int) []byte {
+	img := &image.NRGBA{Pix: pixels, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
+	var buf bytes.Buffer
+	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+	// bytes.Buffer 不返回写入错误；无效的图像不可作为成功结果发送。
+	if encoder.Encode(&buf, img) != nil {
+		return nil
+	}
+	return buf.Bytes()
 }
 
 // Windows x64 小端。只发送连续数值数组，不暴露 Go 对象、指针或结构体布局。
@@ -576,7 +623,11 @@ func (e *exporter) send(dst io.Writer) {
 		}
 	}
 	for _, img := range e.images {
-		blob(img)
+		data := <-img
+		if len(data) == 0 {
+			panic("PNG encoding failed")
+		}
+		blob(data)
 	}
 	must(w.Flush())
 }

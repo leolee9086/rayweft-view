@@ -5,10 +5,25 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"image/color"
+	"image/png"
 	"math"
 	"testing"
 )
 
+func TestTextureRGBA(t *testing.T) {
+	pixels := []byte{255, 0, 1, 255, 6, 5, 4, 127, 20, 30, 40, 0, 8, 7, 6, 255}
+	img, err := png.Decode(bytes.NewReader(encodeTexture(pixels, 2, 2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		c := color.NRGBAModel.Convert(img.At(i%2, i/2)).(color.NRGBA)
+		if !bytes.Equal([]byte{c.R, c.G, c.B, c.A}, pixels[i*4:i*4+4]) {
+			t.Fatalf("pixel %d changed: %v", i, c)
+		}
+	}
+}
 func TestNativeStream(t *testing.T) {
 	b := &batch{pos: []float32{1, 2, 3}, normals: []float32{0, 1, 0}, uv: []float32{0, 1}, indices: []uint32{0, 0, 0}}
 	e := exporter{meshes: [][]*batch{{b}}}
