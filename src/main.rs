@@ -395,6 +395,9 @@ impl App {
                     trace.environment(&sky)?;
                 }
                 let constructed = started.elapsed();
+                if std::env::var_os("THREERT_GPU_TIMING").is_some() {
+                    println!("scene_timings={:?}", trace.core.load_timings());
+                }
                 let _ = proxy.send_event(Message::Warming(id));
                 trace.core.render(1, |_, _| {});
                 let warmed = started.elapsed();
@@ -1427,6 +1430,25 @@ fn run(
         );
     }
     let events = EventLoop::<Message>::with_user_event().build()?;
+    // 这两张积分表与场景和设备无关。与驱动初始化并行，避免首次 upload 才串行计算。
+    // 复用 ThreeRT 原有 OnceLock，未能创建线程时仍由建场惰性求值，精度和结果不变。
+    if std::env::var_os("RAYWEFT_LAZY_LUT").is_none() {
+        let _ = std::thread::Builder::new()
+            .name("rayweft-energy".into())
+            .spawn(move || {
+                let begin = Instant::now();
+                let _ = threert_render::glass_energy_lut();
+                let glass = begin.elapsed();
+                drop(threert_render::energy_lut());
+                if std::env::var_os("THREERT_GPU_TIMING").is_some() {
+                    println!(
+                        "gpu_timing glass_lut_us={} specular_lut_us={}",
+                        glass.as_micros(),
+                        (begin.elapsed() - glass).as_micros()
+                    );
+                }
+            });
+    }
     // GPU 初始化只依赖事件投递端，不必串行等待命令和材质消费者注册。
     let proxy = events.create_proxy();
     std::thread::spawn(move || {

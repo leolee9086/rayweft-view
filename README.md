@@ -145,6 +145,10 @@ cargo run --release --locked --bin trace_glb -- model.glb target/still-test --st
 
 ## 贴图预览与基准
 
+### 光照查找表预计算
+
+Alpha 36 在启动图形后端时并行预计算 ThreeRT 的玻璃和镜面能量积分表，沿用原有精度和进程内 OnceLock，工作线程不可用时按原路径计算。设置 RAYWEFT_LAZY_LUT=1 可对照惰性路径；THREERT_GPU_TIMING=1 同时记录积分与建场分段。upload_ms 包含加速结构构建，不能直接累加。
+
 ### 区分资产缓存与 GPU 管线缓存
 
 使用带贴图的 SKP，输出文件须不存在。每轮四个独立进程，默认一轮，下面的命令运行两轮并交错中间两项：
