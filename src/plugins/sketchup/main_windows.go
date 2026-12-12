@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type obj = map[string]any
@@ -107,6 +108,7 @@ func main() {
 		}
 	}()
 	runtime.LockOSThread()
+	started := time.Now()
 	if len(os.Args) != 3 {
 		panic(fmt.Errorf("usage: rayweft-skp input.skp output.glb"))
 	}
@@ -144,6 +146,7 @@ func main() {
 	if status != 0 {
 		e.warn("The installed SketchUp reader reported a newer model version; some data may be unavailable.")
 	}
+	loaded := time.Since(started)
 	var entities ref
 	api.check("SUModelGetEntities", model, &entities)
 	name := api.text("SUModelGetName", model)
@@ -166,8 +169,9 @@ func main() {
 		doc["images"] = e.images
 		doc["textures"] = e.textures
 	}
+	walked := time.Since(started)
 	writeGLB(os.Args[2], doc, e.bin)
-	report, err := json.Marshal(obj{"triangles": e.triangles, "sourceTriangles": e.sourceTriangles, "nodes": len(e.nodes), "meshes": len(e.meshes), "materials": len(e.materials), "textures": len(e.textures), "warnings": warnings})
+	report, err := json.Marshal(obj{"sdk_ms": loaded.Milliseconds(), "geometry_ms": (walked - loaded - e.textureTime).Milliseconds(), "textures_ms": e.textureTime.Milliseconds(), "serialize_ms": (time.Since(started) - walked).Milliseconds(), "triangles": e.triangles, "sourceTriangles": e.sourceTriangles, "nodes": len(e.nodes), "meshes": len(e.meshes), "materials": len(e.materials), "textures": len(e.textures), "warnings": warnings})
 	must(err)
 	fmt.Println(string(report))
 }
@@ -181,7 +185,20 @@ type batch struct {
 	pos, normals, uv []float32
 	indices          []uint32
 }
+
+// 每个导入任务独占一套工作区。SDK 在绑定线程上串行写入，批次只持有复制后的数据。
+func scratch[T any](buf *[]T, n int) []T {
+	if cap(*buf) < n {
+		*buf = make([]T, n)
+	}
+	return (*buf)[:n]
+}
+
 type exporter struct {
+	positions, normals, coords                                   []vec
+	faceIndices                                                  []uintptr
+	scales                                                       map[ref][2]float64
+	textureTime                                                  time.Duration
 	s                                                            *sdk
 	work                                                         string
 	nodes, meshes, materials, images, textures, accessors, views []obj
@@ -322,13 +339,22 @@ func (e *exporter) face(face, inherited ref, batches map[int]*batch) {
 	if count > math.MaxUint32 || triangles > math.MaxUint32/3 {
 		panic(fmt.Errorf("face exceeds GLB index range"))
 	}
-	positions := make([]vec, count)
-	normals := make([]vec, count)
-	indices := make([]uintptr, triangles*3)
+	positions := scratch(&e.positions, int(count))
+	normals := scratch(&e.normals, int(count))
+	indices := scratch(&e.faceIndices, int(triangles*3))
 	var written uintptr
 	e.s.check("SUMeshHelperGetVertices", helper, count, &positions[0], &written)
+	if written != uintptr(count) {
+		panic(fmt.Errorf("incomplete SDK mesh attribute"))
+	}
 	e.s.check("SUMeshHelperGetNormals", helper, count, &normals[0], &written)
+	if written != uintptr(count) {
+		panic(fmt.Errorf("incomplete SDK mesh attribute"))
+	}
 	e.s.check("SUMeshHelperGetVertexIndices", helper, len(indices), &indices[0], &written)
+	if written != uintptr(len(indices)) {
+		panic(fmt.Errorf("incomplete SDK mesh attribute"))
+	}
 	var front, back ref
 	e.s.call("SUFaceGetFrontMaterial", face, &front)
 	e.s.call("SUFaceGetBackMaterial", face, &back)
@@ -360,7 +386,7 @@ func (e *exporter) face(face, inherited ref, batches map[int]*batch) {
 			b = &batch{}
 			batches[id] = b
 		}
-		coords := make([]vec, count)
+		coords := scratch(&e.coords, int(count))
 		coordName := "SUMeshHelperGetFrontSTQCoords"
 		direct := rawFront
 		if side == 1 {
@@ -368,18 +394,29 @@ func (e *exporter) face(face, inherited ref, batches map[int]*batch) {
 			direct = rawBack
 		}
 		e.s.check(coordName, helper, count, &coords[0], &written)
+		if written != uintptr(count) {
+			panic(fmt.Errorf("incomplete SDK mesh attribute"))
+		}
 		scaleS, scaleT := 1.0, 1.0
 		if direct == 0 && material != 0 {
-			var texture ref
-			if e.s.call("SUMaterialGetTexture", material, &texture) == 0 && texture != 0 {
-				var width, height uintptr
-				e.s.check("SUTextureGetDimensions", texture, &width, &height, &scaleS, &scaleT)
-				if scaleS == 0 {
-					scaleS = 1
+			if v, ok := e.scales[material]; ok {
+				scaleS, scaleT = v[0], v[1]
+			} else {
+				var texture ref
+				if e.s.call("SUMaterialGetTexture", material, &texture) == 0 && texture != 0 {
+					var width, height uintptr
+					e.s.check("SUTextureGetDimensions", texture, &width, &height, &scaleS, &scaleT)
+					if scaleS == 0 {
+						scaleS = 1
+					}
+					if scaleT == 0 {
+						scaleT = 1
+					}
 				}
-				if scaleT == 0 {
-					scaleT = 1
+				if e.scales == nil {
+					e.scales = make(map[ref][2]float64)
 				}
+				e.scales[material] = [2]float64{scaleS, scaleT}
 			}
 		}
 		base := uint32(len(b.pos) / 3)
@@ -468,6 +505,8 @@ func (e *exporter) texture(texture ref) (id int, err error) {
 	if id, ok := e.textureCache[texture]; ok {
 		return id, nil
 	}
+	start := time.Now()
+	defer func() { e.textureTime += time.Since(start) }()
 	// Texture decoding failure is a visible diagnostic, not silent loss of all geometry.
 	defer func() {
 		if problem := recover(); problem != nil {

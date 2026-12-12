@@ -18,9 +18,9 @@ async fn main() -> Result<(), BoxError> {
             let mesh = doc.extract()?;
             let orbit = Orbit::fit(mesh.min, mesh.max, 16. / 9.);
             println!(
-                "{file:?}: {} vertices {} triangles eye={} elapsed={:?}",
+                "{file:?}: {} unique vertices {} triangles eye={} elapsed={:?}",
                 mesh.vertices.len(),
-                mesh.indices.len() / 3,
+                mesh.triangles,
                 orbit.eye(),
                 start.elapsed()
             );

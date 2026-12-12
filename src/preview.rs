@@ -2,22 +2,45 @@
 use anyhow::{Result, ensure};
 use wgpu::{self as w, util::DeviceExt};
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct Vertex {
-    pub position: [f32; 3],
-    pub color: [f32; 3],
-    pub uv: [f32; 2],
-}
-
+pub use crate::extract::Vertex;
+use crate::extract::{Batch, RasterData};
 pub struct Mesh {
     vertices: w::Buffer,
     indices: w::Buffer,
-    pub batches: Vec<(std::ops::Range<u32>, Option<usize>)>,
+    instances: w::Buffer,
+    batches: Vec<Batch>,
     pub textures: std::collections::HashMap<usize, w::BindGroup>,
 }
 impl Mesh {
     pub fn upload(device: &w::Device, vertices: &[Vertex], indices: &[u32]) -> Result<Self> {
+        Self::upload_parts(
+            device,
+            vertices,
+            indices,
+            &[glam::Mat4::IDENTITY.to_cols_array_2d()],
+            vec![Batch {
+                indices: 0..u32::try_from(indices.len())?,
+                instances: 0..1,
+                image: None,
+            }],
+        )
+    }
+    pub fn from_snapshot(device: &w::Device, data: &RasterData) -> Result<Self> {
+        Self::upload_parts(
+            device,
+            &data.vertices,
+            &data.indices,
+            &data.transforms,
+            data.batches.clone(),
+        )
+    }
+    fn upload_parts(
+        device: &w::Device,
+        vertices: &[Vertex],
+        indices: &[u32],
+        instances: &[[[f32; 4]; 4]],
+        batches: Vec<Batch>,
+    ) -> Result<Self> {
         ensure!(
             !indices.is_empty() && indices.len().is_multiple_of(3),
             "expected indexed triangles"
@@ -26,7 +49,7 @@ impl Mesh {
             indices.iter().all(|&i| (i as usize) < vertices.len()),
             "vertex index out of bounds"
         );
-        let count = u32::try_from(indices.len())?;
+
         let upload = |label, contents: &[u8], usage| -> Result<w::Buffer> {
             ensure!(
                 contents.len() as u64 <= device.limits().max_buffer_size,
@@ -49,7 +72,12 @@ impl Mesh {
                 bytemuck::cast_slice(indices),
                 w::BufferUsages::INDEX,
             )?,
-            batches: vec![(0..count, None)],
+            batches,
+            instances: upload(
+                "instance transforms",
+                bytemuck::cast_slice(instances),
+                w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
+            )?,
             textures: Default::default(),
         })
     }
@@ -76,7 +104,7 @@ impl Preview {
                     array_stride: size_of::<Vertex>() as u64,
                     step_mode: w::VertexStepMode::Vertex,
                     attributes: &w::vertex_attr_array![0 => Float32x3,1 => Float32x3,2 => Float32x2],
-                })],
+                }),Some(w::VertexBufferLayout{array_stride:64,step_mode:w::VertexStepMode::Instance,attributes:&w::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4,6=>Float32x4]})],
             },
             fragment: Some(w::FragmentState {
                 module: &shader,
@@ -251,12 +279,14 @@ impl Preview {
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
-        for (range, id) in &mesh.batches {
-            let group = id
+        pass.set_vertex_buffer(1, mesh.instances.slice(..));
+        for batch in &mesh.batches {
+            let group = batch
+                .image
                 .and_then(|key| mesh.textures.get(&key))
                 .unwrap_or(&self.white);
             pass.set_bind_group(1, group, &[]);
-            pass.draw_indexed(range.clone(), 0, 0..1);
+            pass.draw_indexed(batch.indices.clone(), 0, batch.instances.clone());
         }
     }
 }

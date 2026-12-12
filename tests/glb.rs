@@ -37,7 +37,13 @@ fn instances_share_mesh_and_inherit_transform() {
     assert!(Arc::ptr_eq(&meshes[0].0, &meshes[1].0));
     let raster = doc.extract().unwrap();
     assert_eq!(raster.max.to_array(), [3., 4., 0.]);
-    assert_eq!(raster.indices, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(raster.indices, [0, 1, 2]);
+    assert_eq!(raster.vertices.len(), 3);
+    assert_eq!(raster.triangles, 2);
+    assert_eq!(raster.batches.len(), 1);
+    assert_eq!(raster.batches[0].instances, 0..2);
+    assert_eq!(raster.entities.len(), 2);
+    assert_ne!(raster.transforms[0], raster.transforms[1]);
 }
 #[test]
 fn rejects_out_of_bounds_indices() {

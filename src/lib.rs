@@ -3,6 +3,7 @@ pub mod cache;
 pub mod camera;
 pub mod catalog;
 pub mod environment;
+pub mod extract;
 mod fbx;
 mod formats;
 pub mod import;

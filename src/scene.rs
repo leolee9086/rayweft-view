@@ -1,8 +1,8 @@
 //! A document owns one ECS world. Decoded primitives are shared across instances.
-use crate::preview::Vertex;
+pub use crate::extract::RasterData;
 use anyhow::{Context, Result, bail, ensure};
 use bevy_ecs::prelude::{Component, Entity, World};
-use glam::{Mat4, Vec3};
+use glam::Mat4;
 use gltf::{Gltf, buffer::Source, mesh::Mode};
 use std::{
     collections::{HashMap, HashSet},
@@ -50,13 +50,6 @@ pub struct Document {
     pub render_asset: Option<Arc<RenderAsset>>,
     pub images: HashMap<usize, Vec<u8>>,
     pub world: World,
-}
-pub struct RasterData {
-    pub batches: Vec<(std::ops::Range<u32>, Option<usize>)>,
-    pub vertices: Vec<Vertex>,
-    pub indices: Vec<u32>,
-    pub min: Vec3,
-    pub max: Vec3,
 }
 
 impl Document {
@@ -173,7 +166,7 @@ impl Document {
         let mut images = HashMap::new();
         let mut resources = HashMap::<usize, Geometry>::new();
         let (mut vertex_count, mut index_count) = (0usize, 0usize);
-        // 迭代遍历，限制实例展开后的总量；同一个 mesh 的多个节点只解码一次。
+        // 几何预算按共享网格计；每个节点仅持有实例与变换。
         while let Some((node, parent, base)) = stack.pop() {
             ensure!(
                 seen.insert(node.index()),
@@ -270,17 +263,10 @@ impl Document {
                                 material: material.index(),
                             });
                         }
+                        (vertex_count, index_count) = (nv, ni);
                         e.insert(Geometry(primitives.into()))
                     }
                 };
-                for p in geometry.0.iter() {
-                    vertex_count += p.positions.len();
-                    index_count += p.indices.len();
-                }
-                ensure!(
-                    vertex_count <= max_vertices && index_count <= max_indices,
-                    "instance budget exceeded"
-                );
                 entity.insert(geometry.clone());
             }
             stack.extend(
@@ -296,48 +282,5 @@ impl Document {
             images,
             render_asset: None,
         })
-    }
-    /// 仅加载或几何改变时执行。相机变化只需要更新预览 uniform。
-    pub fn extract(&mut self) -> Result<RasterData> {
-        let mut out = RasterData {
-            batches: Vec::new(),
-            vertices: vec![],
-            indices: vec![],
-            min: Vec3::splat(f32::INFINITY),
-            max: Vec3::splat(f32::NEG_INFINITY),
-        };
-        let mut query = self.world.query::<(&Node, &Geometry)>();
-        for (node, geometry) in query.iter(&self.world) {
-            for p in geometry.0.iter() {
-                let base = u32::try_from(out.vertices.len())?;
-                let [r, g, b, _] = p.color;
-                for (i, &position) in p.positions.iter().enumerate() {
-                    let world = node.global.transform_point3(position.into());
-                    ensure!(world.is_finite(), "invalid transformed vertex");
-                    out.min = out.min.min(world);
-                    out.max = out.max.max(world);
-                    out.vertices.push(Vertex {
-                        position: world.into(),
-                        uv: p.uv.get(i).copied().unwrap_or_default(),
-                        color: [r, g, b],
-                    });
-                }
-                let start = out.indices.len() as u32;
-                out.indices.extend(p.indices.iter().map(|&i| i + base));
-                let end = out.indices.len() as u32;
-                if let Some((range, id)) = out.batches.last_mut()
-                    && *id == p.image
-                {
-                    range.end = end;
-                } else {
-                    out.batches.push((start..end, p.image));
-                }
-            }
-        }
-        ensure!(
-            (out.max - out.min).length().is_finite() && out.max != out.min,
-            "invalid scene bounds"
-        );
-        Ok(out)
     }
 }

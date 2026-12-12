@@ -199,7 +199,17 @@ impl App {
         std::thread::spawn(move || {
             let load = || -> Result<Loaded> {
                 let mut document = importer.open(&path)?;
+                let extraction = Instant::now();
                 let raster = document.extract()?;
+                println!(
+                    "extract={:?} unique_vertices={} unique_indices={} instances={} batches={} triangles={}",
+                    extraction.elapsed(),
+                    raster.vertices.len(),
+                    raster.indices.len(),
+                    raster.transforms.len(),
+                    raster.batches.len(),
+                    raster.triangles
+                );
                 Ok(Loaded {
                     path,
                     document,
@@ -315,7 +325,7 @@ impl App {
         let title = format!(
             "{} · {} triangles — Rayweft View",
             path.file_name().unwrap_or_default().to_string_lossy(),
-            raster.indices.len() / 3
+            raster.triangles
         );
         self.active = Some(ActiveModel {
             id: self.generation,
@@ -334,7 +344,7 @@ impl App {
         view.window.set_title(&format!(
             "{} · {} triangles · Preview — Rayweft View",
             path.file_name().unwrap_or_default().to_string_lossy(),
-            raster.indices.len() / 3
+            raster.triangles
         ));
         Ok(())
     }

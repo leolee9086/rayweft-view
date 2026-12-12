@@ -7,8 +7,10 @@ struct Out {
     @location(1) color: vec3f,
     @location(2) uv:vec2f,
 };
-@vertex fn vs(@location(0) position: vec3f, @location(1) color: vec3f, @location(2) uv:vec2f) -> Out {
-    return Out(clip_from_world * vec4f(position, 1.0), position, color, uv);
+@vertex fn vs(@location(0) position: vec3f, @location(1) color: vec3f, @location(2) uv:vec2f,
+    @location(3) c0:vec4f, @location(4) c1:vec4f, @location(5) c2:vec4f, @location(6) c3:vec4f) -> Out {
+    let world = mat4x4f(c0,c1,c2,c3) * vec4f(position,1.0);
+    return Out(clip_from_world * world, world.xyz, color, uv);
 }
 // 首帧从位置导数取得面法线，允许缺少法线或仍在解码的资产。
 @fragment fn fs(input: Out) -> @location(0) vec4f {

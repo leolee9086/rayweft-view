@@ -45,6 +45,7 @@ fn extent(config: &w::SurfaceConfiguration) -> w::Extent3d {
 }
 impl Viewport {
     pub fn new(window: Arc<Window>, gpu: Graphics) -> Result<Self> {
+        let started = std::time::Instant::now();
         let surface = gpu.instance.create_surface(window.clone())?;
         let size = window.inner_size();
         let mut config = surface
@@ -56,9 +57,16 @@ impl Viewport {
             .into_iter()
             .find(|f| f.is_srgb())
             .context("sRGB output unavailable")?;
+        let acquired = started.elapsed();
         surface.configure(&gpu.device, &config);
+        let configured = started.elapsed();
         let preview = Preview::new(&gpu.device, &gpu.queue, config.format);
         let depth = Preview::depth(&gpu.device, extent(&config));
+        println!(
+            "surface_acquire={acquired:?} configure={:?} preview_pipeline={:?}",
+            configured - acquired,
+            started.elapsed() - configured
+        );
         Ok(Self {
             panel: None,
             window,
@@ -121,8 +129,7 @@ impl Viewport {
         }
     }
     pub fn upload(&mut self, data: &RasterData) -> Result<()> {
-        let mut mesh = Mesh::upload(&self.device, &data.vertices, &data.indices)?;
-        mesh.batches.clone_from(&data.batches);
+        let mesh = Mesh::from_snapshot(&self.device, data)?;
         self.mesh = Some(mesh);
         self.window.request_redraw();
         Ok(())

@@ -117,8 +117,7 @@ pub fn export(importer: &Importers, path: &Path, out: &Path, start: Instant) -> 
                 .map_err(|_| anyhow::anyhow!("GPU initialization failed"))??,
         ))
     })?;
-    let mut mesh = Mesh::upload(&device, &raster.vertices, &raster.indices)?;
-    mesh.batches = raster.batches;
+    let mut mesh = Mesh::from_snapshot(&device, &raster)?;
     for (id, img) in images {
         ensure!(
             img.width().max(img.height()) <= device.limits().max_texture_dimension_2d,
