@@ -102,6 +102,11 @@ impl Viewport {
         self.samples = 0;
         self.window.request_redraw();
     }
+    /// 只用于 --measure-open，等待已提交的实际绘制完成，不做 CPU 像素回读。
+    pub fn finish_measurement(&self) -> Result<()> {
+        self.device.poll(w::PollType::wait_indefinitely())?;
+        Ok(())
+    }
     pub fn settled(&self) -> bool {
         self.samples >= 128
     }

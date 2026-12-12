@@ -145,6 +145,15 @@ cargo run --release --locked --bin trace_glb -- model.glb target/still-test --st
 
 ## 贴图预览与基准
 
+Alpha 27 起，可先用同一可执行文件和导入插件打开样本预热，再执行：
+
+```powershell
+python tools/measure-open.py 'D:/Models/house.skp' target/house-open.jsonl
+```
+
+每次创建新进程，默认 30 次，按最近秩报告 P50/P95。输出路径须不存在。只接受命中资产缓存的 SKP；脚本的单次测量超时可用 --timeout 调整，不限制应用正常打开。起点在创建进程之前，window 表示原生窗口创建，model_gpu 是首次模型帧 GPU 完成，motion_gpu 是首帧后自动执行一次轨道旋转的下一次绘制完成，albedo_gpu 是贴图就绪的预览完成（无此阶段则不计），rt_gpu 是首次光追呈现工作完成。含交换链提交，不代表显示器扫描输出或真实鼠标到屏幕的延迟。仅 --measure-open 模式插入 GPU 等待，后续阶段可能受到等待扰动，不和普通日志中的 CPU 提交时间直接比较。
+
+
 默认优先选择支持硬件光追的 Vulkan 设备。命令行示例：
 
 ```powershell

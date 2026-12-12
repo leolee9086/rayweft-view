@@ -150,6 +150,8 @@ struct App {
 
     rt_smoke: bool,
     idle_test: bool,
+    measure_open: bool,
+    motion_pending: bool,
     frozen: Option<image::RgbaImage>,
     benchmark: Option<benchmark::OrbitRun>,
     ctrl: bool,
@@ -355,7 +357,9 @@ impl App {
             };
             // 第一次分派可能触发驱动编译，让窗口继续响应预览操作。
             let warm = || -> Result<Box<Trace>> {
+                println!("rt_phase=construct generation={id}");
                 let mut trace = build()?;
+                println!("rt_phase=constructed generation={id}");
                 if let Some(sky) = lighting {
                     trace.environment(&sky)?;
                 }
@@ -363,6 +367,7 @@ impl App {
                 let _ = proxy.send_event(Message::Warming(id));
                 trace.core.render(1, |_, _| {});
                 let warmed = started.elapsed();
+                println!("rt_phase=warmed generation={id}");
                 drop(batch);
                 println!(
                     "rt_build={constructed:?} warm={:?} persist={:?}",
@@ -465,6 +470,7 @@ impl ApplicationHandler<Message> for App {
         }
         match el.create_window(
             Window::default_attributes()
+                .with_active(!self.smoke)
                 .with_title("Rayweft View · Drop a model or press Ctrl+O")
                 .with_inner_size(if self.benchmark.is_some() {
                     winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
@@ -472,7 +478,12 @@ impl ApplicationHandler<Message> for App {
                     LogicalSize::new(1100., 720.).into()
                 }),
         ) {
-            Ok(w) => self.window = Some(Arc::new(w)),
+            Ok(w) => {
+                self.window = Some(Arc::new(w));
+                if self.measure_open {
+                    println!("window_us={}", self.start.elapsed().as_micros());
+                }
+            }
             Err(e) => self.fail(el, e.into()),
         }
     }
@@ -1065,6 +1076,9 @@ impl ApplicationHandler<Message> for App {
                 view.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                if self.measure_open && self.tracing {
+                    println!("preview_begin={:?}", self.start.elapsed());
+                }
                 match view.present(
                     &model.camera,
                     self.lighting.as_ref(),
@@ -1076,6 +1090,43 @@ impl ApplicationHandler<Message> for App {
                     Err(e) => self.fail(el, e),
                     Ok(false) => {}
                     Ok(true) => {
+                        if self.measure_open && self.tracing {
+                            println!("preview_end={:?}", self.start.elapsed());
+                        }
+                        // 同步屏障会扰动后续流水线，因此只在独立的测量模式下插入。
+                        if self.measure_open {
+                            let rt = view.enabled && view.trace.is_some();
+                            let textured = !self.texture_logged
+                                && self.texture_count > 0
+                                && self.remaining == 0
+                                && !rt;
+                            if self.first
+                                || self.motion_pending
+                                || textured
+                                || (rt && self.rt_frames == 0)
+                            {
+                                if let Err(e) = view.finish_measurement() {
+                                    return self.fail(el, e);
+                                }
+                                let us = self.start.elapsed().as_micros();
+                                if self.motion_pending {
+                                    println!("motion_gpu_us={us}");
+                                    self.motion_pending = false;
+                                }
+                                if self.first {
+                                    println!("model_gpu_us={us}");
+                                    model.camera.rotate(8., 0.);
+                                    self.motion_pending = true;
+                                    view.window.request_redraw();
+                                }
+                                if textured {
+                                    println!("albedo_gpu_us={us}");
+                                }
+                                if rt && self.rt_frames == 0 {
+                                    println!("rt_gpu_us={us}");
+                                }
+                            }
+                        }
                         if !self.texture_logged
                             && self.texture_count > 0
                             && self.remaining == 0
@@ -1310,7 +1361,9 @@ fn run(
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
     let stress = first.as_deref() == Some(std::ffi::OsStr::new("--stress-rt"));
     let idle_test = first.as_deref() == Some(std::ffi::OsStr::new("--smoke-idle"));
-    let rt_smoke = idle_test
+    let measure_open = first.as_deref() == Some(std::ffi::OsStr::new("--measure-open"));
+    let rt_smoke = measure_open
+        || idle_test
         || stress
         || bench
         || first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
@@ -1411,6 +1464,8 @@ fn run(
 
         rt_smoke,
         idle_test,
+        measure_open,
+        motion_pending: false,
         frozen: None,
         benchmark: bench.then(benchmark::OrbitRun::default),
         ctrl: false,
@@ -1559,6 +1614,17 @@ fn material_file(
 }
 fn main() -> Result<(), BoxError> {
     let start = Instant::now();
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--measure-open")
+    {
+        println!(
+            "epoch_us={}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_micros()
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
