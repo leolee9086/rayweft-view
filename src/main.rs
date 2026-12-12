@@ -62,6 +62,10 @@ struct App {
     pending: Option<Loaded>,
     active: Option<ActiveModel>,
     generation: u64,
+    loading: bool,
+    queued: Option<PathBuf>,
+    stress: Vec<PathBuf>,
+    switches: usize,
     pointer: Pointer,
     first: bool,
     smoke: bool,
@@ -80,6 +84,15 @@ impl App {
     fn open(&mut self, path: PathBuf) {
         self.generation += 1;
         self.pending = None;
+        // 最多一个进行中的导入与一个最新请求，快速拖放不会无限创建解码线程。
+        if self.loading {
+            self.queued = Some(path);
+            return;
+        }
+        self.start_import(path);
+    }
+    fn start_import(&mut self, path: PathBuf) {
+        self.loading = true;
         let generation = self.generation;
         let proxy = self.proxy.clone();
         let importer = self.importer.clone();
@@ -96,7 +109,13 @@ impl App {
                     raster,
                 })
             };
-            let _ = proxy.send_event(Message::Loaded(generation, Box::new(load())));
+            let _ = proxy.send_event(Message::Loaded(
+                generation,
+                Box::new(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("invalid model: decoder failed"))),
+                ),
+            ));
         });
     }
     fn fail(&mut self, el: &ActiveEventLoop, e: anyhow::Error) {
@@ -261,6 +280,11 @@ impl ApplicationHandler<Message> for App {
                 println!("device+surface={:?}", self.start.elapsed());
             }
             Message::Loaded(id, result) => {
+                self.loading = false;
+                if let Some(path) = self.queued.take() {
+                    self.start_import(path);
+                    return;
+                }
                 if id != self.generation {
                     return;
                 }
@@ -440,6 +464,30 @@ impl ApplicationHandler<Message> for App {
                         model.camera.rotate(0.8, 0.);
                         return;
                     }
+                    if !self.stress.is_empty() {
+                        if model.id != self.generation || self.rt_frames == 0 {
+                            return;
+                        }
+                        if self.rt_frames < 4 {
+                            model.camera.rotate(4., 0.);
+                            return;
+                        }
+                        println!(
+                            "switch={} generation={} triangles_source={:?} elapsed={:?}",
+                            self.switches,
+                            model.id,
+                            model.path.file_name(),
+                            self.start.elapsed()
+                        );
+                        if self.switches == 50 {
+                            self.frames = 4;
+                            el.exit();
+                            return;
+                        }
+                        self.switches += 1;
+                        self.open(self.stress[self.switches % self.stress.len()].clone());
+                        return;
+                    }
                     if self.smoke && (!self.rt_smoke || self.rt_frames > 0) {
                         self.frames += 1;
                         match self.frames {
@@ -464,13 +512,23 @@ fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
-    let rt_smoke = bench || first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
+    let stress = first.as_deref() == Some(std::ffi::OsStr::new("--stress-rt"));
+    let rt_smoke = stress || bench || first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
     let smoke = rt_smoke || first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
     let file = if smoke {
         Some(args.next().context("--smoke requires a GLB path")?)
     } else {
         first
     };
+    let mut models = Vec::new();
+    if stress {
+        models.push(PathBuf::from(file.as_ref().context("missing GLB")?));
+        models.extend(args.by_ref().map(PathBuf::from));
+        anyhow::ensure!(
+            models.len() >= 2,
+            "--stress-rt requires two or more GLB paths"
+        );
+    }
     let events = EventLoop::<Message>::with_user_event().build()?;
     let proxy = events.create_proxy();
     std::thread::spawn(move || {
@@ -485,6 +543,10 @@ fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
         pending: None,
         active: None,
         generation: 0,
+        loading: false,
+        queued: None,
+        stress: models,
+        switches: 0,
         pointer: Pointer::default(),
         first: false,
         smoke,
