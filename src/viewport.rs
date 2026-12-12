@@ -11,6 +11,13 @@ use threert_render::gpu::Gpu;
 use wgpu::{self as w, CurrentSurfaceTexture as Frame};
 use winit::window::Window;
 
+pub struct Graphics {
+    pub instance: w::Instance,
+    pub adapter: w::Adapter,
+    pub device: w::Device,
+    pub queue: w::Queue,
+    pub hwrt: bool,
+}
 pub struct Viewport {
     pub window: Arc<Window>,
     instance: w::Instance,
@@ -34,7 +41,7 @@ fn extent(config: &w::SurfaceConfiguration) -> w::Extent3d {
     }
 }
 impl Viewport {
-    pub fn new(window: Arc<Window>, gpu: Gpu) -> Result<Self> {
+    pub fn new(window: Arc<Window>, gpu: Graphics) -> Result<Self> {
         let surface = gpu.instance.create_surface(window.clone())?;
         let size = window.inner_size();
         let mut config = surface
@@ -55,7 +62,7 @@ impl Viewport {
             queue: gpu.queue.clone(),
             instance: gpu.instance.clone(),
             enabled: gpu.hwrt,
-            gpu: Some(gpu),
+            gpu: None,
             trace: None,
             presenter: None,
             surface,

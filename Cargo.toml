@@ -15,16 +15,17 @@ glam = "0.30"
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 winit = "0.30"
+pollster = "0.4"
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-threert-render = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741", default-features = false }
+threert-render = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c", default-features = false }
 wgpu = "30"
 
 # Cargo 只采用根清单的补丁。保持与 renderer/Cargo.toml 一致，
 # 包括增量 TLAS 与定时呈现所需的 wgpu 扩展。
 [patch.crates-io]
-glamx = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
-parry3d = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
-wgpu = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
-wgpu-core = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
-wgpu-hal = { git = "https://github.com/meshy-dev/ThreeRT.git", rev = "a413ff60f6a47bf140e307dac4d78fab34e59741" }
+glamx = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c" }
+parry3d = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c" }
+wgpu = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c" }
+wgpu-core = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c" }
+wgpu-hal = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c" }

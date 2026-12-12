@@ -78,24 +78,37 @@ impl Document {
                 "expected a single embedded binary buffer"
             );
         }
-        for image in gltf.images() {
-            ensure!(
-                matches!(
-                    image.source(),
-                    gltf::image::Source::View {
-                        mime_type: "image/png" | "image/jpeg",
-                        ..
-                    }
-                ),
-                "expected embedded PNG/JPEG images"
-            );
-        }
         for view in gltf.views() {
             ensure!(
                 view.offset()
                     .checked_add(view.length())
                     .is_some_and(|end| end <= view.buffer().length()),
                 "buffer view exceeds embedded data"
+            );
+        }
+        // 仅读取图片尺寸。限制展开后的像素数量，避免后台一次解码过多大图。
+        let mut pixels = 0u64;
+        for image in gltf.images() {
+            let gltf::image::Source::View { view, mime_type } = image.source() else {
+                bail!("expected embedded PNG/JPEG images")
+            };
+            let format = match mime_type {
+                "image/png" => image::ImageFormat::Png,
+                "image/jpeg" => image::ImageFormat::Jpeg,
+                _ => bail!("unsupported image type {mime_type}"),
+            };
+            let data = &bin[view.offset()..view.offset() + view.length()];
+            let (width, height) =
+                image::ImageReader::with_format(std::io::Cursor::new(data), format)
+                    .into_dimensions()?;
+            ensure!(
+                (1..=16384).contains(&width) && (1..=16384).contains(&height),
+                "image dimension outside 1..=16384"
+            );
+            pixels += u64::from(width) * u64::from(height);
+            ensure!(
+                pixels <= 128 * 1024 * 1024,
+                "embedded texture budget exceeded"
             );
         }
         for accessor in gltf.accessors() {

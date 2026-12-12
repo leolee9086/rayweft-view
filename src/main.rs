@@ -35,7 +35,8 @@ struct Loaded {
 }
 enum Message {
     Traced(u64, Result<Box<Trace>>),
-    Device(Box<Result<Gpu>>),
+    Device(viewport::Graphics),
+    Engine(Box<Result<Gpu>>),
     Loaded(u64, Box<Result<Loaded>>),
 }
 struct ActiveModel {
@@ -141,6 +142,9 @@ impl App {
             || (self.smoke && !self.rt_smoke)
             || (self.parked.is_none() && !view.enabled)
         {
+            return;
+        }
+        if self.parked.is_none() && view.gpu.is_none() {
             return;
         }
         let prior = self.parked.take();
@@ -269,10 +273,39 @@ impl ApplicationHandler<Message> for App {
                 }
                 return;
             }
-            Message::Device(result) => {
-                let view = (*result).and_then(|gpu| {
-                    Viewport::new(self.window.clone().context("window missing")?, gpu)
-                });
+            Message::Engine(result) => {
+                let Some(view) = &mut self.view else {
+                    return self.fail(
+                        el,
+                        (*result)
+                            .err()
+                            .unwrap_or_else(|| anyhow::anyhow!("device notification missing")),
+                    );
+                };
+                match *result {
+                    Ok(gpu) => {
+                        view.gpu = Some(gpu);
+                        if !self.first && self.active.is_some() {
+                            self.build_rt();
+                        }
+                    }
+                    Err(e) => {
+                        if self.rt_smoke {
+                            return self.fail(el, e);
+                        }
+                        view.enabled = false;
+                        view.window
+                            .set_title(&format!("Rayweft View · Preview · {e}"));
+                    }
+                }
+                return;
+            }
+            Message::Device(gpu) => {
+                let view = self
+                    .window
+                    .clone()
+                    .context("window missing")
+                    .and_then(|w| Viewport::new(w, gpu));
                 match view {
                     Ok(v) => self.view = Some(v),
                     Err(e) => return self.fail(el, e),
@@ -532,7 +565,24 @@ fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
     let events = EventLoop::<Message>::with_user_event().build()?;
     let proxy = events.create_proxy();
     std::thread::spawn(move || {
-        let _ = proxy.send_event(Message::Device(Box::new(Gpu::new())));
+        // GPU 就绪即启动预览；光追模块可在同一设备后台编译。
+        let init = || {
+            pollster::block_on(Gpu::new_async_notifying(
+                threert_render::gpu::GpuOptions::from_env(),
+                |instance, adapter, device, queue, hwrt| {
+                    let _ = proxy.send_event(Message::Device(viewport::Graphics {
+                        instance: instance.clone(),
+                        adapter: adapter.clone(),
+                        device: device.clone(),
+                        queue: queue.clone(),
+                        hwrt,
+                    }));
+                },
+            ))
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(init))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("GPU initialization failed")));
+        let _ = proxy.send_event(Message::Engine(Box::new(result)));
     });
     let mut app = App {
         start,

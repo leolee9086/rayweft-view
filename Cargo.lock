@@ -1214,7 +1214,7 @@ dependencies = [
 [[package]]
 name = "glamx"
 version = "0.3.1"
-source = "git+https://github.com/meshy-dev/ThreeRT.git?rev=a413ff60f6a47bf140e307dac4d78fab34e59741#a413ff60f6a47bf140e307dac4d78fab34e59741"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=356ed0ae1a9c0bba99ba4f8980620a93ed85116c#356ed0ae1a9c0bba99ba4f8980620a93ed85116c"
 dependencies = [
  "approx",
  "glam 0.33.12",
@@ -2368,7 +2368,7 @@ dependencies = [
 [[package]]
 name = "parry3d"
 version = "0.31.1"
-source = "git+https://github.com/meshy-dev/ThreeRT.git?rev=a413ff60f6a47bf140e307dac4d78fab34e59741#a413ff60f6a47bf140e307dac4d78fab34e59741"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=356ed0ae1a9c0bba99ba4f8980620a93ed85116c#356ed0ae1a9c0bba99ba4f8980620a93ed85116c"
 dependencies = [
  "approx",
  "arrayvec",
@@ -2403,7 +2403,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "physics-core"
 version = "0.1.0"
-source = "git+https://github.com/meshy-dev/ThreeRT.git?rev=a413ff60f6a47bf140e307dac4d78fab34e59741#a413ff60f6a47bf140e307dac4d78fab34e59741"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=356ed0ae1a9c0bba99ba4f8980620a93ed85116c#356ed0ae1a9c0bba99ba4f8980620a93ed85116c"
 dependencies = [
  "libm",
  "rapier3d",
@@ -2678,6 +2678,7 @@ dependencies = [
  "glam 0.30.10",
  "gltf",
  "image",
+ "pollster",
  "serde_json",
  "threert-render",
  "tokio",
@@ -3259,7 +3260,7 @@ dependencies = [
 [[package]]
 name = "threert-canvas2d-core"
 version = "0.1.0"
-source = "git+https://github.com/meshy-dev/ThreeRT.git?rev=a413ff60f6a47bf140e307dac4d78fab34e59741#a413ff60f6a47bf140e307dac4d78fab34e59741"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=356ed0ae1a9c0bba99ba4f8980620a93ed85116c#356ed0ae1a9c0bba99ba4f8980620a93ed85116c"
 dependencies = [
  "cosmic-text",
  "image",
@@ -3273,7 +3274,7 @@ dependencies = [
 [[package]]
 name = "threert-render"
 version = "0.1.0"
-source = "git+https://github.com/meshy-dev/ThreeRT.git?rev=a413ff60f6a47bf140e307dac4d78fab34e59741#a413ff60f6a47bf140e307dac4d78fab34e59741"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=356ed0ae1a9c0bba99ba4f8980620a93ed85116c#356ed0ae1a9c0bba99ba4f8980620a93ed85116c"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3565,7 +3566,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "voxel-core"
 version = "0.1.0"
-source = "git+https://github.com/meshy-dev/ThreeRT.git?rev=a413ff60f6a47bf140e307dac4d78fab34e59741#a413ff60f6a47bf140e307dac4d78fab34e59741"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=356ed0ae1a9c0bba99ba4f8980620a93ed85116c#356ed0ae1a9c0bba99ba4f8980620a93ed85116c"
 
 [[package]]
 name = "walkdir"
@@ -3822,7 +3823,7 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "git+https://github.com/meshy-dev/ThreeRT.git?rev=a413ff60f6a47bf140e307dac4d78fab34e59741#a413ff60f6a47bf140e307dac4d78fab34e59741"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=356ed0ae1a9c0bba99ba4f8980620a93ed85116c#356ed0ae1a9c0bba99ba4f8980620a93ed85116c"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -3851,7 +3852,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "git+https://github.com/meshy-dev/ThreeRT.git?rev=a413ff60f6a47bf140e307dac4d78fab34e59741#a413ff60f6a47bf140e307dac4d78fab34e59741"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=356ed0ae1a9c0bba99ba4f8980620a93ed85116c#356ed0ae1a9c0bba99ba4f8980620a93ed85116c"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3911,7 +3912,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/meshy-dev/ThreeRT.git?rev=a413ff60f6a47bf140e307dac4d78fab34e59741#a413ff60f6a47bf140e307dac4d78fab34e59741"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=356ed0ae1a9c0bba99ba4f8980620a93ed85116c#356ed0ae1a9c0bba99ba4f8980620a93ed85116c"
 dependencies = [
  "android_system_properties",
  "arrayvec",
