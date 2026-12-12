@@ -31,7 +31,7 @@ foreach($p in ($meta.packages | Sort-Object name,version)){
     }
     $entry | Add-Content -LiteralPath $notices -Encoding utf8
 }
-foreach($repo in 'dshbox/cordis-rs','DelSkayn/rquickjs','sourcefrog/cargo-mutants'){
+foreach($repo in 'dshbox/cordis-rs','DelSkayn/rquickjs','sourcefrog/cargo-mutants','ufbx/ufbx','ufbx/ufbx-rust'){
     $text=gh api "repos/$repo/license" -H 'Accept: application/vnd.github.raw+json'
     $text | Set-Content -LiteralPath "$dest/third-party/$(Split-Path $repo -Leaf)-LICENSE.txt" -Encoding utf8
 }

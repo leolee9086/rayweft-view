@@ -18,7 +18,7 @@ use cordis::{BoxError, Context, PreparedPlugin};
 use rayweft_view::trace::Trace;
 use rayweft_view::{
     camera::Orbit,
-    import::{GlbImporter, ImportPlugin},
+    import::{ImportPlugin, Importers},
     scene::{Document, RasterData},
 };
 use std::{path::PathBuf, sync::Arc, time::Instant};
@@ -65,7 +65,7 @@ struct Pointer {
 struct App {
     start: Instant,
     proxy: EventLoopProxy<Message>,
-    importer: Arc<GlbImporter>,
+    importer: Arc<Importers>,
     catalog: Arc<Catalog>,
     window: Option<Arc<Window>>,
     view: Option<Viewport>,
@@ -208,7 +208,7 @@ impl App {
         }
         eprintln!("{e:#}");
         if let Some(w) = &self.window {
-            w.set_title(&format!("Rayweft View · {e} · Drop another GLB"));
+            w.set_title(&format!("Rayweft View · {e} · Drop another GLB / FBX"));
         }
     }
     // 同一时刻只允许一个构建任务。拖放切换时旧结果仅提供可复用的 GPU 核心。
@@ -229,6 +229,7 @@ impl App {
         let prior = self.parked.take();
         let gpu = view.gpu.take();
         let (id, path, camera) = (model.id, model.path.clone(), model.camera);
+        let render_asset = model._document.render_asset.clone();
         let size = view.window.inner_size();
         let dims = [size.width.max(1), size.height.max(1)];
         let proxy = self.proxy.clone();
@@ -236,6 +237,10 @@ impl App {
         view.window
             .set_title(&format!("{} · Preview → RT…", model.title));
         std::thread::spawn(move || {
+            let path = render_asset
+                .as_deref()
+                .map(|p| p.to_path_buf())
+                .unwrap_or(path);
             let build = || -> Result<Box<Trace>> {
                 if let Some(mut trace) = prior {
                     trace.reopen(&path, camera, dims)?;
@@ -321,7 +326,7 @@ impl ApplicationHandler<Message> for App {
         }
         match el.create_window(
             Window::default_attributes()
-                .with_title("Rayweft View · Drop a GLB or press Ctrl+O")
+                .with_title("Rayweft View · Drop GLB / FBX or press Ctrl+O")
                 .with_inner_size(if self.benchmark.is_some() {
                     winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
                 } else {
@@ -555,7 +560,14 @@ impl ApplicationHandler<Message> for App {
                 if let Some(window) = &self.window
                     && let Some(path) = rfd::FileDialog::new()
                         .set_parent(window.as_ref())
-                        .add_filter("Model or panorama", &["glb", "hdr", "exr"])
+                        .add_filter(
+                            "Model or panorama",
+                            &self
+                                .importer
+                                .extensions()
+                                .chain(["hdr", "exr"])
+                                .collect::<Vec<_>>(),
+                        )
                         .pick_file()
                 {
                     self.open(path);
@@ -902,7 +914,7 @@ impl ApplicationHandler<Message> for App {
         }
     }
 }
-fn run(start: Instant, importer: Arc<GlbImporter>, catalog: Arc<Catalog>) -> Result<()> {
+fn run(start: Instant, importer: Arc<Importers>, catalog: Arc<Catalog>) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
@@ -915,22 +927,22 @@ fn run(start: Instant, importer: Arc<GlbImporter>, catalog: Arc<Catalog>) -> Res
     let export_preview = first.as_deref() == Some(std::ffi::OsStr::new("--export-preview"));
     let smoke = rt_smoke || first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
     if export_preview {
-        let path = PathBuf::from(args.next().context("expected GLB input")?);
+        let path = PathBuf::from(args.next().context("expected model input")?);
         let output = PathBuf::from(args.next().context("expected new PNG path")?);
         return export::export(&importer, &path, &output, start);
     }
     let file = if smoke {
-        Some(args.next().context("--smoke requires a GLB path")?)
+        Some(args.next().context("--smoke requires a model path")?)
     } else {
         first
     };
     let mut models = Vec::new();
     if stress {
-        models.push(PathBuf::from(file.as_ref().context("missing GLB")?));
+        models.push(PathBuf::from(file.as_ref().context("missing model")?));
         models.extend(args.by_ref().map(PathBuf::from));
         anyhow::ensure!(
             models.len() >= 2,
-            "--stress-rt requires two or more GLB paths"
+            "--stress-rt requires two or more model paths"
         );
     }
     let events = EventLoop::<Message>::with_user_event().build()?;
@@ -1031,7 +1043,7 @@ fn main() -> Result<(), BoxError> {
             let run_result = (|| -> Result<()> {
                 run(
                     start,
-                    ctx.try_service::<GlbImporter>()?,
+                    ctx.try_service::<Importers>()?,
                     ctx.try_service::<Catalog>()?,
                 )
             })();

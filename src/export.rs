@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use rayweft_view::{
     camera::Orbit,
-    import::GlbImporter,
+    import::Importers,
     preview::{Mesh, Preview},
 };
 use std::{path::Path, time::Instant};
@@ -89,7 +89,7 @@ async fn graphics() -> Result<(w::Device, w::Queue)> {
         .await?)
 }
 
-pub fn export(importer: &GlbImporter, path: &Path, out: &Path, start: Instant) -> Result<()> {
+pub fn export(importer: &Importers, path: &Path, out: &Path, start: Instant) -> Result<()> {
     let ((raster, images), (device, queue, preview)) = std::thread::scope(|scope| -> Result<_> {
         let graphics = scope.spawn(|| -> Result<_> {
             let (device, queue) = pollster::block_on(graphics())?;

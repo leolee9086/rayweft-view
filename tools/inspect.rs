@@ -2,7 +2,7 @@
 use cordis::{BoxError, Context, PreparedPlugin};
 use rayweft_view::{
     camera::Orbit,
-    import::{GlbImporter, ImportPlugin},
+    import::{ImportPlugin, Importers},
 };
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), BoxError> {
@@ -11,7 +11,7 @@ async fn main() -> Result<(), BoxError> {
         .spawn(PreparedPlugin::from_input(ImportPlugin, ()))
         .await?;
     let result = (|| -> Result<(), BoxError> {
-        let importer = ctx.try_service::<GlbImporter>()?;
+        let importer = ctx.try_service::<Importers>()?;
         for file in std::env::args_os().skip(1) {
             let start = std::time::Instant::now();
             let mut doc = importer.open(file.as_ref())?;
@@ -28,6 +28,6 @@ async fn main() -> Result<(), BoxError> {
         Ok(())
     })();
     handle.dispose().await?;
-    assert!(ctx.try_service::<GlbImporter>().is_err());
+    assert!(ctx.try_service::<Importers>().is_err());
     result
 }

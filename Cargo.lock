@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "rayweft-view"
-version = "0.1.0-alpha.8"
+version = "0.1.0-alpha.9"
 dependencies = [
  "anyhow",
  "bevy_ecs",
@@ -3033,6 +3033,7 @@ dependencies = [
  "tempfile",
  "threert-render",
  "tokio",
+ "ufbx",
  "ureq",
  "wgpu",
  "winit",
@@ -3926,6 +3927,15 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "ufbx"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "addb7ab25d67cc43ad6ff9d0d6f2148ae181c0d80cc8a380baa803964f3d61e7"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "unicode-bidi"

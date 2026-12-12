@@ -1,18 +1,66 @@
-//! Cordis controls the availability of the importer, never the ECS world lock.
+//! 模型导入插件。每个格式仅负责把文件转换为场景和渲染资产，窗口不感知格式。
 use crate::scene::Document;
+use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
 use std::{convert::Infallible, path::Path, sync::Arc};
 
-pub struct GlbImporter;
-impl Service for GlbImporter {
-    const NAME: &'static str = "rayweft/document/glb";
+pub trait ModelFormat: Send + Sync + 'static {
+    fn extensions(&self) -> &'static [&'static str];
+    fn open(&self, path: &Path) -> Result<Document>;
 }
-impl GlbImporter {
-    // 调用方在导入线程执行，World 整体交给窗口线程。
-    pub fn open(&self, path: &Path) -> anyhow::Result<Document> {
+#[derive(Default)]
+pub struct Glb;
+impl ModelFormat for Glb {
+    fn extensions(&self) -> &'static [&'static str] {
+        &["glb"]
+    }
+    fn open(&self, path: &Path) -> Result<Document> {
         Document::open(path)
     }
 }
+#[derive(Default)]
+pub struct Fbx;
+impl ModelFormat for Fbx {
+    fn extensions(&self) -> &'static [&'static str] {
+        &["fbx"]
+    }
+    fn open(&self, path: &Path) -> Result<Document> {
+        crate::fbx::open(path)
+    }
+}
+#[derive(Default)]
+pub struct Importers(Vec<Arc<dyn ModelFormat>>);
+impl Service for Importers {
+    const NAME: &'static str = "rayweft/document/importers";
+}
+impl Importers {
+    pub fn register(&mut self, plugin: impl ModelFormat) -> Result<()> {
+        for ext in plugin.extensions() {
+            ensure!(
+                !ext.is_empty() && !self.extensions().any(|e| e.eq_ignore_ascii_case(ext)),
+                "重复或空格式：{ext}"
+            );
+        }
+        self.0.push(Arc::new(plugin));
+        Ok(())
+    }
+    pub fn extensions(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.0.iter().flat_map(|p| p.extensions().iter().copied())
+    }
+    pub fn open(&self, path: &Path) -> Result<Document> {
+        let ext = path
+            .extension()
+            .and_then(|x| x.to_str())
+            .context("缺少模型扩展名")?;
+        let plugin = self
+            .0
+            .iter()
+            .find(|p| p.extensions().iter().any(|x| x.eq_ignore_ascii_case(ext)))
+            .with_context(|| format!("不支持的模型格式：{ext}"))?;
+        plugin.open(path)
+    }
+}
+// Cordis 持有完整的插件集合；加载失败不会发布半初始化的注册表。
 pub struct ImportPlugin;
 impl Plugin for ImportPlugin {
     type Config = ();
@@ -23,8 +71,10 @@ impl Plugin for ImportPlugin {
         Ok(())
     }
     async fn apply(&self, ctx: Context, _: &()) -> Result<(), ServicePublishError> {
-        // 发布由当前插件代次拥有，dispose 时由 Cordis 统一撤销。
-        let _publication = ctx.provide(Arc::new(GlbImporter))?;
+        let mut formats = Importers::default();
+        formats.register(Glb).expect("GLB 插件冲突");
+        formats.register(Fbx).expect("FBX 插件冲突");
+        let _publication = ctx.provide(Arc::new(formats))?;
         Ok(())
     }
 }

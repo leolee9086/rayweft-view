@@ -34,6 +34,8 @@ pub struct Primitive {
     pub material: Option<usize>,
 }
 pub struct Document {
+    /// 非原生格式的临时渲染资产。后台任务也持有引用，防止切换模型时提前删除。
+    pub render_asset: Option<Arc<tempfile::TempPath>>,
     pub images: HashMap<usize, Vec<u8>>,
     pub world: World,
 }
@@ -261,7 +263,11 @@ impl Document {
         if index_count == 0 {
             bail!("no drawable triangles in scene");
         }
-        Ok(Self { world, images })
+        Ok(Self {
+            world,
+            images,
+            render_asset: None,
+        })
     }
     /// 仅加载或几何改变时执行。相机变化只需要更新预览 uniform。
     pub fn extract(&mut self) -> Result<RasterData> {

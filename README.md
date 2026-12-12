@@ -1,6 +1,6 @@
 # 光纬看模 · Rayweft View
 
-面向本地 GLB 模型的开源 Windows 查看器。先显示可操作的贴图预览，后台准备实时路径追踪，就绪后自动切换到 PBR 光追画面。
+面向本地 GLB / FBX 模型的开源 Windows 查看器。先显示可操作的贴图预览，后台准备实时路径追踪，就绪后自动切换到 PBR 光追画面。
 
 **系统要求：Windows x64、支持硬件光线追踪的显卡及对应驱动。** 不支持无硬件光追的设备。光栅预览用于加快打开模型，不是面向非光追设备的兼容模式。
 
@@ -8,7 +8,7 @@
 
 ## 快速上手
 
-将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入自包含的静态 GLB，或按 Ctrl+O。首版支持三角形网格与内嵌 PNG、JPEG。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
+将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入静态 GLB 或 FBX，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
 
 | 操作 | 功能 |
 | --- | --- |
@@ -31,9 +31,15 @@
 
 素材来自 [Poly Haven](https://polyhaven.com/hdris)，遵循 [CC0 许可](https://polyhaven.com/license)，客户端使用其[官方 API](https://polyhaven.com/our-api)。仅访问资源服务，模型留在本机。目录缓存可点「更新目录」刷新。默认缓存位于 %LOCALAPPDATA%/Rayweft/PolyHaven；该目录只读时尝试程序旁的 cache/PolyHaven。可指定 RAYWEFT_CACHE 作为缓存根目录。缓存过的天球也能直接拖入查看器。
 
+## FBX 与格式插件
+
+窗口、拖放和预览导出通过 Cordis 的 Importers 服务分发到独立 ModelFormat 实现。GLB 直接导入；FBX 使用内置 ufbx，无需安装 Blender。静态网格按节点世界变换展开，统一为米制、Y 向上，保留法线、第一组 UV 和材质分组。为兼容 ThreeRT，导入时写入临时 GLB，随文档和后台任务释放。系统临时目录不可写时尝试便携目录。
+
+支持基础颜色、粗糙度和金属度数值，尝试读取内嵌或模型目录及子目录内的 PNG/JPEG 底色、法线贴图。请把外部贴图随模型一起放好。缺失贴图时使用材质参数。暂不还原动画、骨骼、专有材质图或 D5A 容器。
+
 ## 添加 HDR 和环境照明
 
-打开 GLB 后，窗口左上角常驻「＋ 添加 HDR」「在线天球 · Poly Haven」「环境参数 H」。第一项选择本地 HDR/EXR，也可以直接拖入；在线目录按需联网。H 控制参数窗口，截图不包含工具栏。
+打开模型后，窗口左上角常驻「＋ 添加 HDR」「在线天球 · Poly Haven」「环境参数 H」。第一项选择本地 HDR/EXR，也可以直接拖入；在线目录按需联网。H 控制参数窗口，截图不包含工具栏。
 
 Alpha 8 保留间接光时空复用，在每帧交错更新约 1/16 的像素历史，并修正 1 spp 下可见性复查的帧序号。长时间测试可用 开发工具 trace_glb 的静置模式（输出目录必须是新目录）：
 
