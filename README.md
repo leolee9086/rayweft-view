@@ -2,7 +2,15 @@
 
 A local GLB viewer in development. The goal is to let you orbit a model while the GPU prepares real-time path tracing, then switch to the traced image without moving the camera.
 
-**Status: hardware integration experiment.** There is no viewer release yet.
+**Status: development preview.** Open a self-contained static GLB with triangle meshes. The viewer currently renders base color factors with simple shading. Textures and live RT in the window are next; the separate RT probe below exercises hardware tracing.
+
+## Open a model
+
+```sh
+cargo run --release --locked -- "path/to/model.glb"
+```
+
+Drop a GLB onto the window to switch models. Left drag orbits, right drag pans, the wheel zooms, and F frames the scene. For an automated window smoke test, pass `--smoke` before the file path. This submits four frames, exercising orbit, pan and zoom, then exits. The reported time measures submission from application entry, not physical display latency.
 
 ## Run the hardware probe
 
