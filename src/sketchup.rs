@@ -6,12 +6,27 @@ use std::{
     process::Command,
 };
 
-pub struct SketchUp(PathBuf, cordis::Context);
+pub struct SketchUp(PathBuf, cordis::Context, std::sync::Mutex<Option<PathBuf>>);
+
+// 成功选定的目录只在这一代导入插件内复用。目录被清理时重新选址，
+// 临时故障不作永久负缓存。锁不跨资产读取、解码和子进程执行。
+fn cache_root(
+    slot: &std::sync::Mutex<Option<PathBuf>>,
+    probe: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut root = slot.lock().unwrap_or_else(|err| err.into_inner());
+    if !root.as_ref().is_some_and(|path| path.is_dir()) {
+        *root = probe();
+    }
+    root.clone()
+}
 impl SketchUp {
     pub fn discover(ctx: cordis::Context) -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         let reader = exe.parent()?.join("plugins/sketchup/rayweft-skp.exe");
-        reader.is_file().then_some(Self(reader, ctx))
+        reader
+            .is_file()
+            .then_some(Self(reader, ctx, Default::default()))
     }
 }
 impl ModelFormat for SketchUp {
@@ -29,7 +44,7 @@ impl ModelFormat for SketchUp {
         let mut builder = tempfile::Builder::new();
         builder.prefix("rayweft-skp-");
         let cache = if std::env::var_os("RAYWEFT_NO_SKP_CACHE").is_none() {
-            crate::cache::directory("AssetCache/skp-v2").and_then(|dir| {
+            cache_root(&self.2, || crate::cache::directory("AssetCache/skp-v2")).and_then(|dir| {
                 match crate::cache::key(path, &self.0) {
                     Ok(key) => Some((dir, key)),
                     Err(e) => {
@@ -43,11 +58,9 @@ impl ModelFormat for SketchUp {
         };
         if let Some((root, key)) = &cache {
             let entry = root.join(key);
-            if entry.is_file() {
-                match std::fs::read(&entry)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|bytes| crate::native::decode(&bytes))
-                {
+            // 直接打开，避免命中时额外的 stat；暂时读不到也不能当作损坏删除。
+            match std::fs::read(&entry) {
+                Ok(bytes) => match crate::native::decode(&bytes) {
                     Ok(doc) => {
                         crate::diagnostic!("skp_cache=hit");
                         return Ok(doc);
@@ -58,7 +71,9 @@ impl ModelFormat for SketchUp {
                             eprintln!("失效缓存清理失败：{err}");
                         }
                     }
-                }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => eprintln!("SKP 缓存读取失败：{err}"),
             }
         }
         let working = match &cache {
@@ -130,4 +145,18 @@ impl ModelFormat for SketchUp {
         }
         Ok(doc)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cache_directory_is_scoped_and_retryable() -> Result<()> {
+    let slot = Default::default();
+    assert!(cache_root(&slot, || None).is_none());
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let root = dir.path().to_owned();
+    assert_eq!(cache_root(&slot, || Some(root.clone())), Some(root.clone()));
+    assert_eq!(cache_root(&slot, || panic!("不应重复探测")), Some(root));
+    dir.close()?;
+    assert!(cache_root(&slot, || None).is_none());
+    Ok(())
 }

@@ -1403,21 +1403,7 @@ fn run(
         );
     }
     let events = EventLoop::<Message>::with_user_event().build()?;
-    let providers = runtime.block_on(automation::install(
-        ctx,
-        events.create_proxy(),
-        stdio,
-        materials.bridge.is_some(),
-        materials.panel.is_some(),
-    ))?;
-    if let Some(b) = &materials.bridge {
-        let proxy = events.create_proxy();
-        b.bind(Box::new(move |id, cmd| {
-            proxy
-                .send_event(Message::Material(id, cmd))
-                .map_err(|_| anyhow::anyhow!("窗口已关闭"))
-        }));
-    }
+    // GPU 初始化只依赖事件投递端，不必串行等待命令和材质消费者注册。
     let proxy = events.create_proxy();
     std::thread::spawn(move || {
         // GPU 就绪即启动预览；光追模块可在同一设备后台编译。
@@ -1445,6 +1431,21 @@ fn run(
         println!("engine_ready={:?}", start.elapsed());
         let _ = proxy.send_event(Message::Engine(Box::new(result)));
     });
+    let providers = runtime.block_on(automation::install(
+        ctx,
+        events.create_proxy(),
+        stdio,
+        materials.bridge.is_some(),
+        materials.panel.is_some(),
+    ))?;
+    if let Some(b) = &materials.bridge {
+        let proxy = events.create_proxy();
+        b.bind(Box::new(move |id, cmd| {
+            proxy
+                .send_event(Message::Material(id, cmd))
+                .map_err(|_| anyhow::anyhow!("窗口已关闭"))
+        }));
+    }
     let mut app = App {
         start,
         proxy: events.create_proxy(),

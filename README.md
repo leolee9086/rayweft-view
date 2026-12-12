@@ -145,6 +145,8 @@ cargo run --release --locked --bin trace_glb -- model.glb target/still-test --st
 
 ## 贴图预览与基准
 
+Alpha 30 起，GPU 初始化与命令提供者注册并行。SKP 缓存目录的可写性探测按导入插件生命周期复用，目录消失后重新探测。文件、读取器和 SDK 的版本键仍逐次计算；读取失败不会直接删除已有缓存，只有解码判定损坏才清理。
+
 Alpha 29 起，退出事件先隐藏窗口，释放交换链后再释放视口的窗口引用和 GPU 设备。驱动清理可能滞后于窗口消失。Windows 下可运行以下验收（模型路径替换为本地文件）：
 
 ```powershell
