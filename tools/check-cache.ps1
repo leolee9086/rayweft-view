@@ -32,5 +32,13 @@ try {
         }
     }
 } finally {
-    foreach($entry in $old.GetEnumerator()) { [Environment]::SetEnvironmentVariable($entry.Key,$entry.Value) }
+    # PowerShell 的 .NET 方法绑定会把 $null 转成空字符串；两个禁用开关区分未定义和空值。
+    foreach($entry in $old.GetEnumerator()) {
+        $item = "Env:$($entry.Key)"
+        if ($null -eq $entry.Value) {
+            if (Test-Path -LiteralPath $item) { Remove-Item -LiteralPath $item }
+        } else {
+            [Environment]::SetEnvironmentVariable($entry.Key,$entry.Value)
+        }
+    }
 }

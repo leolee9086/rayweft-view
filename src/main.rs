@@ -55,6 +55,7 @@ use winit::{
 };
 
 struct Loaded {
+    image_count: usize,
     path: PathBuf,
     document: Document,
     raster: RasterData,
@@ -252,6 +253,7 @@ impl App {
         let generation = self.generation;
         let proxy = self.proxy.clone();
         let importer = self.importer.clone();
+        let latest = self.latest.clone();
         if let Some(window) = &self.window {
             window.set_title("Rayweft View · Loading…");
         }
@@ -272,19 +274,43 @@ impl App {
                     raster.triangles
                 );
                 Ok(Loaded {
+                    image_count: document.images.len(),
                     native: document.native_snapshot(),
                     path,
                     document,
                     raster,
                 })
             };
-            let _ = proxy.send_event(Message::Loaded(
-                generation,
-                Box::new(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("invalid model: decoder failed"))),
-                ),
-            ));
+            let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("invalid model: decoder failed")));
+            // native_snapshot 已提取完毕。由导入线程移交原有字节，不等待 UI 完成交换链配置或网格上传。
+            let images = result
+                .as_mut()
+                .ok()
+                .map(|model| std::mem::take(&mut model.document.images));
+            // 先将计数和场景入队，再派发每张图；同一事件队列内的消费者始终先建立代次。
+            if proxy
+                .send_event(Message::Loaded(generation, Box::new(result)))
+                .is_err()
+            {
+                return;
+            }
+            let Some(images) = images.filter(|maps| !maps.is_empty()) else {
+                return;
+            };
+            use rayon::prelude::*;
+            images.into_par_iter().for_each(|(key, bytes)| {
+                let current = || latest.load(std::sync::atomic::Ordering::Acquire) == generation;
+                if !current() {
+                    return;
+                }
+                let img = image::load_from_memory(&bytes)
+                    .map(|i| i.into_rgba8())
+                    .map_err(Into::into);
+                if current() {
+                    let _ = proxy.send_event(Message::Texture(generation, key, img));
+                }
+            });
         });
     }
     fn fail(&mut self, el: &ActiveEventLoop, e: anyhow::Error) {
@@ -391,6 +417,7 @@ impl App {
             document,
             raster,
             path,
+            image_count: _,
         }) = self.pending.take()
         else {
             return Ok(());
@@ -747,31 +774,9 @@ impl ApplicationHandler<Message> for App {
                     return;
                 }
                 match *result {
-                    Ok(mut model) => {
-                        let images = std::mem::take(&mut model.document.images);
-                        self.remaining = images.len();
-                        self.texture_count = images.len();
-                        // 与 GPU 创建、光追编译并行，先发底色，旧文档的任务自动丢弃。
-                        let latest = self.latest.clone();
-                        let proxy = self.proxy.clone();
-                        if !images.is_empty() {
-                            rayon::spawn(move || {
-                                use rayon::prelude::*;
-                                images.into_par_iter().for_each(|(key, bytes)| {
-                                    let current =
-                                        || latest.load(std::sync::atomic::Ordering::Acquire) == id;
-                                    if !current() {
-                                        return;
-                                    }
-                                    let img = image::load_from_memory(&bytes)
-                                        .map(|i| i.into_rgba8())
-                                        .map_err(Into::into);
-                                    if current() {
-                                        let _ = proxy.send_event(Message::Texture(id, key, img));
-                                    }
-                                });
-                            });
-                        }
+                    Ok(model) => {
+                        self.remaining = model.image_count;
+                        self.texture_count = model.image_count;
                         self.pending = Some(model);
                     }
                     Err(e) => return self.model_error(el, e),
@@ -1143,6 +1148,13 @@ impl ApplicationHandler<Message> for App {
                             && model.id == self.generation
                             && view.trace.is_none()
                         {
+                            if !self.stress.is_empty() {
+                                println!(
+                                    "switch_albedo_us={} generation={}",
+                                    self.load_started.elapsed().as_micros(),
+                                    model.id
+                                );
+                            }
                             self.texture_logged = true;
                             println!("albedo_present_submitted={:?}", self.start.elapsed());
                         }
@@ -1161,6 +1173,13 @@ impl ApplicationHandler<Message> for App {
                         if view.trace.is_some() && view.enabled {
                             self.rt_frames += 1;
                             if self.rt_frames == 1 {
+                                if !self.stress.is_empty() && model.id == self.generation {
+                                    println!(
+                                        "switch_rt_us={} generation={}",
+                                        self.load_started.elapsed().as_micros(),
+                                        model.id
+                                    );
+                                }
                                 println!("rt_present_submitted={:?}", self.start.elapsed());
                             }
                             if !view.settled() {
