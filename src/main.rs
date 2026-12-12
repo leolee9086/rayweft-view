@@ -1083,8 +1083,13 @@ fn run(
         // GPU 就绪即启动预览；光追模块可在同一设备后台编译。
         let init = || {
             pollster::block_on(Gpu::new_async_notifying(
-                threert_render::gpu::GpuOptions::from_env(),
+                rayweft_view::cache::gpu_options(),
                 |instance, adapter, device, queue, hwrt| {
+                    println!(
+                        "pipeline_cache_supported={} device_ready={:?}",
+                        device.features().contains(wgpu::Features::PIPELINE_CACHE),
+                        start.elapsed()
+                    );
                     let _ = proxy.send_event(Message::Device(viewport::Graphics {
                         instance: instance.clone(),
                         adapter: adapter.clone(),
@@ -1097,6 +1102,7 @@ fn run(
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(init))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("GPU initialization failed")));
+        println!("engine_ready={:?}", start.elapsed());
         let _ = proxy.send_event(Message::Engine(Box::new(result)));
     });
     let mut app = App {

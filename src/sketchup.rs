@@ -21,7 +21,45 @@ impl ModelFormat for SketchUp {
     fn open(&self, path: &Path) -> Result<Document> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("rayweft-skp-");
-        let dir = match builder.tempdir() {
+        let cache = if std::env::var_os("RAYWEFT_NO_SKP_CACHE").is_none() {
+            crate::cache::directory("AssetCache/skp-v1").and_then(|dir| {
+                match crate::cache::key(path, &self.0) {
+                    Ok(key) => Some((dir, key)),
+                    Err(e) => {
+                        eprintln!("SKP 缓存不可用：{e}");
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        // 将任务目录放在缓存所在卷。硬链接发布和保活均不复制模型内容。
+        if let Some((root, key)) = &cache {
+            let entry = root.join(key);
+            if entry.is_file()
+                && let Ok(dir) = builder.tempdir_in(root)
+                && std::fs::hard_link(&entry, dir.path().join("scene.glb")).is_ok()
+            {
+                match Document::from_sketchup(dir) {
+                    Ok(doc) => {
+                        println!("skp_cache=hit");
+                        return Ok(doc);
+                    }
+                    Err(e) => {
+                        eprintln!("SKP 缓存损坏，重新读取：{e}");
+                        if let Err(err) = std::fs::remove_file(&entry) {
+                            eprintln!("失效缓存清理失败：{err}");
+                        }
+                    }
+                }
+            }
+        }
+        let working = match &cache {
+            Some((root, _)) => builder.tempdir_in(root),
+            None => builder.tempdir(),
+        };
+        let dir = match working {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 builder.tempdir_in(self.0.parent().context("插件目录")?)?
@@ -47,6 +85,23 @@ impl ModelFormat for SketchUp {
             String::from_utf8_lossy(&result.stderr).trim()
         );
         println!("skp={}", String::from_utf8_lossy(&result.stdout).trim());
-        Document::from_sketchup(dir)
+        let source = dir.path().join("scene.glb");
+        let doc = Document::from_sketchup(dir)?;
+        if let Some((root, key)) = cache
+            && crate::cache::key(path, &self.0).is_ok_and(|now| now == key)
+        {
+            let entry = root.join(key);
+            match std::fs::hard_link(source, &entry) {
+                Ok(()) => {
+                    println!("skp_cache=stored");
+                    if let Err(e) = crate::cache::trim(&root, &entry) {
+                        eprintln!("SKP 缓存维护：{e}");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => eprintln!("SKP 缓存写入失败：{e}"),
+            }
+        }
+        Ok(doc)
     }
 }
