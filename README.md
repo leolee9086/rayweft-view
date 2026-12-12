@@ -2,7 +2,7 @@
 
 A local GLB viewer in development. The goal is to let you orbit a model while the GPU prepares real-time path tracing, then switch to the traced image without moving the camera.
 
-**Status: development preview.** Open a self-contained static GLB with triangle meshes. The viewer currently renders base color factors with simple shading. Textures and live RT in the window are next; the separate RT probe below exercises hardware tracing.
+**Status: development build.** Open a static GLB with embedded PNG/JPEG images and triangle meshes. The initial raster preview shows basic color factors. On hardware supporting ray queries the viewer builds ThreeRT in the background, then switches to live path tracing. Press R to toggle after initialization. The first shader compilation can take tens of seconds. Use `--smoke-rt` before a model path to test four traced frames with camera motion.
 
 ## Open a model
 

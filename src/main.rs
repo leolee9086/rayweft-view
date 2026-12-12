@@ -1,6 +1,8 @@
+mod present;
 mod viewport;
 use anyhow::{Context as _, Result};
 use cordis::{BoxError, Context, PreparedPlugin};
+use rayweft_view::trace::Trace;
 use rayweft_view::{
     camera::Orbit,
     import::{GlbImporter, ImportPlugin},
@@ -24,10 +26,14 @@ struct Loaded {
     raster: RasterData,
 }
 enum Message {
+    Traced(u64, Result<Box<Trace>>),
     Device(Box<Result<Gpu>>),
     Loaded(u64, Box<Result<Loaded>>),
 }
 struct ActiveModel {
+    id: u64,
+    path: PathBuf,
+    title: String,
     _document: Document,
     camera: Orbit,
     min: glam::Vec3,
@@ -51,6 +57,10 @@ struct App {
     pointer: Pointer,
     first: bool,
     smoke: bool,
+    rt_smoke: bool,
+    tracing: bool,
+    parked: Option<Box<Trace>>,
+    rt_frames: u32,
     frames: u32,
     error: Option<anyhow::Error>,
 }
@@ -91,6 +101,45 @@ impl App {
             w.set_title(&format!("Rayweft View · {e} · Drop another GLB"));
         }
     }
+    // 同一时刻只允许一个构建任务。拖放切换时旧结果仅提供可复用的 GPU 核心。
+    fn build_rt(&mut self) {
+        let (Some(view), Some(model)) = (&mut self.view, &self.active) else {
+            return;
+        };
+        if self.tracing
+            || (self.smoke && !self.rt_smoke)
+            || (self.parked.is_none() && !view.enabled)
+        {
+            return;
+        }
+        let prior = self.parked.take();
+        let gpu = view.gpu.take();
+        let (id, path, camera) = (model.id, model.path.clone(), model.camera);
+        let size = view.window.inner_size();
+        let dims = [size.width.max(1), size.height.max(1)];
+        let proxy = self.proxy.clone();
+        self.tracing = true;
+        view.window
+            .set_title(&format!("{} · Preview → RT…", model.title));
+        std::thread::spawn(move || {
+            let build = || -> Result<Box<Trace>> {
+                if let Some(mut trace) = prior {
+                    trace.reopen(&path, camera, dims)?;
+                    Ok(trace)
+                } else {
+                    Ok(Box::new(Trace::open(
+                        gpu.context("RT device unavailable")?,
+                        &path,
+                        camera,
+                        dims,
+                    )?))
+                }
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("RT initialization panicked")));
+            let _ = proxy.send_event(Message::Traced(id, result));
+        });
+    }
     fn activate(&mut self) -> Result<()> {
         // GPU 与文件解析并行完成。新网格成功上传后再替换当前文档。
         let Some(view) = &mut self.view else {
@@ -112,13 +161,25 @@ impl App {
             max,
             size.width.max(1) as f32 / size.height.max(1) as f32,
         );
+        let title = format!(
+            "{} · {} triangles — Rayweft View",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            raster.indices.len() / 3
+        );
         self.active = Some(ActiveModel {
+            id: self.generation,
+            path: path.clone(),
+            title,
             _document: document,
             camera,
             min,
             max,
         });
         self.first = true;
+        self.rt_frames = 0;
+        if let Some(old) = view.trace.take() {
+            self.parked = Some(old);
+        }
         view.window.set_title(&format!(
             "{} · {} triangles · Preview — Rayweft View",
             path.file_name().unwrap_or_default().to_string_lossy(),
@@ -143,6 +204,36 @@ impl ApplicationHandler<Message> for App {
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
         match event {
+            Message::Traced(id, result) => {
+                self.tracing = false;
+                let (Some(view), Some(model)) = (&mut self.view, &self.active) else {
+                    return;
+                };
+                match result {
+                    Ok(trace) => {
+                        if model.id != id {
+                            self.parked = Some(trace);
+                            self.build_rt();
+                            return;
+                        }
+                        view.trace = Some(trace);
+                        if view.enabled {
+                            view.window.set_title(&format!("{} · RT", model.title));
+                        }
+                        view.window.request_redraw();
+                    }
+                    Err(e) => {
+                        view.enabled = false;
+                        if self.rt_smoke {
+                            return self.fail(el, e);
+                        }
+                        eprintln!("RT: {e:#}");
+                        view.window
+                            .set_title(&format!("{} · Preview · {e}", model.title));
+                    }
+                }
+                return;
+            }
             Message::Device(result) => {
                 let view = (*result).and_then(|gpu| {
                     Viewport::new(self.window.clone().context("window missing")?, gpu)
@@ -192,6 +283,18 @@ impl ApplicationHandler<Message> for App {
         };
         let size = view.window.inner_size();
         match event {
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state.is_pressed()
+                    && !event.repeat
+                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("r")) =>
+            {
+                if view.trace.is_some() {
+                    view.enabled = !view.enabled;
+                    let mode = if view.enabled { "RT" } else { "Preview" };
+                    view.window.set_title(&format!("{} · {mode}", model.title));
+                    view.window.request_redraw();
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 match button {
@@ -235,11 +338,28 @@ impl ApplicationHandler<Message> for App {
                 Err(e) => self.fail(el, e),
                 Ok(false) => {}
                 Ok(true) => {
+                    let first_preview = self.first;
                     if self.first {
                         self.first = false;
                         println!("first_present_submitted={:?}", self.start.elapsed());
                     }
-                    if self.smoke {
+                    if view.trace.is_some() && view.enabled {
+                        self.rt_frames += 1;
+                        if self.rt_frames == 1 {
+                            println!("rt_present_submitted={:?}", self.start.elapsed());
+                        }
+                        view.window.request_redraw();
+                    }
+                    if first_preview && !self.tracing && view.trace.is_none() {
+                        if self.rt_smoke && !view.enabled {
+                            return self.fail(el, anyhow::anyhow!("hardware RT unavailable"));
+                        }
+                        if !self.smoke || self.rt_smoke {
+                            self.build_rt();
+                            return;
+                        }
+                    }
+                    if self.smoke && (!self.rt_smoke || self.rt_frames > 0) {
                         self.frames += 1;
                         match self.frames {
                             1 => model.camera.rotate(30., 12.),
@@ -262,7 +382,8 @@ impl ApplicationHandler<Message> for App {
 fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
-    let smoke = first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
+    let rt_smoke = first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
+    let smoke = rt_smoke || first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
     let file = if smoke {
         Some(args.next().context("--smoke requires a GLB path")?)
     } else {
@@ -285,6 +406,10 @@ fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
         pointer: Pointer::default(),
         first: false,
         smoke,
+        rt_smoke,
+        tracing: false,
+        parked: None,
+        rt_frames: 0,
         frames: 0,
         error: None,
     };

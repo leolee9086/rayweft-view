@@ -102,6 +102,19 @@ impl Trace {
             pose: (camera.eye(), camera.rotation()),
         })
     }
+    pub fn reopen(&mut self, path: &Path, camera: Orbit, size: [u32; 2]) -> Result<()> {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("GLB file name")?;
+        let mut world = studio(name.to_owned(), camera)?;
+        self.core
+            .open(&world, path.parent().context("GLB parent")?)?;
+        world.take_changes();
+        self.world = world;
+        self.pose = (camera.eye(), camera.rotation());
+        self.update(camera, size)
+    }
     pub fn update(&mut self, camera: Orbit, size: [u32; 2]) -> Result<()> {
         if self.size != size {
             self.core.resize(size[0], size[1])?;
