@@ -1,0 +1,174 @@
+//! Lightweight indexed raster path. The same device can be used by ThreeRT.
+use anyhow::{Result, ensure};
+use wgpu::{self as w, util::DeviceExt};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Vertex {
+    pub position: [f32; 3],
+    pub color: [f32; 3],
+}
+
+pub struct Mesh {
+    vertices: w::Buffer,
+    indices: w::Buffer,
+    count: u32,
+}
+impl Mesh {
+    pub fn upload(device: &w::Device, vertices: &[Vertex], indices: &[u32]) -> Result<Self> {
+        ensure!(
+            !indices.is_empty() && indices.len().is_multiple_of(3),
+            "expected indexed triangles"
+        );
+        ensure!(
+            indices.iter().all(|&i| (i as usize) < vertices.len()),
+            "vertex index out of bounds"
+        );
+        let count = u32::try_from(indices.len())?;
+        let upload = |label, contents: &[u8], usage| -> Result<w::Buffer> {
+            ensure!(
+                contents.len() as u64 <= device.limits().max_buffer_size,
+                "mesh exceeds GPU buffer limit"
+            );
+            Ok(device.create_buffer_init(&w::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            }))
+        };
+        Ok(Self {
+            vertices: upload(
+                "positions and colors",
+                bytemuck::cast_slice(vertices),
+                w::BufferUsages::VERTEX,
+            )?,
+            indices: upload(
+                "triangle indices",
+                bytemuck::cast_slice(indices),
+                w::BufferUsages::INDEX,
+            )?,
+            count,
+        })
+    }
+}
+
+pub struct Preview {
+    pipeline: w::RenderPipeline,
+    camera: w::Buffer,
+    group: w::BindGroup,
+}
+impl Preview {
+    pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
+        let shader = device.create_shader_module(w::include_wgsl!("preview.wgsl"));
+        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+            label: Some("Rayweft preview"),
+            layout: None,
+            vertex: w::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(w::VertexBufferLayout {
+                    array_stride: size_of::<Vertex>() as u64,
+                    step_mode: w::VertexStepMode::Vertex,
+                    attributes: &w::vertex_attr_array![0 => Float32x3,1 => Float32x3],
+                })],
+            },
+            fragment: Some(w::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(format.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(w::DepthStencilState {
+                format: w::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(w::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let camera = device.create_buffer(&w::BufferDescriptor {
+            label: Some("preview camera"),
+            size: 64,
+            usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("preview"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[w::BindGroupEntry {
+                binding: 0,
+                resource: camera.as_entire_binding(),
+            }],
+        });
+        Self {
+            pipeline,
+            camera,
+            group,
+        }
+    }
+    pub fn depth(device: &w::Device, size: w::Extent3d) -> w::TextureView {
+        device
+            .create_texture(&w::TextureDescriptor {
+                label: Some("preview depth"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: w::TextureFormat::Depth32Float,
+                usage: w::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    }
+    pub fn update_camera(&self, queue: &w::Queue, matrix: glam::Mat4) {
+        queue.write_buffer(
+            &self.camera,
+            0,
+            bytemuck::cast_slice(&matrix.to_cols_array()),
+        );
+    }
+    pub fn draw(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        color: &w::TextureView,
+        depth: &w::TextureView,
+        mesh: &Mesh,
+    ) {
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("raster preview"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: color,
+                resolve_target: None,
+                depth_slice: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color {
+                        r: 0.035,
+                        g: 0.045,
+                        b: 0.06,
+                        a: 1.,
+                    }),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(w::Operations {
+                    load: w::LoadOp::Clear(1.),
+                    store: w::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+        pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
+        pass.draw_indexed(0..mesh.count, 0, 0..1);
+    }
+}

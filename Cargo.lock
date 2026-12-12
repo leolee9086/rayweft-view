@@ -2325,6 +2325,7 @@ name = "rayweft-view"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "glam 0.30.10",
  "serde_json",
  "threert-render",
