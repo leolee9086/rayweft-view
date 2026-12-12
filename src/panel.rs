@@ -1,0 +1,174 @@
+//! 中文环境面板；场景截图仅含模型和天空，UI 在呈现前独立叠加。
+use egui::{FontData, FontDefinitions, FontFamily, Slider};
+use egui_wgpu::{Renderer, ScreenDescriptor};
+use rayweft_view::environment::Lighting;
+use winit::{event::WindowEvent, window::Window};
+
+pub struct Panel {
+    state: egui_winit::State,
+    renderer: Renderer,
+    pub open: bool,
+    pub pending: Option<Lighting>,
+    pub pick: bool,
+}
+impl Panel {
+    pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let ctx = egui::Context::default();
+        // 只在本机读取系统字体，安装包不分发商业字体。
+        let root = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "C:/Windows".into())
+            .join("Fonts");
+        if let Some(bytes) = ["msyh.ttc", "simhei.ttf", "simsun.ttc"]
+            .iter()
+            .find_map(|name| std::fs::read(root.join(name)).ok())
+        {
+            let mut fonts = FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("zh".into(), FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("zh".into());
+            ctx.set_fonts(fonts);
+        }
+        let state = egui_winit::State::new(
+            ctx,
+            egui::ViewportId::ROOT,
+            window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            None,
+        );
+        Self {
+            state,
+            renderer: Renderer::new(device, format, Default::default()),
+            open: true,
+            pending: None,
+            pick: false,
+        }
+    }
+    pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        let response = self.state.on_window_event(window, event);
+        if response.repaint {
+            window.request_redraw();
+        }
+        response.consumed
+    }
+    pub fn paint(
+        &mut self,
+        window: &Window,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color: &wgpu::TextureView,
+        sky: Option<&Lighting>,
+    ) {
+        let raw = self.state.take_egui_input(window);
+        let ctx = self.state.egui_ctx().clone();
+        let output = ctx.run_ui(raw, |root| {
+            egui::Window::new("环境光照")
+                .default_width(280.)
+                .anchor(egui::Align2::RIGHT_TOP, [-14., 14.])
+                .resizable(false)
+                .open(&mut self.open)
+                .show(root.ctx(), |ui| {
+                    if ui.button("打开 HDR / EXR…").clicked() {
+                        self.pick = true;
+                    }
+                    let Some(mut l) = sky.cloned() else {
+                        ui.label("拖入全景图，为模型照明");
+                        return;
+                    };
+                    ui.label(&l.map.name);
+                    ui.separator();
+                    let mut dirty = ui
+                        .add(Slider::new(&mut l.yaw, 0.0..=360.).text("旋转").suffix("°"))
+                        .changed();
+                    dirty |= ui
+                        .add(
+                            Slider::new(&mut l.ev, -12.0..=12.)
+                                .text("曝光")
+                                .suffix(" EV"),
+                        )
+                        .changed();
+                    dirty |= ui.checkbox(&mut l.visible, "显示环境背景").changed();
+                    ui.separator();
+                    ui.strong("太阳与阴影");
+                    dirty |= ui
+                        .add(Slider::new(&mut l.key, 0.0..=8.).text("主光倍率"))
+                        .changed();
+                    dirty |= ui.checkbox(&mut l.linked, "方位跟随天球旋转").changed();
+                    dirty |= ui
+                        .add(
+                            Slider::new(&mut l.azimuth, 0.0..=360.)
+                                .text("方位角")
+                                .suffix("°"),
+                        )
+                        .changed();
+                    dirty |= ui
+                        .add(
+                            Slider::new(&mut l.elevation, 0.0..=90.)
+                                .text("高度角")
+                                .suffix("°"),
+                        )
+                        .changed();
+                    dirty |= ui
+                        .add(
+                            Slider::new(&mut l.diameter, 0.1..=30.)
+                                .text("太阳角直径")
+                                .suffix("°"),
+                        )
+                        .changed();
+                    ui.weak("角直径越大，阴影边缘越柔和");
+                    if ui.button("重置光照").clicked() {
+                        l = Lighting::new(l.map);
+                        dirty = true;
+                    }
+                    if dirty {
+                        self.pending = Some(l);
+                    }
+                });
+        });
+        self.state
+            .handle_platform_output(window, output.platform_output);
+        let size = window.inner_size();
+        let screen = ScreenDescriptor {
+            size_in_pixels: [size.width, size.height],
+            pixels_per_point: output.pixels_per_point,
+        };
+        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+        for (id, delta) in &output.textures_delta.set {
+            for part in delta {
+                self.renderer.update_texture(device, queue, *id, part);
+            }
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let callbacks = self
+            .renderer
+            .update_buffers(device, queue, &mut encoder, &jobs, &screen);
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("environment controls"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            self.renderer.render(&mut pass, &jobs, &screen);
+        }
+        queue.submit(callbacks.into_iter().chain([encoder.finish()]));
+        for id in &output.textures_delta.free {
+            self.renderer.free_texture(id);
+        }
+    }
+}

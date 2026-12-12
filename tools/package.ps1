@@ -18,6 +18,7 @@ $seen=@{}
 foreach($p in ($meta.packages | Sort-Object name,version)){
     $base=Split-Path $p.manifest_path
     $files=@(Get-ChildItem -LiteralPath $base -File | Where-Object Name -Match '^(LICEN[CS]E|COPYING|NOTICE)')
+    if($p.name -eq 'epaint_default_fonts'){$files+=@(Get-ChildItem -Path "$base/fonts/*.txt" -File)}
     if($p.name -eq 'rquickjs-sys'){$files+=@(Get-ChildItem -Path "$base/quickjs/LICENSE*" -File)}
     $entry="$($p.name) $($p.version) | $($p.license) | $($p.repository) | $($p.authors -join '; ')"
     foreach($file in $files){

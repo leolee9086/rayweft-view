@@ -22,6 +22,10 @@ pub struct Lighting {
     pub ev: f32,
     pub visible: bool,
     pub key: f32,
+    pub azimuth: f32,
+    pub elevation: f32,
+    pub diameter: f32,
+    pub linked: bool,
 }
 impl Panorama {
     pub fn accepts(path: &Path) -> bool {
@@ -80,6 +84,10 @@ impl Lighting {
             ev: 0.,
             visible: true,
             key: 0.,
+            azimuth: 315.,
+            elevation: 45.,
+            diameter: 1.,
+            linked: true,
         }
     }
     pub(crate) fn apply(&self, world: &mut World) -> Result<()> {
@@ -109,6 +117,21 @@ impl Lighting {
         environment.background = (!self.visible).then_some([0.055, 0.066, 0.086]);
         world.set_environment(environment);
         // HDR 自带的太阳会投光，默认关掉棚拍主灯，避免叠加双重阴影。
+        world.set_light(
+            3,
+            threert_render::desc::Light::Directional {
+                color: [1., 0.96, 0.9],
+                intensity: 2.5,
+                angular_diameter: self.diameter,
+                cast_shadow: true,
+                volumetric_scattering: 1.,
+                specular_scale: 1.,
+            },
+        )?;
+        let yaw = self.azimuth + if self.linked { self.yaw } else { 0. };
+        let rotation = glam::Quat::from_rotation_y(yaw.to_radians())
+            * glam::Quat::from_rotation_x(-self.elevation.to_radians());
+        world.set_transform(3, glam::Vec3::ZERO, rotation, glam::Vec3::ONE)?;
         world.set_power(3, self.key.max(0.))?;
         Ok(())
     }

@@ -19,6 +19,7 @@ pub struct Graphics {
     pub hwrt: bool,
 }
 pub struct Viewport {
+    pub panel: Option<crate::panel::Panel>,
     pub window: Arc<Window>,
     instance: w::Instance,
     device: w::Device,
@@ -57,6 +58,7 @@ impl Viewport {
         let preview = Preview::new(&gpu.device, config.format);
         let depth = Preview::depth(&gpu.device, extent(&config));
         Ok(Self {
+            panel: None,
             window,
             device: gpu.device.clone(),
             queue: gpu.queue.clone(),
@@ -71,6 +73,18 @@ impl Viewport {
             depth,
             mesh: None,
         })
+    }
+    pub fn toggle_panel(&mut self, show: bool) {
+        if let Some(panel) = &mut self.panel {
+            panel.open = show || !panel.open;
+        } else {
+            self.panel = Some(crate::panel::Panel::new(
+                &self.window,
+                &self.device,
+                self.config.format,
+            ));
+        }
+        self.window.request_redraw();
     }
     pub fn resize(&mut self) {
         let size = self.window.inner_size();
@@ -170,7 +184,11 @@ impl Viewport {
         }
         Ok(img)
     }
-    pub fn present(&mut self, camera: &Orbit) -> Result<bool> {
+    pub fn present(
+        &mut self,
+        camera: &Orbit,
+        sky: Option<&rayweft_view::environment::Lighting>,
+    ) -> Result<bool> {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(false);
@@ -211,6 +229,9 @@ impl Viewport {
             );
             self.preview.draw(&mut encoder, &color, &self.depth, mesh);
             self.queue.submit([encoder.finish()]);
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.paint(&self.window, &self.device, &self.queue, &color, sky);
         }
         self.window.pre_present_notify();
         self.queue.present(frame);

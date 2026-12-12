@@ -1,6 +1,6 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
@@ -32,6 +32,9 @@ rfd = { version = "0.18", default-features = false }
 
 [dependencies]
 anyhow = "1"
+egui = "0.36"
+egui-wgpu = { version = "0.36", default-features = false }
+egui-winit = { version = "0.36", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 bevy_ecs = { version = "0.20", default-features = false, features = ["std"] }
 cordis-rs = "0.11"

@@ -1,4 +1,5 @@
 mod benchmark;
+mod panel;
 use rayweft_view::environment::{Lighting, Panorama};
 mod present;
 mod viewport;
@@ -281,7 +282,12 @@ impl ApplicationHandler<Message> for App {
             Message::Sky(id, result) => {
                 if id == self.sky_id {
                     match result {
-                        Ok(map) => self.set_lighting(Lighting::new(map)),
+                        Ok(map) => {
+                            self.set_lighting(Lighting::new(map));
+                            if let Some(view) = &mut self.view {
+                                view.toggle_panel(true);
+                            }
+                        }
                         Err(e) => self.model_error(el, e),
                     }
                 }
@@ -355,7 +361,12 @@ impl ApplicationHandler<Message> for App {
                     .context("window missing")
                     .and_then(|w| Viewport::new(w, gpu));
                 match view {
-                    Ok(v) => self.view = Some(v),
+                    Ok(mut v) => {
+                        if self.lighting.is_some() {
+                            v.toggle_panel(true);
+                        }
+                        self.view = Some(v);
+                    }
                     Err(e) => return self.fail(el, e),
                 }
                 println!("device+surface={:?}", self.start.elapsed());
@@ -381,7 +392,31 @@ impl ApplicationHandler<Message> for App {
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if let Some(view) = &mut self.view
+            && let Some(panel) = &mut view.panel
+            && panel.event(&view.window, &event)
+            && matches!(
+                event,
+                WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::KeyboardInput { .. }
+            )
+        {
+            self.pointer = Pointer::default();
+            return;
+        }
         match event {
+            WindowEvent::KeyboardInput { ref event, .. }
+                if event.state.is_pressed()
+                    && !event.repeat
+                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("h")) =>
+            {
+                if let Some(view) = &mut self.view {
+                    view.toggle_panel(false);
+                }
+                return;
+            }
             WindowEvent::CloseRequested => {
                 el.exit();
                 return;
@@ -530,123 +565,142 @@ impl ApplicationHandler<Message> for App {
                 );
                 view.window.request_redraw();
             }
-            WindowEvent::RedrawRequested => match view.present(&model.camera) {
-                Err(e) => self.fail(el, e),
-                Ok(false) => {}
-                Ok(true) => {
-                    let first_preview = self.first;
-                    if self.first {
-                        self.first = false;
-                        println!("first_present_submitted={:?}", self.start.elapsed());
-                    }
-                    if view.trace.is_some() && view.enabled {
-                        self.rt_frames += 1;
-                        if self.rt_frames == 1 {
-                            println!("rt_present_submitted={:?}", self.start.elapsed());
+            WindowEvent::RedrawRequested => {
+                match view.present(&model.camera, self.lighting.as_ref()) {
+                    Err(e) => self.fail(el, e),
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let first_preview = self.first;
+                        if self.first {
+                            self.first = false;
+                            println!("first_present_submitted={:?}", self.start.elapsed());
                         }
-                        view.window.request_redraw();
-                    }
-                    if first_preview && !self.tracing && view.trace.is_none() {
-                        if self.rt_smoke && !view.enabled {
-                            return self.fail(el, anyhow::anyhow!("hardware RT unavailable"));
+                        if view.trace.is_some() && view.enabled {
+                            self.rt_frames += 1;
+                            if self.rt_frames == 1 {
+                                println!("rt_present_submitted={:?}", self.start.elapsed());
+                            }
+                            view.window.request_redraw();
                         }
-                        if !self.smoke || self.rt_smoke {
-                            self.build_rt();
-                            return;
-                        }
-                    }
-                    if self.smoke
-                        && self.frames == 3
-                        && let Some(path) = self.smoke_output.take()
-                    {
-                        if let Err(e) = view
-                            .capture(&model.camera)
-                            .and_then(|img| save_png(&path, img))
-                        {
-                            return self.fail(el, e);
-                        }
-                        println!("captured={}", path.display());
-                    }
-                    if self.capture {
-                        self.capture = false;
-                        let mut path = model.path.with_extension("rayweft.png");
-                        if path.exists() {
-                            let t = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis();
-                            path = model.path.with_extension(format!("rayweft-{t}.png"));
-                        }
-                        let status = match view
-                            .capture(&model.camera)
-                            .and_then(|img| save_png(&path, img))
-                        {
-                            Ok(()) => format!("Saved {}", path.display()),
-                            Err(e) => format!("Save failed: {e}"),
-                        };
-                        view.window
-                            .set_title(&format!("{} · {status}", model.title));
-                    }
-                    if let Some(bench) = &mut self.benchmark {
-                        if self.rt_frames == 0 {
-                            return;
-                        }
-                        if self.rt_frames == 1 {
-                            println!(
-                                "output={}x{} spp=1 scale={}",
-                                size.width,
-                                size.height,
-                                view.trace.as_ref().unwrap().core.rendering_status().scale
-                            );
-                        }
-                        if bench.tick() {
-                            self.frames = self.rt_frames;
-                            el.exit();
-                            return;
-                        }
-                        model.camera.rotate(0.8, 0.);
-                        return;
-                    }
-                    if !self.stress.is_empty() {
-                        if model.id != self.generation || self.rt_frames == 0 {
-                            return;
-                        }
-                        if self.rt_frames < 4 {
-                            model.camera.rotate(4., 0.);
-                            return;
-                        }
-                        println!(
-                            "switch={} generation={} triangles_source={:?} elapsed={:?}",
-                            self.switches,
-                            model.id,
-                            model.path.file_name(),
-                            self.start.elapsed()
-                        );
-                        if self.switches == 50 {
-                            self.frames = 4;
-                            el.exit();
-                            return;
-                        }
-                        self.switches += 1;
-                        self.open(self.stress[self.switches % self.stress.len()].clone());
-                        return;
-                    }
-                    if self.smoke && (!self.rt_smoke || self.rt_frames > 0) {
-                        self.frames += 1;
-                        match self.frames {
-                            1 => model.camera.rotate(30., 12.),
-                            2 => model.camera.pan(16., 8., size.height as f32),
-                            3 => model.camera.zoom(1.),
-                            _ => {
-                                println!("camera_frames={}", self.frames);
-                                el.exit();
+                        if first_preview && !self.tracing && view.trace.is_none() {
+                            if self.rt_smoke && !view.enabled {
+                                return self.fail(el, anyhow::anyhow!("hardware RT unavailable"));
+                            }
+                            if !self.smoke || self.rt_smoke {
+                                self.build_rt();
                                 return;
                             }
                         }
-                        view.window.request_redraw();
+                        if self.smoke
+                            && self.frames == 3
+                            && let Some(path) = self.smoke_output.take()
+                        {
+                            if let Err(e) = view
+                                .capture(&model.camera)
+                                .and_then(|img| save_png(&path, img))
+                            {
+                                return self.fail(el, e);
+                            }
+                            println!("captured={}", path.display());
+                        }
+                        if let Some(panel) = &mut view.panel {
+                            if let Some(lighting) = panel.pending.take() {
+                                self.set_lighting(lighting);
+                                return;
+                            }
+                            #[cfg(windows)]
+                            if std::mem::take(&mut panel.pick) {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_parent(view.window.as_ref())
+                                    .add_filter("HDR / EXR", &["hdr", "exr"])
+                                    .pick_file()
+                                {
+                                    self.open(path);
+                                }
+                                return;
+                            }
+                        }
+                        if self.capture {
+                            self.capture = false;
+                            let mut path = model.path.with_extension("rayweft.png");
+                            if path.exists() {
+                                let t = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis();
+                                path = model.path.with_extension(format!("rayweft-{t}.png"));
+                            }
+                            let status = match view
+                                .capture(&model.camera)
+                                .and_then(|img| save_png(&path, img))
+                            {
+                                Ok(()) => format!("Saved {}", path.display()),
+                                Err(e) => format!("Save failed: {e}"),
+                            };
+                            view.window
+                                .set_title(&format!("{} · {status}", model.title));
+                        }
+                        if let Some(bench) = &mut self.benchmark {
+                            if self.rt_frames == 0 {
+                                return;
+                            }
+                            if self.rt_frames == 1 {
+                                println!(
+                                    "output={}x{} spp=1 scale={}",
+                                    size.width,
+                                    size.height,
+                                    view.trace.as_ref().unwrap().core.rendering_status().scale
+                                );
+                            }
+                            if bench.tick() {
+                                self.frames = self.rt_frames;
+                                el.exit();
+                                return;
+                            }
+                            model.camera.rotate(0.8, 0.);
+                            return;
+                        }
+                        if !self.stress.is_empty() {
+                            if model.id != self.generation || self.rt_frames == 0 {
+                                return;
+                            }
+                            if self.rt_frames < 4 {
+                                model.camera.rotate(4., 0.);
+                                return;
+                            }
+                            println!(
+                                "switch={} generation={} triangles_source={:?} elapsed={:?}",
+                                self.switches,
+                                model.id,
+                                model.path.file_name(),
+                                self.start.elapsed()
+                            );
+                            if self.switches == 50 {
+                                self.frames = 4;
+                                el.exit();
+                                return;
+                            }
+                            self.switches += 1;
+                            self.open(self.stress[self.switches % self.stress.len()].clone());
+                            return;
+                        }
+                        if self.smoke && (!self.rt_smoke || self.rt_frames > 0) {
+                            self.frames += 1;
+                            match self.frames {
+                                1 => model.camera.rotate(30., 12.),
+                                2 => model.camera.pan(16., 8., size.height as f32),
+                                3 => model.camera.zoom(1.),
+                                _ => {
+                                    println!("camera_frames={}", self.frames);
+                                    el.exit();
+                                    return;
+                                }
+                            }
+                            view.window.request_redraw();
+                        }
                     }
                 }
-            },
+            }
             _ => {}
         }
     }
@@ -729,6 +783,10 @@ fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
     };
     if let Some(path) = file {
         app.open(path.into());
+    }
+    if !smoke && let Some(hdr) = args.next().map(PathBuf::from) {
+        anyhow::ensure!(Panorama::accepts(&hdr), "expected HDR or EXR");
+        app.open(hdr);
     }
     events.run_app(&mut app)?;
     if smoke {
