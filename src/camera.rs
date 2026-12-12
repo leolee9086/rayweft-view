@@ -25,6 +25,9 @@ impl Orbit {
     pub fn rotation(&self) -> Quat {
         Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
     }
+    pub fn distance(&self) -> f32 {
+        self.distance
+    }
     pub fn eye(&self) -> Vec3 {
         self.target + self.rotation() * Vec3::Z * self.distance
     }

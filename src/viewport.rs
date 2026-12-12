@@ -83,6 +83,86 @@ impl Viewport {
         self.window.request_redraw();
         Ok(())
     }
+    /// 仅用户请求截图时，使用与窗口相同的渲染通道重画至可读纹理。
+    pub fn capture(&mut self, camera: &Orbit) -> Result<image::RgbaImage> {
+        let size = extent(&self.config);
+        let target = self.device.create_texture(&w::TextureDescriptor {
+            label: Some("capture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: self.config.format,
+            usage: w::TextureUsages::COPY_SRC | w::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let color = target.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some(trace) = self.trace.as_ref().filter(|_| self.enabled) {
+            self.presenter
+                .as_mut()
+                .context("wait for first RT frame")?
+                .draw(
+                    &self.device,
+                    &mut encoder,
+                    &trace.core.targets.out,
+                    size.width,
+                    &color,
+                );
+        } else {
+            self.preview.update_camera(
+                &self.queue,
+                camera.matrix(size.width as f32 / size.height as f32),
+            );
+            self.preview.draw(
+                &mut encoder,
+                &color,
+                &self.depth,
+                self.mesh.as_ref().context("no model")?,
+            );
+        }
+        let stride = (size.width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let read = self.device.create_buffer(&w::BufferDescriptor {
+            label: Some("capture readback"),
+            size: u64::from(stride) * u64::from(size.height),
+            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            w::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read.slice(..).map_async(w::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(w::PollType::wait_indefinitely())?;
+        rx.recv()??;
+        let mapped = read.slice(..).get_mapped_range()?;
+        let mut img = image::RgbaImage::new(size.width, size.height);
+        for (dst, src) in img
+            .as_mut()
+            .chunks_exact_mut(size.width as usize * 4)
+            .zip(mapped.chunks_exact(stride as usize))
+        {
+            dst.copy_from_slice(&src[..dst.len()]);
+        }
+        if self.config.format == w::TextureFormat::Bgra8UnormSrgb {
+            for p in img.pixels_mut() {
+                p.0.swap(0, 2);
+            }
+        }
+        Ok(img)
+    }
     pub fn present(&mut self, camera: &Orbit) -> Result<bool> {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {

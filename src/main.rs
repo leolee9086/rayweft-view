@@ -1,5 +1,13 @@
+mod benchmark;
 mod present;
 mod viewport;
+fn save_png(path: &std::path::Path, img: image::RgbaImage) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::fs::File::create_new(path)?);
+    img.write_to(&mut out, image::ImageFormat::Png)?;
+    out.flush()?;
+    Ok(())
+}
 use anyhow::{Context as _, Result};
 use cordis::{BoxError, Context, PreparedPlugin};
 use rayweft_view::trace::Trace;
@@ -58,6 +66,10 @@ struct App {
     first: bool,
     smoke: bool,
     rt_smoke: bool,
+    benchmark: Option<benchmark::OrbitRun>,
+    ctrl: bool,
+    capture: bool,
+    smoke_output: Option<PathBuf>,
     tracing: bool,
     parked: Option<Box<Trace>>,
     rt_frames: u32,
@@ -196,7 +208,11 @@ impl ApplicationHandler<Message> for App {
         match el.create_window(
             Window::default_attributes()
                 .with_title("Rayweft View · Drop a GLB")
-                .with_inner_size(LogicalSize::new(1100., 720.)),
+                .with_inner_size(if self.benchmark.is_some() {
+                    winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
+                } else {
+                    LogicalSize::new(1100., 720.).into()
+                }),
         ) {
             Ok(w) => self.window = Some(Arc::new(w)),
             Err(e) => self.fail(el, e.into()),
@@ -269,7 +285,11 @@ impl ApplicationHandler<Message> for App {
                 self.open(path);
                 return;
             }
-            WindowEvent::Focused(false) => self.pointer = Pointer::default(),
+            WindowEvent::ModifiersChanged(m) => self.ctrl = m.state().control_key(),
+            WindowEvent::Focused(false) => {
+                self.ctrl = false;
+                self.pointer = Pointer::default();
+            }
             WindowEvent::Resized(_) | WindowEvent::Occluded(false) => {
                 if let Some(v) = &mut self.view {
                     v.resize();
@@ -294,6 +314,15 @@ impl ApplicationHandler<Message> for App {
                     view.window.set_title(&format!("{} · {mode}", model.title));
                     view.window.request_redraw();
                 }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if self.ctrl
+                    && event.state.is_pressed()
+                    && !event.repeat
+                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("s")) =>
+            {
+                self.capture = true;
+                view.window.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
@@ -359,6 +388,58 @@ impl ApplicationHandler<Message> for App {
                             return;
                         }
                     }
+                    if self.smoke
+                        && self.frames == 3
+                        && let Some(path) = self.smoke_output.take()
+                    {
+                        if let Err(e) = view
+                            .capture(&model.camera)
+                            .and_then(|img| save_png(&path, img))
+                        {
+                            return self.fail(el, e);
+                        }
+                        println!("captured={}", path.display());
+                    }
+                    if self.capture {
+                        self.capture = false;
+                        let mut path = model.path.with_extension("rayweft.png");
+                        if path.exists() {
+                            let t = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis();
+                            path = model.path.with_extension(format!("rayweft-{t}.png"));
+                        }
+                        let status = match view
+                            .capture(&model.camera)
+                            .and_then(|img| save_png(&path, img))
+                        {
+                            Ok(()) => format!("Saved {}", path.display()),
+                            Err(e) => format!("Save failed: {e}"),
+                        };
+                        view.window
+                            .set_title(&format!("{} · {status}", model.title));
+                    }
+                    if let Some(bench) = &mut self.benchmark {
+                        if self.rt_frames == 0 {
+                            return;
+                        }
+                        if self.rt_frames == 1 {
+                            println!(
+                                "output={}x{} spp=1 scale={}",
+                                size.width,
+                                size.height,
+                                view.trace.as_ref().unwrap().core.rendering_status().scale
+                            );
+                        }
+                        if bench.tick() {
+                            self.frames = self.rt_frames;
+                            el.exit();
+                            return;
+                        }
+                        model.camera.rotate(0.8, 0.);
+                        return;
+                    }
                     if self.smoke && (!self.rt_smoke || self.rt_frames > 0) {
                         self.frames += 1;
                         match self.frames {
@@ -382,7 +463,8 @@ impl ApplicationHandler<Message> for App {
 fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
-    let rt_smoke = first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
+    let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
+    let rt_smoke = bench || first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
     let smoke = rt_smoke || first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
     let file = if smoke {
         Some(args.next().context("--smoke requires a GLB path")?)
@@ -407,6 +489,14 @@ fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
         first: false,
         smoke,
         rt_smoke,
+        benchmark: bench.then(benchmark::OrbitRun::default),
+        ctrl: false,
+        capture: false,
+        smoke_output: if smoke {
+            args.next().map(PathBuf::from)
+        } else {
+            None
+        },
         tracing: false,
         parked: None,
         rt_frames: 0,

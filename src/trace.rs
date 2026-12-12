@@ -128,6 +128,12 @@ impl Trace {
                 !self.core.commit(&mut self.world)?,
                 "unexpected rebuild on orbit"
             );
+            // 大步滚轮和取景跳转容易在细轮廓留下上帧残影；平滑漫游保留时域累积。
+            if self.pose.1.angle_between(pose.1) > 0.08
+                || self.pose.0.distance(pose.0) > camera.distance() * 0.045
+            {
+                self.core.reset_history();
+            }
             self.pose = pose;
         }
         Ok(())
