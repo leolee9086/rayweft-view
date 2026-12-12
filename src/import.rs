@@ -95,6 +95,10 @@ impl Plugin for ImportPlugin {
         formats.register(Gltf).expect("glTF 插件冲突");
         formats.register(Stl).expect("STL 插件冲突");
         formats.register(Ply).expect("PLY 插件冲突");
+        // 便携目录中安装或移除插件后，重启即更新文件过滤器和所有导入入口。
+        if let Some(reader) = crate::sketchup::SketchUp::discover() {
+            formats.register(reader).expect("SKP 插件冲突");
+        }
         let _publication = ctx.provide(Arc::new(formats))?;
         Ok(())
     }

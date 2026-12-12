@@ -9,6 +9,13 @@ $dest="target/$name"
 New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -LiteralPath 'target/release/rayweft-view.exe','LICENSE','README.md' -Destination $dest
 Copy-Item -LiteralPath 'presets','third-party' -Destination $dest -Recurse
+# 原生桥是可移除插件，不分发 SketchUp 的专有 DLL。
+$skpDir=New-Item -ItemType Directory -Path "$dest/plugins/sketchup"
+Copy-Item -LiteralPath 'target/release/plugins/sketchup/rayweft-skp.exe' -Destination $skpDir.FullName
+$goRoot=go env GOROOT
+Copy-Item -LiteralPath "$goRoot/LICENSE" -Destination "$($skpDir.FullName)/Go-LICENSE.txt"
+Copy-Item -LiteralPath 'LICENSE' -Destination "$($skpDir.FullName)/LICENSE"
+Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "target/rayweft-skp-$tag-windows-x64.zip"
 $engine=$meta.packages | Where-Object name -eq 'threert-render'
 $root=Split-Path (Split-Path $engine.manifest_path)
 Copy-Item -LiteralPath "$root/THIRD_PARTY_NOTICES.md" -Destination "$dest/third-party/ThreeRT-NOTICES.md"

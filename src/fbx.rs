@@ -303,7 +303,9 @@ pub(crate) fn document(glb: Vec<u8>) -> Result<Document> {
         Err(e) => return Err(e.into()),
     };
     temp.write_all(&glb)?;
-    doc.render_asset = Some(Arc::new(temp.into_temp_path()));
+    doc.render_asset = Some(Arc::new(crate::scene::RenderAsset::File(
+        temp.into_temp_path(),
+    )));
     Ok(doc)
 }
 

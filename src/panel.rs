@@ -61,7 +61,14 @@ impl ToolPanel {
             });
     }
 }
+pub struct Progress {
+    pub done: u8,
+    pub label: &'static str,
+    pub elapsed: f32,
+    pub textures: (usize, usize),
+}
 pub struct Panel {
+    pub progress: Option<Progress>,
     pub tools: ToolPanel,
     pub browser: crate::browser::Browser,
     state: egui_winit::State,
@@ -108,6 +115,7 @@ impl Panel {
             pending: None,
             pick: false,
             tools: ToolPanel::default(),
+            progress: None,
             browser: Default::default(),
         }
     }
@@ -132,6 +140,40 @@ impl Panel {
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();
         let output = ctx.run_ui(raw, |root| {
+            if let Some(p) = &self.progress {
+                egui::Area::new("model-progress".into())
+                    .anchor(egui::Align2::CENTER_BOTTOM, [0., -24.])
+                    .interactable(false)
+                    .order(egui::Order::Foreground)
+                    .show(root.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_width(320.);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.strong(format!("{}/4  {}", p.done + 1, p.label));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(format!("{:.1} 秒", p.elapsed));
+                                    },
+                                );
+                            });
+                            // 条长表示已完成阶段，驱动没有返回编译工作量，不能虚构进度百分比。
+                            ui.add(
+                                egui::ProgressBar::new(f32::from(p.done) / 4.)
+                                    .desired_width(320.)
+                                    .desired_height(6.),
+                            );
+                            let (loaded, total) = p.textures;
+                            if total > 0 {
+                                ui.small(format!("贴图 {loaded}/{total} · 预览可继续操作"));
+                            }
+                        });
+                    });
+            }
+            if self.progress.as_ref().is_some_and(|p| p.done == 0) {
+                return;
+            }
             // 独立于环境窗口；关闭参数或资源浏览器后仍可直接添加天球。
             egui::Area::new(egui::Id::new("environment-toolbar"))
                 .fixed_pos(egui::pos2(12., 12.))
@@ -237,7 +279,7 @@ impl Panel {
         self.state
             .handle_platform_output(window, output.platform_output);
         // egui 首次测量浮层后需要再绘一帧；静止时没有连续光追帧兜底。
-        if ctx.has_requested_repaint() {
+        if self.progress.is_none() && ctx.has_requested_repaint() {
             window.request_redraw();
         }
         let size = window.inner_size();

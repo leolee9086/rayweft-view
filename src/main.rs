@@ -47,6 +47,7 @@ struct Loaded {
     raster: RasterData,
 }
 enum Message {
+    Warming(u64),
     Texture(u64, usize, Result<image::RgbaImage>),
     Browser(Result<browser::Reply>),
     Sky(u64, Result<Panorama>),
@@ -81,6 +82,9 @@ struct App {
     pending: Option<Loaded>,
     active: Option<ActiveModel>,
     generation: u64,
+    load_started: Instant,
+    warming: Option<u64>,
+    progress_tick: Instant,
     latest: Arc<std::sync::atomic::AtomicU64>,
     textures: Vec<(usize, image::RgbaImage)>,
     remaining: usize,
@@ -165,6 +169,11 @@ impl App {
             return;
         }
         self.generation += 1;
+        self.load_started = Instant::now();
+        self.warming = None;
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
         self.latest
             .store(self.generation, std::sync::atomic::Ordering::Release);
         self.textures.clear();
@@ -218,6 +227,7 @@ impl App {
         eprintln!("{e:#}");
         if let Some(w) = &self.window {
             w.set_title(&format!("Rayweft View · {e} · Drop another model"));
+            w.request_redraw();
         }
     }
     // 同一时刻只允许一个构建任务。拖放切换时旧结果仅提供可复用的 GPU 核心。
@@ -269,6 +279,7 @@ impl App {
                 if let Some(sky) = lighting {
                     trace.environment(&sky)?;
                 }
+                let _ = proxy.send_event(Message::Warming(id));
                 trace.core.render(1, |_, _| {});
                 Ok(trace)
             };
@@ -329,6 +340,29 @@ impl App {
     }
 }
 impl ApplicationHandler<Message> for App {
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // 不让等待驱动的阶段停在一张静态预览，也不在就绪后持续轮询。
+        let busy = self.loading
+            || self.pending.is_some()
+            || self.tracing
+            || self.remaining > 0
+            || self
+                .view
+                .as_ref()
+                .is_some_and(|v| v.enabled && v.trace.is_none() && self.active.is_some());
+        if busy && let Some(view) = &self.view {
+            let now = Instant::now();
+            if now >= self.progress_tick {
+                view.window.request_redraw();
+                self.progress_tick = now + std::time::Duration::from_millis(100);
+            }
+            el.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                self.progress_tick,
+            ));
+        } else {
+            el.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        }
+    }
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -348,6 +382,15 @@ impl ApplicationHandler<Message> for App {
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
         match event {
+            Message::Warming(id) => {
+                if id == self.generation {
+                    self.warming = Some(id);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                return;
+            }
             Message::Browser(r) => {
                 if let Some(view) = &mut self.view
                     && let Some(panel) = &mut view.panel
@@ -373,6 +416,7 @@ impl ApplicationHandler<Message> for App {
             }
             Message::Traced(id, result) => {
                 self.tracing = false;
+                self.warming = None;
                 let (Some(view), Some(model)) = (&mut self.view, &self.active) else {
                     return;
                 };
@@ -638,6 +682,46 @@ impl ApplicationHandler<Message> for App {
                 return;
             }
             _ => {}
+        }
+        if matches!(event, WindowEvent::RedrawRequested)
+            && let Some(view) = &mut self.view
+        {
+            let stage = if self.loading || self.pending.is_some() {
+                Some((0, "读取模型与材质"))
+            } else if self.warming == Some(self.generation) {
+                Some((3, "预热光追首帧"))
+            } else if self.tracing {
+                Some((2, "构建光追场景与渲染管线"))
+            } else if self.active.is_some() && view.enabled && view.trace.is_none() {
+                Some((1, "准备光追引擎"))
+            } else if self.remaining > 0 {
+                Some((3, "加载贴图"))
+            } else {
+                None
+            };
+            if view.panel.is_none() && self.active.is_none() && self.loading {
+                view.toggle_panel(true);
+                if let Some(p) = &mut view.panel {
+                    p.open = false;
+                }
+            }
+            if let Some(panel) = &mut view.panel {
+                panel.progress = stage.map(|(done, label)| crate::panel::Progress {
+                    done,
+                    label,
+                    elapsed: self.load_started.elapsed().as_secs_f32(),
+                    textures: (
+                        self.texture_count.saturating_sub(self.remaining),
+                        self.texture_count,
+                    ),
+                });
+            }
+            if self.active.is_none() {
+                if let Err(e) = view.present_loading() {
+                    return self.fail(el, e);
+                }
+                return;
+            }
         }
         let (Some(view), Some(model)) = (&mut self.view, &mut self.active) else {
             return;
@@ -1026,6 +1110,9 @@ fn run(
         pending: None,
         active: None,
         generation: 0,
+        load_started: start,
+        warming: None,
+        progress_tick: start,
         latest: Arc::default(),
         textures: vec![],
         remaining: 0,

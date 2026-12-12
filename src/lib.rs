@@ -7,5 +7,6 @@ mod formats;
 pub mod import;
 pub mod preview;
 pub mod scene;
+mod sketchup;
 pub mod trace;
 pub mod view_tools;

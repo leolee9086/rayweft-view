@@ -167,32 +167,74 @@ impl Viewport {
         }
         crate::export::readback(&self.device, &self.queue, encoder, &target)
     }
-    pub fn present(
-        &mut self,
-        camera: &Orbit,
-        sky: Option<&rayweft_view::environment::Lighting>,
-    ) -> Result<bool> {
+    fn acquire(&mut self) -> Result<Option<w::SurfaceTexture>> {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(mesh) = &self.mesh else {
-            return Ok(false);
-        };
-        let frame = match self.surface.get_current_texture() {
-            Frame::Success(t) | Frame::Suboptimal(t) => t,
-            Frame::Occluded => return Ok(false),
+        match self.surface.get_current_texture() {
+            Frame::Success(t) | Frame::Suboptimal(t) => Ok(Some(t)),
+            Frame::Occluded => Ok(None),
             Frame::Timeout => {
                 self.window.request_redraw();
-                return Ok(false);
+                Ok(None)
             }
             Frame::Outdated | Frame::Lost => {
                 self.surface = self.instance.create_surface(self.window.clone())?;
                 self.surface.configure(&self.device, &self.config);
                 self.window.request_redraw();
-                return Ok(false);
+                Ok(None)
             }
             Frame::Validation => bail!("surface validation failed"),
+        }
+    }
+    pub fn present_loading(&mut self) -> Result<()> {
+        if self.panel.is_none() {
+            return Ok(());
+        }
+        let Some(frame) = self.acquire()? else {
+            return Ok(());
+        };
+        let color = frame.texture.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let _pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("loading"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: &color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Clear(w::Color {
+                            r: 0.035,
+                            g: 0.043,
+                            b: 0.06,
+                            a: 1.,
+                        }),
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        self.queue.submit([encoder.finish()]);
+        if let Some(panel) = &mut self.panel {
+            panel.paint(&self.window, &self.device, &self.queue, &color, None);
+        }
+        self.window.pre_present_notify();
+        self.queue.present(frame);
+        Ok(())
+    }
+    pub fn present(
+        &mut self,
+        camera: &Orbit,
+        sky: Option<&rayweft_view::environment::Lighting>,
+    ) -> Result<bool> {
+        let Some(frame) = self.acquire()? else {
+            return Ok(false);
+        };
+        let Some(mesh) = &self.mesh else {
+            return Ok(false);
         };
         let color = frame.texture.create_view(&Default::default());
         if self.last_camera != Some(*camera) {
