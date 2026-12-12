@@ -21,20 +21,43 @@ pub struct Trace {
 
 use crate::native::Snapshot;
 // 每个共享网格一次注册，材质组复用同一份局部几何，实体仅提交全局矩阵。
+// 预览与光追共享同一编码源和内容键，不把展开后的 RGBA 再复制进 ECS。
+fn embedded(bytes: std::sync::Arc<Vec<u8>>) -> threert_render::world::Texture {
+    use threert_render::world::{Texture, TextureSource};
+    Texture {
+        source: TextureSource::Encoded(bytes),
+        srgb: true,
+        wrap: true,
+        repeat: [1.; 2],
+        offset: [0.; 2],
+    }
+}
+
+/// 只供原生模型使用；Encoded 不查文件系统，原始压缩字节仍由文档快照持有。
+pub fn decode_embedded(bytes: std::sync::Arc<Vec<u8>>) -> Result<std::sync::Arc<image::RgbaImage>> {
+    Ok(threert_render::scene::texture_image(&embedded(bytes), Path::new(""))?.1)
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_preview_reuses_rt_pixels() -> Result<()> {
+    use std::sync::Arc;
+    let pixels = image::RgbaImage::from_raw(2, 1, vec![255, 0, 3, 127, 1, 12, 91, 0]).unwrap();
+    let mut buf = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut buf, image::ImageFormat::Png)?;
+    let bytes = buf.into_inner();
+    let preview = decode_embedded(Arc::new(bytes.clone()))?;
+    let (_, rt) = threert_render::scene::texture_image(&embedded(Arc::new(bytes)), Path::new(""))?;
+    assert_eq!(preview.as_raw(), pixels.as_raw());
+    assert!(Arc::ptr_eq(&preview, &rt));
+    assert!(decode_embedded(Arc::new(vec![1, 2, 3])).is_err());
+    Ok(())
+}
 fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
     use std::{collections::HashMap, sync::Arc};
-    use threert_render::world::{Geometry, Texture, TextureSource};
+    use threert_render::world::Geometry;
     for (&id, data) in &src.images {
-        w.set_texture(
-            id.try_into()?,
-            Texture {
-                source: TextureSource::Encoded(data.clone()),
-                srgb: true,
-                wrap: true,
-                repeat: [1.; 2],
-                offset: [0.; 2],
-            },
-        )?;
+        w.set_texture(id.try_into()?, embedded(data.clone()))?;
     }
     for (id, m) in src.materials.iter().enumerate() {
         let [r, g, b, a] = m.color;

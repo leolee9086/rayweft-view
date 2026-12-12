@@ -145,6 +145,8 @@ cargo run --release --locked --bin trace_glb -- model.glb target/still-test --st
 
 ## 贴图预览与基准
 
+Alpha 34 起，原生场景的底色预览和 ThreeRT 通过同一内容键复用 RGBA 像素，不将展开后的像素复制进 ECS。缓存淘汰后可重新解码；同时未命中时不等待另一消费者，仍可能并行解码。原始编码数据保留用于材质编辑和标准导出。
+
 Alpha 33 起，导入线程先交付场景，再派发底色解码任务，不再等待窗口线程完成绘制或处理加载消息；按代次丢弃旧贴图。--stress-rt 的 switch_albedo_us、switch_rt_us 都从当次打开请求开始，分别统计贴图预览和光追首次提交，不含外部进程启动；计算进程内复用时应排除首个模型。若没有独立贴图预览阶段，不记录该项。
 
 Alpha 32 起，Windows Vulkan 层和扩展直接用预分配缓冲区查询，遇到 INCOMPLETE 仍按 ash 的动态枚举流程读取完整结果。设置 THREERT_STANDARD_ENUM=1 可对照原始枚举；--gpu-timing 中 driver_extensions 与 driver_layers 均已包含在 instance 内。

@@ -69,7 +69,7 @@ enum Message {
     Saved(u64, String),
     ImportStage(u64, &'static str),
     Warming(u64),
-    Texture(u64, usize, Result<image::RgbaImage>),
+    Texture(u64, usize, Result<Arc<image::RgbaImage>>),
     Browser(Result<browser::Reply>),
     Sky(u64, Result<Panorama>),
     Traced(u64, Result<Box<Trace>>),
@@ -134,7 +134,7 @@ struct App {
     warming: Option<u64>,
     progress_tick: Instant,
     latest: Arc<std::sync::atomic::AtomicU64>,
-    textures: Vec<(usize, image::RgbaImage)>,
+    textures: Vec<(usize, Arc<image::RgbaImage>)>,
     remaining: usize,
     texture_count: usize,
     texture_logged: bool,
@@ -284,6 +284,7 @@ impl App {
             let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("invalid model: decoder failed")));
             // native_snapshot 已提取完毕。由导入线程移交原有字节，不等待 UI 完成交换链配置或网格上传。
+            let native = result.as_ref().is_ok_and(|m| m.native.is_some());
             let images = result
                 .as_mut()
                 .ok()
@@ -304,9 +305,13 @@ impl App {
                 if !current() {
                     return;
                 }
-                let img = image::load_from_memory(&bytes)
-                    .map(|i| i.into_rgba8())
-                    .map_err(Into::into);
+                let img = if native {
+                    rayweft_view::trace::decode_embedded(bytes)
+                } else {
+                    image::load_from_memory(&bytes)
+                        .map(|i| Arc::new(i.into_rgba8()))
+                        .map_err(Into::into)
+                };
                 if current() {
                     let _ = proxy.send_event(Message::Texture(generation, key, img));
                 }
