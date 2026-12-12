@@ -101,6 +101,15 @@ impl Panel {
                         )
                         .changed();
                     dirty |= ui.checkbox(&mut l.visible, "显示环境背景").changed();
+                    dirty |= ui
+                        .add_enabled(
+                            l.visible,
+                            Slider::new(&mut l.background_ev, -8.0..=8.0)
+                                .text("背景补偿")
+                                .suffix(" EV"),
+                        )
+                        .on_hover_text("只改变相机看到的天球亮度，保留模型受光与反射")
+                        .changed();
                     ui.separator();
                     ui.strong("太阳与阴影");
                     dirty |= ui

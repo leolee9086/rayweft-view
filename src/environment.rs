@@ -20,6 +20,8 @@ pub struct Lighting {
     pub map: Panorama,
     pub yaw: f32,
     pub ev: f32,
+    /// 相对环境光的相机背景补偿，仅影响直接看见的天空。
+    pub background_ev: f32,
     pub visible: bool,
     pub key: f32,
     pub azimuth: f32,
@@ -82,6 +84,7 @@ impl Lighting {
             map,
             yaw: 0.,
             ev: 0.,
+            background_ev: 0.,
             visible: true,
             key: 0.,
             azimuth: 315.,

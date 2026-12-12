@@ -1,6 +1,6 @@
 //! Shared vertical FOV and world-space camera pose for raster and RT.
 use glam::{Mat4, Quat, Vec3};
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Orbit {
     target: Vec3,
     radius: f32,

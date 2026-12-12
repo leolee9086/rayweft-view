@@ -108,6 +108,7 @@ impl Trace {
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
         let mut world = studio(name.to_owned(), camera)?;
+        self.core.set_background_ev(0.);
         self.core
             .open(&world, path.parent().context("GLB parent")?)?;
         world.take_changes();
@@ -140,6 +141,7 @@ impl Trace {
     }
     pub fn environment(&mut self, lighting: &crate::environment::Lighting) -> Result<()> {
         lighting.apply(&mut self.world)?;
+        self.core.set_background_ev(lighting.background_ev);
         self.core.commit(&mut self.world)?;
         self.core.reset_history();
         Ok(())

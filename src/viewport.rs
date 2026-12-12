@@ -27,6 +27,8 @@ pub struct Viewport {
     pub gpu: Option<Gpu>,
     pub trace: Option<Box<Trace>>,
     pub enabled: bool,
+    last_camera: Option<Orbit>,
+    pub samples: u32,
     presenter: Option<Presenter>,
     surface: w::Surface<'static>,
     config: w::SurfaceConfiguration,
@@ -64,6 +66,8 @@ impl Viewport {
             queue: gpu.queue.clone(),
             instance: gpu.instance.clone(),
             enabled: gpu.hwrt,
+            last_camera: None,
+            samples: 0,
             gpu: None,
             trace: None,
             presenter: None,
@@ -86,12 +90,20 @@ impl Viewport {
         }
         self.window.request_redraw();
     }
+    pub fn invalidate(&mut self) {
+        self.samples = 0;
+        self.window.request_redraw();
+    }
+    pub fn settled(&self) -> bool {
+        self.samples >= 128
+    }
     pub fn resize(&mut self) {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return;
         }
         if size.width != self.config.width || size.height != self.config.height {
+            self.invalidate();
             self.config.width = size.width;
             self.config.height = size.height;
             self.surface.configure(&self.device, &self.config);
@@ -212,15 +224,34 @@ impl Viewport {
             Frame::Validation => bail!("surface validation failed"),
         };
         let color = frame.texture.create_view(&Default::default());
+        if self.last_camera != Some(*camera) {
+            self.samples = 0;
+            self.last_camera = Some(*camera);
+        }
+        let settled = self.settled();
         if let Some(trace) = self.trace.as_mut().filter(|_| self.enabled) {
             let width = self.config.width;
             trace.update(*camera, [width, self.config.height])?;
             let presenter = self
                 .presenter
                 .get_or_insert_with(|| Presenter::new(&self.device, self.config.format));
-            trace.core.render(1, |encoder, out| {
-                presenter.draw(&self.device, encoder, out, width, &color)
-            });
+            if settled {
+                // 窗口遮挡恢复或仅有面板变化时复用最后的 GPU 输出，禁止继续注入随机样本。
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                presenter.draw(
+                    &self.device,
+                    &mut encoder,
+                    &trace.core.targets.out,
+                    width,
+                    &color,
+                );
+                self.queue.submit([encoder.finish()]);
+            } else {
+                trace.core.render(1, |encoder, out| {
+                    presenter.draw(&self.device, encoder, out, width, &color)
+                });
+                self.samples += 1;
+            }
         } else {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             self.preview.update_camera(

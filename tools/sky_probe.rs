@@ -33,14 +33,17 @@ fn main() -> Result<()> {
     let camera = Orbit::fit(data.min, data.max, 16. / 9.);
     let mut trace = Trace::open(threert_render::gpu::Gpu::new()?, &path, camera, [640, 360])?;
     let mut previous = None;
+    let mut reference = None;
     for (name, yaw, ev, visible) in [
         ("base", 0., 0., true),
+        ("background", 0., 0., true),
         ("rotate", 140., 0., true),
         ("dim", 140., -2., true),
         ("hidden", 140., -2., false),
     ] {
         sky.yaw = yaw;
         sky.ev = ev;
+        sky.background_ev = if name == "background" { -2. } else { 0. };
         sky.visible = visible;
         let start = std::time::Instant::now();
         trace.environment(&sky)?;
@@ -53,6 +56,28 @@ fn main() -> Result<()> {
         println!("{pixel:?}");
         if let Some(prev) = previous {
             ensure!(pixel != prev, "sky did not change");
+        }
+        let mean = |x: u32, y: u32| -> f32 {
+            let mut sum = 0.;
+            for j in y..y + 24 {
+                for i in x..x + 24 {
+                    let p = img.get_pixel(i, j);
+                    sum += p[0] as f32 + p[1] as f32 + p[2] as f32;
+                }
+            }
+            sum / (24. * 24. * 3.)
+        };
+        let (bg, model) = (mean(20, 20), mean(310, 145));
+        println!("background={bg:.2} interior={model:.2}");
+        if name == "base" {
+            reference = Some((bg, model));
+        }
+        if name == "background" {
+            let (sky0, model0) = reference.unwrap();
+            ensure!(
+                bg < sky0 * 0.8 && (model - model0).abs() < 8.,
+                "background compensation changed subject or missed sky"
+            );
         }
         previous = Some(pixel);
         img.save(dir.join(format!("{name}.png")))?;

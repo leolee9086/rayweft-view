@@ -80,6 +80,8 @@ struct App {
     first: bool,
     smoke: bool,
     rt_smoke: bool,
+    idle_test: bool,
+    frozen: Option<image::RgbaImage>,
     benchmark: Option<benchmark::OrbitRun>,
     ctrl: bool,
     capture: bool,
@@ -124,7 +126,7 @@ impl App {
                 view.window.set_title(&format!("Rayweft View · HDR: {e}"));
                 return;
             }
-            view.window.request_redraw();
+            view.invalidate();
         }
         if let Some(w) = &self.window {
             w.set_title(&format!(
@@ -209,6 +211,7 @@ impl App {
         if self.parked.is_none() && view.gpu.is_none() {
             return;
         }
+        let lighting = self.lighting.clone();
         let prior = self.parked.take();
         let gpu = view.gpu.take();
         let (id, path, camera) = (model.id, model.path.clone(), model.camera);
@@ -232,7 +235,16 @@ impl App {
                     )?))
                 }
             };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+            // 第一次分派可能触发驱动编译，让窗口继续响应预览操作。
+            let warm = || -> Result<Box<Trace>> {
+                let mut trace = build()?;
+                if let Some(sky) = lighting {
+                    trace.environment(&sky)?;
+                }
+                trace.core.render(1, |_, _| {});
+                Ok(trace)
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(warm))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("RT initialization panicked")));
             let _ = proxy.send_event(Message::Traced(id, result));
         });
@@ -341,6 +353,7 @@ impl ApplicationHandler<Message> for App {
                             return;
                         }
                         view.trace = Some(trace);
+                        view.invalidate();
                         if let Some(lighting) = self.lighting.clone() {
                             self.set_lighting(lighting);
                             return;
@@ -532,6 +545,7 @@ impl ApplicationHandler<Message> for App {
             {
                 if view.trace.is_some() {
                     view.enabled = !view.enabled;
+                    view.invalidate();
                     let mode = if view.enabled { "RT" } else { "Preview" };
                     view.window.set_title(&format!("{} · {mode}", model.title));
                     view.window.request_redraw();
@@ -615,7 +629,56 @@ impl ApplicationHandler<Message> for App {
                             if self.rt_frames == 1 {
                                 println!("rt_present_submitted={:?}", self.start.elapsed());
                             }
-                            view.window.request_redraw();
+                            if !view.settled() {
+                                view.window.request_redraw();
+                            }
+                            if self.idle_test {
+                                if !view.settled() && self.frozen.is_none() && self.frames == 0 {
+                                    view.window.request_redraw();
+                                    return;
+                                }
+                                self.frames += 1;
+                                if self.frames == 1 || self.frames == 17 {
+                                    println!("present={} samples={}", self.rt_frames, view.samples);
+                                    let pixels = match view.capture(&model.camera) {
+                                        Ok(img) => img,
+                                        Err(e) => return self.fail(el, e),
+                                    };
+                                    if let Some(before) = self.frozen.take() {
+                                        if pixels != before {
+                                            println!(
+                                                "diff={}",
+                                                pixels
+                                                    .pixels()
+                                                    .zip(before.pixels())
+                                                    .filter(|(a, b)| a != b)
+                                                    .count()
+                                            );
+                                            return self.fail(
+                                                el,
+                                                anyhow::anyhow!("settled pixels changed"),
+                                            );
+                                        }
+                                        model.camera.rotate(50., 10.);
+                                    } else {
+                                        self.frozen = Some(pixels);
+                                    }
+                                }
+                                if self.frames == 18 {
+                                    if view.samples != 1 {
+                                        return self.fail(
+                                            el,
+                                            anyhow::anyhow!("camera failed to wake renderer"),
+                                        );
+                                    }
+                                    println!("settled=128 identical_redraws=16 resumed=1");
+                                    self.frames = 4;
+                                    el.exit();
+                                    return;
+                                }
+                                view.window.request_redraw();
+                                return;
+                            }
                         }
                         if first_preview && !self.tracing && view.trace.is_none() {
                             if self.rt_smoke && !view.enabled {
@@ -749,7 +812,11 @@ fn run(start: Instant, importer: Arc<GlbImporter>, catalog: Arc<Catalog>) -> Res
     let first = args.next();
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
     let stress = first.as_deref() == Some(std::ffi::OsStr::new("--stress-rt"));
-    let rt_smoke = stress || bench || first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
+    let idle_test = first.as_deref() == Some(std::ffi::OsStr::new("--smoke-idle"));
+    let rt_smoke = idle_test
+        || stress
+        || bench
+        || first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
     let smoke = rt_smoke || first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
     let file = if smoke {
         Some(args.next().context("--smoke requires a GLB path")?)
@@ -807,6 +874,8 @@ fn run(start: Instant, importer: Arc<GlbImporter>, catalog: Arc<Catalog>) -> Res
         first: false,
         smoke,
         rt_smoke,
+        idle_test,
+        frozen: None,
         benchmark: bench.then(benchmark::OrbitRun::default),
         ctrl: false,
         capture: false,
