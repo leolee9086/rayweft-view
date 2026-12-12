@@ -1,6 +1,6 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
@@ -44,7 +44,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 winit = "0.30"
 pollster = "0.4"
 serde_json = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "exr"] }
+serde = { version = "1", features = ["derive"] }
+ureq = "3"
+md5 = "0.8"
+tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "exr", "webp"] }
 threert-render = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c", default-features = false }
 wgpu = "30"
 

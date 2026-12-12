@@ -5,6 +5,7 @@ use rayweft_view::environment::Lighting;
 use winit::{event::WindowEvent, window::Window};
 
 pub struct Panel {
+    pub browser: crate::browser::Browser,
     state: egui_winit::State,
     renderer: Renderer,
     pub open: bool,
@@ -48,7 +49,11 @@ impl Panel {
             open: true,
             pending: None,
             pick: false,
+            browser: Default::default(),
         }
+    }
+    pub fn reply(&mut self, r: anyhow::Result<crate::browser::Reply>) {
+        self.browser.reply(self.state.egui_ctx(), r);
     }
     pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
         let response = self.state.on_window_event(window, event);
@@ -68,12 +73,14 @@ impl Panel {
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();
         let output = ctx.run_ui(raw, |root| {
+            self.browser.show(root.ctx());
             egui::Window::new("环境光照")
                 .default_width(280.)
                 .anchor(egui::Align2::RIGHT_TOP, [-14., 14.])
                 .resizable(false)
                 .open(&mut self.open)
                 .show(root.ctx(), |ui| {
+                    self.browser.button(ui);
                     if ui.button("打开 HDR / EXR…").clicked() {
                         self.pick = true;
                     }

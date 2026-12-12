@@ -1,4 +1,6 @@
 mod benchmark;
+mod browser;
+use rayweft_view::catalog::{Catalog, CatalogPlugin};
 mod panel;
 use rayweft_view::environment::{Lighting, Panorama};
 mod present;
@@ -36,6 +38,7 @@ struct Loaded {
     raster: RasterData,
 }
 enum Message {
+    Browser(Result<browser::Reply>),
     Sky(u64, Result<Panorama>),
     Traced(u64, Result<Box<Trace>>),
     Device(viewport::Graphics),
@@ -61,6 +64,7 @@ struct App {
     start: Instant,
     proxy: EventLoopProxy<Message>,
     importer: Arc<GlbImporter>,
+    catalog: Arc<Catalog>,
     window: Option<Arc<Window>>,
     view: Option<Viewport>,
     pending: Option<Loaded>,
@@ -87,6 +91,28 @@ struct App {
     error: Option<anyhow::Error>,
 }
 impl App {
+    fn request(&mut self, request: browser::Request) {
+        use browser::{Reply, Request};
+        if matches!(request, Request::Apply(..)) {
+            self.sky_id += 1;
+        }
+        let sky_id = self.sky_id;
+        let provider = self.catalog.clone();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let r = match request {
+                Request::List(refresh) => provider.list(refresh).map(Reply::List),
+                Request::Thumb(entry) => provider
+                    .thumbnail(&entry)
+                    .map(|img| Reply::Thumb(entry.id, img)),
+                Request::Apply(id, res) => provider.load(&id, &res).map(|map| {
+                    let _ = proxy.send_event(Message::Sky(sky_id, Ok(map)));
+                    Reply::Applied
+                }),
+            };
+            let _ = proxy.send_event(Message::Browser(r));
+        });
+    }
     fn set_lighting(&mut self, next: Lighting) {
         if let Some(view) = &mut self.view
             && let Some(trace) = &mut view.trace
@@ -279,6 +305,15 @@ impl ApplicationHandler<Message> for App {
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
         match event {
+            Message::Browser(r) => {
+                if let Some(view) = &mut self.view
+                    && let Some(panel) = &mut view.panel
+                {
+                    panel.reply(r);
+                    view.window.request_redraw();
+                }
+                return;
+            }
             Message::Sky(id, result) => {
                 if id == self.sky_id {
                     match result {
@@ -604,6 +639,10 @@ impl ApplicationHandler<Message> for App {
                             println!("captured={}", path.display());
                         }
                         if let Some(panel) = &mut view.panel {
+                            if let Some(req) = panel.browser.request.take() {
+                                self.request(req);
+                                return;
+                            }
                             if let Some(lighting) = panel.pending.take() {
                                 self.set_lighting(lighting);
                                 return;
@@ -705,7 +744,7 @@ impl ApplicationHandler<Message> for App {
         }
     }
 }
-fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
+fn run(start: Instant, importer: Arc<GlbImporter>, catalog: Arc<Catalog>) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
@@ -752,6 +791,7 @@ fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
         start,
         proxy: events.create_proxy(),
         importer,
+        catalog,
         window: None,
         view: None,
         pending: None,
@@ -809,10 +849,21 @@ fn main() -> Result<(), BoxError> {
         .build()?;
     let ctx = Context::new();
     let plugin = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ImportPlugin, ())))?;
-    let result = ctx
-        .try_service::<GlbImporter>()
-        .map_err(anyhow::Error::from)
-        .and_then(|importer| run(start, importer));
+    let catalog = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(CatalogPlugin, ())));
+    let result = match catalog {
+        Ok(handle) => {
+            let run_result = (|| -> Result<()> {
+                run(
+                    start,
+                    ctx.try_service::<GlbImporter>()?,
+                    ctx.try_service::<Catalog>()?,
+                )
+            })();
+            let cleanup = runtime.block_on(handle.dispose());
+            run_result.and(cleanup.map_err(Into::into))
+        }
+        Err(e) => Err(e.into()),
+    };
     runtime.block_on(plugin.dispose())?;
     result.map_err(Into::into)
 }
