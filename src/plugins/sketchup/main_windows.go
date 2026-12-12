@@ -206,7 +206,7 @@ func main() {
 	walked := time.Since(started)
 	updates.Publish(3)
 	e.send(os.Stdout)
-	report, err := json.Marshal(obj{"sdk_ms": loaded.Milliseconds(), "geometry_ms": (walked - loaded - e.textureTime).Milliseconds(), "textures_ms": e.textureTime.Milliseconds(), "serialize_ms": (time.Since(started) - walked).Milliseconds(), "triangles": e.triangles, "sourceTriangles": e.sourceTriangles, "nodes": len(e.nodes), "meshes": len(e.meshes), "materials": len(e.materials), "textures": len(e.images), "warnings": warnings})
+	report, err := json.Marshal(obj{"vertices_in": e.vertices.before, "vertices_out": e.vertices.after, "sdk_ms": loaded.Milliseconds(), "geometry_ms": (walked - loaded - e.textureTime).Milliseconds(), "textures_ms": e.textureTime.Milliseconds(), "serialize_ms": (time.Since(started) - walked).Milliseconds(), "triangles": e.triangles, "sourceTriangles": e.sourceTriangles, "nodes": len(e.nodes), "meshes": len(e.meshes), "materials": len(e.materials), "textures": len(e.images), "warnings": warnings})
 	must(err)
 	fmt.Fprintln(os.Stderr, string(report))
 }
@@ -231,6 +231,7 @@ func scratch[T any](buf *[]T, n int) []T {
 }
 
 type exporter struct {
+	vertices                   compactScratch
 	positions, normals, coords []vec
 	faceIndices                []uintptr
 	scales                     map[ref][2]float64
@@ -366,6 +367,7 @@ func (e *exporter) mesh(entities, inherited ref, name string) int {
 	parts := make([]*batch, 0, len(ids))
 	for _, id := range ids {
 		b := batches[id]
+		e.vertices.compact(b)
 		b.material = uint32(id)
 		parts = append(parts, b)
 	}
