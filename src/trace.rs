@@ -138,6 +138,12 @@ impl Trace {
         }
         Ok(())
     }
+    pub fn environment(&mut self, lighting: &crate::environment::Lighting) -> Result<()> {
+        lighting.apply(&mut self.world)?;
+        self.core.commit(&mut self.world)?;
+        self.core.reset_history();
+        Ok(())
+    }
     pub fn snapshot(&self) -> Result<image::RgbaImage> {
         let mut pixels = self.core.read_bgra()?;
         for p in pixels.chunks_exact_mut(4) {

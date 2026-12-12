@@ -1,0 +1,38 @@
+# 在仓库根目录运行。使用当前锁定的依赖树，同时收集第三方声明。
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$true
+$meta=cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
+$app=$meta.packages | Where-Object name -eq 'rayweft-view'
+$tag="v$($app.version)"
+$name="rayweft-view-$tag-windows-x64"
+$dest="target/$name"
+New-Item -ItemType Directory -Path $dest | Out-Null
+Copy-Item -LiteralPath 'target/release/rayweft-view.exe','LICENSE','README.md' -Destination $dest
+Copy-Item -LiteralPath 'presets','third-party' -Destination $dest -Recurse
+$engine=$meta.packages | Where-Object name -eq 'threert-render'
+$root=Split-Path (Split-Path $engine.manifest_path)
+Copy-Item -LiteralPath "$root/THIRD_PARTY_NOTICES.md" -Destination "$dest/third-party/ThreeRT-NOTICES.md"
+$notices="$dest/third-party/DEPENDENCIES.txt"
+"对应源码及构建说明：https://github.com/leolee9086/rayweft-view/tree/$tag" | Set-Content -LiteralPath $notices -Encoding utf8
+$seen=@{}
+foreach($p in ($meta.packages | Sort-Object name,version)){
+    $base=Split-Path $p.manifest_path
+    $files=@(Get-ChildItem -LiteralPath $base -File | Where-Object Name -Match '^(LICEN[CS]E|COPYING|NOTICE)')
+    if($p.name -eq 'rquickjs-sys'){$files+=@(Get-ChildItem -Path "$base/quickjs/LICENSE*" -File)}
+    $entry="$($p.name) $($p.version) | $($p.license) | $($p.repository) | $($p.authors -join '; ')"
+    foreach($file in $files){
+        $hash=(Get-FileHash -LiteralPath $file.FullName).Hash
+        if(!$seen.ContainsKey($hash)){
+            $seen[$hash]="$($p.name)-$($p.version)-$($file.Name)-$($hash.Substring(0,8)).txt"
+            Copy-Item -LiteralPath $file.FullName -Destination "$dest/third-party/$($seen[$hash])"
+        }
+        $entry+=" | $($seen[$hash])"
+    }
+    $entry | Add-Content -LiteralPath $notices -Encoding utf8
+}
+foreach($repo in 'dshbox/cordis-rs','DelSkayn/rquickjs','sourcefrog/cargo-mutants'){
+    $text=gh api "repos/$repo/license" -H 'Accept: application/vnd.github.raw+json'
+    $text | Set-Content -LiteralPath "$dest/third-party/$(Split-Path $repo -Leaf)-LICENSE.txt" -Encoding utf8
+}
+Compress-Archive -LiteralPath $dest -DestinationPath "$dest.zip"
+Get-FileHash -LiteralPath "$dest.zip" | Format-List

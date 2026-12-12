@@ -1,33 +1,39 @@
-# Rayweft View · 光纬看模
+# 光纬看模 · Rayweft View
 
-A local GLB viewer in development. The goal is to let you orbit a model while the GPU prepares real-time path tracing, then switch to the traced image without moving the camera.
+一个面向本地 GLB 模型的开源 Windows 查看器。先显示可操作的几何预览，后台准备实时路径追踪。支持硬件光追时，窗口会自动切换到带 PBR 贴图的画面。
 
-**Status: development build.** Open a static GLB with embedded PNG/JPEG images and triangle meshes. The initial raster preview shows basic color factors. On hardware supporting ray queries the viewer builds ThreeRT in the background, then switches to live path tracing. Press R to toggle after initialization. The first shader compilation can take tens of seconds. Use `--smoke-rt` before a model path to test four traced frames with camera motion.
+[下载 Windows x64 预发行版](https://github.com/leolee9086/rayweft-view/releases) · [源代码](https://github.com/leolee9086/rayweft-view)
 
-## Open a model
+## 快速上手
+
+将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入自包含的静态 GLB，或按 Ctrl+O。首版支持三角形网格与内嵌 PNG、JPEG。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
+
+| 操作 | 功能 |
+| --- | --- |
+| 左键拖动 / 右键拖动 / 滚轮 | 环绕 / 平移 / 缩放 |
+| F / I | 重新取景 / 标题栏信息 |
+| R | 光追就绪后切换预览与光追 |
+| Ctrl+S | 在模型目录保存 PNG，保留同名旧图 |
+| 拖入等距柱状 HDR 或 EXR | 替换光追天球，保留当前模型和相机 |
+| [ 和 ] | 天球旋转，每次 5° |
+| - 和 + | 天球曝光，每次 0.5 EV |
+| B / L | 切换背景显示 / 切换附加主光 |
+
+预览仅显示基础色。天球照明在光追路径生效。建议使用 2:1 全景图，单张上限 3400 万像素。此版本处于早期验证阶段，环境面板、在线资源浏览及高级参数仍在开发。大型模型及首次光追编译可能提高内存使用量。
+
+## 构建与验证
+
+安装稳定版 Rust、Windows MSVC 构建工具和显卡驱动。在仓库根目录执行：
 
 ```sh
-cargo run --release --locked -- "path/to/model.glb"
+cargo run --release --locked -- "model.glb"
+cargo test --release --locked --lib --test glb
+cargo run --release --locked --bin rt_probe
+cargo run --release --locked -- --bench-rt "model.glb"
 ```
 
-Drop a GLB onto the window to switch models. Left drag orbits, right drag pans, the wheel zooms, and F frames the scene. For an automated window smoke test, pass `--smoke` before the file path. This submits four frames, exercising orbit, pan and zoom, then exits. The reported time measures submission from application entry, not physical display latency.
+应用在 src 中，tools 仅放开发验证入口与合成数据生成器。Cordis 管理导入服务，Bevy ECS 保存文档，wgpu 显示几何预览，ThreeRT 提供原生光追。根清单锁定与 ThreeRT 匹配的 wgpu 补丁，升级时应同步更新。
 
-## Run the hardware probe
+## 许可
 
-Use a current stable Rust toolchain with the native build tools for your platform. On Windows use the MSVC toolchain and a current Vulkan GPU driver.
-
-```sh
-cargo run --locked --release --example rt_probe
-```
-
-The probe creates a small emissive triangle in memory and moves a camera over 13 frames. It requires hardware ray queries. It checks the displacement of red pixels at three positions and fails if a camera edit rebuilds the scene. Readbacks deliberately synchronize with the GPU; timings are diagnostic, not viewer FPS.
-
-## Design
-
-- **First image:** lightweight raster preview with the same camera as the tracer.
-- **Scene:** one authoritative Bevy ECS world per document; Cordis owns service lifetimes.
-- **Rendering:** [ThreeRT](https://github.com/meshy-dev/ThreeRT) as a native Rust library. The root manifest pins its patched dependencies because Cargo ignores patches in dependency manifests. Update them together.
-
-## License
-
-Rayweft View is licensed under the [GNU Affero General Public License version 3 only](LICENSE) (SPDX: `AGPL-3.0-only`). Third-party dependencies retain their respective licenses.
+光纬看模采用 [GNU Affero General Public License 第 3 版](LICENSE)（AGPL-3.0-only）。第三方组件遵循各自许可。渲染预设来自 [ThreeRT](https://github.com/meshy-dev/ThreeRT)，见 [原始许可](third-party/ThreeRT-LICENSE)。

@@ -1,4 +1,5 @@
 mod benchmark;
+use rayweft_view::environment::{Lighting, Panorama};
 mod present;
 mod viewport;
 fn save_png(path: &std::path::Path, img: image::RgbaImage) -> Result<()> {
@@ -34,6 +35,7 @@ struct Loaded {
     raster: RasterData,
 }
 enum Message {
+    Sky(u64, Result<Panorama>),
     Traced(u64, Result<Box<Trace>>),
     Device(viewport::Graphics),
     Engine(Box<Result<Gpu>>),
@@ -63,6 +65,8 @@ struct App {
     pending: Option<Loaded>,
     active: Option<ActiveModel>,
     generation: u64,
+    sky_id: u64,
+    lighting: Option<Lighting>,
     loading: bool,
     queued: Option<PathBuf>,
     stress: Vec<PathBuf>,
@@ -82,7 +86,38 @@ struct App {
     error: Option<anyhow::Error>,
 }
 impl App {
+    fn set_lighting(&mut self, next: Lighting) {
+        if let Some(view) = &mut self.view
+            && let Some(trace) = &mut view.trace
+        {
+            if let Err(e) = trace.environment(&next) {
+                if let Some(previous) = &self.lighting {
+                    let _ = trace.environment(previous);
+                }
+                view.window.set_title(&format!("Rayweft View · HDR: {e}"));
+                return;
+            }
+            view.window.request_redraw();
+        }
+        if let Some(w) = &self.window {
+            w.set_title(&format!(
+                "Rayweft View · {} · {:.0}° · {:+.1} EV · Sun {:.1}",
+                next.map.name, next.yaw, next.ev, next.key
+            ));
+        }
+        self.lighting = Some(next);
+    }
     fn open(&mut self, path: PathBuf) {
+        if Panorama::accepts(&path) {
+            self.sky_id += 1;
+            let id = self.sky_id;
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let result = Panorama::load(&path);
+                let _ = proxy.send_event(Message::Sky(id, result));
+            });
+            return;
+        }
         self.generation += 1;
         self.pending = None;
         // 最多一个进行中的导入与一个最新请求，快速拖放不会无限创建解码线程。
@@ -230,7 +265,7 @@ impl ApplicationHandler<Message> for App {
         }
         match el.create_window(
             Window::default_attributes()
-                .with_title("Rayweft View · Drop a GLB")
+                .with_title("Rayweft View · Drop a GLB or press Ctrl+O")
                 .with_inner_size(if self.benchmark.is_some() {
                     winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
                 } else {
@@ -243,6 +278,15 @@ impl ApplicationHandler<Message> for App {
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
         match event {
+            Message::Sky(id, result) => {
+                if id == self.sky_id {
+                    match result {
+                        Ok(map) => self.set_lighting(Lighting::new(map)),
+                        Err(e) => self.model_error(el, e),
+                    }
+                }
+                return;
+            }
             Message::Traced(id, result) => {
                 self.tracing = false;
                 let (Some(view), Some(model)) = (&mut self.view, &self.active) else {
@@ -256,6 +300,10 @@ impl ApplicationHandler<Message> for App {
                             return;
                         }
                         view.trace = Some(trace);
+                        if let Some(lighting) = self.lighting.clone() {
+                            self.set_lighting(lighting);
+                            return;
+                        }
                         if view.enabled {
                             view.window.set_title(&format!("{} · RT", model.title));
                         }
@@ -338,6 +386,53 @@ impl ApplicationHandler<Message> for App {
                 el.exit();
                 return;
             }
+            #[cfg(windows)]
+            WindowEvent::KeyboardInput { event, .. }
+                if self.ctrl
+                    && event.state.is_pressed()
+                    && !event.repeat
+                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("o")) =>
+            {
+                self.ctrl = false;
+                if let Some(window) = &self.window
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_parent(window.as_ref())
+                        .add_filter("Model or panorama", &["glb", "hdr", "exr"])
+                        .pick_file()
+                {
+                    self.open(path);
+                }
+                return;
+            }
+            WindowEvent::KeyboardInput { ref event, .. }
+                if event.state.is_pressed() && !self.ctrl && self.lighting.is_some() =>
+            {
+                let mut l = self.lighting.clone().unwrap();
+                let key = event.logical_key.to_text().unwrap_or("");
+                let changed = match key {
+                    "[" | "]" => {
+                        l.yaw = (l.yaw + if key == "[" { -5. } else { 5. }).rem_euclid(360.);
+                        true
+                    }
+                    "-" | "=" | "+" => {
+                        l.ev = (l.ev + if key == "-" { -0.5 } else { 0.5 }).clamp(-12., 12.);
+                        true
+                    }
+                    "b" | "B" => {
+                        l.visible = !l.visible;
+                        true
+                    }
+                    "l" | "L" => {
+                        l.key = if l.key > 0. { 0. } else { 2.5 };
+                        true
+                    }
+                    _ => false,
+                };
+                if changed {
+                    self.set_lighting(l);
+                    return;
+                }
+            }
             WindowEvent::DroppedFile(path) => {
                 self.open(path);
                 return;
@@ -380,6 +475,21 @@ impl ApplicationHandler<Message> for App {
             {
                 self.capture = true;
                 view.window.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state.is_pressed()
+                    && !event.repeat
+                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("i")) =>
+            {
+                let mode = if view.trace.is_some() && view.enabled {
+                    "Hardware RT"
+                } else {
+                    "Preview"
+                };
+                view.window.set_title(&format!(
+                    "{} · {}×{} · {} · {} RT frames",
+                    model.title, size.width, size.height, mode, self.rt_frames
+                ));
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
@@ -593,6 +703,8 @@ fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
         pending: None,
         active: None,
         generation: 0,
+        sky_id: 0,
+        lighting: None,
         loading: false,
         queued: None,
         stress: models,
@@ -619,6 +731,13 @@ fn run(start: Instant, importer: Arc<GlbImporter>) -> Result<()> {
         app.open(path.into());
     }
     events.run_app(&mut app)?;
+    if smoke {
+        println!("event_loop_exit={:?}", start.elapsed());
+    }
+    drop(app.view.take());
+    if smoke {
+        println!("renderer_dropped={:?}", start.elapsed());
+    }
     if let Some(e) = app.error {
         return Err(e);
     }

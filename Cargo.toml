@@ -1,10 +1,34 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-dev"
+version = "0.1.0-alpha.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
 publish = false
+default-run = "rayweft-view"
+
+[[bin]]
+name = "inspect"
+path = "tools/inspect.rs"
+
+[[bin]]
+name = "rt_probe"
+path = "tools/rt_probe.rs"
+
+[[bin]]
+name = "trace_glb"
+path = "tools/trace_glb.rs"
+
+[[bin]]
+name = "large_fixture"
+path = "tools/large_fixture.rs"
+
+[[bin]]
+name = "sky_probe"
+path = "tools/sky_probe.rs"
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.18", default-features = false }
 
 [dependencies]
 anyhow = "1"
@@ -17,13 +41,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 winit = "0.30"
 pollster = "0.4"
 serde_json = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "exr"] }
 threert-render = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c", default-features = false }
 wgpu = "30"
 
 # Cargo 只采用根清单的补丁。保持与 renderer/Cargo.toml 一致，
 # 包括增量 TLAS 与定时呈现所需的 wgpu 扩展。
 [patch.crates-io]
+
 glamx = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c" }
 parry3d = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c" }
 wgpu = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "356ed0ae1a9c0bba99ba4f8980620a93ed85116c" }
