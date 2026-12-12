@@ -145,6 +145,8 @@ cargo run --release --locked --bin trace_glb -- model.glb target/still-test --st
 
 ## 贴图预览与基准
 
+Alpha 28 起，预览绘制不再自行触发下一帧，建场进度按约 100 ms 唤醒；输入和光追采样仍独立触发。后台加速结构提交及回读期间预览尝试非阻塞获取设备许可，忙时推迟绘制。退出时分阶段释放场景、预览、交换链与设备。
+
 Alpha 27 起，可先用同一可执行文件和导入插件打开样本预热，再执行：
 
 ```powershell

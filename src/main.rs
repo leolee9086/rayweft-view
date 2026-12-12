@@ -657,6 +657,7 @@ impl ApplicationHandler<Message> for App {
                 };
                 match *result {
                     Ok(gpu) => {
+                        view.transfer_gate = Some(gpu.transfer_gate());
                         view.gpu = Some(gpu);
                         if !self.first && self.active.is_some() {
                             self.build_rt();
@@ -1497,7 +1498,9 @@ fn run(
     if smoke {
         println!("event_loop_exit={:?}", start.elapsed());
     }
-    drop(app.view.take());
+    if let Some(view) = app.view.take() {
+        view.shutdown(start, smoke);
+    }
     if smoke {
         println!("renderer_dropped={:?}", start.elapsed());
     }

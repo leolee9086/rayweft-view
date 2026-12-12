@@ -112,7 +112,10 @@ impl Panel {
             window.request_redraw();
             return true;
         }
-        if response.repaint {
+        // egui-winit 对 RedrawRequested 本身也返回 repaint=true，但本次事件
+        // 已经会绘制。再次请求会把空闲预览变成无条件垂直同步循环。
+        // 输入、进度、光追累积和 egui 自身动画仍由各自的唤醒源调度。
+        if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             window.request_redraw();
         }
         response.consumed

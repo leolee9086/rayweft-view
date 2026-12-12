@@ -25,6 +25,7 @@ pub struct Viewport {
     device: w::Device,
     queue: w::Queue,
     pub gpu: Option<Gpu>,
+    pub transfer_gate: Option<Arc<std::sync::Mutex<()>>>,
     pub trace: Option<Box<Trace>>,
     pub enabled: bool,
     last_camera: Option<Orbit>,
@@ -77,6 +78,7 @@ impl Viewport {
             last_camera: None,
             samples: 0,
             gpu: None,
+            transfer_gate: None,
             trace: None,
             presenter: None,
             surface,
@@ -106,6 +108,43 @@ impl Viewport {
     pub fn finish_measurement(&self) -> Result<()> {
         self.device.poll(w::PollType::wait_indefinitely())?;
         Ok(())
+    }
+    /// 退出时仍持有原生窗口和交换链。先排空最后几次提交，再按渲染依赖顺序
+    /// 销毁场景和窗口资源，不让设备析构承担仍在飞行的帧。
+    pub fn shutdown(mut self, start: std::time::Instant, log: bool) {
+        if let Err(e) = self.device.poll(w::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(3)),
+        }) {
+            eprintln!("退出排空队列: {e}");
+        }
+        if log {
+            println!("queue_drained={:?}", start.elapsed());
+        }
+        drop(self.trace.take());
+        if log {
+            println!("scene_dropped={:?}", start.elapsed());
+        }
+        drop((
+            self.panel.take(),
+            self.presenter.take(),
+            self.preview,
+            self.depth,
+            self.mesh.take(),
+            self.gpu.take(),
+        ));
+        if log {
+            println!("preview_dropped={:?}", start.elapsed());
+        }
+        drop(self.surface);
+        if log {
+            println!("surface_dropped={:?}", start.elapsed());
+        }
+        drop(self.queue);
+        drop(self.device);
+        if log {
+            println!("device_dropped={:?}", start.elapsed());
+        }
     }
     pub fn settled(&self) -> bool {
         self.samples >= 128
@@ -267,6 +306,14 @@ impl Viewport {
         sky: Option<&rayweft_view::environment::Lighting>,
         materials: Option<&rayweft_material_panel::PanelClient>,
     ) -> Result<bool> {
+        // 只在后台建场时竞争；不能拿着交换链帧等待另一个线程的提交。
+        let gate = self.transfer_gate.clone().filter(|_| self.trace.is_none());
+        let _lease = match gate.as_ref().map(|gate| gate.try_lock()) {
+            Some(Err(std::sync::TryLockError::WouldBlock)) => return Ok(false),
+            Some(Err(std::sync::TryLockError::Poisoned(e))) => Some(e.into_inner()),
+            Some(Ok(lock)) => Some(lock),
+            None => None,
+        };
         let Some(frame) = self.acquire()? else {
             return Ok(false);
         };
