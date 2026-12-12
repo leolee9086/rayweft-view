@@ -217,7 +217,7 @@ impl App {
         }
         eprintln!("{e:#}");
         if let Some(w) = &self.window {
-            w.set_title(&format!("Rayweft View · {e} · Drop another GLB / FBX"));
+            w.set_title(&format!("Rayweft View · {e} · Drop another model"));
         }
     }
     // 同一时刻只允许一个构建任务。拖放切换时旧结果仅提供可复用的 GPU 核心。
@@ -335,7 +335,7 @@ impl ApplicationHandler<Message> for App {
         }
         match el.create_window(
             Window::default_attributes()
-                .with_title("Rayweft View · Drop GLB / FBX or press Ctrl+O")
+                .with_title("Rayweft View · Drop a model or press Ctrl+O")
                 .with_inner_size(if self.benchmark.is_some() {
                     winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
                 } else {

@@ -28,6 +28,23 @@ impl ModelFormat for Fbx {
         crate::fbx::open(path)
     }
 }
+macro_rules! format_plugin {
+    ($name:ident,$ext:literal,$load:path) => {
+        pub struct $name;
+        impl ModelFormat for $name {
+            fn extensions(&self) -> &'static [&'static str] {
+                &[$ext]
+            }
+            fn open(&self, path: &Path) -> Result<Document> {
+                $load(path)
+            }
+        }
+    };
+}
+format_plugin!(Obj, "obj", crate::formats::obj);
+format_plugin!(Gltf, "gltf", crate::formats::gltf);
+format_plugin!(Stl, "stl", crate::formats::stl);
+format_plugin!(Ply, "ply", crate::formats::ply);
 #[derive(Default)]
 pub struct Importers(Vec<Arc<dyn ModelFormat>>);
 impl Service for Importers {
@@ -74,6 +91,10 @@ impl Plugin for ImportPlugin {
         let mut formats = Importers::default();
         formats.register(Glb).expect("GLB 插件冲突");
         formats.register(Fbx).expect("FBX 插件冲突");
+        formats.register(Obj).expect("OBJ 插件冲突");
+        formats.register(Gltf).expect("glTF 插件冲突");
+        formats.register(Stl).expect("STL 插件冲突");
+        formats.register(Ply).expect("PLY 插件冲突");
         let _publication = ctx.provide(Arc::new(formats))?;
         Ok(())
     }

@@ -3,6 +3,7 @@ pub mod camera;
 pub mod catalog;
 pub mod environment;
 mod fbx;
+mod formats;
 pub mod import;
 pub mod preview;
 pub mod scene;

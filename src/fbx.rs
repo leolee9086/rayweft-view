@@ -141,8 +141,8 @@ impl Asset {
         self.material_ids.insert(key, id);
         Ok(id)
     }
-    fn finish(mut self) -> Result<Vec<u8>> {
-        ensure!(!self.primitives.is_empty(), "FBX 中没有可显示的静态网格");
+    fn finish(self) -> Result<Vec<u8>> {
+        ensure!(!self.primitives.is_empty(), "模型中没有可显示的静态网格");
         let mut doc = json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":self.primitives}],"accessors":self.accessors,"buffers":[{"byteLength":self.bin.len()}],"bufferViews":self.views});
         if !self.images.is_empty() {
             doc["images"] = Value::Array(self.images);
@@ -151,26 +151,39 @@ impl Asset {
         if !self.materials.is_empty() {
             doc["materials"] = Value::Array(self.materials);
         }
-        let mut header = serde_json::to_vec(&doc)?;
-        pad(&mut header, b' ');
-        pad(&mut self.bin, 0);
-        let len = 28 + header.len() + self.bin.len();
-        ensure!(len <= LIMIT, "FBX 渲染资产超出预算");
-        let mut out = Vec::with_capacity(len);
-        for n in [0x46546c67, 2, len as u32, header.len() as u32, 0x4e4f534a] {
-            out.extend(n.to_le_bytes());
-        }
-        out.extend(header);
-        out.extend((self.bin.len() as u32).to_le_bytes());
-        out.extend(*b"BIN\0");
-        out.append(&mut self.bin);
-        Ok(out)
+        pack(doc, self.bin)
     }
+}
+pub(crate) fn pack(doc: Value, mut bin: Vec<u8>) -> Result<Vec<u8>> {
+    let mut header = serde_json::to_vec(&doc)?;
+    pad(&mut header, b' ');
+    pad(&mut bin, 0);
+    let len = 28 + header.len() + bin.len();
+    ensure!(len <= LIMIT, "模型渲染资产超出预算");
+    let mut out = Vec::with_capacity(len);
+    for n in [0x46546c67, 2, len as u32, header.len() as u32, 0x4e4f534a] {
+        out.extend(n.to_le_bytes());
+    }
+    out.extend(header);
+    out.extend((bin.len() as u32).to_le_bytes());
+    out.extend(*b"BIN\0");
+    out.append(&mut bin);
+    Ok(out)
 }
 
 pub(crate) fn convert(bytes: &[u8], dir: &Path) -> Result<Vec<u8>> {
+    convert_mesh(bytes, dir, None)
+}
+pub(crate) fn convert_mesh(bytes: &[u8], dir: &Path, obj_mtl: Option<Vec<u8>>) -> Result<Vec<u8>> {
     let mut opts = ufbx::LoadOpts {
-        file_format: ufbx::FileFormat::Fbx,
+        file_format: if obj_mtl.is_some() {
+            ufbx::FileFormat::Obj
+        } else {
+            ufbx::FileFormat::Fbx
+        },
+        obj_mtl_data: obj_mtl.map(Into::into).unwrap_or_default(),
+        obj_unit_meters: 1.,
+        obj_axes: ufbx::axes_right_handed_y_up(),
         generate_missing_normals: true,
         ignore_animation: true,
         load_external_files: false,
@@ -182,7 +195,7 @@ pub(crate) fn convert(bytes: &[u8], dir: &Path) -> Result<Vec<u8>> {
     opts.temp_allocator.memory_limit = LIMIT;
     opts.result_allocator.memory_limit = 2 * LIMIT;
     let scene =
-        ufbx::load_memory(bytes, opts).map_err(|e| anyhow::anyhow!("FBX 解析失败：{e:?}"))?;
+        ufbx::load_memory(bytes, opts).map_err(|e| anyhow::anyhow!("模型解析失败：{e:?}"))?;
     let mut out = Asset::default();
     let mut total = 0usize;
     let mut scratch = Vec::new();
@@ -272,6 +285,9 @@ pub fn open(path: &Path) -> Result<Document> {
     ensure!(bytes.len() <= LIMIT, "FBX 超过 1 GiB");
     let glb = convert(&bytes, path.parent().context("FBX 目录")?)?;
     drop(bytes);
+    document(glb)
+}
+pub(crate) fn document(glb: Vec<u8>) -> Result<Document> {
     let mut doc = Document::parse(&glb)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix("rayweft-").suffix(".glb");
