@@ -1,6 +1,8 @@
 # 光纬看模 · Rayweft View
 
-一个面向本地 GLB 模型的开源 Windows 查看器。先显示可操作的贴图预览，后台准备实时路径追踪。支持硬件光追时，窗口会自动切换到带 PBR 贴图的画面。
+面向本地 GLB 模型的开源 Windows 查看器。先显示可操作的贴图预览，后台准备实时路径追踪，就绪后自动切换到 PBR 光追画面。
+
+**系统要求：Windows x64、支持硬件光线追踪的显卡及对应驱动。** 不支持无硬件光追的设备。光栅预览用于加快打开模型，不是面向非光追设备的兼容模式。
 
 [下载 Windows x64 预发行版](https://github.com/leolee9086/rayweft-view/releases) · [源代码](https://github.com/leolee9086/rayweft-view)
 
@@ -43,7 +45,7 @@ cargo run --release --locked --bin trace_glb -- model.glb target/still-test --st
 
 ## 贴图预览与基准
 
-在 Windows 上优先选择支持硬件光追的 Vulkan 设备，其余情况回退到默认适配器选择。可通过 WGPU_BACKEND 指定后端。命令行 / 参数：
+默认优先选择支持硬件光追的 Vulkan 设备。命令行示例：
 
 ```powershell
 rayweft-view.exe --export-preview model.glb preview.png
