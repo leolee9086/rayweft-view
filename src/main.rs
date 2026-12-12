@@ -331,6 +331,14 @@ impl App {
                 .as_deref()
                 .map(|p| p.to_path_buf())
                 .unwrap_or(path);
+            // 同一设备从 LiveCore 创建到第一帧预热只需一次持久化。
+            // 作用域在后台结束，失败路径也不会把变体保存永久禁用。
+            let batch = prior
+                .as_ref()
+                .map(|t| &t.core.g)
+                .or(gpu.as_ref())
+                .and_then(Gpu::pipeline_batch);
+            let started = Instant::now();
             let build = || -> Result<Box<Trace>> {
                 if let Some(mut trace) = prior {
                     trace.reopen_asset(&path, camera, dims, native.as_ref())?;
@@ -351,8 +359,16 @@ impl App {
                 if let Some(sky) = lighting {
                     trace.environment(&sky)?;
                 }
+                let constructed = started.elapsed();
                 let _ = proxy.send_event(Message::Warming(id));
                 trace.core.render(1, |_, _| {});
+                let warmed = started.elapsed();
+                drop(batch);
+                println!(
+                    "rt_build={constructed:?} warm={:?} persist={:?}",
+                    warmed - constructed,
+                    started.elapsed() - warmed
+                );
                 Ok(trace)
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(warm))

@@ -21,6 +21,7 @@ try {
         $verified = $log -match '^pipeline_cache_verified_bytes='
         if ($phase -eq 'first') {
             $writes = @($log -match '^pipeline_cache_written_bytes=')
+            if ($writes.Count -ne 1) { throw "首帧管线缓存应当只发布一次，实际 $($writes.Count) 次" }
             $lastSize = $writes[-1] -replace '^pipeline_cache_written_bytes=', ''
         } elseif ($verified -notcontains "pipeline_cache_verified_bytes=$lastSize") {
             throw '第二进程未读回第一进程最后发布的管线缓存'
