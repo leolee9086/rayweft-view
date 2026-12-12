@@ -57,7 +57,7 @@ impl Viewport {
             .find(|f| f.is_srgb())
             .context("sRGB output unavailable")?;
         surface.configure(&gpu.device, &config);
-        let preview = Preview::new(&gpu.device, config.format);
+        let preview = Preview::new(&gpu.device, &gpu.queue, config.format);
         let depth = Preview::depth(&gpu.device, extent(&config));
         Ok(Self {
             panel: None,
@@ -111,8 +111,19 @@ impl Viewport {
         }
         self.window.request_redraw();
     }
+    pub fn texture(&mut self, id: usize, img: &image::RgbaImage) {
+        if let Some(mesh) = &mut self.mesh
+            && img.width().max(img.height()) <= self.device.limits().max_texture_dimension_2d
+        {
+            mesh.textures
+                .insert(id, self.preview.texture(&self.device, &self.queue, img));
+            self.window.request_redraw();
+        }
+    }
     pub fn upload(&mut self, data: &RasterData) -> Result<()> {
-        self.mesh = Some(Mesh::upload(&self.device, &data.vertices, &data.indices)?);
+        let mut mesh = Mesh::upload(&self.device, &data.vertices, &data.indices)?;
+        mesh.batches.clone_from(&data.batches);
+        self.mesh = Some(mesh);
         self.window.request_redraw();
         Ok(())
     }

@@ -38,6 +38,7 @@ struct Loaded {
     raster: RasterData,
 }
 enum Message {
+    Texture(u64, usize, Result<image::RgbaImage>),
     Browser(Result<browser::Reply>),
     Sky(u64, Result<Panorama>),
     Traced(u64, Result<Box<Trace>>),
@@ -70,6 +71,11 @@ struct App {
     pending: Option<Loaded>,
     active: Option<ActiveModel>,
     generation: u64,
+    latest: Arc<std::sync::atomic::AtomicU64>,
+    textures: Vec<(usize, image::RgbaImage)>,
+    remaining: usize,
+    texture_count: usize,
+    texture_logged: bool,
     sky_id: u64,
     lighting: Option<Lighting>,
     loading: bool,
@@ -148,6 +154,12 @@ impl App {
             return;
         }
         self.generation += 1;
+        self.latest
+            .store(self.generation, std::sync::atomic::Ordering::Release);
+        self.textures.clear();
+        self.texture_logged = false;
+        self.remaining = 0;
+        self.texture_count = 0;
         self.pending = None;
         // 最多一个进行中的导入与一个最新请求，快速拖放不会无限创建解码线程。
         if self.loading {
@@ -263,6 +275,9 @@ impl App {
             return Ok(());
         };
         view.upload(&raster)?;
+        for (key, img) in self.textures.drain(..) {
+            view.texture(key, &img);
+        }
         let size = view.window.inner_size();
         let (min, max) = (raster.min, raster.max);
         let camera = Orbit::fit(
@@ -419,6 +434,38 @@ impl ApplicationHandler<Message> for App {
                 }
                 println!("device+surface={:?}", self.start.elapsed());
             }
+            Message::Texture(id, key, result) => {
+                if id != self.generation {
+                    return;
+                }
+                self.remaining -= 1;
+                match result {
+                    Ok(img) => {
+                        if let Some(view) = &mut self.view
+                            && self.active.as_ref().is_some_and(|m| m.id == id)
+                        {
+                            view.texture(key, &img);
+                        } else {
+                            self.textures.push((key, img));
+                        }
+                    }
+                    Err(e) => {
+                        self.texture_count -= 1;
+                        if self.smoke {
+                            return self.fail(el, e);
+                        }
+                        eprintln!("texture {key}: {e}");
+                    }
+                }
+                if self.remaining == 0 {
+                    println!(
+                        "albedo_decode_done={:?} maps={}",
+                        self.start.elapsed(),
+                        self.texture_count
+                    );
+                }
+                return;
+            }
             Message::Loaded(id, result) => {
                 self.loading = false;
                 if let Some(path) = self.queued.take() {
@@ -429,7 +476,33 @@ impl ApplicationHandler<Message> for App {
                     return;
                 }
                 match *result {
-                    Ok(model) => self.pending = Some(model),
+                    Ok(mut model) => {
+                        let images = std::mem::take(&mut model.document.images);
+                        self.remaining = images.len();
+                        self.texture_count = images.len();
+                        // 与 GPU 创建、光追编译并行，先发底色，旧文档的任务自动丢弃。
+                        let latest = self.latest.clone();
+                        let proxy = self.proxy.clone();
+                        if !images.is_empty() {
+                            rayon::spawn(move || {
+                                use rayon::prelude::*;
+                                images.into_par_iter().for_each(|(key, bytes)| {
+                                    let current =
+                                        || latest.load(std::sync::atomic::Ordering::Acquire) == id;
+                                    if !current() {
+                                        return;
+                                    }
+                                    let img = image::load_from_memory(&bytes)
+                                        .map(|i| i.into_rgba8())
+                                        .map_err(Into::into);
+                                    if current() {
+                                        let _ = proxy.send_event(Message::Texture(id, key, img));
+                                    }
+                                });
+                            });
+                        }
+                        self.pending = Some(model);
+                    }
                     Err(e) => return self.model_error(el, e),
                 }
                 println!("geometry={:?}", self.start.elapsed());
@@ -619,6 +692,15 @@ impl ApplicationHandler<Message> for App {
                     Err(e) => self.fail(el, e),
                     Ok(false) => {}
                     Ok(true) => {
+                        if !self.texture_logged
+                            && self.texture_count > 0
+                            && self.remaining == 0
+                            && model.id == self.generation
+                            && view.trace.is_none()
+                        {
+                            self.texture_logged = true;
+                            println!("albedo_present_submitted={:?}", self.start.elapsed());
+                        }
                         let first_preview = self.first;
                         if self.first {
                             self.first = false;
@@ -688,6 +770,9 @@ impl ApplicationHandler<Message> for App {
                                 self.build_rt();
                                 return;
                             }
+                        }
+                        if self.smoke && !self.rt_smoke && self.remaining > 0 {
+                            return;
                         }
                         if self.smoke
                             && self.frames == 3
@@ -864,6 +949,11 @@ fn run(start: Instant, importer: Arc<GlbImporter>, catalog: Arc<Catalog>) -> Res
         pending: None,
         active: None,
         generation: 0,
+        latest: Arc::default(),
+        textures: vec![],
+        remaining: 0,
+        texture_count: 0,
+        texture_logged: false,
         sky_id: 0,
         lighting: None,
         loading: false,

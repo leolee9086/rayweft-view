@@ -26,15 +26,19 @@ pub struct Node {
 pub struct Geometry(pub Arc<[Primitive]>);
 
 pub struct Primitive {
+    pub uv: Vec<[f32; 2]>,
+    pub image: Option<usize>,
     pub positions: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
     pub color: [f32; 4],
     pub material: Option<usize>,
 }
 pub struct Document {
+    pub images: HashMap<usize, Vec<u8>>,
     pub world: World,
 }
 pub struct RasterData {
+    pub batches: Vec<(std::ops::Range<u32>, Option<usize>)>,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub min: Vec3,
@@ -136,6 +140,7 @@ impl Document {
         let mut stack: Vec<_> = scene.nodes().map(|n| (n, None, Mat4::IDENTITY)).collect();
         let mut world = World::new();
         let mut seen = HashSet::new();
+        let mut images = HashMap::new();
         let mut resources = HashMap::<usize, Geometry>::new();
         let (mut vertex_count, mut index_count) = (0usize, 0usize);
         // 迭代遍历，限制实例展开后的总量；同一个 mesh 的多个节点只解码一次。
@@ -191,7 +196,44 @@ impl Document {
                                 "invalid triangle indices"
                             );
                             let material = p.material();
+                            let mut uv = Vec::new();
+                            let mut image = None;
+                            if let Some(info) =
+                                material.pbr_metallic_roughness().base_color_texture()
+                            {
+                                let transform = info.texture_transform();
+                                let channel = transform
+                                    .as_ref()
+                                    .and_then(|t| t.tex_coord())
+                                    .unwrap_or(info.tex_coord());
+                                if let Some(coords) = reader.read_tex_coords(channel) {
+                                    uv = coords.into_f32().collect();
+                                    ensure!(uv.len() == positions.len(), "UV count mismatch");
+                                    if let Some(t) = transform {
+                                        let (sin, cos) = t.rotation().sin_cos();
+                                        let [sx, sy] = t.scale();
+                                        let [x, y] = t.offset();
+                                        for coord in &mut uv {
+                                            let [u, v] = *coord;
+                                            *coord = [
+                                                x + u * sx * cos - v * sy * sin,
+                                                y + u * sx * sin + v * sy * cos,
+                                            ];
+                                        }
+                                    }
+                                    let src = info.texture().source();
+                                    if let gltf::image::Source::View { view, .. } = src.source() {
+                                        images.entry(src.index()).or_insert_with(|| {
+                                            bin[view.offset()..view.offset() + view.length()]
+                                                .to_vec()
+                                        });
+                                        image = Some(src.index());
+                                    }
+                                }
+                            }
                             primitives.push(Primitive {
+                                uv,
+                                image,
                                 positions,
                                 indices,
                                 color: material.pbr_metallic_roughness().base_color_factor(),
@@ -219,11 +261,12 @@ impl Document {
         if index_count == 0 {
             bail!("no drawable triangles in scene");
         }
-        Ok(Self { world })
+        Ok(Self { world, images })
     }
     /// 仅加载或几何改变时执行。相机变化只需要更新预览 uniform。
     pub fn extract(&mut self) -> Result<RasterData> {
         let mut out = RasterData {
+            batches: Vec::new(),
             vertices: vec![],
             indices: vec![],
             min: Vec3::splat(f32::INFINITY),
@@ -234,17 +277,27 @@ impl Document {
             for p in geometry.0.iter() {
                 let base = u32::try_from(out.vertices.len())?;
                 let [r, g, b, _] = p.color;
-                for &position in &p.positions {
+                for (i, &position) in p.positions.iter().enumerate() {
                     let world = node.global.transform_point3(position.into());
                     ensure!(world.is_finite(), "invalid transformed vertex");
                     out.min = out.min.min(world);
                     out.max = out.max.max(world);
                     out.vertices.push(Vertex {
                         position: world.into(),
+                        uv: p.uv.get(i).copied().unwrap_or_default(),
                         color: [r, g, b],
                     });
                 }
+                let start = out.indices.len() as u32;
                 out.indices.extend(p.indices.iter().map(|&i| i + base));
+                let end = out.indices.len() as u32;
+                if let Some((range, id)) = out.batches.last_mut()
+                    && *id == p.image
+                {
+                    range.end = end;
+                } else {
+                    out.batches.push((start..end, p.image));
+                }
             }
         }
         ensure!(

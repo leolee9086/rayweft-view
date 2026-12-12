@@ -7,12 +7,14 @@ use wgpu::{self as w, util::DeviceExt};
 pub struct Vertex {
     pub position: [f32; 3],
     pub color: [f32; 3],
+    pub uv: [f32; 2],
 }
 
 pub struct Mesh {
     vertices: w::Buffer,
     indices: w::Buffer,
-    count: u32,
+    pub batches: Vec<(std::ops::Range<u32>, Option<usize>)>,
+    pub textures: std::collections::HashMap<usize, w::BindGroup>,
 }
 impl Mesh {
     pub fn upload(device: &w::Device, vertices: &[Vertex], indices: &[u32]) -> Result<Self> {
@@ -47,7 +49,8 @@ impl Mesh {
                 bytemuck::cast_slice(indices),
                 w::BufferUsages::INDEX,
             )?,
-            count,
+            batches: vec![(0..count, None)],
+            textures: Default::default(),
         })
     }
 }
@@ -56,9 +59,11 @@ pub struct Preview {
     pipeline: w::RenderPipeline,
     camera: w::Buffer,
     group: w::BindGroup,
+    sampler: w::Sampler,
+    white: w::BindGroup,
 }
 impl Preview {
-    pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
+    pub fn new(device: &w::Device, queue: &w::Queue, format: w::TextureFormat) -> Self {
         let shader = device.create_shader_module(w::include_wgsl!("preview.wgsl"));
         let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
             label: Some("Rayweft preview"),
@@ -70,7 +75,7 @@ impl Preview {
                 buffers: &[Some(w::VertexBufferLayout {
                     array_stride: size_of::<Vertex>() as u64,
                     step_mode: w::VertexStepMode::Vertex,
-                    attributes: &w::vertex_attr_array![0 => Float32x3,1 => Float32x3],
+                    attributes: &w::vertex_attr_array![0 => Float32x3,1 => Float32x3,2 => Float32x2],
                 })],
             },
             fragment: Some(w::FragmentState {
@@ -105,11 +110,88 @@ impl Preview {
                 resource: camera.as_entire_binding(),
             }],
         });
+        let sampler = device.create_sampler(&w::SamplerDescriptor {
+            address_mode_u: w::AddressMode::Repeat,
+            address_mode_v: w::AddressMode::Repeat,
+            mag_filter: w::FilterMode::Linear,
+            min_filter: w::FilterMode::Linear,
+            ..Default::default()
+        });
+        let white = Self::binding(device, queue, &pipeline, &sampler, 1, 1, &[255; 4]);
         Self {
+            sampler,
+            white,
             pipeline,
             camera,
             group,
         }
+    }
+    fn binding(
+        device: &w::Device,
+        queue: &w::Queue,
+        pipeline: &w::RenderPipeline,
+        sampler: &w::Sampler,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> w::BindGroup {
+        let size = w::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let tex = device.create_texture(&w::TextureDescriptor {
+            label: Some("glTF base color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba8UnormSrgb,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            tex.as_image_copy(),
+            bytes,
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: None,
+            },
+            size,
+        );
+        device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("albedo"),
+            layout: &pipeline.get_bind_group_layout(1),
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: w::BindingResource::TextureView(
+                        &tex.create_view(&Default::default()),
+                    ),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: w::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+    pub fn texture(
+        &self,
+        device: &w::Device,
+        queue: &w::Queue,
+        image: &image::RgbaImage,
+    ) -> w::BindGroup {
+        Self::binding(
+            device,
+            queue,
+            &self.pipeline,
+            &self.sampler,
+            image.width(),
+            image.height(),
+            image,
+        )
     }
     pub fn depth(device: &w::Device, size: w::Extent3d) -> w::TextureView {
         device
@@ -169,6 +251,12 @@ impl Preview {
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
-        pass.draw_indexed(0..mesh.count, 0, 0..1);
+        for (range, id) in &mesh.batches {
+            let group = id
+                .and_then(|key| mesh.textures.get(&key))
+                .unwrap_or(&self.white);
+            pass.set_bind_group(1, group, &[]);
+            pass.draw_indexed(range.clone(), 0, 0..1);
+        }
     }
 }

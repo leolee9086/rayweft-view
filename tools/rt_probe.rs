@@ -102,10 +102,11 @@ fn draw_preview(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64> {
         view_formats: &[],
     });
     let depth = Preview::depth(device, size);
-    let raster = Preview::new(device, format);
+    let raster = Preview::new(device, queue, format);
     let vertices = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]].map(|position| Vertex {
         position,
         color: [1., 0., 0.],
+        uv: [0.; 2],
     });
     let mesh = Mesh::upload(device, &vertices, &[0, 1, 2])?;
     let projection =
