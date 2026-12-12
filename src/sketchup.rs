@@ -29,7 +29,7 @@ impl ModelFormat for SketchUp {
         let mut builder = tempfile::Builder::new();
         builder.prefix("rayweft-skp-");
         let cache = if std::env::var_os("RAYWEFT_NO_SKP_CACHE").is_none() {
-            crate::cache::directory("AssetCache/skp-v1").and_then(|dir| {
+            crate::cache::directory("AssetCache/skp-v2").and_then(|dir| {
                 match crate::cache::key(path, &self.0) {
                     Ok(key) => Some((dir, key)),
                     Err(e) => {
@@ -41,14 +41,13 @@ impl ModelFormat for SketchUp {
         } else {
             None
         };
-        // 将任务目录放在缓存所在卷。硬链接发布和保活均不复制模型内容。
         if let Some((root, key)) = &cache {
             let entry = root.join(key);
-            if entry.is_file()
-                && let Ok(dir) = builder.tempdir_in(root)
-                && std::fs::hard_link(&entry, dir.path().join("scene.glb")).is_ok()
-            {
-                match Document::from_sketchup(dir) {
+            if entry.is_file() {
+                match std::fs::read(&entry)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| crate::native::decode(&bytes))
+                {
                     Ok(doc) => {
                         println!("skp_cache=hit");
                         return Ok(doc);
@@ -80,7 +79,7 @@ impl ModelFormat for SketchUp {
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
         // 直接传输入路径给 SDK，无文件大小预检、无原件复制、无固定解析超时。
-        cmd.arg(path).arg(dir.path().join("scene.glb"));
+        cmd.arg(path).arg(dir.path());
         // 每次任务重新解析服务，卸载后不保留旧传输；进行中的任务持有独立租约。
         let messages = self
             .1
@@ -90,7 +89,7 @@ impl ModelFormat for SketchUp {
             let label = match code {
                 1 => "读取 SketchUp 模型",
                 2 => "提取组件、材质与贴图",
-                3 => "打包模型资源",
+                3 => "传输网格与贴图",
                 _ => return,
             };
             println!("skp_stage={code}");
@@ -103,19 +102,26 @@ impl ModelFormat for SketchUp {
             result.status,
             String::from_utf8_lossy(&result.stderr).trim()
         );
-        println!("skp={}", String::from_utf8_lossy(&result.stdout).trim());
+        println!("skp={}", String::from_utf8_lossy(&result.stderr).trim());
         notify("解析场景与实例");
-        let source = dir.path().join("scene.glb");
-        let doc = Document::from_sketchup(dir)?;
+        let doc = crate::native::decode(&result.stdout)?;
         if let Some((root, key)) = cache
             && crate::cache::key(path, &self.0).is_ok_and(|now| now == key)
         {
+            // 仅缓存开启时持久化原始消息；校验后原子发布，不作为渲染输入。
             let entry = root.join(key);
-            match std::fs::hard_link(source, &entry) {
+            let store = || -> std::io::Result<()> {
+                use std::io::Write;
+                let mut tmp = tempfile::NamedTempFile::new_in(&root)?;
+                tmp.write_all(&result.stdout)?;
+                tmp.persist_noclobber(&entry).map_err(|e| e.error)?;
+                Ok(())
+            };
+            match store() {
                 Ok(()) => {
                     println!("skp_cache=stored");
                     if let Err(e) = crate::cache::trim(&root, &entry) {
-                        eprintln!("SKP 缓存维护：{e}");
+                        eprintln!("SKP 缓存维护：{e}")
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}

@@ -26,6 +26,7 @@ pub struct Node {
 pub struct Geometry(pub Arc<[Primitive]>);
 
 pub struct Primitive {
+    pub normals: Vec<[f32; 3]>,
     pub uv: Vec<[f32; 2]>,
     pub image: Option<usize>,
     pub positions: Vec<[f32; 3]>,
@@ -35,20 +36,18 @@ pub struct Primitive {
 }
 pub enum RenderAsset {
     File(tempfile::TempPath),
-    SketchUp(tempfile::TempDir),
 }
 impl RenderAsset {
     pub fn to_path_buf(&self) -> std::path::PathBuf {
         match self {
             Self::File(path) => path.to_path_buf(),
-            Self::SketchUp(dir) => dir.path().join("scene.glb"),
         }
     }
 }
 pub struct Document {
     /// 非原生格式的临时渲染资产。后台任务也持有引用，防止切换模型时提前删除。
     pub render_asset: Option<Arc<RenderAsset>>,
-    pub images: HashMap<usize, Vec<u8>>,
+    pub images: HashMap<usize, Arc<Vec<u8>>>,
     pub world: World,
 }
 
@@ -68,22 +67,10 @@ impl Document {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.starts_with(b"glTF"), "expected a binary GLB");
         let gltf = Gltf::from_slice(bytes).context("invalid GLB")?;
-        Self::from_gltf(gltf, false)
+        Self::from_gltf(gltf)
     }
-    // 读取原生桥生成的本地场景。跳过通用 GLB 输入字节阈值，不再整份复制 BIN。
-    pub(crate) fn from_sketchup(dir: tempfile::TempDir) -> Result<Self> {
-        let asset = Arc::new(RenderAsset::SketchUp(dir));
-        let gltf = Gltf::open(asset.to_path_buf()).context("无效的 SketchUp 中间场景")?;
-        let mut doc = Self::from_gltf(gltf, true)?;
-        doc.render_asset = Some(asset);
-        Ok(doc)
-    }
-    fn from_gltf(gltf: Gltf, generated: bool) -> Result<Self> {
-        let (max_vertices, max_indices) = if generated {
-            (u32::MAX as usize, u32::MAX as usize)
-        } else {
-            (MAX_VERTICES, MAX_INDICES)
-        };
+    fn from_gltf(gltf: Gltf) -> Result<Self> {
+        let (max_vertices, max_indices) = (MAX_VERTICES, MAX_INDICES);
         let bin = gltf.blob.as_deref().context("missing GLB binary chunk")?;
         for ext in gltf.extensions_required() {
             ensure!(
@@ -134,7 +121,7 @@ impl Document {
             );
             pixels += u64::from(width) * u64::from(height);
             ensure!(
-                generated || pixels <= 128 * 1024 * 1024,
+                pixels <= 128 * 1024 * 1024,
                 "embedded texture budget exceeded"
             );
         }
@@ -173,7 +160,7 @@ impl Document {
                 "duplicate or cyclic node {}",
                 node.index()
             );
-            ensure!(generated || seen.len() <= 500_000, "node budget exceeded");
+            ensure!(seen.len() <= 500_000, "node budget exceeded");
             let local = Mat4::from_cols_array_2d(&node.transform().matrix());
             let global = base * local;
             ensure!(global.is_finite(), "non-finite node transform");
@@ -247,14 +234,17 @@ impl Document {
                                     let src = info.texture().source();
                                     if let gltf::image::Source::View { view, .. } = src.source() {
                                         images.entry(src.index()).or_insert_with(|| {
-                                            bin[view.offset()..view.offset() + view.length()]
-                                                .to_vec()
+                                            Arc::new(
+                                                bin[view.offset()..view.offset() + view.length()]
+                                                    .to_vec(),
+                                            )
                                         });
                                         image = Some(src.index());
                                     }
                                 }
                             }
                             primitives.push(Primitive {
+                                normals: Vec::new(),
                                 uv,
                                 image,
                                 positions,

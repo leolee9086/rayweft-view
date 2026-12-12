@@ -7,9 +7,10 @@ package main
 import (
 	"github.com/leolee9086/rayweft-view/plugins/sketchup/shm"
 
-	"encoding/binary"
+	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 type obj = map[string]any
@@ -112,7 +114,7 @@ func main() {
 	runtime.LockOSThread()
 	started := time.Now()
 	if len(os.Args) != 3 {
-		panic(fmt.Errorf("usage: rayweft-skp input.skp output.glb"))
+		panic(fmt.Errorf("usage: rayweft-skp input.skp work-directory"))
 	}
 	updates, channelErr := shm.Connect()
 	if channelErr != nil {
@@ -147,7 +149,7 @@ func main() {
 	if code != 0 {
 		panic(fmt.Errorf("Cannot read SKP (SketchUp code %d): damaged, unsupported, or newer than the installed reader", code))
 	}
-	work, err := os.MkdirTemp(filepath.Dir(os.Args[2]), "skp-images-")
+	work, err := os.MkdirTemp(os.Args[2], "skp-images-")
 	must(err)
 	defer os.RemoveAll(work)
 	e := &exporter{s: api, work: work, materialCache: map[materialKey]int{}, textureCache: map[ref]int{}, meshCache: map[meshKey]int{}, stack: map[ref]bool{}, warnings: map[string]bool{}}
@@ -162,8 +164,8 @@ func main() {
 	if name == "" {
 		name = strings.TrimSuffix(filepath.Base(os.Args[1]), filepath.Ext(os.Args[1]))
 	}
-	// SketchUp uses inches, right-handed Z-up. glTF uses meters, Y-up.
-	root := e.walk(entities, 0, name, matrix{.0254, 0, 0, 0, 0, 0, -.0254, 0, 0, .0254, 0, 0, 0, 0, 0, 1}, 0)
+	// SketchUp uses inches, right-handed Z-up. Rayweft uses meters, Y-up.
+	e.walk(entities, 0, name, matrix{.0254, 0, 0, 0, 0, 0, -.0254, 0, 0, .0254, 0, 0, 0, 0, 0, 1}, 0)
 	if e.triangles == 0 {
 		panic(fmt.Errorf("SKP has no visible triangulated faces (empty, hidden-only, or line-only model)"))
 	}
@@ -173,17 +175,12 @@ func main() {
 		warnings = append(warnings, w)
 	}
 	sort.Strings(warnings)
-	doc := obj{"asset": obj{"version": "2.0", "generator": "Rayweft SketchUp Plugin"}, "scene": 0, "scenes": []obj{{"nodes": []int{root}}}, "nodes": e.nodes, "meshes": e.meshes, "materials": e.materials, "accessors": e.accessors, "bufferViews": e.views, "buffers": []obj{{"byteLength": len(e.bin)}}, "extras": obj{"sourceFormat": "skp", "warnings": warnings, "sourceTriangles": e.sourceTriangles}}
-	if len(e.images) > 0 {
-		doc["images"] = e.images
-		doc["textures"] = e.textures
-	}
 	walked := time.Since(started)
 	updates.Publish(3)
-	writeGLB(os.Args[2], doc, e.bin)
-	report, err := json.Marshal(obj{"sdk_ms": loaded.Milliseconds(), "geometry_ms": (walked - loaded - e.textureTime).Milliseconds(), "textures_ms": e.textureTime.Milliseconds(), "serialize_ms": (time.Since(started) - walked).Milliseconds(), "triangles": e.triangles, "sourceTriangles": e.sourceTriangles, "nodes": len(e.nodes), "meshes": len(e.meshes), "materials": len(e.materials), "textures": len(e.textures), "warnings": warnings})
+	e.send(os.Stdout)
+	report, err := json.Marshal(obj{"sdk_ms": loaded.Milliseconds(), "geometry_ms": (walked - loaded - e.textureTime).Milliseconds(), "textures_ms": e.textureTime.Milliseconds(), "serialize_ms": (time.Since(started) - walked).Milliseconds(), "triangles": e.triangles, "sourceTriangles": e.sourceTriangles, "nodes": len(e.nodes), "meshes": len(e.meshes), "materials": len(e.materials), "textures": len(e.images), "warnings": warnings})
 	must(err)
-	fmt.Println(string(report))
+	fmt.Fprintln(os.Stderr, string(report))
 }
 
 type materialKey struct {
@@ -192,6 +189,7 @@ type materialKey struct {
 }
 type meshKey struct{ entities, material ref }
 type batch struct {
+	material         uint32
 	pos, normals, uv []float32
 	indices          []uint32
 }
@@ -205,20 +203,21 @@ func scratch[T any](buf *[]T, n int) []T {
 }
 
 type exporter struct {
-	positions, normals, coords                                   []vec
-	faceIndices                                                  []uintptr
-	scales                                                       map[ref][2]float64
-	textureTime                                                  time.Duration
-	s                                                            *sdk
-	work                                                         string
-	nodes, meshes, materials, images, textures, accessors, views []obj
-	bin                                                          []byte
-	materialCache                                                map[materialKey]int
-	textureCache                                                 map[ref]int
-	meshCache                                                    map[meshKey]int
-	stack                                                        map[ref]bool
-	warnings                                                     map[string]bool
-	triangles, sourceTriangles                                   int
+	positions, normals, coords []vec
+	faceIndices                []uintptr
+	scales                     map[ref][2]float64
+	textureTime                time.Duration
+	s                          *sdk
+	work                       string
+	nodes, materials           []obj
+	meshes                     [][]*batch
+	images                     [][]byte
+	materialCache              map[materialKey]int
+	textureCache               map[ref]int
+	meshCache                  map[meshKey]int
+	stack                      map[ref]bool
+	warnings                   map[string]bool
+	triangles, sourceTriangles int
 }
 
 func (e *exporter) warn(w string) { e.warnings[w] = true }
@@ -326,13 +325,14 @@ func (e *exporter) mesh(entities, inherited ref, name string) int {
 		ids = append(ids, id)
 	}
 	sort.Ints(ids)
-	primitives := []obj{}
+	parts := make([]*batch, 0, len(ids))
 	for _, id := range ids {
 		b := batches[id]
-		primitives = append(primitives, obj{"attributes": obj{"POSITION": e.floats(b.pos, 3, true), "NORMAL": e.floats(b.normals, 3, false), "TEXCOORD_0": e.floats(b.uv, 2, false)}, "indices": e.indices(b.indices), "material": id})
+		b.material = uint32(id)
+		parts = append(parts, b)
 	}
 	index := len(e.meshes)
-	e.meshes = append(e.meshes, obj{"name": name, "primitives": primitives})
+	e.meshes = append(e.meshes, parts)
 	e.meshCache[key] = index
 	return index
 }
@@ -347,7 +347,7 @@ func (e *exporter) face(face, inherited ref, batches map[int]*batch) {
 		return
 	}
 	if count > math.MaxUint32 || triangles > math.MaxUint32/3 {
-		panic(fmt.Errorf("face exceeds GLB index range"))
+		panic(fmt.Errorf("face exceeds GPU index range"))
 	}
 	positions := scratch(&e.positions, int(count))
 	normals := scratch(&e.normals, int(count))
@@ -429,6 +429,9 @@ func (e *exporter) face(face, inherited ref, batches map[int]*batch) {
 				e.scales[material] = [2]float64{scaleS, scaleT}
 			}
 		}
+		if uint64(len(b.pos)/3)+uint64(count) > math.MaxUint32 {
+			panic("mesh index overflow")
+		}
 		base := uint32(len(b.pos) / 3)
 		for i, p := range positions {
 			n := normals[i]
@@ -487,22 +490,18 @@ func (e *exporter) material(material ref, double bool) int {
 		}
 		e.s.call("SUMaterialGetTexture", material, &texture)
 	}
-	pbr := obj{"baseColorFactor": []float64{linear(color[0]), linear(color[1]), linear(color[2]), opacity}, "metallicFactor": 0, "roughnessFactor": .8}
-	m := obj{"name": name, "pbrMetallicRoughness": pbr, "doubleSided": double}
-	if opacity < 1 {
-		m["alphaMode"] = "BLEND"
-	}
+	m := obj{"name": name, "color": []float64{linear(color[0]), linear(color[1]), linear(color[2]), opacity}, "double": double}
 	if texture != 0 {
 		tex, err := e.texture(texture)
 		if err != nil {
 			e.warn(fmt.Sprintf("Texture %s could not be decoded: %v", name, err))
 		} else {
-			pbr["baseColorTexture"] = obj{"index": tex}
-			pbr["baseColorFactor"] = []float64{1, 1, 1, opacity}
+			m["image"] = tex
+			m["color"] = []float64{1, 1, 1, opacity}
 			var alpha byte
 			if e.s.call("SUTextureGetUseAlphaChannel", texture, &alpha) == 0 && alpha != 0 && opacity >= 1 {
-				m["alphaMode"] = "MASK"
-				m["alphaCutoff"] = .5
+
+				m["cutoff"] = .5
 			}
 		}
 	}
@@ -531,86 +530,53 @@ func (e *exporter) texture(texture ref) (id int, err error) {
 	e.s.check("SUImageRepSaveToFile", image, cstr(path))
 	data, err := os.ReadFile(path)
 	must(err)
-	view := e.view(data)
-	id = len(e.textures)
-	e.images = append(e.images, obj{"bufferView": view, "mimeType": "image/png"})
-	e.textures = append(e.textures, obj{"source": len(e.images) - 1})
+	id = len(e.images)
+	e.images = append(e.images, data)
 	e.textureCache[texture] = id
 	return id, nil
 }
-func (e *exporter) view(data []byte) int {
-	for len(e.bin)%4 != 0 {
-		e.bin = append(e.bin, 0)
+
+// Windows x64 小端。只发送连续数值数组，不暴露 Go 对象、指针或结构体布局。
+func raw[T uint32 | float32](out io.Writer, values []T) {
+	if len(values) == 0 {
+		return
 	}
-	if len(e.bin)+len(data) > 1<<30 {
-		panic(fmt.Errorf("converted GLB exceeds 1 GiB budget"))
-	}
-	id := len(e.views)
-	e.views = append(e.views, obj{"buffer": 0, "byteOffset": len(e.bin), "byteLength": len(data)})
-	e.bin = append(e.bin, data...)
-	return id
+	_, err := out.Write(unsafe.Slice((*byte)(unsafe.Pointer(&values[0])), len(values)*4))
+	must(err)
 }
-func (e *exporter) floats(values []float32, size int, bounds bool) int {
-	data := make([]byte, len(values)*4)
-	min, max := make([]float32, size), make([]float32, size)
-	for i, v := range values {
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			panic(fmt.Errorf("non-finite SKP geometry"))
+func (e *exporter) send(dst io.Writer) {
+	w := bufio.NewWriterSize(dst, 128<<10)
+	header, err := json.Marshal(obj{"nodes": e.nodes, "materials": e.materials, "images": len(e.images), "meshes": len(e.meshes)})
+	must(err)
+	// 元数据与批次数量独立于二进制载荷，总体长度不受 32 位容器限制。
+	_, err = w.WriteString("RWAS0001")
+	must(err)
+	blob := func(b []byte) {
+		n := uint64(len(b))
+		raw(w, []uint32{uint32(n), uint32(n >> 32)})
+		_, err := w.Write(b)
+		must(err)
+	}
+	blob(header)
+	for _, mesh := range e.meshes {
+		if len(mesh) > math.MaxUint32 {
+			panic("too many batches")
 		}
-		binary.LittleEndian.PutUint32(data[i*4:], math.Float32bits(v))
-		axis := i % size
-		if i < size || v < min[axis] {
-			min[axis] = v
+		raw(w, []uint32{uint32(len(mesh))})
+		for _, b := range mesh {
+			n := len(b.pos) / 3
+			if n == 0 || n > math.MaxUint32 || len(b.pos) != 3*n || len(b.normals) != 3*n || len(b.uv) != 2*n || len(b.indices) > math.MaxUint32 {
+				panic("invalid mesh layout")
+			}
+			raw(w, []uint32{b.material, uint32(n), uint32(len(b.indices))})
+			raw(w, b.pos)
+			raw(w, b.normals)
+			raw(w, b.uv)
+			raw(w, b.indices)
 		}
-		if i < size || v > max[axis] {
-			max[axis] = v
-		}
 	}
-	view := e.view(data)
-	e.views[view]["target"] = 34962
-	a := obj{"bufferView": view, "componentType": 5126, "count": len(values) / size, "type": fmt.Sprintf("VEC%d", size)}
-	if bounds {
-		a["min"] = min
-		a["max"] = max
+	for _, img := range e.images {
+		blob(img)
 	}
-	id := len(e.accessors)
-	e.accessors = append(e.accessors, a)
-	return id
-}
-func (e *exporter) indices(values []uint32) int {
-	data := make([]byte, len(values)*4)
-	for i, v := range values {
-		binary.LittleEndian.PutUint32(data[i*4:], v)
-	}
-	id := len(e.accessors)
-	view := e.view(data)
-	e.views[view]["target"] = 34963
-	e.accessors = append(e.accessors, obj{"bufferView": view, "componentType": 5125, "count": len(values), "type": "SCALAR"})
-	return id
-}
-func writeGLB(path string, doc obj, bin []byte) {
-	data, err := json.Marshal(doc)
-	must(err)
-	for len(data)%4 != 0 {
-		data = append(data, ' ')
-	}
-	for len(bin)%4 != 0 {
-		bin = append(bin, 0)
-	}
-	if 28+len(data)+len(bin) > math.MaxUint32 {
-		panic(fmt.Errorf("intermediate GLB exceeds its 32-bit container length"))
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	must(err)
-	defer f.Close()
-	for _, v := range []uint32{0x46546c67, 2, uint32(28 + len(data) + len(bin)), uint32(len(data)), 0x4e4f534a} {
-		must(binary.Write(f, binary.LittleEndian, v))
-	}
-	_, err = f.Write(data)
-	must(err)
-	must(binary.Write(f, binary.LittleEndian, uint32(len(bin))))
-	must(binary.Write(f, binary.LittleEndian, uint32(0x004e4942)))
-	_, err = f.Write(bin)
-	must(err)
-	must(f.Sync())
+	must(w.Flush())
 }

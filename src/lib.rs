@@ -7,6 +7,7 @@ pub mod extract;
 mod fbx;
 mod formats;
 pub mod import;
+pub mod native;
 pub mod preview;
 pub mod scene;
 mod sketchup;

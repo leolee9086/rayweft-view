@@ -1,0 +1,216 @@
+//! 原生资产通路：只有元数据使用 JSON，数值数组一次读入 ECS；不依赖渲染后端。
+use crate::scene::{Document, Geometry, Node, Primitive};
+use anyhow::{Context, Result, ensure};
+use bevy_ecs::prelude::{Component, Resource, World};
+use glam::Mat4;
+use serde::Deserialize;
+use std::{collections::HashMap, sync::Arc};
+#[derive(Deserialize)]
+struct Header {
+    nodes: Vec<Record>,
+    materials: Vec<Material>,
+    images: usize,
+    meshes: usize,
+}
+#[derive(Deserialize)]
+struct Record {
+    name: String,
+    matrix: [f32; 16],
+    mesh: Option<usize>,
+    #[serde(default)]
+    children: Vec<usize>,
+}
+#[derive(Deserialize)]
+pub(crate) struct Material {
+    pub name: String,
+    pub color: [f32; 4],
+    pub double: bool,
+    pub image: Option<usize>,
+    pub cutoff: Option<f32>,
+}
+#[derive(Resource)]
+struct Palette(Arc<[Material]>);
+#[derive(Component)]
+struct Label(Arc<str>);
+struct Input<'a>(&'a [u8]);
+impl<'a> Input<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let (v, rest) = self.0.split_at_checked(n).context("原生资产被截断")?;
+        self.0 = rest;
+        Ok(v)
+    }
+    fn count(&mut self) -> Result<usize> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into()?) as usize)
+    }
+    fn blob(&mut self) -> Result<&'a [u8]> {
+        let n = u64::from_le_bytes(self.take(8)?.try_into()?);
+        self.take(n.try_into()?)
+    }
+    // 字节流可能未对齐，不把 IPC 地址直接解释为 Rust 引用。
+    fn array<T: bytemuck::Pod>(&mut self, n: usize) -> Result<Vec<T>> {
+        let bytes = self.take(n.checked_mul(size_of::<T>()).context("数组长度溢出")?)?;
+        let mut out = Vec::with_capacity(n);
+        out.resize(n, T::zeroed());
+        bytemuck::cast_slice_mut(&mut out).copy_from_slice(bytes);
+        Ok(out)
+    }
+}
+pub(crate) fn decode(bytes: &[u8]) -> Result<Document> {
+    let mut input = Input(bytes);
+    ensure!(
+        input.take(8)? == b"RWAS0001",
+        "读取器协议不匹配，请使用同版本 SKP 插件"
+    );
+    let h: Header = serde_json::from_slice(input.blob()?)?;
+    ensure!(
+        !h.nodes.is_empty() && h.meshes > 0 && h.meshes <= h.nodes.len(),
+        "无效节点或网格数量"
+    );
+    for m in &h.materials {
+        ensure!(
+            m.image.is_none_or(|i| i < h.images) && m.color.iter().all(|c| c.is_finite()),
+            "材质引用无效"
+        );
+    }
+    let mut meshes = Vec::new();
+    for _ in 0..h.meshes {
+        let mut parts = Vec::new();
+        let count = input.count()?;
+        ensure!(count > 0, "空网格");
+        for _ in 0..count {
+            let id = input.count()?;
+            let mat = h.materials.get(id).context("材质越界")?;
+            let n = input.count()?;
+            let ni = input.count()?;
+            ensure!(n > 0 && ni > 0 && ni.is_multiple_of(3), "非法三角形批次");
+            let positions = input.array::<[f32; 3]>(n)?;
+            let normals = input.array::<[f32; 3]>(n)?;
+            let uv = input.array::<[f32; 2]>(n)?;
+            let indices = input.array::<u32>(ni)?;
+            ensure!(indices.iter().all(|&i| (i as usize) < n), "顶点索引越界");
+            ensure!(
+                positions
+                    .iter()
+                    .flatten()
+                    .chain(normals.iter().flatten())
+                    .chain(uv.iter().flatten())
+                    .all(|v| v.is_finite()),
+                "无效网格分量"
+            );
+            parts.push(Primitive {
+                positions,
+                normals,
+                uv,
+                indices,
+                color: mat.color,
+                image: mat.image,
+                material: Some(id),
+            });
+        }
+        meshes.push(Geometry(parts.into()));
+    }
+    let mut images = HashMap::new();
+    for i in 0..h.images {
+        let bytes = input.blob()?;
+        ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "贴图头无效");
+        images.insert(i, Arc::new(bytes.to_vec()));
+    }
+    ensure!(input.0.is_empty(), "资产尾部包含意外数据");
+    let mut world = World::new();
+    world.insert_resource(Palette(h.materials.into()));
+    // 写入端按父节点优先排列。前向引用与唯一父节点约束同时排除环和重复挂载。
+    let mut parents = vec![None; h.nodes.len()];
+    for (source_index, r) in h.nodes.into_iter().enumerate() {
+        let (parent, base) = if source_index == 0 {
+            (None, Mat4::IDENTITY)
+        } else {
+            let (p, g) = parents[source_index].context("孤立节点")?;
+            (Some(p), g)
+        };
+        let local = Mat4::from_cols_array(&r.matrix);
+        let global = base * local;
+        ensure!(global.is_finite(), "变换溢出");
+        let mut entity = world.spawn((
+            Node {
+                source_index,
+                parent,
+                local,
+                global,
+            },
+            Label(r.name.into()),
+        ));
+        if let Some(mesh) = r.mesh {
+            entity.insert(meshes.get(mesh).context("网格越界")?.clone());
+        }
+        for child in r.children {
+            ensure!(
+                child > source_index && child < parents.len() && parents[child].is_none(),
+                "节点层级无效"
+            );
+            parents[child] = Some((entity.id(), global));
+        }
+    }
+    Ok(Document {
+        world,
+        images,
+        render_asset: None,
+    })
+}
+// 仅在导入线程提取共享引用；后台 RT 不持有 ECS 锁，也不再打开源文件。
+#[derive(Clone)]
+pub struct Snapshot {
+    pub(crate) materials: Arc<[Material]>,
+    pub(crate) images: HashMap<usize, Arc<Vec<u8>>>,
+    pub(crate) instances: Arc<[(Geometry, Mat4, Arc<str>)]>,
+}
+impl Document {
+    pub fn native_snapshot(&mut self) -> Option<Snapshot> {
+        let materials = self.world.get_resource::<Palette>()?.0.clone();
+        let instances = self
+            .world
+            .query::<(&Geometry, &Node, &Label)>()
+            .iter(&self.world)
+            .map(|(g, n, l)| (g.clone(), n.global, l.0.clone()))
+            .collect();
+        Some(Snapshot {
+            materials,
+            images: self.images.clone(),
+            instances,
+        })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Vec<u8> {
+        let header=serde_json::to_vec(&serde_json::json!({"nodes":[{"name":"root","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0,"children":[1]},{"name":"child","matrix":Mat4::from_translation(glam::Vec3::X).to_cols_array(),"mesh":0}],"materials":[{"name":"m","double":true,"color":[1,1,1,1]}],"images":0,"meshes":1})).unwrap();
+        let mut bytes = b"RWAS0001".to_vec();
+        bytes.extend((header.len() as u64).to_le_bytes());
+        bytes.extend(header);
+        bytes.extend(bytemuck::cast_slice::<u32, u8>(&[1, 0, 3, 3]));
+        bytes.extend(bytemuck::cast_slice::<f32, u8>(&[
+            0., 0., 0., 1., 0., 0., 0., 1., 0.,
+        ]));
+        bytes.extend([0u8; 60]);
+        bytes.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2]));
+        bytes
+    }
+    #[test]
+    fn shared_mesh_survives_extraction() {
+        let mut doc = decode(&fixture()).unwrap();
+        let snap = doc.native_snapshot().unwrap();
+        let a = &snap.instances;
+        assert_eq!(a.len(), 2);
+        assert!(Arc::ptr_eq(&a[0].0.0, &a[1].0.0));
+        assert_eq!(doc.extract().unwrap().triangles, 2);
+        assert!(doc.render_asset.is_none());
+    }
+    #[test]
+    fn malformed_stream_rejected() {
+        let mut data = fixture();
+        assert!(decode(&data[..data.len() - 1]).is_err());
+        *data.last_mut().unwrap() = 1;
+        assert!(decode(&data).is_err());
+        assert!(decode(b"glTF0000").is_err());
+    }
+}

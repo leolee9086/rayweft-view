@@ -19,7 +19,77 @@ pub struct Trace {
     pose: (Vec3, Quat),
 }
 
-fn studio(uri: String, camera: Orbit) -> Result<World> {
+use crate::native::Snapshot;
+// 每个共享网格一次注册，材质组复用同一份局部几何，实体仅提交全局矩阵。
+fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
+    use std::{collections::HashMap, sync::Arc};
+    use threert_render::world::{Geometry, Texture, TextureSource};
+    for (&id, data) in &src.images {
+        w.set_texture(
+            id.try_into()?,
+            Texture {
+                source: TextureSource::Encoded(data.clone()),
+                srgb: true,
+                wrap: true,
+                repeat: [1.; 2],
+                offset: [0.; 2],
+            },
+        )?;
+    }
+    for (id, m) in src.materials.iter().enumerate() {
+        let [r, g, b, a] = m.color;
+        w.set_material(id.try_into()?,from_value(json!({"name":m.name,"color":[r,g,b],"opacity":a,"metalness":0.,"roughness":0.8,"emissive":[0.,0.,0.],"emissiveIntensity":0.,"map":m.image,"doubleSided":m.double,"alphaTest":m.cutoff,"transparent":a<1.}))?);
+    }
+    let mut meshes = HashMap::new();
+    for (index, (mesh, matrix, name)) in src.instances.iter().enumerate() {
+        let key = Arc::as_ptr(&mesh.0) as *const crate::scene::Primitive;
+        let next = u32::try_from(meshes.len())?;
+        if let std::collections::hash_map::Entry::Vacant(slot) = meshes.entry(key) {
+            let mut g = Geometry::default();
+            let mut materials = Vec::<u32>::new();
+            for p in mesh.0.iter() {
+                let base = u32::try_from(g.positions.len() / 3)?;
+                u32::try_from(g.positions.len() / 3 + p.positions.len())?;
+                g.groups.push([
+                    g.indices.len().try_into()?,
+                    p.indices.len().try_into()?,
+                    materials.len().try_into()?,
+                ]);
+                materials.push(p.material.context("缺少原生材质")?.try_into()?);
+                g.positions.extend_from_slice(p.positions.as_flattened());
+                g.normals.extend_from_slice(p.normals.as_flattened());
+                // ThreeRT 原生网格按 V 向上接收，预览与原生资产按图片行序。
+                g.uvs.extend(p.uv.iter().flat_map(|&[u, v]| [u, 1. - v]));
+                g.indices.extend(p.indices.iter().map(|&i| base + i));
+            }
+            w.set_geometry(next, g)?;
+            slot.insert((next, materials));
+        }
+        let (geometry, materials) = &meshes[&key];
+        let id = u32::try_from(index + 4)?;
+        w.set_object(
+            id,
+            name.to_string(),
+            None,
+            Kind::Mesh {
+                geometry: *geometry,
+                material: materials[0],
+                materials: materials.clone(),
+                own_blas: false,
+            },
+            true,
+            false,
+        )?;
+        w.set_matrix(id, *matrix)?;
+    }
+    println!(
+        "native_rt_meshes={} instances={}",
+        meshes.len(),
+        src.instances.len()
+    );
+    Ok(())
+}
+fn studio(uri: String, camera: Orbit, native: Option<&Snapshot>) -> Result<World> {
     let mut world = World::default();
     // 相机移动沿用同一套投影，近远面预留给缩放。
     let (_, far) = camera.planes();
@@ -35,20 +105,24 @@ fn studio(uri: String, camera: Orbit) -> Result<World> {
         false,
     )?;
     world.set_transform(CAMERA, camera.eye(), camera.rotation(), Vec3::ONE)?;
-    // 保留 glTF 原生 PBR 输入，让上游处理纹理、UV 和实例化。
-    world.set_object(
-        2,
-        "Asset".into(),
-        None,
-        Kind::Model {
-            uri,
-            nodes: None,
-            animation: None,
-            functions: vec![],
-        },
-        true,
-        false,
-    )?;
+    if let Some(snapshot) = native {
+        populate(&mut world, snapshot)?;
+    } else {
+        // 保留 glTF 原生 PBR 输入，让上游处理纹理、UV 和实例化。
+        world.set_object(
+            2,
+            "Asset".into(),
+            None,
+            Kind::Model {
+                uri,
+                nodes: None,
+                animation: None,
+                functions: vec![],
+            },
+            true,
+            false,
+        )?;
+    }
     world.set_environment(from_value(json!({
         "sky":{"type":"gradient","zenith":[0.8,0.88,1.0],"horizon":[1.0,0.97,0.94],"ground":[0.25,0.22,0.2],"intensity":0.8,"skyLightIntensity":1.0},
         "background":[0.055,0.066,0.086]
@@ -72,6 +146,15 @@ fn studio(uri: String, camera: Orbit) -> Result<World> {
 impl Trace {
     /// 调用前由 Document 验证自包含 GLB；上游从同一资产路径读取材质。
     pub fn open(gpu: Gpu, path: &Path, camera: Orbit, size: [u32; 2]) -> Result<Self> {
+        Self::open_asset(gpu, path, camera, size, None)
+    }
+    pub fn open_asset(
+        gpu: Gpu,
+        path: &Path,
+        camera: Orbit,
+        size: [u32; 2],
+        native: Option<&Snapshot>,
+    ) -> Result<Self> {
         ensure!(
             gpu.hwrt
                 && gpu
@@ -85,7 +168,7 @@ impl Trace {
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
         let assets = path.parent().context("GLB parent")?;
-        let mut world = studio(name.to_owned(), camera)?;
+        let mut world = studio(name.to_owned(), camera, native)?;
         let core = LiveCore::new(
             gpu,
             &world,
@@ -103,11 +186,20 @@ impl Trace {
         })
     }
     pub fn reopen(&mut self, path: &Path, camera: Orbit, size: [u32; 2]) -> Result<()> {
+        self.reopen_asset(path, camera, size, None)
+    }
+    pub fn reopen_asset(
+        &mut self,
+        path: &Path,
+        camera: Orbit,
+        size: [u32; 2],
+        native: Option<&Snapshot>,
+    ) -> Result<()> {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
-        let mut world = studio(name.to_owned(), camera)?;
+        let mut world = studio(name.to_owned(), camera, native)?;
         self.core.set_background_ev(0.);
         self.core
             .open(&world, path.parent().context("GLB parent")?)?;

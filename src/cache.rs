@@ -74,16 +74,16 @@ fn identify(path: &Path, reader: &Path, sdk: &Path) -> Result<String> {
     add(path)?;
     add(reader)?;
     add(sdk)?;
-    Ok(format!("{:x}.glb", hash.finalize()))
+    Ok(format!("{:x}.rwas", hash.finalize()))
 }
-// 只清理由当前版本创建的缓存文件；已打开文档的硬链接仍然有效。
+// 只清理由当前版本创建的缓存文件，文档不持有缓存文件。
 pub(crate) fn trim(dir: &Path, keep: &Path) -> Result<()> {
     let mut entries = Vec::new();
     let mut size = 0u64;
     for e in fs::read_dir(dir)? {
         let e = e?;
         let p = e.path();
-        if p.extension().is_none_or(|s| s != "glb")
+        if p.extension().is_none_or(|s| s != "rwas")
             || !p
                 .file_stem()
                 .and_then(|s| s.to_str())

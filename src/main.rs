@@ -45,6 +45,7 @@ struct Loaded {
     path: PathBuf,
     document: Document,
     raster: RasterData,
+    native: Option<rayweft_view::native::Snapshot>,
 }
 enum Message {
     ImportStage(u64, &'static str),
@@ -62,6 +63,7 @@ struct ActiveModel {
     path: PathBuf,
     title: String,
     _document: Document,
+    native: Option<rayweft_view::native::Snapshot>,
     camera: Orbit,
     min: glam::Vec3,
     max: glam::Vec3,
@@ -216,6 +218,7 @@ impl App {
                     raster.triangles
                 );
                 Ok(Loaded {
+                    native: document.native_snapshot(),
                     path,
                     document,
                     raster,
@@ -263,6 +266,7 @@ impl App {
         let prior = self.parked.take();
         let gpu = view.gpu.take();
         let (id, path, camera) = (model.id, model.path.clone(), model.camera);
+        let native = model.native.clone();
         let render_asset = model._document.render_asset.clone();
         let size = view.window.inner_size();
         let dims = [size.width.max(1), size.height.max(1)];
@@ -277,14 +281,15 @@ impl App {
                 .unwrap_or(path);
             let build = || -> Result<Box<Trace>> {
                 if let Some(mut trace) = prior {
-                    trace.reopen(&path, camera, dims)?;
+                    trace.reopen_asset(&path, camera, dims, native.as_ref())?;
                     Ok(trace)
                 } else {
-                    Ok(Box::new(Trace::open(
+                    Ok(Box::new(Trace::open_asset(
                         gpu.context("RT device unavailable")?,
                         &path,
                         camera,
                         dims,
+                        native.as_ref(),
                     )?))
                 }
             };
@@ -309,6 +314,7 @@ impl App {
             return Ok(());
         };
         let Some(Loaded {
+            native,
             document,
             raster,
             path,
@@ -337,6 +343,7 @@ impl App {
             path: path.clone(),
             title,
             _document: document,
+            native,
             camera,
             min,
             max,
