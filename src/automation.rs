@@ -68,7 +68,7 @@ struct Light {
     intensity: f32,
 }
 // 相同装配模板，不同 Fiber。任一贡献者卸载都只影响自己的命令。
-struct Provider<T>(fn(&Context, &Arc<Commands>, &T) -> Result<()>);
+pub(super) struct Provider<T>(pub(super) fn(&Context, &Arc<Commands>, &T) -> Result<()>);
 impl<T: Send + Sync + 'static> Plugin for Provider<T> {
     type Config = (Arc<Commands>, T);
     type Input = Self::Config;

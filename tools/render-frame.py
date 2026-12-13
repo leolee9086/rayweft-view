@@ -1,0 +1,85 @@
+"""以真实 MCP stdio 调用同一个硬件光追宿主。输出目录及输入模型由启动方授权。"""
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+
+def run(args):
+    process = subprocess.Popen(
+        [
+            args.exe.resolve(),
+            "--mcp",
+            "--headless",
+            args.model.resolve(),
+            args.root.resolve(),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+
+    def request(idx, method, params):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if idx is not None:
+            msg["id"] = idx
+        process.stdin.write(json.dumps(msg).encode() + b"\n")
+        process.stdin.flush()
+        if idx is None:
+            return None
+        for line in process.stdout:
+            reply = json.loads(line)
+            if reply.get("id") == idx:
+                if "error" in reply:
+                    raise RuntimeError(reply["error"])
+                return reply["result"]
+        raise RuntimeError("MCP 连接中断")
+
+    try:
+        request(
+            1,
+            "initialize",
+            {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "rayweft-film", "version": "1"},
+            },
+        )
+        request(None, "notifications/initialized", {})
+        opts = {
+            key: getattr(args, key)
+            for key in ("name", "width", "height", "frames", "signals", "eye", "target")
+        }
+        result = request(2, "tools/call", {"name": "render_frame", "arguments": opts})
+        if result.get("isError"):
+            raise RuntimeError(result["content"])
+        record = json.loads(result["content"][0]["text"])
+        print(json.dumps(record, ensure_ascii=False), flush=True)
+        folder = args.root / args.name
+        if args.signals:
+            for channel in ["linear", "diffuse", "specular", "emission"]:
+                with (folder / (channel + ".exr")).open("rb") as image:
+                    if image.read(4) != bytes.fromhex("762f3101"):
+                        raise ValueError("EXR 格式错误")
+    finally:
+        process.stdin.close()
+        code = process.wait(timeout=90)
+        if code:
+            raise RuntimeError(f"渲染器退出码: {code}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("name")
+    parser.add_argument(
+        "--exe", type=Path, default=Path("target/release/rayweft-view.exe")
+    )
+    parser.add_argument("--width", type=int, default=640)
+    parser.add_argument("--height", type=int, default=360)
+    parser.add_argument("--frames", type=int, default=16)
+    parser.add_argument("--signals", action="store_true")
+    parser.add_argument("--eye", nargs=3, type=float)
+    parser.add_argument("--target", nargs=3, type=float)
+    run(parser.parse_args())

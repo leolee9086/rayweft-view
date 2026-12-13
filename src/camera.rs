@@ -26,6 +26,20 @@ impl Orbit {
         self.yaw = yaw;
         self.pitch = pitch;
     }
+    /// 绝对世界机位。与视口共享 Y 向上、局部 -Z 朝前的无滚转约定。
+    pub fn look_at(mut self, eye: Vec3, target: Vec3) -> anyhow::Result<Self> {
+        let back = eye - target;
+        let distance = back.length();
+        anyhow::ensure!(
+            eye.is_finite() && target.is_finite() && distance.is_finite() && distance > 1e-5,
+            "无效机位"
+        );
+        self.target = target;
+        self.distance = distance;
+        self.yaw = back.x.atan2(back.z);
+        self.pitch = (-back.y).atan2(back.x.hypot(back.z));
+        Ok(self)
+    }
     pub fn rotation(&self) -> Quat {
         Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
     }

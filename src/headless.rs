@@ -1,0 +1,193 @@
+//! 离屏任务宿主。模型和写入根目录由启动者指定，不让 MCP 客户端任意选择文件系统路径。
+//! 复用窗口的 Importers、Document 和 Trace；第一阶段导出的是实时重建信号，不是独立积分参考。
+use anyhow::{Context as _, Result, ensure};
+use cordis::{Context, PreparedPlugin};
+use cordis_commands::{CommandPlugin, Commands, Output, Source};
+use rayweft_render_device_api::DeviceProvider;
+use rayweft_view::{camera::Orbit, import::Importers, trace::Trace};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+use threert_render::gpu::Gpu;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    /// 新建子目录名，拒绝覆盖。
+    name: String,
+    width: u32,
+    height: u32,
+    /// 渲染帧数，不等价于独立样本数。
+    frames: u32,
+    eye: Option<[f32; 3]>,
+    target: Option<[f32; 3]>,
+    #[serde(default)]
+    signals: bool,
+}
+struct Host {
+    importer: Arc<Importers>,
+    input: PathBuf,
+    root: PathBuf,
+    provider: Option<Arc<DeviceProvider>>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+fn exr(dir: &Path, name: &str, size: [u32; 2], pixels: Vec<f32>) -> Result<()> {
+    ensure!(
+        pixels.iter().all(|v| v.is_finite()),
+        "{name} 存在非有限辐亮度"
+    );
+    let img = image::Rgb32FImage::from_raw(size[0], size[1], pixels).context("输出尺寸不符")?;
+    img.save(dir.join(format!("{name}.exr")))?;
+    Ok(())
+}
+impl Host {
+    fn render(&self, r: Request, stop: &std::sync::atomic::AtomicBool) -> Result<Output> {
+        let started = Instant::now();
+        ensure!(
+            !r.name.is_empty()
+                && r.name.len() <= 64
+                && r.name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "任务名仅允许英数、减号和下划线"
+        );
+        ensure!(
+            (64..=4096).contains(&r.width)
+                && (64..=4096).contains(&r.height)
+                && u64::from(r.width) * u64::from(r.height) <= 4194304
+                && (1..=8192).contains(&r.frames),
+            "超出首阶段整帧预算"
+        );
+        let dir = self.root.join(&r.name);
+        ensure!(!dir.exists(), "任务名已使用");
+        let mut document = self.importer.open(&self.input)?;
+        let raster = document.extract()?;
+        let (min, max) = (raster.min, raster.max);
+        drop(raster);
+        let fit = Orbit::fit(min, max, r.width as f32 / r.height as f32);
+        let camera = match (r.eye, r.target) {
+            (None, None) => fit,
+            (Some(eye), Some(target)) => fit.look_at(eye.into(), target.into())?,
+            _ => anyhow::bail!("eye 和 target 必须同时指定"),
+        };
+        let native = document.native_snapshot();
+        let size = [r.width, r.height];
+        let gpu = pollster::block_on(Gpu::new_async_with_factory(
+            rayweft_view::cache::gpu_options(),
+            self.provider.as_ref().map(|p| p.open),
+            |_, _, _, _, _| {},
+        ))?;
+        let mut trace = Trace::open_asset(gpu, &self.input, camera, size, native.as_ref())?;
+        let core = &mut trace.core;
+        core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let ready = started.elapsed();
+        for _ in 0..r.frames {
+            ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+            core.render(1, |_, _| {});
+        }
+        core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let done = started.elapsed();
+        std::fs::create_dir(&dir)?;
+        exr(&dir, "linear", size, core.read_hdr()?)?;
+        if r.signals {
+            for (name, pixels) in ["diffuse", "specular", "emission"]
+                .into_iter()
+                .zip(core.read_signals()?)
+            {
+                exr(&dir, name, size, pixels)?;
+            }
+        }
+        let mut bytes = core.read_bgra()?;
+        for px in bytes.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(r.width, r.height, bytes)
+            .context("显示缓冲尺寸不符")?
+            .save(dir.join("display.png"))?;
+        let record = json!({"name":r.name,"path":dir,"size":size,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"live-reconstructed-before-exposure","signals":r.signals});
+        std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
+        Ok(Output::Json(record))
+    }
+}
+struct Cancel(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> {
+    let host = host.clone();
+    bus.register(
+        ctx,
+        "render_frame",
+        "无窗口渲染固定模型：线性 EXR、显示 PNG 与可选分量；机位为世界坐标。",
+        &[Source::Automation],
+        move |r: Request| {
+            let host = host.clone();
+            async move {
+                let permit = host
+                    .gate
+                    .clone()
+                    .try_acquire_owned()
+                    .context("已有渲染任务")?;
+                let cancel = Cancel(Arc::default());
+                let stop = cancel.0.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    host.render(r, &stop)
+                })
+                .await?
+            }
+        },
+    )?;
+    Ok(())
+}
+pub async fn serve(
+    ctx: &Context,
+    importer: Arc<Importers>,
+    input: PathBuf,
+    root: PathBuf,
+    provider: Option<Arc<DeviceProvider>>,
+) -> Result<()> {
+    let input = input.canonicalize()?;
+    ensure!(input.is_file(), "需要模型文件");
+    std::fs::create_dir_all(&root)?;
+    let host = Arc::new(Host {
+        input,
+        root: root.canonicalize()?,
+        provider,
+        importer,
+        gate: Arc::new(tokio::sync::Semaphore::new(1)),
+    });
+    let commands = ctx
+        .spawn(PreparedPlugin::from_input(CommandPlugin, ()))
+        .await?;
+    let bus = ctx.try_service::<Commands>()?;
+    let routes = ctx
+        .spawn(PreparedPlugin::from_input(
+            super::automation::Provider(register),
+            (bus.clone(), host),
+        ))
+        .await?;
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let notify = closed.clone();
+    let transport = ctx
+        .spawn(PreparedPlugin::from_input(
+            cordis_mcp::Stdio,
+            cordis_mcp::Options {
+                commands: bus,
+                disconnected: Arc::new(move || notify.notify_one()),
+            },
+        ))
+        .await?;
+    closed.notified().await;
+    transport.dispose().await?;
+    routes.dispose().await?;
+    commands.dispose().await?;
+    Ok(())
+}

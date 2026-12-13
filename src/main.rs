@@ -2,6 +2,7 @@
 macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
 mod automation;
 mod benchmark;
+mod headless;
 use rayweft_view::view_tools::{ViewTools, ViewToolsPlugin};
 fn fullscreen(window: &Window) {
     let next = window
@@ -1469,6 +1470,20 @@ fn run(
     let stdio = first.as_deref() == Some(std::ffi::OsStr::new("--mcp"));
     if stdio {
         first = args.next();
+        if first.as_deref() == Some(std::ffi::OsStr::new("--headless")) {
+            let input = args
+                .next()
+                .context("--mcp --headless <模型> <输出根目录>")?;
+            let root = args.next().context("需要输出根目录")?;
+            anyhow::ensure!(args.next().is_none(), "多余参数");
+            return runtime.block_on(headless::serve(
+                ctx,
+                importer,
+                input.into(),
+                root.into(),
+                device_provider,
+            ));
+        }
     }
 
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
