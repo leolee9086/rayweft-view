@@ -74,9 +74,19 @@ def run(args):
             )
         }
         jobs = [opts]
-        if args.abba:
-            if not args.aperture or not args.sample_stats:
-                raise ValueError("ABBA 要求指定 aperture 和 sample-stats")
+        if args.abba or args.abba_transmission:
+            if args.abba and args.abba_transmission:
+                raise ValueError("一次只能比较一个变量")
+            if not args.sample_stats or args.tile or args.pilot_frames:
+                raise ValueError("ABBA 要求整帧原生统计，不能排除预热帧")
+            if args.abba and not args.aperture:
+                raise ValueError("采光口对照需要 aperture")
+            if args.abba_transmission and not (
+                args.sample_interfaces and args.transmission_budget
+            ):
+                raise ValueError("透射对照需要常规界面和非零透射预算")
+            field = "transmission_budget" if args.abba_transmission else "aperture"
+            base = 0 if args.abba_transmission else None
             # 仅首次 8 帧用于编译公共变体，不参与比较。A/B 都重建同一个场景，不能继承对方的历史。
             jobs = [
                 {**opts, "name": args.name + "-warm", "frames": 8, "budget_ms": None}
@@ -86,7 +96,7 @@ def run(args):
                     {
                         **opts,
                         "name": f"{args.name}-{i}{case}",
-                        "aperture": args.aperture if case == "B" else None,
+                        field: opts[field] if case == "B" else base,
                     }
                 )
         for idx, job in enumerate(jobs, 2):
@@ -158,5 +168,10 @@ if __name__ == "__main__":
         choices=range(17),
         default=0,
         help="常规界面采样下，离散透射可额外使用的反弹次数",
+    )
+    parser.add_argument(
+        "--abba-transmission",
+        action="store_true",
+        help="同进程ABBA比较零与指定透射预算",
     )
     run(parser.parse_args())
