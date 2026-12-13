@@ -54,8 +54,7 @@ def run(args):
                 "height",
                 "frames",
                 "budget_ms",
-                "clear_glass",
-                "thin_glass",
+                "surfaces",
                 "signals",
                 "eye",
                 "target",
@@ -124,6 +123,9 @@ if __name__ == "__main__":
     parser.add_argument("--aperture", nargs=10, type=float)
     parser.add_argument("--budget-ms", type=int)
     parser.add_argument("--abba", action="store_true")
-    parser.add_argument("--clear-glass", type=int, nargs="+", default=[])
-    parser.add_argument("--thin-glass", action="store_true")
+    parser.add_argument(
+        "--surfaces",
+        type=lambda path: json.loads(Path(path).read_text(encoding="utf-8-sig")),
+        default=[],
+    )
     run(parser.parse_args())

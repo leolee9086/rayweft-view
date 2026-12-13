@@ -60,17 +60,22 @@ fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
         w.set_texture(id.try_into()?, embedded(data.clone()))?;
     }
     for (id, m) in src.materials.iter().enumerate() {
-        if let Some(g) = src.glazing.get(&id) {
-            // 透明覆盖和介质传输不能叠用；厚玻璃由真实的前后面分别处理折射。
-            w.set_material(id.try_into()?,from_value(json!({
-                "name":m.name,"color":[1.,1.,1.],"opacity":1.,"metalness":0.,"roughness":g.roughness,
-                "emissive":[0.,0.,0.],"emissiveIntensity":0.,"doubleSided":true,"transparent":false,
-                "transmission":1.,"ior":g.ior,"thinWalled":g.thin
-            }))?);
-            continue;
+        let original = rayweft_material_api::Settings {
+            base: m.color,
+            metal: 0.,
+            rough: 0.8,
+            double: m.double,
+            ..Default::default()
+        };
+        let s = src.surfaces.get(&id).unwrap_or(&original);
+        let [r, g, b, a] = s.base;
+        let mut desc = json!({"name":m.name,"color":[r,g,b],"opacity":a,"metalness":s.metal,"roughness":s.rough,"emissive":[0.,0.,0.],"emissiveIntensity":0.,"map":m.image,"doubleSided":s.double,"alphaTest":m.cutoff,"transparent":a<1.});
+        if src.surfaces.contains_key(&id) {
+            desc["transmission"] = json!(s.transmission);
+            desc["ior"] = json!(s.ior);
+            desc["thinWalled"] = json!(s.thin);
         }
-        let [r, g, b, a] = m.color;
-        w.set_material(id.try_into()?,from_value(json!({"name":m.name,"color":[r,g,b],"opacity":a,"metalness":0.,"roughness":0.8,"emissive":[0.,0.,0.],"emissiveIntensity":0.,"map":m.image,"doubleSided":m.double,"alphaTest":m.cutoff,"transparent":a<1.}))?);
+        w.set_material(id.try_into()?, from_value(desc)?);
     }
     let mut meshes = HashMap::new();
     for (index, (mesh, matrix, name)) in src.instances.iter().enumerate() {
