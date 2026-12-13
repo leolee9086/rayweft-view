@@ -57,6 +57,7 @@ def run(args):
                 "eye",
                 "target",
                 "uniform_sky",
+                "bounce_cap",
             )
         }
         result = request(2, "tools/call", {"name": "render_frame", "arguments": opts})
@@ -92,4 +93,5 @@ if __name__ == "__main__":
     parser.add_argument("--eye", nargs=3, type=float)
     parser.add_argument("--target", nargs=3, type=float)
     parser.add_argument("--uniform-sky", type=float)
+    parser.add_argument("--bounce-cap", type=int, choices=range(1, 9))
     run(parser.parse_args())
