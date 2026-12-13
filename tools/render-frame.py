@@ -91,7 +91,12 @@ def run(args):
             print(json.dumps(record, ensure_ascii=False), flush=True)
             folder = args.root / job["name"]
             if args.signals:
-                for channel in ["linear", "diffuse", "specular", "emission"]:
+                channels = (
+                    ["sample-mean", "sample-variance", "direct"]
+                    if args.sample_stats
+                    else ["linear"]
+                )
+                for channel in [*channels, "diffuse", "specular", "emission"]:
                     with (folder / (channel + ".exr")).open("rb") as image:
                         if image.read(4) != bytes.fromhex("762f3101"):
                             raise ValueError("EXR 格式错误")
