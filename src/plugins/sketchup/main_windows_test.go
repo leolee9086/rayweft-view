@@ -8,8 +8,36 @@ import (
 	"image/color"
 	"image/png"
 	"math"
+	"os"
+	"os/exec"
+	"syscall"
 	"testing"
+	"unsafe"
 )
+
+// 在独立进程修改标准输出，确保 DLL 直接写 fd 1 时 RWAS 仍然是纯二进制。
+func TestIsolatedOutput(t *testing.T) {
+	if os.Getenv("RW_TEST_CRT") == "1" {
+		dst, err := isolateAssetOutput()
+		must(err)
+		_, err = dst.WriteString("RWAS0001")
+		must(err)
+		log := []byte("TIFF")
+		n, _, _ := syscall.NewLazyDLL("ucrtbase.dll").NewProc("_write").Call(1, uintptr(unsafe.Pointer(&log[0])), uintptr(len(log)))
+		if int(n) != len(log) {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestIsolatedOutput$")
+	cmd.Env = append(os.Environ(), "RW_TEST_CRT=1")
+	var diagnostics bytes.Buffer
+	cmd.Stderr = &diagnostics
+	payload, err := cmd.Output()
+	if err != nil || string(payload) != "RWAS0001" || !bytes.Contains(diagnostics.Bytes(), []byte("TIFF")) {
+		t.Fatalf("%v payload=%q log=%q", err, payload, diagnostics.String())
+	}
+}
 
 func TestTextureRGBA(t *testing.T) {
 	pixels := []byte{255, 0, 1, 255, 6, 5, 4, 127, 20, 30, 40, 0, 8, 7, 6, 255}

@@ -132,6 +132,43 @@ func findSDK() string {
 	}
 	return dirs[0]
 }
+
+// UCRT 关闭旧句柄后不能让 Go 的终结器再关闭同一数值（可能已经被复用）。
+var inheritedOutput = os.Stdout
+
+// 进程只处理一次请求。复制启动时的 Go 文件句柄给 RWAS；在加载 SDK 及其
+// C 运行库前就改掉 Win32 默认输出，避免纹理探测日志夹进资产流（包括退出刷新）。
+func isolateAssetOutput() (*os.File, error) {
+	// UCRT 可能在 main 前就缓存了 fd 1。_dup2 会关闭旧句柄，故先复制给资产通道。
+	proc, err := syscall.GetCurrentProcess()
+	if err != nil {
+		return nil, err
+	}
+	var h syscall.Handle
+	if err := syscall.DuplicateHandle(proc, syscall.Handle(inheritedOutput.Fd()), proc, &h, 0, false, syscall.DUPLICATE_SAME_ACCESS); err != nil {
+		return nil, err
+	}
+	stream := os.NewFile(uintptr(h), "RWAS")
+	crt := syscall.NewLazyDLL("ucrtbase.dll")
+	dup := crt.NewProc("_dup2")
+	if err := dup.Find(); err != nil {
+		stream.Close()
+		return nil, err
+	}
+	if code, _, _ := dup.Call(2, 1); int32(code) != 0 {
+		stream.Close()
+		return nil, fmt.Errorf("redirect C stdout: %d", int32(code))
+	}
+	set := syscall.NewLazyDLL("kernel32.dll").NewProc("SetStdHandle")
+	ok, _, err := set.Call(uintptr(uint32(0xfffffff5)), os.Stderr.Fd()) // STD_OUTPUT_HANDLE = -11
+	if ok == 0 {
+		stream.Close()
+		return nil, fmt.Errorf("redirect SDK stdout: %w", err)
+	}
+	os.Stdout = os.Stderr
+	return stream, nil
+}
+
 func main() {
 	defer func() {
 		if err := recover(); err != nil {
@@ -144,6 +181,8 @@ func main() {
 	if len(os.Args) != 3 {
 		panic(fmt.Errorf("usage: rayweft-skp input.skp work-directory"))
 	}
+	asset, err := isolateAssetOutput()
+	must(err)
 	updates, channelErr := shm.Connect()
 	if channelErr != nil {
 		fmt.Fprintln(os.Stderr, "Cordis:", channelErr)
@@ -212,7 +251,7 @@ func main() {
 	// 此时所有角点、材质及编码器输入都是独立 Go 数据。传输与 SDK 释放并行，
 	// 不把任何 SU 引用交给工作线程。两者均完成才报告成功并退出。
 	sent := make(chan transfer, 1)
-	go func() { sent <- e.transfer(os.Stdout) }()
+	go func() { sent <- e.transfer(asset) }()
 	releasedAt := time.Now()
 	releaseCode := api.call("SUModelRelease", &model)
 	releaseTime := time.Since(releasedAt)
