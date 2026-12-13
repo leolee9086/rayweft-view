@@ -99,6 +99,21 @@ def run(args):
                         field: opts[field] if case == "B" else base,
                     }
                 )
+        if args.sweep_ms:
+            if not (args.abba or args.abba_transmission) or args.budget_ms is not None:
+                raise ValueError("预算阶梯仅用于ABBA，不能与单次预算并用")
+            if len(set(args.sweep_ms)) != len(args.sweep_ms) or min(args.sweep_ms) <= 0:
+                raise ValueError("预算必须为互异正整数")
+            # 共用设备预热，但每个阶梯、每次重复均重建历史。
+            jobs = jobs[:1] + [
+                {
+                    **job,
+                    "name": f"{args.name}-{ms}-{job['name'].rsplit('-', 1)[1]}",
+                    "budget_ms": ms,
+                }
+                for ms in args.sweep_ms
+                for job in jobs[1:]
+            ]
         for idx, job in enumerate(jobs, 2):
             result = request(
                 idx, "tools/call", {"name": "render_frame", "arguments": job}
@@ -173,5 +188,8 @@ if __name__ == "__main__":
         "--abba-transmission",
         action="store_true",
         help="同进程ABBA比较零与指定透射预算",
+    )
+    parser.add_argument(
+        "--sweep-ms", type=int, nargs="+", help="多个毫秒预算，各执行一组常驻ABBA"
     )
     run(parser.parse_args())
