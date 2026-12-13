@@ -8,6 +8,18 @@ mod pass;
 pub use device::open;
 pub use pass::{check_interop, new as create_pass};
 
+/// 便携版相对可执行文件定位；开发目录仍可显式覆盖。
+pub fn runtime_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("RAYWEFT_NR_RUNTIME")
+        .map(Into::into)
+        .or_else(|| {
+            let dir = std::env::current_exe()
+                .ok()?
+                .parent()?
+                .join("plugins/open-dlss-nr");
+            dir.join("rayweft_nr.dll").is_file().then_some(dir)
+        })
+}
 pub struct OpenNrPlugin;
 impl cordis::Plugin for OpenNrPlugin {
     type Config = ();

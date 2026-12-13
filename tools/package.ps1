@@ -16,6 +16,19 @@ $goRoot=go env GOROOT
 Copy-Item -LiteralPath "$goRoot/LICENSE" -Destination "$($skpDir.FullName)/Go-LICENSE.txt"
 Copy-Item -LiteralPath 'LICENSE' -Destination "$($skpDir.FullName)/LICENSE"
 Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "target/rayweft-skp-$tag-windows-x64.zip"
+# 只打包运行库和开源内核产物；模型由首次主动开启的实例下载。
+$nr=(New-Item -ItemType Directory -Path "$dest/plugins/open-dlss-nr").FullName
+$build='target/OpenDLSS-NR/build'
+$plugin='src/plugins/open-dlss-nr'
+go build -trimpath -o "$nr/nr-install.exe" "$plugin/installer/main.go"
+Copy-Item -LiteralPath "$build/rayweft_nr.dll","$plugin/README.md","target/OpenDLSS-NR/LICENSE" -Destination $nr
+foreach($dir in 'ptx','shaders','sm_89') {
+    $sub=(New-Item -ItemType Directory -Path "$nr/$dir").FullName
+    $ext=@{ptx='*.ptx';shaders='*.spv';sm_89='*.bin'}[$dir]
+    $files=@(Get-ChildItem "$build/$dir" -File -Filter $ext)
+    if (!$files.Count){throw "缺少 NR 模块 $dir"}
+    $files|Copy-Item -Destination $sub
+}
 # 单独的 SKP 包不包含 USD SDK，完整便携版才带标准交换插件。
 ./tools/standards.ps1
 Copy-Item -LiteralPath 'target/release/plugins/standards' -Destination "$dest/plugins" -Recurse -Exclude '*.pyc','__pycache__','*.lib'

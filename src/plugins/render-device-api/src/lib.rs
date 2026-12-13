@@ -26,6 +26,9 @@ pub trait FramePass {
     /// 暂停调度时使历史与输出失效。不得释放仍在队列中使用的资源。
     fn suspend(&mut self);
     fn pending(&self) -> bool;
+    fn preparation_status(&self) -> Option<&'static str> {
+        None
+    }
     /// 准备完成时唤醒静止窗口；只有回调，不持有窗口生命周期。
     fn set_waker(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>);
     fn completed(&self) -> bool;

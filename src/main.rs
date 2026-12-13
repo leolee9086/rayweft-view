@@ -1810,7 +1810,7 @@ fn main() -> Result<(), BoxError> {
     // 实验后端按需安装。没有选装时不请求额外 Vulkan 能力。
     #[cfg(windows)]
     let nr = if std::env::var("RAYWEFT_OPEN_NR").as_deref() == Ok("1")
-        || (std::env::var_os("RAYWEFT_NR_RUNTIME").is_some()
+        || (rayweft_open_dlss_nr::runtime_dir().is_some()
             && std::env::var("RAYWEFT_OPEN_NR").as_deref() != Ok("0"))
     {
         Some(runtime.block_on(ctx.spawn(PreparedPlugin::from_input(

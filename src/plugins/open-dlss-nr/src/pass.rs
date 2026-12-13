@@ -79,6 +79,7 @@ struct Pass {
     // 会话持有纹理视图，必须先于纹理析构。
     session: Option<Session>,
     preparing: Option<Preparation>,
+    downloading: Arc<AtomicBool>,
     wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     targets: Option<Targets>,
     flight: VecDeque<w::SubmissionIndex>,
@@ -90,6 +91,40 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+// 只在准备线程启动，退出或取消时回收子进程。安装器持有跨进程文件锁并原子发布。
+fn install_model(
+    dir: &std::path::Path,
+    model: &std::path::Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(dir.join("nr-install.exe"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
+        .arg(model)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("启动模型安装器失败")?;
+    while child.try_wait()?.is_none() {
+        if cancel.load(Ordering::Acquire) {
+            drop(child.stdin.take());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let result = child.wait_with_output()?;
+    anyhow::ensure!(
+        result.status.success(),
+        "模型安装失败：{}",
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    Ok(())
+}
 struct Preparation {
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -183,6 +218,11 @@ impl Drop for Pass {
     }
 }
 impl FramePass for Pass {
+    fn preparation_status(&self) -> Option<&'static str> {
+        self.downloading
+            .load(Ordering::Acquire)
+            .then_some("首次启用：下载并校验模型（约 180 MiB）")
+    }
     fn pending(&self) -> bool {
         self.preparing.is_some()
     }
@@ -231,12 +271,17 @@ impl FramePass for Pass {
                     }
                 }
             }
-            let dir = PathBuf::from(
-                std::env::var_os("RAYWEFT_NR_RUNTIME").context("未配置 RAYWEFT_NR_RUNTIME")?,
-            );
-            let model = PathBuf::from(
-                std::env::var_os("RAYWEFT_NR_MODEL").context("未配置 RAYWEFT_NR_MODEL")?,
-            );
+            let dir = crate::runtime_dir().context("未安装 NR 运行库")?;
+            let manual = std::env::var_os("RAYWEFT_NR_MODEL");
+            let download = manual.is_none();
+            let model = match manual {
+                Some(path) => PathBuf::from(path),
+                None => {
+                    PathBuf::from(std::env::var_os("LOCALAPPDATA").context("缺少本地应用目录")?)
+                        .join("Rayweft/Models/NR-310.8.0")
+                }
+            };
+            let downloading = self.downloading.clone();
             self.device = Some(d.clone());
             let device = d.clone();
             let session = self.session.take();
@@ -268,6 +313,15 @@ impl FramePass for Pass {
                     let mut session = match session {
                         Some(s) => s,
                         None => {
+                            if download && !model.join("manifest.json").is_file() {
+                                downloading.store(true, Ordering::Release);
+                                let result = install_model(&dir, &model, &cancelled);
+                                downloading.store(false, Ordering::Release);
+                                if cancelled.load(Ordering::Acquire) {
+                                    return Ok(None);
+                                }
+                                result?;
+                            }
                             anyhow::ensure!(
                                 model.join("manifest.json").is_file(),
                                 "缺少 NR 模型清单"

@@ -164,7 +164,10 @@ impl Viewport {
                 } else if self.enhancement.as_ref().and_then(|p| p.output()).is_some() {
                     "已输出"
                 } else {
-                    "等待增强输出"
+                    self.enhancement
+                        .as_ref()
+                        .and_then(|pass| pass.preparation_status())
+                        .unwrap_or("等待增强输出")
                 })
             });
             panel.enhancement = Some(EnhancementSnapshot {

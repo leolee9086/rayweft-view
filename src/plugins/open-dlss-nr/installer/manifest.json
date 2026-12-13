@@ -1,0 +1,1460 @@
+{
+  "totals": {
+    "blockCount": 71,
+    "tensorCount": 153,
+    "packedByteLength": 147683778
+  },
+  "source": {
+    "dll": "nvngx_dlssnr.dll",
+    "sha256": "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f",
+    "resource": "WEIGHTS_HT",
+    "resourceByteLength": 147695410
+  },
+  "stages": [
+    {
+      "id": "stage-0",
+      "file": "stage-0.bin",
+      "packedByteLength": 106432,
+      "sha256": "43dd499eb24b0c6a4540a38ae5145bd3845c0dc8acb5588c0f8a8496d79ec8c0"
+    },
+    {
+      "id": "stage-1",
+      "file": "stage-1.bin",
+      "packedByteLength": 255216,
+      "sha256": "bd57fb0e122c90e31deface260c6f60c9b27d0ff66ea2ea71a2fd6efbe1859f0"
+    },
+    {
+      "id": "stage-2",
+      "file": "stage-2.bin",
+      "packedByteLength": 1215856,
+      "sha256": "b8293347538bc59fee88b598d34c68543bfbb70cdefd7fab87e5d0ca2ae9e0e7"
+    },
+    {
+      "id": "stage-3",
+      "file": "stage-3.bin",
+      "packedByteLength": 5644912,
+      "sha256": "fc426b774fb6704b23768ff3c3b480de09e00cf129a22074a4aefbc6bddd05a3"
+    },
+    {
+      "id": "stage-4",
+      "file": "stage-4.bin",
+      "packedByteLength": 16269840,
+      "sha256": "8bebd29a8024c1a32386edb7b7f542f2fba87baec9962d2b4928bfe297197a90"
+    },
+    {
+      "id": "stage-5",
+      "file": "stage-5.bin",
+      "packedByteLength": 100697232,
+      "sha256": "0c6a8c7ab9904fc2beb8567c98456eca9790f363771c5cd6a980f289b3bfca71"
+    },
+    {
+      "id": "stage-6",
+      "file": "stage-6.bin",
+      "packedByteLength": 16270848,
+      "sha256": "19a3fd197ef6677d83637fc83d9e667101df4e8b2b23d5c2abd611ecb9d001e0"
+    },
+    {
+      "id": "stage-7",
+      "file": "stage-7.bin",
+      "packedByteLength": 5645408,
+      "sha256": "df396fbecb98278b8224583b635ea47c1ba7895575794472fdb43f3d530d0413"
+    },
+    {
+      "id": "stage-8",
+      "file": "stage-8.bin",
+      "packedByteLength": 1216096,
+      "sha256": "bae3b2ed3cacb71f9ce7662e7a80b490a2d87416d40a0ce7e7ad04496c165080"
+    },
+    {
+      "id": "stage-9",
+      "file": "stage-9.bin",
+      "packedByteLength": 255328,
+      "sha256": "d4bc330df80d7cca47fdd8a4a64ddef479eb2469aadba35f8b5229d3512ae83b"
+    },
+    {
+      "id": "stage-10",
+      "file": "stage-10.bin",
+      "packedByteLength": 106610,
+      "sha256": "5a78fc1314a415d2d6731d50c13ee9bb7e7a76c564035d3e594a2a13da4a86c9"
+    }
+  ],
+  "tensors": [
+    {
+      "name": "block0.layer0.layer",
+      "block": 0,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-0",
+      "stageOffset": 0,
+      "byteLength": 21696
+    },
+    {
+      "name": "block1.layer0.layer",
+      "block": 1,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-0",
+      "stageOffset": 21696,
+      "byteLength": 20672
+    },
+    {
+      "name": "block2.layer0.layer",
+      "block": 2,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-0",
+      "stageOffset": 42368,
+      "byteLength": 20672
+    },
+    {
+      "name": "block3.layer0.layer",
+      "block": 3,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-0",
+      "stageOffset": 63040,
+      "byteLength": 20672
+    },
+    {
+      "name": "block4.layer0.layer",
+      "block": 4,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-0",
+      "stageOffset": 83712,
+      "byteLength": 22720
+    },
+    {
+      "name": "block5.layer0.layer",
+      "block": 5,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-1",
+      "stageOffset": 0,
+      "byteLength": 61760
+    },
+    {
+      "name": "block6.layer0.layer",
+      "block": 6,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-1",
+      "stageOffset": 61760,
+      "byteLength": 61760
+    },
+    {
+      "name": "block7.layer0.layer",
+      "block": 7,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-1",
+      "stageOffset": 123520,
+      "byteLength": 61760
+    },
+    {
+      "name": "block8.layer0.layer",
+      "block": 8,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-1",
+      "stageOffset": 185280,
+      "byteLength": 69936
+    },
+    {
+      "name": "block9.layer0.layer",
+      "block": 9,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-2",
+      "stageOffset": 0,
+      "byteLength": 197184
+    },
+    {
+      "name": "block10.layer0.layer",
+      "block": 10,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-2",
+      "stageOffset": 197184,
+      "byteLength": 197184
+    },
+    {
+      "name": "block11.layer0.layer",
+      "block": 11,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-2",
+      "stageOffset": 394368,
+      "byteLength": 197184
+    },
+    {
+      "name": "block12.layer0.layer",
+      "block": 12,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-2",
+      "stageOffset": 591552,
+      "byteLength": 197184
+    },
+    {
+      "name": "block13.layer0.layer",
+      "block": 13,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-2",
+      "stageOffset": 788736,
+      "byteLength": 197184
+    },
+    {
+      "name": "block14.layer0.layer",
+      "block": 14,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-2",
+      "stageOffset": 985920,
+      "byteLength": 229936
+    },
+    {
+      "name": "block15.layer0.layer",
+      "block": 15,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-3",
+      "stageOffset": 0,
+      "byteLength": 689232
+    },
+    {
+      "name": "block16.layer0.layer",
+      "block": 16,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-3",
+      "stageOffset": 689232,
+      "byteLength": 689232
+    },
+    {
+      "name": "block17.layer0.layer",
+      "block": 17,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-3",
+      "stageOffset": 1378464,
+      "byteLength": 689232
+    },
+    {
+      "name": "block18.layer0.layer",
+      "block": 18,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-3",
+      "stageOffset": 2067696,
+      "byteLength": 689232
+    },
+    {
+      "name": "block19.layer0.layer",
+      "block": 19,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-3",
+      "stageOffset": 2756928,
+      "byteLength": 689232
+    },
+    {
+      "name": "block20.layer0.layer",
+      "block": 20,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-3",
+      "stageOffset": 3446160,
+      "byteLength": 689232
+    },
+    {
+      "name": "block21.layer0.layer",
+      "block": 21,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-3",
+      "stageOffset": 4135392,
+      "byteLength": 689232
+    },
+    {
+      "name": "block22.layer0.layer",
+      "block": 22,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-3",
+      "stageOffset": 4824624,
+      "byteLength": 820288
+    },
+    {
+      "name": "block23.layer0.layer",
+      "block": 23,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 0,
+      "byteLength": 524288
+    },
+    {
+      "name": "block23.layer1.layer",
+      "block": 23,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 524288,
+      "byteLength": 263168
+    },
+    {
+      "name": "block23.layer2.layer",
+      "block": 23,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 787456,
+      "byteLength": 917568
+    },
+    {
+      "name": "block23.layer3.layer",
+      "block": 23,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 1705024,
+      "byteLength": 263168
+    },
+    {
+      "name": "block24.layer0.layer",
+      "block": 24,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 1968192,
+      "byteLength": 524288
+    },
+    {
+      "name": "block24.layer1.layer",
+      "block": 24,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 2492480,
+      "byteLength": 263168
+    },
+    {
+      "name": "block24.layer2.layer",
+      "block": 24,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 2755648,
+      "byteLength": 917568
+    },
+    {
+      "name": "block24.layer3.layer",
+      "block": 24,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 3673216,
+      "byteLength": 263168
+    },
+    {
+      "name": "block25.layer0.layer",
+      "block": 25,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 3936384,
+      "byteLength": 524288
+    },
+    {
+      "name": "block25.layer1.layer",
+      "block": 25,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 4460672,
+      "byteLength": 263168
+    },
+    {
+      "name": "block25.layer2.layer",
+      "block": 25,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 4723840,
+      "byteLength": 917568
+    },
+    {
+      "name": "block25.layer3.layer",
+      "block": 25,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 5641408,
+      "byteLength": 263168
+    },
+    {
+      "name": "block26.layer0.layer",
+      "block": 26,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 5904576,
+      "byteLength": 524288
+    },
+    {
+      "name": "block26.layer1.layer",
+      "block": 26,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 6428864,
+      "byteLength": 263168
+    },
+    {
+      "name": "block26.layer2.layer",
+      "block": 26,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 6692032,
+      "byteLength": 917568
+    },
+    {
+      "name": "block26.layer3.layer",
+      "block": 26,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 7609600,
+      "byteLength": 263168
+    },
+    {
+      "name": "block27.layer0.layer",
+      "block": 27,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 7872768,
+      "byteLength": 524288
+    },
+    {
+      "name": "block27.layer1.layer",
+      "block": 27,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 8397056,
+      "byteLength": 263168
+    },
+    {
+      "name": "block27.layer2.layer",
+      "block": 27,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 8660224,
+      "byteLength": 917568
+    },
+    {
+      "name": "block27.layer3.layer",
+      "block": 27,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 9577792,
+      "byteLength": 263168
+    },
+    {
+      "name": "block28.layer0.layer",
+      "block": 28,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 9840960,
+      "byteLength": 524288
+    },
+    {
+      "name": "block28.layer1.layer",
+      "block": 28,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 10365248,
+      "byteLength": 263168
+    },
+    {
+      "name": "block28.layer2.layer",
+      "block": 28,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 10628416,
+      "byteLength": 917568
+    },
+    {
+      "name": "block28.layer3.layer",
+      "block": 28,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 11545984,
+      "byteLength": 263168
+    },
+    {
+      "name": "block29.layer0.layer",
+      "block": 29,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 11809152,
+      "byteLength": 524288
+    },
+    {
+      "name": "block29.layer1.layer",
+      "block": 29,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 12333440,
+      "byteLength": 263168
+    },
+    {
+      "name": "block29.layer2.layer",
+      "block": 29,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 12596608,
+      "byteLength": 917568
+    },
+    {
+      "name": "block29.layer3.layer",
+      "block": 29,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 13514176,
+      "byteLength": 263168
+    },
+    {
+      "name": "block30.layer0.layer",
+      "block": 30,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 13777344,
+      "byteLength": 524288
+    },
+    {
+      "name": "block30.layer1.layer",
+      "block": 30,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 14301632,
+      "byteLength": 263168
+    },
+    {
+      "name": "block30.layer2.layer",
+      "block": 30,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 14564800,
+      "byteLength": 917568
+    },
+    {
+      "name": "block30.layer3.layer",
+      "block": 30,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 15482368,
+      "byteLength": 263168
+    },
+    {
+      "name": "block30.layer4.layer",
+      "block": 30,
+      "layer": 4,
+      "parameter": "layer",
+      "stage": "stage-4",
+      "stageOffset": 15745536,
+      "byteLength": 524304
+    },
+    {
+      "name": "block31.layer0.layer",
+      "block": 31,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 0,
+      "byteLength": 4194320
+    },
+    {
+      "name": "block31.layer1.layer",
+      "block": 31,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 4194320,
+      "byteLength": 4196352
+    },
+    {
+      "name": "block31.layer2.layer",
+      "block": 31,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 8390672,
+      "byteLength": 3145856
+    },
+    {
+      "name": "block31.layer3.layer",
+      "block": 31,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 11536528,
+      "byteLength": 2
+    },
+    {
+      "name": "block31.layer4.layer",
+      "block": 31,
+      "layer": 4,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 11536530,
+      "byteLength": 1050624
+    },
+    {
+      "name": "block32.layer0.layer",
+      "block": 32,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 12587154,
+      "byteLength": 4194320
+    },
+    {
+      "name": "block32.layer1.layer",
+      "block": 32,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 16781474,
+      "byteLength": 4196352
+    },
+    {
+      "name": "block32.layer2.layer",
+      "block": 32,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 20977826,
+      "byteLength": 3145856
+    },
+    {
+      "name": "block32.layer3.layer",
+      "block": 32,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 24123682,
+      "byteLength": 2
+    },
+    {
+      "name": "block32.layer4.layer",
+      "block": 32,
+      "layer": 4,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 24123684,
+      "byteLength": 1050624
+    },
+    {
+      "name": "block33.layer0.layer",
+      "block": 33,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 25174308,
+      "byteLength": 4194320
+    },
+    {
+      "name": "block33.layer1.layer",
+      "block": 33,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 29368628,
+      "byteLength": 4196352
+    },
+    {
+      "name": "block33.layer2.layer",
+      "block": 33,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 33564980,
+      "byteLength": 3145856
+    },
+    {
+      "name": "block33.layer3.layer",
+      "block": 33,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 36710836,
+      "byteLength": 2
+    },
+    {
+      "name": "block33.layer4.layer",
+      "block": 33,
+      "layer": 4,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 36710838,
+      "byteLength": 1050624
+    },
+    {
+      "name": "block34.layer0.layer",
+      "block": 34,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 37761462,
+      "byteLength": 4194320
+    },
+    {
+      "name": "block34.layer1.layer",
+      "block": 34,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 41955782,
+      "byteLength": 4196352
+    },
+    {
+      "name": "block34.layer2.layer",
+      "block": 34,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 46152134,
+      "byteLength": 3145856
+    },
+    {
+      "name": "block34.layer3.layer",
+      "block": 34,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 49297990,
+      "byteLength": 2
+    },
+    {
+      "name": "block34.layer4.layer",
+      "block": 34,
+      "layer": 4,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 49297992,
+      "byteLength": 1050624
+    },
+    {
+      "name": "block35.layer0.layer",
+      "block": 35,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 50348616,
+      "byteLength": 4194320
+    },
+    {
+      "name": "block35.layer1.layer",
+      "block": 35,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 54542936,
+      "byteLength": 4196352
+    },
+    {
+      "name": "block35.layer2.layer",
+      "block": 35,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 58739288,
+      "byteLength": 3145856
+    },
+    {
+      "name": "block35.layer3.layer",
+      "block": 35,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 61885144,
+      "byteLength": 2
+    },
+    {
+      "name": "block35.layer4.layer",
+      "block": 35,
+      "layer": 4,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 61885146,
+      "byteLength": 1050624
+    },
+    {
+      "name": "block36.layer0.layer",
+      "block": 36,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 62935770,
+      "byteLength": 4194320
+    },
+    {
+      "name": "block36.layer1.layer",
+      "block": 36,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 67130090,
+      "byteLength": 4196352
+    },
+    {
+      "name": "block36.layer2.layer",
+      "block": 36,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 71326442,
+      "byteLength": 3145856
+    },
+    {
+      "name": "block36.layer3.layer",
+      "block": 36,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 74472298,
+      "byteLength": 2
+    },
+    {
+      "name": "block36.layer4.layer",
+      "block": 36,
+      "layer": 4,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 74472300,
+      "byteLength": 1050624
+    },
+    {
+      "name": "block37.layer0.layer",
+      "block": 37,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 75522924,
+      "byteLength": 4194320
+    },
+    {
+      "name": "block37.layer1.layer",
+      "block": 37,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 79717244,
+      "byteLength": 4196352
+    },
+    {
+      "name": "block37.layer2.layer",
+      "block": 37,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 83913596,
+      "byteLength": 3145856
+    },
+    {
+      "name": "block37.layer3.layer",
+      "block": 37,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 87059452,
+      "byteLength": 2
+    },
+    {
+      "name": "block37.layer4.layer",
+      "block": 37,
+      "layer": 4,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 87059454,
+      "byteLength": 1050624
+    },
+    {
+      "name": "block38.layer0.layer",
+      "block": 38,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 88110078,
+      "byteLength": 4194320
+    },
+    {
+      "name": "block38.layer1.layer",
+      "block": 38,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 92304398,
+      "byteLength": 4196352
+    },
+    {
+      "name": "block38.layer2.layer",
+      "block": 38,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 96500750,
+      "byteLength": 3145856
+    },
+    {
+      "name": "block38.layer3.layer",
+      "block": 38,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 99646606,
+      "byteLength": 2
+    },
+    {
+      "name": "block38.layer4.layer",
+      "block": 38,
+      "layer": 4,
+      "parameter": "layer",
+      "stage": "stage-5",
+      "stageOffset": 99646608,
+      "byteLength": 1050624
+    },
+    {
+      "name": "block39.layer0.layer",
+      "block": 39,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 0,
+      "byteLength": 525312
+    },
+    {
+      "name": "block40.layer0.layer",
+      "block": 40,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 525312,
+      "byteLength": 524288
+    },
+    {
+      "name": "block40.layer1.layer",
+      "block": 40,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 1049600,
+      "byteLength": 263168
+    },
+    {
+      "name": "block40.layer2.layer",
+      "block": 40,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 1312768,
+      "byteLength": 917568
+    },
+    {
+      "name": "block40.layer3.layer",
+      "block": 40,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 2230336,
+      "byteLength": 263168
+    },
+    {
+      "name": "block41.layer0.layer",
+      "block": 41,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 2493504,
+      "byteLength": 524288
+    },
+    {
+      "name": "block41.layer1.layer",
+      "block": 41,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 3017792,
+      "byteLength": 263168
+    },
+    {
+      "name": "block41.layer2.layer",
+      "block": 41,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 3280960,
+      "byteLength": 917568
+    },
+    {
+      "name": "block41.layer3.layer",
+      "block": 41,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 4198528,
+      "byteLength": 263168
+    },
+    {
+      "name": "block42.layer0.layer",
+      "block": 42,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 4461696,
+      "byteLength": 524288
+    },
+    {
+      "name": "block42.layer1.layer",
+      "block": 42,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 4985984,
+      "byteLength": 263168
+    },
+    {
+      "name": "block42.layer2.layer",
+      "block": 42,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 5249152,
+      "byteLength": 917568
+    },
+    {
+      "name": "block42.layer3.layer",
+      "block": 42,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 6166720,
+      "byteLength": 263168
+    },
+    {
+      "name": "block43.layer0.layer",
+      "block": 43,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 6429888,
+      "byteLength": 524288
+    },
+    {
+      "name": "block43.layer1.layer",
+      "block": 43,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 6954176,
+      "byteLength": 263168
+    },
+    {
+      "name": "block43.layer2.layer",
+      "block": 43,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 7217344,
+      "byteLength": 917568
+    },
+    {
+      "name": "block43.layer3.layer",
+      "block": 43,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 8134912,
+      "byteLength": 263168
+    },
+    {
+      "name": "block44.layer0.layer",
+      "block": 44,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 8398080,
+      "byteLength": 524288
+    },
+    {
+      "name": "block44.layer1.layer",
+      "block": 44,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 8922368,
+      "byteLength": 263168
+    },
+    {
+      "name": "block44.layer2.layer",
+      "block": 44,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 9185536,
+      "byteLength": 917568
+    },
+    {
+      "name": "block44.layer3.layer",
+      "block": 44,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 10103104,
+      "byteLength": 263168
+    },
+    {
+      "name": "block45.layer0.layer",
+      "block": 45,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 10366272,
+      "byteLength": 524288
+    },
+    {
+      "name": "block45.layer1.layer",
+      "block": 45,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 10890560,
+      "byteLength": 263168
+    },
+    {
+      "name": "block45.layer2.layer",
+      "block": 45,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 11153728,
+      "byteLength": 917568
+    },
+    {
+      "name": "block45.layer3.layer",
+      "block": 45,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 12071296,
+      "byteLength": 263168
+    },
+    {
+      "name": "block46.layer0.layer",
+      "block": 46,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 12334464,
+      "byteLength": 524288
+    },
+    {
+      "name": "block46.layer1.layer",
+      "block": 46,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 12858752,
+      "byteLength": 263168
+    },
+    {
+      "name": "block46.layer2.layer",
+      "block": 46,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 13121920,
+      "byteLength": 917568
+    },
+    {
+      "name": "block46.layer3.layer",
+      "block": 46,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 14039488,
+      "byteLength": 263168
+    },
+    {
+      "name": "block47.layer0.layer",
+      "block": 47,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 14302656,
+      "byteLength": 524288
+    },
+    {
+      "name": "block47.layer1.layer",
+      "block": 47,
+      "layer": 1,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 14826944,
+      "byteLength": 263168
+    },
+    {
+      "name": "block47.layer2.layer",
+      "block": 47,
+      "layer": 2,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 15090112,
+      "byteLength": 917568
+    },
+    {
+      "name": "block47.layer3.layer",
+      "block": 47,
+      "layer": 3,
+      "parameter": "layer",
+      "stage": "stage-6",
+      "stageOffset": 16007680,
+      "byteLength": 263168
+    },
+    {
+      "name": "block48.layer0.layer",
+      "block": 48,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-7",
+      "stageOffset": 0,
+      "byteLength": 820784
+    },
+    {
+      "name": "block49.layer0.layer",
+      "block": 49,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-7",
+      "stageOffset": 820784,
+      "byteLength": 689232
+    },
+    {
+      "name": "block50.layer0.layer",
+      "block": 50,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-7",
+      "stageOffset": 1510016,
+      "byteLength": 689232
+    },
+    {
+      "name": "block51.layer0.layer",
+      "block": 51,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-7",
+      "stageOffset": 2199248,
+      "byteLength": 689232
+    },
+    {
+      "name": "block52.layer0.layer",
+      "block": 52,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-7",
+      "stageOffset": 2888480,
+      "byteLength": 689232
+    },
+    {
+      "name": "block53.layer0.layer",
+      "block": 53,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-7",
+      "stageOffset": 3577712,
+      "byteLength": 689232
+    },
+    {
+      "name": "block54.layer0.layer",
+      "block": 54,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-7",
+      "stageOffset": 4266944,
+      "byteLength": 689232
+    },
+    {
+      "name": "block55.layer0.layer",
+      "block": 55,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-7",
+      "stageOffset": 4956176,
+      "byteLength": 689232
+    },
+    {
+      "name": "block56.layer0.layer",
+      "block": 56,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-8",
+      "stageOffset": 0,
+      "byteLength": 230176
+    },
+    {
+      "name": "block57.layer0.layer",
+      "block": 57,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-8",
+      "stageOffset": 230176,
+      "byteLength": 197184
+    },
+    {
+      "name": "block58.layer0.layer",
+      "block": 58,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-8",
+      "stageOffset": 427360,
+      "byteLength": 197184
+    },
+    {
+      "name": "block59.layer0.layer",
+      "block": 59,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-8",
+      "stageOffset": 624544,
+      "byteLength": 197184
+    },
+    {
+      "name": "block60.layer0.layer",
+      "block": 60,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-8",
+      "stageOffset": 821728,
+      "byteLength": 197184
+    },
+    {
+      "name": "block61.layer0.layer",
+      "block": 61,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-8",
+      "stageOffset": 1018912,
+      "byteLength": 197184
+    },
+    {
+      "name": "block62.layer0.layer",
+      "block": 62,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-9",
+      "stageOffset": 0,
+      "byteLength": 70048
+    },
+    {
+      "name": "block63.layer0.layer",
+      "block": 63,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-9",
+      "stageOffset": 70048,
+      "byteLength": 61760
+    },
+    {
+      "name": "block64.layer0.layer",
+      "block": 64,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-9",
+      "stageOffset": 131808,
+      "byteLength": 61760
+    },
+    {
+      "name": "block65.layer0.layer",
+      "block": 65,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-9",
+      "stageOffset": 193568,
+      "byteLength": 61760
+    },
+    {
+      "name": "block66.layer0.layer",
+      "block": 66,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-10",
+      "stageOffset": 0,
+      "byteLength": 22784
+    },
+    {
+      "name": "block67.layer0.layer",
+      "block": 67,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-10",
+      "stageOffset": 22784,
+      "byteLength": 20672
+    },
+    {
+      "name": "block68.layer0.layer",
+      "block": 68,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-10",
+      "stageOffset": 43456,
+      "byteLength": 20672
+    },
+    {
+      "name": "block69.layer0.layer",
+      "block": 69,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-10",
+      "stageOffset": 64128,
+      "byteLength": 20672
+    },
+    {
+      "name": "block70.layer0.blend_scale",
+      "block": 70,
+      "layer": 0,
+      "parameter": "blend_scale",
+      "stage": "stage-10",
+      "stageOffset": 84800,
+      "byteLength": 2
+    },
+    {
+      "name": "block70.layer0.layer",
+      "block": 70,
+      "layer": 0,
+      "parameter": "layer",
+      "stage": "stage-10",
+      "stageOffset": 84802,
+      "byteLength": 21808
+    }
+  ]
+}

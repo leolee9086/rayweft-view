@@ -31,6 +31,10 @@ python src/plugins/open-dlss-nr/native/compile-ptx.py target/OpenDLSS-NR/build -
 
 ## 启用
 
+Alpha37 完整便携版解压即可用，无需配置环境变量。打开模型后在工具栏启用 DLSS 5。首次启用从 NVIDIA 的 [RTX Remix 1.6.1 x64 发行包](https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1) 后台读取模型（分段下载约 180 MiB；服务器不支持 Range 时流量更大）。只读取数据，不运行其中的 DLL。验证原始文件、清单和 11 个分片后，原子安装到 %LOCALAPPDATA%/Rayweft/Models/NR-310.8.0，多个窗口共用一份，之后可离线使用。下载期间仍可看模；网络失败后重新勾选即可重试。首次联网耗时另计。手动指定模型目录时不自动下载。
+
+以下环境变量仅供开发或自定义安装使用：
+
 ~~~powershell
 $env:RAYWEFT_NR_RUNTIME=(Resolve-Path target/OpenDLSS-NR/build).Path
 $env:RAYWEFT_NR_MODEL=(Resolve-Path target/nr-local/model310).Path
