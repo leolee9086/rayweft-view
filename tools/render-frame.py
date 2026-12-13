@@ -51,6 +51,8 @@ def run(args):
             for key in (
                 "name",
                 "width",
+                "tile",
+                "reverse_tiles",
                 "height",
                 "frames",
                 "budget_ms",
@@ -133,4 +135,6 @@ if __name__ == "__main__":
         type=lambda path: json.loads(Path(path).read_text(encoding="utf-8-sig")),
         default=[],
     )
+    parser.add_argument("--tile", type=int)
+    parser.add_argument("--reverse-tiles", action="store_true")
     run(parser.parse_args())

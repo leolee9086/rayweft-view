@@ -35,6 +35,10 @@ struct Request {
     /// 新建子目录名，拒绝覆盖。
     name: String,
     width: u32,
+    /// 原生 Film 的分块边长，指定后输出线性 tiled EXR。
+    tile: Option<u32>,
+    #[serde(default)]
+    reverse_tiles: bool,
     height: u32,
     /// 渲染帧数，不等价于独立样本数。
     frames: u32,
@@ -90,11 +94,22 @@ impl Host {
             "任务名仅允许英数、减号和下划线"
         );
         ensure!(
-            (64..=4096).contains(&r.width)
-                && (64..=4096).contains(&r.height)
-                && u64::from(r.width) * u64::from(r.height) <= 4194304
-                && (1..=8192).contains(&r.frames),
-            "超出首阶段整帧预算"
+            if let Some(t) = r.tile {
+                (64..=1024).contains(&t)
+                    && (64..=32768).contains(&r.width)
+                    && (64..=32768).contains(&r.height)
+                    && (2..=8192).contains(&r.frames)
+                    && !r.signals
+                    && r.budget_ms.is_none()
+                    && r.pilot_frames == 0
+            } else {
+                !r.reverse_tiles
+                    && (64..=4096).contains(&r.width)
+                    && (64..=4096).contains(&r.height)
+                    && u64::from(r.width) * u64::from(r.height) <= 4194304
+                    && (1..=8192).contains(&r.frames)
+            },
+            "整帧或分块预算无效；分块仅支持固定帧数、无附加信号"
         );
         let dir = self.root.join(&r.name);
         ensure!(!dir.exists(), "任务名已使用");
@@ -129,7 +144,7 @@ impl Host {
                 },
             )?;
         }
-        let size = [r.width, r.height];
+        let size = r.tile.map_or([r.width, r.height], |t| [t, t]);
         let previous = self
             .gpu
             .lock()
@@ -158,6 +173,41 @@ impl Host {
             core.bounces = limit;
         }
         core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
+        if let Some(t) = r.tile {
+            core.path_film = true;
+            let d = core.g.device.clone();
+            std::fs::create_dir(&dir)?;
+            let temp = dir.join("partial.exr");
+            let mut writer = crate::tiled_exr::TiledExr::new(&temp, [r.width, r.height], t)?;
+            let nx = r.width.div_ceil(t);
+            let count = nx * r.height.div_ceil(t);
+            let ready = started.elapsed();
+            for j in 0..count {
+                let i = if r.reverse_tiles { count - 1 - j } else { j };
+                let (x, y) = (i % nx, i / nx);
+                core.begin_film_window([x * t, y * t], [r.width, r.height])?;
+                let film = crate::sample_film::SampleFilm::new(&d, size, false)?;
+                for _ in 0..r.frames {
+                    ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+                    let mut native = false;
+                    core.render_with_inputs(1, None, |e, frame| {
+                        if let Some((px, direct)) = frame.film {
+                            native = true;
+                            film.encode(&d, e, px, direct);
+                        }
+                    });
+                    ensure!(native, "不支持非原生瓦片");
+                }
+                let layers = film.read(&d, &core.g.queue, r.frames)?;
+                writer.push(x, y, &layers[0].1)?;
+            }
+            writer.finish()?;
+            std::fs::rename(&temp, dir.join("linear.exr"))?;
+            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
+            *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
+            return Ok(Output::Json(record));
+        }
         let film = if r.sample_stats {
             ensure!(r.frames >= 2, "样本方差至少需要两帧");
             core.path_film = true;
