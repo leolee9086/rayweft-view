@@ -54,6 +54,8 @@ def run(args):
                 "height",
                 "frames",
                 "budget_ms",
+                "clear_glass",
+                "thin_glass",
                 "signals",
                 "eye",
                 "target",
@@ -122,4 +124,6 @@ if __name__ == "__main__":
     parser.add_argument("--aperture", nargs=10, type=float)
     parser.add_argument("--budget-ms", type=int)
     parser.add_argument("--abba", action="store_true")
+    parser.add_argument("--clear-glass", type=int, nargs="+", default=[])
+    parser.add_argument("--thin-glass", action="store_true")
     run(parser.parse_args())

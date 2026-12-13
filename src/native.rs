@@ -167,8 +167,27 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Document> {
 #[derive(Clone)]
 pub struct Snapshot {
     pub(crate) materials: Arc<[Material]>,
+    pub(crate) glazing: HashMap<usize, Glazing>,
     pub(crate) images: HashMap<usize, Arc<Vec<u8>>>,
     pub(crate) instances: Arc<[(Geometry, Mat4, Arc<str>)]>,
+}
+/// 显式标定的无色玻璃，透射损失由界面 Fresnel 给出，不能把 SKP 编辑器的 alpha 当吸收率。
+#[derive(Clone, Copy)]
+pub struct Glazing {
+    pub thin: bool,
+    pub ior: f32,
+    pub roughness: f32,
+}
+impl Snapshot {
+    pub fn set_glazing(&mut self, id: usize, glass: Glazing) -> anyhow::Result<()> {
+        ensure!(id < self.materials.len(), "玻璃材质 ID 越界");
+        ensure!(
+            (1.0..=3.0).contains(&glass.ior) && (0.0..=1.0).contains(&glass.roughness),
+            "非法玻璃光学参数"
+        );
+        self.glazing.insert(id, glass);
+        Ok(())
+    }
 }
 impl Document {
     pub fn native_snapshot(&mut self) -> Option<Snapshot> {
@@ -182,6 +201,7 @@ impl Document {
         Some(Snapshot {
             materials,
             images: self.images.clone(),
+            glazing: HashMap::new(),
             instances,
         })
     }

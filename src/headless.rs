@@ -26,6 +26,11 @@ struct Request {
     frames: u32,
     /// 可选渲染时间预算（含预热），每批 GPU 完成后检查，帧数仍作硬上限。
     budget_ms: Option<u32>,
+    /// 实验指定的原生无色玻璃材质 ID；不从透明度猜测玻璃。
+    #[serde(default)]
+    clear_glass: Vec<usize>,
+    #[serde(default)]
+    thin_glass: bool,
     eye: Option<[f32; 3]>,
     target: Option<[f32; 3]>,
     #[serde(default)]
@@ -95,7 +100,17 @@ impl Host {
             (Some(eye), Some(target)) => fit.look_at(eye.into(), target.into())?,
             _ => anyhow::bail!("eye 和 target 必须同时指定"),
         };
-        let native = document.native_snapshot();
+        let mut native = document.native_snapshot();
+        for &id in &r.clear_glass {
+            native.as_mut().context("需要原生材质表")?.set_glazing(
+                id,
+                rayweft_view::native::Glazing {
+                    thin: r.thin_glass,
+                    ior: 1.5,
+                    roughness: 0.02,
+                },
+            )?;
+        }
         let size = [r.width, r.height];
         let previous = self
             .gpu
@@ -198,7 +213,7 @@ impl Host {
         image::RgbaImage::from_raw(r.width, r.height, bytes)
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
-        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"clear_glass":r.clear_glass,"thin_glass":r.thin_glass,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
         *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
         Ok(Output::Json(record))

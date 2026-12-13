@@ -60,6 +60,15 @@ fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
         w.set_texture(id.try_into()?, embedded(data.clone()))?;
     }
     for (id, m) in src.materials.iter().enumerate() {
+        if let Some(g) = src.glazing.get(&id) {
+            // 透明覆盖和介质传输不能叠用；厚玻璃由真实的前后面分别处理折射。
+            w.set_material(id.try_into()?,from_value(json!({
+                "name":m.name,"color":[1.,1.,1.],"opacity":1.,"metalness":0.,"roughness":g.roughness,
+                "emissive":[0.,0.,0.],"emissiveIntensity":0.,"doubleSided":true,"transparent":false,
+                "transmission":1.,"ior":g.ior,"thinWalled":g.thin
+            }))?);
+            continue;
+        }
         let [r, g, b, a] = m.color;
         w.set_material(id.try_into()?,from_value(json!({"name":m.name,"color":[r,g,b],"opacity":a,"metalness":0.,"roughness":0.8,"emissive":[0.,0.,0.],"emissiveIntensity":0.,"map":m.image,"doubleSided":m.double,"alphaTest":m.cutoff,"transparent":a<1.}))?);
     }
