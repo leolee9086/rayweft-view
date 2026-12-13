@@ -375,10 +375,10 @@ impl FramePass for Pass {
         }
         self.reset |= reset;
         self.targets
-            .as_ref()
+            .as_mut()
             .context("未准备帧资源")?
             .images
-            .encode(d, q, e, source);
+            .encode(d, q, e, source, self.reset);
         Ok(())
     }
     fn submit(&mut self, d: &w::Device, q: &w::Queue) -> Result<Option<&w::Buffer>> {

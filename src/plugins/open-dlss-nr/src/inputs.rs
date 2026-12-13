@@ -7,6 +7,9 @@ pub struct Images {
     pub output: w::Texture,
     hdr_view: w::TextureView,
     motion_view: w::TextureView,
+    // 每个输出像素只保留天空、表面、不可复用三种状态。两帧交替，避免同帧读写竞争。
+    coverage: [w::TextureView; 2],
+    previous: usize,
     params: w::Buffer,
     pipeline: w::ComputePipeline,
 }
@@ -30,7 +33,15 @@ impl Images {
         };
         let storage = w::TextureUsages::STORAGE_BINDING;
         let hdr = texture("NR HDR", w::TextureFormat::Rgba16Float, storage);
-        let motion = texture("NR velocity", w::TextureFormat::Rgba32Uint, storage);
+        let motion = texture(
+            "NR velocity",
+            w::TextureFormat::Rgba32Uint,
+            storage | w::TextureUsages::COPY_SRC,
+        );
+        let coverage = std::array::from_fn(|_| {
+            texture("NR coverage", w::TextureFormat::R32Uint, storage)
+                .create_view(&Default::default())
+        });
         let output = texture(
             "NR output",
             w::TextureFormat::Rgba8Unorm,
@@ -62,6 +73,8 @@ impl Images {
             output,
             hdr_view,
             motion_view,
+            coverage,
+            previous: 0,
             params,
             pipeline,
         }
@@ -85,11 +98,12 @@ impl Images {
         });
     }
     pub fn encode(
-        &self,
+        &mut self,
         device: &w::Device,
         queue: &w::Queue,
         encoder: &mut w::CommandEncoder,
         source: Sources<'_>,
+        reset: bool,
     ) {
         let (w, h) = (self.hdr.width(), self.hdr.height());
         let [tw, th] = source.trace_size;
@@ -100,7 +114,7 @@ impl Images {
             th,
             source.exposure.to_bits(),
             source.automatic as u32,
-            0,
+            reset as u32,
             0,
         ];
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&values));
@@ -111,6 +125,8 @@ impl Images {
             source.auto_exposure,
             w::BindingResource::TextureView(&self.hdr_view),
             w::BindingResource::TextureView(&self.motion_view),
+            w::BindingResource::TextureView(&self.coverage[self.previous]),
+            w::BindingResource::TextureView(&self.coverage[1 - self.previous]),
         ];
         let mut index = 0;
         let entries = bindings.map(|resource| {
@@ -132,6 +148,7 @@ impl Images {
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
+        self.previous = 1 - self.previous;
         encoder.transition_resources(
             std::iter::empty(),
             [&self.hdr, &self.motion, &self.output]
