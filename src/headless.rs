@@ -127,6 +127,24 @@ fn exr(dir: &Path, name: &str, size: [u32; 2], pixels: Vec<f32>) -> Result<()> {
     Ok(())
 }
 impl Host {
+    fn new(
+        importer: Arc<Importers>,
+        input: PathBuf,
+        root: PathBuf,
+        provider: Option<Arc<DeviceProvider>>,
+    ) -> Result<Self> {
+        let input = input.canonicalize()?;
+        ensure!(input.is_file(), "需要模型文件");
+        std::fs::create_dir_all(&root)?;
+        Ok(Self {
+            input,
+            root: root.canonicalize()?,
+            provider,
+            importer,
+            gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            gpu: Default::default(),
+        })
+    }
     fn render(&self, r: Request, stop: &std::sync::atomic::AtomicBool) -> Result<Output> {
         let started = Instant::now();
         ensure!(
@@ -434,6 +452,85 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
     )?;
     Ok(())
 }
+// CLI 只做参数转换，与 render_frame 共享 Request、校验和渲染器。
+fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
+    let mut job =
+        json!({"name":args.next().context("缺少任务名")?,"width":960,"height":540,"frames":64});
+    while let Some(arg) = args.next() {
+        let key = arg
+            .strip_prefix("--")
+            .context("参数应以 -- 开头")?
+            .replace('-', "_");
+        let mut take = || args.next().with_context(|| format!("{arg} 缺少参数"));
+        let val = match key.as_str() {
+            "signals" | "sample_stats" | "sample_interfaces" | "reverse_tiles" | "verify_order"
+            | "fast_bounce" => json!(true),
+            "no_fast_bounce" => {
+                job["fast_bounce"] = json!(false);
+                continue;
+            }
+            "eye" | "target" | "aperture" => {
+                let n = if key == "aperture" { 10 } else { 3 };
+                let mut v = vec![];
+                for _ in 0..n {
+                    v.push(take()?.parse::<f32>()?);
+                }
+                json!(v)
+            }
+            "surfaces" => {
+                let s = std::fs::read_to_string(take()?)?;
+                serde_json::from_str(s.trim_start_matches('\u{feff}'))?
+            }
+            "uniform_sky" | "vertical_fov" => json!(take()?.parse::<f32>()?),
+            "width"
+            | "height"
+            | "frames"
+            | "tile"
+            | "halo"
+            | "compare_tile"
+            | "cache_pilot"
+            | "budget_ms"
+            | "bounce_cap"
+            | "transmission_budget"
+            | "pilot_frames" => json!(take()?.parse::<u32>()?),
+            _ => anyhow::bail!("未知出图参数 {arg}"),
+        };
+        job[key] = val;
+    }
+    Ok(serde_json::from_value(job)?)
+}
+pub fn once(
+    importer: Arc<Importers>,
+    provider: Option<Arc<DeviceProvider>>,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<()> {
+    let input = PathBuf::from(args.next().context("--render <模型> <输出目录> <任务名>")?);
+    let root = PathBuf::from(args.next().context("缺少输出目录")?);
+    let job = parse_job(args.map(|v| v.to_string_lossy().into_owned()))?;
+    let host = Host::new(importer, input, root, provider)?;
+    if let Output::Json(record) = host.render(job, &Default::default())? {
+        println!("{record}");
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    #[test]
+    fn copied_camera() -> Result<()> {
+        let r = parse_job(
+            "office --eye -1 0 1 --target 0 2 3 --vertical-fov 40 --sample-stats --no-fast-bounce"
+                .split_whitespace()
+                .map(str::to_owned),
+        )?;
+        assert_eq!(r.eye, Some([-1., 0., 1.]));
+        assert_eq!(r.vertical_fov, Some(40.));
+        assert!(r.sample_stats);
+        assert_eq!(r.fast_bounce, Some(false));
+        assert!(parse_job(["test".into(), "--eye".into()].into_iter()).is_err());
+        Ok(())
+    }
+}
 pub async fn serve(
     ctx: &Context,
     importer: Arc<Importers>,
@@ -441,17 +538,7 @@ pub async fn serve(
     root: PathBuf,
     provider: Option<Arc<DeviceProvider>>,
 ) -> Result<()> {
-    let input = input.canonicalize()?;
-    ensure!(input.is_file(), "需要模型文件");
-    std::fs::create_dir_all(&root)?;
-    let host = Arc::new(Host {
-        input,
-        root: root.canonicalize()?,
-        provider,
-        importer,
-        gate: Arc::new(tokio::sync::Semaphore::new(1)),
-        gpu: Default::default(),
-    });
+    let host = Arc::new(Host::new(importer, input, root, provider)?);
     let commands = ctx
         .spawn(PreparedPlugin::from_input(CommandPlugin, ()))
         .await?;

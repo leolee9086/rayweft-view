@@ -1,0 +1,305 @@
+use super::*;
+use sdf::AbstractData;
+use serde_json::{Value as Json, json};
+fn parse(ty: &str, v: &str) -> Result<Json> {
+    Ok(match ty {
+        "boolean" => json!(v.parse::<bool>()?),
+        "float" => json!(v.parse::<f32>()?),
+        _ => json!(
+            v.split(',')
+                .map(|x| x.trim().parse::<f32>())
+                .collect::<Result<Vec<_>, _>>()?
+        ),
+    })
+}
+pub(in crate::archive) fn material(path: &Path) -> Result<Recipe> {
+    let xml = fs::read_to_string(path)?;
+    let doc = roxmltree::Document::parse(&xml)?;
+    let root = doc.root_element();
+    let named = |n: &str| root.children().find(|x| x.attribute("name") == Some(n));
+    let shader = root
+        .children()
+        .find(|x| x.has_tag_name("open_pbr_surface"))
+        .context("需要 OpenPBR 表面")?;
+    let value = |node: Option<roxmltree::Node<'_, '_>>, key: &str| -> Result<Option<Json>> {
+        let Some(p) = node.and_then(|n| n.children().find(|x| x.attribute("name") == Some(key)))
+        else {
+            return Ok(None);
+        };
+        p.attribute("value")
+            .map(|v| parse(p.attribute("type").unwrap_or("float"), v))
+            .transpose()
+    };
+    let mut s = serde_json::to_value(Settings {
+        rough: 0.3,
+        spec: 1.,
+        ..Default::default()
+    })?;
+    for p in root.descendants().filter(|x| x.has_tag_name("property")) {
+        if let Some(k @ ("double" | "cutoff" | "normal" | "ao" | "planar")) = p.attribute("name") {
+            s[k] = parse(
+                p.attribute("type").context("缺少属性类型")?,
+                p.attribute("value").context("缺少属性值")?,
+            )?;
+        }
+    }
+    for (k, n) in graph::PARAMS {
+        if let Some(v) = value(Some(shader), n)? {
+            s[k] = v;
+        }
+        if let Some(i) = graph::KEYS.iter().position(|x| *x == n)
+            && let Some(v) = value(named(&format!("Weight{i}")), "in2")?
+        {
+            s[k] = v;
+        }
+    }
+    let mut base = value(named("Weight0"), "in2")?
+        .or(value(named("Occluded"), "in1")?)
+        .or(value(Some(shader), "base_color")?)
+        .unwrap_or(json!([1, 1, 1]));
+    base.as_array_mut()
+        .context("无效底色")?
+        .push(value(Some(shader), "geometry_opacity")?.unwrap_or(json!(1)));
+    s["base"] = base;
+    if let Some(v) = value(named("Weight4"), "in2")?.or(value(Some(shader), "emission_color")?) {
+        s["emission"] = v;
+    }
+    for (k, n, a) in [
+        ("repeat", "Tiling", "in2"),
+        ("offset", "Offset", "in2"),
+        ("degrees", "Rotation", "amount"),
+    ] {
+        if let Some(v) = value(named(n), a)? {
+            s[k] = v;
+        }
+    }
+    let mut r = Recipe {
+        settings: serde_json::from_value(s)?,
+        ..Default::default()
+    };
+    crate::materials::validate(&r.settings)?;
+    for (k, map) in r.maps.iter_mut().enumerate() {
+        if let Some(n) = named(&format!("Map{k}")) {
+            let file = n
+                .children()
+                .find(|x| x.attribute("type") == Some("filename"))
+                .and_then(|x| x.attribute("value"))
+                .context("无贴图路径")?;
+            *map = Some(Arc::new(
+                image::load_from_memory(&texture(path, file)?)?.into_rgba8(),
+            ));
+        }
+    }
+    Ok(r)
+}
+fn field(d: &dyn AbstractData, p: &str, k: &str) -> Result<Option<Value>> {
+    let path = sdf::Path::new(p)?;
+    if !d.has_spec(&path) {
+        return Ok(None);
+    }
+    Ok(d.try_field(&path, k)?.map(|v| v.into_owned()))
+}
+fn attr(d: &dyn AbstractData, p: &str, n: &str) -> Result<Option<Value>> {
+    field(d, &format!("{p}.{n}"), "default")
+}
+fn children(d: &dyn AbstractData, p: &str) -> Result<Vec<String>> {
+    let Some(Value::TokenVec(v)) = field(d, p, "primChildren")? else {
+        return Ok(vec![]);
+    };
+    Ok(v.iter().map(ToString::to_string).collect())
+}
+fn display(d: &dyn AbstractData, p: &str) -> Result<String> {
+    Ok(match field(d, p, "displayName")? {
+        Some(Value::String(s)) => s,
+        _ => p.rsplit('/').next().unwrap_or_default().into(),
+    })
+}
+fn index(p: &str, prefix: &str) -> Result<usize> {
+    Ok(p.rsplit('/')
+        .next()
+        .and_then(|s| s.strip_prefix(prefix))
+        .context("无效实例引用")?
+        .parse()?)
+}
+pub(in crate::archive) fn scene(path: &Path) -> Result<Document> {
+    if path
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("usdz"))
+    {
+        let mut z = usdz::Archive::open(path)?;
+        let d = z.read_root()?;
+        decode(&*d, |n| Ok(z.entry(n)?.to_vec()))
+    } else {
+        let l = sdf::Layer::open(path.to_str().context("路径编码无效")?)?;
+        decode(l.data(), |n| texture(path, n))
+    }
+}
+fn decode(d: &dyn AbstractData, mut read: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Document> {
+    let mut items = vec![];
+    let mut materials = vec![];
+    let mut albedos = vec![];
+    let mut images = HashMap::new();
+    for i in 0..children(d, "/Model/Looks")?.len() {
+        let p = format!("/Model/Looks/M{i}");
+        let mut s = serde_json::to_value(Settings::default())?;
+        for (k, v) in s.as_object_mut().unwrap() {
+            *v = match attr(d, &p, &format!("rayweft:{k}"))? {
+                Some(Value::Double(x)) => json!(x),
+                Some(Value::DoubleVec(x)) => json!(x),
+                Some(Value::Bool(x)) => json!(x),
+                _ => anyhow::bail!("不支持的光纬材质参数 {k}"),
+            };
+        }
+        let mut r = Recipe {
+            settings: serde_json::from_value(s)?,
+            ..Default::default()
+        };
+        crate::materials::validate(&r.settings)?;
+        let name = display(d, &p)?;
+        let mut m = json!({"name":name,"color":r.settings.base,"double":r.settings.double,"cutoff":(r.settings.cutoff>0.).then_some(r.settings.cutoff)});
+        for (k, map) in r.maps.iter_mut().enumerate() {
+            if let Some(Value::AssetPath(file)) = attr(d, &p, &format!("rayweft:map{k}"))? {
+                let key = file.as_str();
+                if !images.contains_key(key) {
+                    let bytes = read(key)?;
+                    let img = Arc::new(image::load_from_memory(&bytes)?.into_rgba8());
+                    images.insert(key.to_owned(), (img, Some(bytes), None::<usize>));
+                }
+                let (img, bytes, id) = images.get_mut(key).unwrap();
+                *map = Some(img.clone());
+                if k == 0 {
+                    m["image"] = json!(*id.get_or_insert_with(|| {
+                        albedos.push(bytes.take().unwrap());
+                        albedos.len() - 1
+                    }));
+                }
+            }
+        }
+        materials.push(m);
+        items.push((i, name, r));
+    }
+    let roots = children(d, "/Model/Nodes")?;
+    let groups = children(d, "/Model/Geometry")?.len();
+    ensure!(!roots.is_empty() && groups > 0, "需要光纬静态 USD 场景");
+    let mut nodes: Vec<Json> = vec![];
+    let parent = if roots.len() > 1 {
+        nodes.push(
+            json!({"name":"Model","matrix":glam::Mat4::IDENTITY.to_cols_array(),"children":[]}),
+        );
+        Some(0usize)
+    } else {
+        None
+    };
+    let mut stack: Vec<_> = roots
+        .into_iter()
+        .rev()
+        .map(|n| (format!("/Model/Nodes/{n}"), parent))
+        .collect();
+    while let Some((p, parent)) = stack.pop() {
+        let i = nodes.len();
+        if let Some(j) = parent {
+            nodes[j]["children"].as_array_mut().unwrap().push(json!(i));
+        }
+        let Some(Value::Matrix4d(a)) = attr(d, &p, "xformOp:transform")? else {
+            anyhow::bail!("缺少节点变换")
+        };
+        let mut node = json!({"name":display(d,&p)?,"matrix":a.0,"children":[]});
+        if let Some(Value::ReferenceListOp(r)) = field(d, &format!("{p}/Shape"), "references")? {
+            let target = r
+                .explicit_items()
+                .first()
+                .or_else(|| r.prepended_items().first())
+                .context("缺少实例引用")?;
+            node["mesh"] = json!(index(target.prim_path.as_str(), "G")?);
+        }
+        nodes.push(node);
+        for c in children(d, &p)?
+            .into_iter()
+            .rev()
+            .filter(|c| c.starts_with('N'))
+        {
+            stack.push((format!("{p}/{c}"), Some(i)));
+        }
+    }
+    // 复用原生模型解码器的拓扑、索引和属性校验，不落地中间格式。
+    let mut b = b"RWAS0001".to_vec();
+    let blob = |b: &mut Vec<u8>, v: &[u8]| {
+        b.extend((v.len() as u64).to_le_bytes());
+        b.extend(v);
+    };
+    blob(
+        &mut b,
+        &serde_json::to_vec(
+            &json!({"nodes":nodes,"meshes":groups,"materials":materials,"images":albedos.len()}),
+        )?,
+    );
+    for i in 0..groups {
+        let g = format!("/Model/Geometry/G{i}");
+        let parts: Vec<_> = children(d, &g)?
+            .into_iter()
+            .filter(|v| v.starts_with("Part"))
+            .collect();
+        b.extend(u32::try_from(parts.len())?.to_le_bytes());
+        for part in parts {
+            let p = format!("{g}/{part}");
+            let Some(Value::PathListOp(rel)) =
+                field(d, &format!("{p}.material:binding"), "targetPaths")?
+            else {
+                anyhow::bail!("缺少材质绑定")
+            };
+            let mid = index(
+                rel.explicit_items()
+                    .first()
+                    .or_else(|| rel.prepended_items().first())
+                    .context("绑定为空")?
+                    .as_str(),
+                "M",
+            )?;
+            let Some(Value::Vec3fVec(pos)) = attr(d, &p, "points")? else {
+                anyhow::bail!("无顶点")
+            };
+            let Some(Value::IntVec(idx)) = attr(d, &p, "faceVertexIndices")? else {
+                anyhow::bail!("无索引")
+            };
+            let n = pos.len();
+            ensure!(
+                matches!(attr(d,&p,"faceVertexCounts")?,Some(Value::IntVec(v)) if v.len()*3==idx.len()&&v.iter().all(|i|*i==3)),
+                "需要三角网格"
+            );
+            for v in [mid, n, idx.len()] {
+                b.extend(u32::try_from(v)?.to_le_bytes());
+            }
+            for v in pos {
+                b.extend_from_slice(bytemuck::bytes_of(&[v.x, v.y, v.z]));
+            }
+            if let Some(Value::Vec3fVec(v)) = attr(d, &p, "normals")? {
+                ensure!(v.len() == n, "法线数量错误");
+                for q in v {
+                    b.extend_from_slice(bytemuck::bytes_of(&[q.x, q.y, q.z]));
+                }
+            } else {
+                b.resize(b.len() + 12 * n, 0);
+            }
+            if let Some(Value::Vec2fVec(v)) = attr(d, &p, "primvars:st")? {
+                ensure!(v.len() == n, "UV 数量错误");
+                for q in v {
+                    b.extend_from_slice(bytemuck::bytes_of(&[q.x, 1. - q.y]));
+                }
+            } else {
+                for _ in 0..n {
+                    b.extend_from_slice(bytemuck::bytes_of(&[0f32, 1.]));
+                }
+            }
+            b.extend_from_slice(bytemuck::cast_slice(&idx));
+        }
+    }
+    for a in albedos {
+        blob(&mut b, &a);
+    }
+    let mut doc = crate::native::decode(&b)?;
+    doc.world.insert_resource(Contents {
+        enabled: true,
+        items,
+    });
+    Ok(doc)
+}

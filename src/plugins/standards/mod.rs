@@ -1,0 +1,83 @@
+//! 两种标准共享同一张材质图。暂存目录只包含本次引用的纹理，不再跨进程传递场景。
+use super::*;
+use openusd::{sdf, usda, usdc, usdz, vt::Value};
+use std::{fmt::Write as _, fs, io::Cursor};
+mod graph;
+mod input;
+mod output;
+pub(super) use input::{material, scene};
+fn texture(path: &Path, name: &str) -> Result<Vec<u8>> {
+    let root = path.parent().context("无目录")?.canonicalize()?;
+    let file = root.join(name).canonicalize()?;
+    ensure!(file.starts_with(&root), "贴图超出场景目录");
+    Ok(fs::read(file)?)
+}
+pub(super) fn publish(
+    export: &Export,
+    looks: &[Look],
+    lookup: &HashMap<usize, usize>,
+    dir: &Path,
+    path: &Path,
+    ext: &str,
+) -> Result<()> {
+    let parent = path.parent().context("无目录")?;
+    let packed = ext == "usdz";
+    let mut images = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.is_file() {
+            images.push(p)
+        }
+    }
+    images.sort();
+    let folder = if !packed && !images.is_empty() {
+        Some(
+            tempfile::Builder::new()
+                .prefix("textures_")
+                .tempdir_in(parent)?,
+        )
+    } else {
+        None
+    };
+    let resource = folder
+        .as_ref()
+        .and_then(|f| f.path().file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("textures");
+    if let Some(f) = &folder {
+        for p in &images {
+            fs::rename(p, f.path().join(p.file_name().unwrap()))?;
+        }
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    if ext == "mtlx" {
+        std::io::Write::write_all(&mut tmp, graph::xml(&looks[0], resource)?.as_bytes())?;
+    } else {
+        let text = output::stage(export, looks, lookup, resource)?;
+        if ext == "usda" {
+            std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+        } else {
+            let data = usda::parse(&text)?;
+            if packed {
+                let mut layer = Cursor::new(Vec::new());
+                usdc::CrateWriter::write(&data, &mut layer)?;
+                let mut zip = usdz::ArchiveWriter::new(&mut tmp);
+                zip.add_layer("model.usdc", layer.get_ref())?;
+                for p in images {
+                    zip.add_layer(
+                        &format!("textures/{}", p.file_name().unwrap().to_string_lossy()),
+                        &fs::read(p)?,
+                    )?;
+                }
+                zip.finish()?;
+            } else {
+                usdc::CrateWriter::write(&data, &mut tmp)?;
+            }
+        }
+    }
+    tmp.persist_noclobber(path)?;
+    if let Some(f) = folder {
+        let _ = f.keep();
+    }
+    Ok(())
+}

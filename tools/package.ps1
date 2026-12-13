@@ -10,8 +10,7 @@ $dest=Join-Path $OutputDir $name
 New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -LiteralPath 'target/release/rayweft-view.exe','LICENSE','README.md' -Destination $dest
 Copy-Item -LiteralPath 'presets','third-party' -Destination $dest -Recurse
-# 仅随包附送标准库脚本，不包含实验资产、工程路径或 Python 运行时。
-Copy-Item -LiteralPath 'tools/render-frame.py' -Destination $dest
+
 # 原生桥是可移除插件，不分发 SketchUp 的专有 DLL。
 $skpDir=New-Item -ItemType Directory -Path "$dest/plugins/sketchup"
 Copy-Item -LiteralPath 'target/release/plugins/sketchup/rayweft-skp.exe' -Destination $skpDir.FullName
@@ -33,9 +32,8 @@ foreach($dir in 'ptx','shaders','sm_89') {
     if (!$files.Count){throw "缺少 NR 模块 $dir"}
     $files|Copy-Item -Destination $sub
 }
-# 单独的 SKP 包不包含 USD SDK，完整便携版才带标准交换插件。
-./tools/standards.ps1
-Copy-Item -LiteralPath 'target/release/plugins/standards' -Destination "$dest/plugins" -Recurse -Exclude '*.pyc','__pycache__','*.lib'
+# 标准交换已编译进主程序，不复制本地插件目录。
+
 $engine=$meta.packages | Where-Object name -eq 'threert-render'
 $root=Split-Path (Split-Path $engine.manifest_path)
 Copy-Item -LiteralPath "$root/THIRD_PARTY_NOTICES.md" -Destination "$dest/third-party/ThreeRT-NOTICES.md"
@@ -62,5 +60,8 @@ foreach($repo in 'dshbox/cordis-rs','DelSkayn/rquickjs','sourcefrog/cargo-mutant
     $text=gh api "repos/$repo/license" -H 'Accept: application/vnd.github.raw+json'
     $text | Set-Content -LiteralPath "$dest/third-party/$(Split-Path $repo -Leaf)-LICENSE.txt" -Encoding utf8
 }
+# 阻止旧插件缓存或辅助脚本重新混入成品。
+$unexpected = Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object Name -Match '^(pythonw?[0-9.]*|libpython.*)\.(exe|dll|zip|pyd|lib)$|\.(py|pyc|pyo|pyw|pyd|whl|pyz)$'
+if ($unexpected) { throw "发行包包含解释器或脚本：$($unexpected.FullName)" }
 Compress-Archive -LiteralPath $dest -DestinationPath "$dest.zip"
 Get-FileHash -LiteralPath "$dest.zip" | Format-List

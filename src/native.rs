@@ -295,7 +295,7 @@ mod tests {
         bytes
     }
     #[test]
-    #[ignore = "需要随包标准插件"]
+
     fn standard_roundtrip() -> Result<()> {
         use crate::{
             archive::{Contents, Export, Usd, load_material},
@@ -325,24 +325,20 @@ mod tests {
         assert_eq!(restored.settings, r.settings);
         assert_eq!(restored.maps[7].as_ref(), Some(&image));
         let model = Export::capture(&mut doc.world, contents, true)?;
-        let mut check = std::process::Command::new("target/release/plugins/standards/python.exe");
-        check
-            .args(["-I", "-B", "tools/check-standards.py"])
-            .arg(&path);
-        for ext in ["usda", "usdc", "usdz"] {
+        for ext in ["usda", "usd", "usdc", "usdz"] {
             let p = dir.path().join(format!("场景.{ext}"));
             model.save(&p)?;
-            check.arg(&p);
             let mut reopened = Usd.open(&p)?;
             let data = reopened.extract()?;
             assert_eq!(data.transforms.len(), 2);
             assert_eq!(data.vertices.len(), 3);
-            assert_eq!(
-                reopened.world.resource::<Contents>().items[0].2.settings,
-                r.settings
-            );
+            let result = &reopened.world.resource::<Contents>().items[0].2;
+            assert_eq!(result.settings, r.settings);
+            assert_eq!(result.maps, r.maps);
         }
-        ensure!(check.status()?.success(), "独立 SDK 校验失败");
+        if let Some(dst) = std::env::var_os("RAYWEFT_TEST_EXPORT_DIR") {
+            std::fs::rename(dir.path(), dst)?;
+        }
         Ok(())
     }
     #[test]

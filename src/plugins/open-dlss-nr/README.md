@@ -23,8 +23,7 @@ cargo build --release --locked --bin rayweft-view
 **在构建机上完成以下步骤**，将生成的 sm_89 目录与 DLL、shaders、ptx 放在一起。适用于实际计算能力 8.9；没有匹配模块的设备沿用 PTX。无需在看模机上安装 CUDA Toolkit。驱动加载预编译模块失败时自动回到本地编译，不改变图结构、采样率或分辨率。
 
 ~~~powershell
-python -m pip install --no-deps --target target/nr-compiler nvidia-cuda-nvcc-cu12==12.9.86
-python src/plugins/open-dlss-nr/native/compile-ptx.py target/OpenDLSS-NR/build --ptxas target/nr-compiler/nvidia/cuda_nvcc/bin/ptxas.exe
+./src/plugins/open-dlss-nr/native/compile-ptx.ps1 -Build target/OpenDLSS-NR/build -Ptxas (Get-Command ptxas.exe).Source
 ~~~
 
 两个进程可以只读共享模块和原始权重；GPU 设备、队列、模型实例、历史帧和场景状态各自独立，显存开销仍按实例计算。驱动编译结果按物理设备、驱动和 PTX 摘要隔离，默认存放在 %LOCALAPPDATA% 下的 Rayweft/NR-PTX-v1，RAYWEFT_NR_CACHE 可指定绝对根目录。只选本机可信、当前账户可写的目录。完整缓存直接读；缺失或损坏时仅对该模块获取进程间租约，再校验并原子发布。等待超时可自行编译而不覆盖他人结果。RAYWEFT_NR_NO_AOT=1 用于测试无离线模块的路径。

@@ -1,6 +1,6 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.43"
+version = "0.1.0-alpha.44"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
@@ -66,6 +66,8 @@ stl_io = "0.11"
 ply-rs = "0.1.3"
 base64 = "0.22"
 percent-encoding = "2"
+openusd = "0.9"
+roxmltree = "0.21"
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "exr", "webp"] }
 threert-render = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "7f1088bee42779131fc0e13ab1677e10586f19d1", default-features = false }

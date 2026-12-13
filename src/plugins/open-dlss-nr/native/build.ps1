@@ -17,6 +17,6 @@ if ($ProfileInit) {
     $flags += ' /DRW_PROFILE'
 }
 $objs = $objs.Replace('"' + (Resolve-Path "$out\obj\vk_context.obj").Path + '"', '"' + $PSScriptRoot + '\profile_context.cpp"')
-python "$PSScriptRoot/adapt_context.py" $root
+& "$PSScriptRoot/adapt-context.ps1" $root
 $cmd = 'call "{0}" >nul && cl {1} /I"{3}" /I"{4}" /I"{2}\tools\Vulkan-Headers\include" /I"{2}\tools\volk" /I"{2}\src" /I"{2}\demo" /Fo"{3}\obj\\" "{4}\bridge.cpp" "{4}\frame_context.cpp" "{3}\rw_model.cpp" {5} /Fe:"{3}\rayweft_nr.dll"' -f $vc,$flags,$root,$out,$PSScriptRoot,$objs
 cmd /d /c $cmd

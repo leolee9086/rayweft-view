@@ -39,7 +39,7 @@ impl ToolPanel {
                     && ui
                         .button("复制出图机位")
                         .on_hover_text(
-                            "复制相机与画幅参数，粘贴到 render-frame.py 命令末尾。不含材质和环境。",
+                            "复制相机与画幅参数，粘贴到 rayweft-view --render 命令末尾。不含材质和环境。",
                         )
                         .clicked()
                 {

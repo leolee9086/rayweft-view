@@ -1686,6 +1686,9 @@ fn run(
     let photography = ctx.try_service::<photography::Photography>()?;
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--render")) {
+        return headless::once(importer, device_provider, args);
+    }
     let stdio = first.as_deref() == Some(std::ffi::OsStr::new("--mcp"));
     if stdio {
         first = args.next();

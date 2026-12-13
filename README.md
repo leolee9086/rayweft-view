@@ -49,7 +49,7 @@
 
 导出的是静态模型，不是源工程备份。保存当前 ECS 的网格、实例、节点变换、顶点法线与一组 UV。未导入的动画、约束、渲染器私有特效、相机、环境与编辑历史不随模型导出。SKP 不经过 GLB。OpenUSD 带 UsdPreviewSurface 和 MaterialX/OpenPBR 两个着色上下文；不支持 OpenPBR 的应用只能看到近似效果。盒式投影在 MaterialX 中映射为三向投影，USD 预览着色器使用原 UV，不能保证跨软件逐像素一致。
 
-支持重开本程序写出的 USD 静态场景和 OpenPBR 材质，尚非任意 USD 层、外部引用或任意 MaterialX 图的通用导入器。贴图目录请和主文件一起移动。仅读取可信资产。标准读写插件独立使用 OpenUSD 26.11、MaterialX 1.39.6 和嵌入式 Python 3.13.7；完整便携包内置，不需要系统 Python。源码构建在仓库根目录执行 ./tools/standards.ps1 安装官方组件，然后可运行 cargo test --release --locked --lib standard_roundtrip -- --ignored。
+支持重开本程序写出的 USD 静态场景和 OpenPBR 材质，不是任意 USD 层、外部引用或任意 MaterialX 图的通用导入器。贴图目录请和主文件一起移动。使用 Rust openusd、roxmltree 和共享节点图直接读写，运行时不启动脚本解释器。验证：cargo test --release --locked --lib standard_roundtrip。
 
 ### 原生查看工具
 
@@ -69,7 +69,7 @@
 - 提取层生成派生绘制快照，保留实体与实例的映射；窗口与离屏预览共用快照接口。预览按共享网格上传顶点和索引、按实例上传矩阵。相机移动只更新相机参数。
 - ThreeRT 当前仍通过模型资产建立独立渲染表示；未来动态编辑需要增量同步，不把预览快照当成第二份场景真相。
 
-## 摄像出图（Alpha 43）
+## 摄像出图（Alpha 44）
 
 原生模型中声明透明、未设置正裁切阈值且无物理透射的表面，按材质与纹理 alpha 做随机覆盖。相机、阴影和间接光不再将它当作全遮挡实墙。双层表面的覆盖率逐面计算；不把不透明度强行换算成折射率。需要真实介质时可用材质面板显式设置透射与 IOR。
 
@@ -95,12 +95,12 @@
 
 换种子及任务名反序运行，再通过 tools/time-to-error.py 的 --photo 代替 --extra 做阶梯统计。阈值按同档最差重复及所有更高预算判定，不插值。只比较整组策略，不可归因为某个单独参数；不代表含初始化、写盘及最终降噪的总时间。
 
-## Alpha 38：无窗口出图联调（实验）
+## Alpha 44：原生无窗口出图
 
-完整便携包已带 render-frame.py。在解压目录打开 PowerShell；仅命令行示例需要 Python 3.10+，不需要额外安装 Python 包。把模型路径换成本机文件，每次使用新任务名。
+在完整便携包目录打开 PowerShell，直接运行主程序。把模型路径换成本机文件，每次使用新任务名。源码仓库 tools 下的实验工具不随包发布，也不是运行依赖。
 
 ~~~powershell
-python .\render-frame.py 'D:\Models\room.skp' .\renders test01 --exe .\rayweft-view.exe --width 960 --height 540 --frames 64 --sample-stats --signals
+.\rayweft-view.exe --render 'D:\Models\room.skp' .\renders test01 --width 960 --height 540 --frames 64 --sample-stats --signals
 ~~~
 
 查看 renders/test01 下的 display.png（实时显示）、sample-mean.exr（曝光前原生路径均值）、sample-variance.exr（帧间方差）、分量及 result.json。linear.exr 在整帧模式为实时重建结果，并非上述均值。固定机位加 --eye X Y Z --target X Y Z，Y 向上。默认自动取景可能在室外。SKP 透明度不等于已知介质属性，不按名称自动补偿。
