@@ -57,6 +57,7 @@ def run(args):
                     "frame_cap",
                 )
             ]
+            key.append(m.get("fast_bounce"))
             if contract is None:
                 contract = key
             if key != contract or m["budget_ms"] != ms:
@@ -70,8 +71,7 @@ def run(args):
             *args.reference,
             "--prefix",
             *prefixes,
-            "--extra",
-            str(args.extra),
+            *(["--photo"] if args.photo else ["--extra", str(args.extra)]),
         ]
         raw = subprocess.check_output(cmd)
         (args.output / f"{ms}.jsonl").write_bytes(raw)
@@ -114,5 +114,7 @@ if __name__ == "__main__":
     p.add_argument("--ms", nargs="+", type=int, required=True)
     p.add_argument("--reference", nargs=2, type=Path, required=True)
     p.add_argument("--threshold", type=float, required=True)
-    p.add_argument("--extra", type=int, required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--extra", type=int)
+    mode.add_argument("--photo", action="store_true")
     run(p.parse_args())

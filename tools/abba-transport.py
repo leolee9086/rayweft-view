@@ -47,6 +47,8 @@ def run(args):
         )
     )
     variable = "aperture" if args.aperture else "transmission_budget"
+    profile = {"A": [4, True, False, 0], "B": [8, False, True, 8]}
+    settings = ("bounce_cap", "fast_bounce", "sample_interfaces", "transmission_budget")
     seeds = set()
     baseline = None
     totals = {"A": [], "B": []}
@@ -78,8 +80,7 @@ def run(args):
                     "uniform_sky",
                     "surfaces",
                     "approx",
-                    "bounce_cap",
-                    "sample_interfaces",
+                    "frame_cap",
                     "transmission_budget" if args.aperture else "aperture",
                     "signals",
                     "budget_ms",
@@ -87,6 +88,15 @@ def run(args):
                     "linear",
                 )
             ]
+            if args.photo:
+                if [m[k] for k in settings] != profile[key] or m[
+                    "aperture"
+                ] is not None:
+                    raise ValueError(f"成片档配置不一致：{folder}")
+            else:
+                contract.extend(
+                    [m["bounce_cap"], m.get("fast_bounce"), m["sample_interfaces"]]
+                )
             if baseline is None:
                 baseline = contract
             expected = (
@@ -94,6 +104,8 @@ def run(args):
                 if args.aperture
                 else (args.extra if key == "B" else 0)
             )
+            if args.photo:
+                expected = profile[key][-1]
             actual = m[variable]
             match = (
                 actual == expected
@@ -124,8 +136,11 @@ def run(args):
         json.dumps(
             {
                 "columns": ["frames", "ms", "rmse", "bias", "roi_rmse", "roi_bias"],
-                "variable": variable,
-                "B": args.aperture or args.extra,
+                **(
+                    {"profile": profile, "fields": settings, "variable": "photo"}
+                    if args.photo
+                    else {"variable": variable, "B": args.aperture or args.extra}
+                ),
                 "mean": {k: np.mean(v, axis=0).tolist() for k, v in totals.items()},
             }
         )
@@ -149,6 +164,7 @@ if __name__ == "__main__":
     p.add_argument("--reference", nargs=2, type=Path, required=True)
     p.add_argument("--prefix", nargs="+", type=Path, required=True)
     var = p.add_mutually_exclusive_group(required=True)
+    var.add_argument("--photo", action="store_true")
     var.add_argument("--extra", type=int, choices=range(1, 17))
     var.add_argument("--aperture", type=float, nargs=10)
     p.add_argument("--roi", type=int, nargs=4, help="左上至右下，不含右下边界")

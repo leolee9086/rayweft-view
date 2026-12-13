@@ -67,6 +67,7 @@ def run(args):
                 "vertical_fov",
                 "uniform_sky",
                 "bounce_cap",
+                "fast_bounce",
                 "sample_interfaces",
                 "transmission_budget",
                 "sample_stats",
@@ -75,8 +76,9 @@ def run(args):
             )
         }
         jobs = [opts]
-        if args.abba or args.abba_transmission:
-            if args.abba and args.abba_transmission:
+        modes = sum((args.abba, args.abba_transmission, args.abba_photo))
+        if modes:
+            if modes > 1:
                 raise ValueError("一次只能比较一个变量")
             if not args.sample_stats or args.tile or args.pilot_frames:
                 raise ValueError("ABBA 要求整帧原生统计，不能排除预热帧")
@@ -86,8 +88,36 @@ def run(args):
                 args.sample_interfaces and args.transmission_budget
             ):
                 raise ValueError("透射对照需要常规界面和非零透射预算")
-            field = "transmission_budget" if args.abba_transmission else "aperture"
-            base = 0 if args.abba_transmission else None
+            if args.abba_photo:
+                if (
+                    args.aperture
+                    or args.bounce_cap is not None
+                    or args.fast_bounce is not None
+                    or args.sample_interfaces
+                    or args.transmission_budget
+                ):
+                    raise ValueError("整档比较不能另指定反弹、采光口或透射策略")
+                # 仅比较积分器，A/B都累积原生路径均值，不比较显示重建或离线降噪。
+                cases = {
+                    "A": {
+                        "bounce_cap": 4,
+                        "fast_bounce": True,
+                        "sample_interfaces": False,
+                        "transmission_budget": 0,
+                    },
+                    "B": {
+                        "bounce_cap": 8,
+                        "fast_bounce": False,
+                        "sample_interfaces": True,
+                        "transmission_budget": 8,
+                    },
+                }
+            else:
+                field = "transmission_budget" if args.abba_transmission else "aperture"
+                cases = {
+                    "A": {field: 0 if args.abba_transmission else None},
+                    "B": {field: opts[field]},
+                }
             # 仅首次 8 帧用于编译公共变体，不参与比较。A/B 都重建同一个场景，不能继承对方的历史。
             jobs = [
                 {**opts, "name": args.name + "-warm", "frames": 8, "budget_ms": None}
@@ -97,11 +127,11 @@ def run(args):
                     {
                         **opts,
                         "name": f"{args.name}-{i}{case}",
-                        field: opts[field] if case == "B" else base,
+                        **cases[case],
                     }
                 )
         if args.sweep_ms:
-            if not (args.abba or args.abba_transmission) or args.budget_ms is not None:
+            if not modes or args.budget_ms is not None:
                 raise ValueError("预算阶梯仅用于ABBA，不能与单次预算并用")
             if len(set(args.sweep_ms)) != len(args.sweep_ms) or min(args.sweep_ms) <= 0:
                 raise ValueError("预算必须为互异正整数")
@@ -162,6 +192,14 @@ if __name__ == "__main__":
     parser.add_argument("--aperture", nargs=10, type=float)
     parser.add_argument("--budget-ms", type=int)
     parser.add_argument("--abba", action="store_true")
+    parser.add_argument(
+        "--abba-photo",
+        action="store_true",
+        help="比较4跳快速与8跳逐界面成片积分，不含降噪",
+    )
+    parser.add_argument(
+        "--fast-bounce", action=argparse.BooleanOptionalAction, default=None
+    )
     parser.add_argument(
         "--surfaces",
         type=lambda path: json.loads(Path(path).read_text(encoding="utf-8-sig")),
