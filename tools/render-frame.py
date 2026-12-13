@@ -66,6 +66,7 @@ def run(args):
                 "target",
                 "uniform_sky",
                 "bounce_cap",
+                "sample_interfaces",
                 "sample_stats",
                 "pilot_frames",
                 "aperture",
@@ -145,4 +146,9 @@ if __name__ == "__main__":
     parser.add_argument("--verify-order", action="store_true")
     parser.add_argument("--halo", type=int, default=0)
     parser.add_argument("--compare-tile", type=int)
+    parser.add_argument(
+        "--sample-interfaces",
+        action="store_true",
+        help="介质界面按常规 BSDF 积分，计入反弹上限",
+    )
     run(parser.parse_args())

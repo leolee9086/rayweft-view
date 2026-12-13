@@ -81,7 +81,10 @@ def run(args):
         print(
             json.dumps(
                 {
-                    "pair": [p.name for p in pair],
+                    "pair": [str(p) for p in pair],
+                    "sample_interfaces": [
+                        m.get("sample_interfaces", False) for m in records
+                    ],
                     "ms": [m["render_wait_ms"] for m in records],
                     "regions": report,
                 }
