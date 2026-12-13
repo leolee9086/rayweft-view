@@ -33,6 +33,7 @@ pub struct EnhancementSnapshot {
     pub status: Arc<str>,
 }
 pub struct Viewport {
+    pub shot: Option<crate::photography::Shot>,
     provider: Option<Arc<rayweft_render_device_api::DeviceProvider>>,
     enhancement_document: Option<u64>,
     enhancement_failure: Option<Arc<str>>,
@@ -91,6 +92,7 @@ impl Viewport {
         );
         Ok(Self {
             panel: None,
+            shot: None,
             window,
             device: gpu.device.clone(),
             queue: gpu.queue.clone(),
@@ -244,7 +246,23 @@ impl Viewport {
         }
         self.window.request_redraw();
     }
+    pub fn cancel_shot(&mut self, reason: &str) {
+        if self.shot.take().is_none() {
+            return;
+        }
+        if let Some(trace) = self.trace.as_mut() {
+            trace.core.path_film = false;
+            trace.core.reset_history();
+        }
+        if let Some(panel) = self.panel.as_mut() {
+            panel.photo.progress = None;
+            panel.photo.status = reason.into();
+        }
+        self.samples = 0;
+        self.window.request_redraw();
+    }
     pub fn invalidate(&mut self) {
+        self.cancel_shot("场景或画幅改变，已取消出图");
         self.samples = 0;
         self.window.request_redraw();
     }
@@ -295,7 +313,8 @@ impl Viewport {
         }
     }
     pub fn settled(&self) -> bool {
-        self.samples >= 128
+        self.shot.is_none()
+            && self.samples >= 128
             && !self
                 .enhancement
                 .as_ref()
@@ -464,6 +483,13 @@ impl Viewport {
         sky: Option<&rayweft_view::environment::Lighting>,
         materials: Option<&rayweft_material_panel::PanelClient>,
     ) -> Result<bool> {
+        if self
+            .shot
+            .as_ref()
+            .is_some_and(|job| job.camera != *camera || !self.enabled || self.trace.is_none())
+        {
+            self.cancel_shot("机位或渲染状态改变，已取消出图");
+        }
         // 只在后台建场时竞争；不能拿着交换链帧等待另一个线程的提交。
         let gate = self.transfer_gate.clone().filter(|_| self.trace.is_none());
         let _lease = match gate.as_ref().map(|gate| gate.try_lock()) {
@@ -512,7 +538,16 @@ impl Viewport {
                     failure = Some(err);
                 }
                 let preparing = self.enhancement.as_ref().is_some_and(|p| p.pending());
+                let mut sampled = false;
                 trace.core.render_with_inputs(1, None, |encoder, frame| {
+                    if let Some(job) = self.shot.as_ref()
+                        && job.size == frame.size
+                        && frame.trace_size == frame.size
+                        && let Some((px, direct)) = frame.film
+                    {
+                        job.film.encode(&self.device, encoder, px, direct);
+                        sampled = true;
+                    }
                     if !preparing
                         && failure.is_none()
                         && let Some(pass) = self.enhancement.as_mut()
@@ -560,6 +595,30 @@ impl Viewport {
                     self.enhancement = None;
                 }
                 self.samples += 1;
+                if let Some(job) = self.shot.as_mut() {
+                    job.done += u32::from(sampled);
+                    if let Some(p) = self.panel.as_mut() {
+                        p.photo.progress = Some((job.done, job.settings.frames));
+                    }
+                    if !sampled || job.done == job.settings.frames {
+                        let job = self.shot.take().unwrap();
+                        trace.core.path_film = false;
+                        trace.core.reset_history();
+                        self.samples = 0;
+                        let result = if sampled {
+                            job.save(trace)
+                        } else {
+                            Err(anyhow::anyhow!("需要原生追踪分辨率"))
+                        };
+                        let msg = result.unwrap_or_else(|e| format!("出图失败：{e}"));
+                        println!("photo={msg}");
+                        if let Some(p) = self.panel.as_mut() {
+                            p.photo.progress = None;
+                            p.photo.status = msg;
+                        }
+                        self.window.request_redraw();
+                    }
+                }
             }
         } else {
             let mut encoder = self.device.create_command_encoder(&Default::default());

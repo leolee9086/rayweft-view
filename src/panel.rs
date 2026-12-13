@@ -69,6 +69,7 @@ pub struct Panel {
     pub material: rayweft_material_panel::MaterialPanel,
     pub progress: Option<Progress>,
     pub tools: ToolPanel,
+    pub photo: crate::photography::Controls,
     pub browser: crate::browser::Browser,
     state: egui_winit::State,
     renderer: Renderer,
@@ -119,6 +120,7 @@ impl Panel {
             pick: false,
             material: Default::default(),
             tools: ToolPanel::default(),
+            photo: Default::default(),
             progress: None,
             browser: Default::default(),
         }
@@ -219,6 +221,9 @@ impl Panel {
                             {
                                 self.pick = true;
                             }
+                            if ui.selectable_label(self.photo.open, "摄像出图").clicked() {
+                                self.photo.open = !self.photo.open;
+                            }
                             self.browser.button(ui);
                             if materials.is_some()
                                 && ui
@@ -265,6 +270,8 @@ impl Panel {
                 self.material.cancel();
             }
             self.tools.show(root.ctx());
+            self.photo
+                .show(root.ctx(), self.tools.frame_args, self.tools.hdr_ready);
             self.browser.show(root.ctx());
             egui::Window::new("环境光照")
                 .default_width(280.)

@@ -3,6 +3,7 @@ macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
 mod automation;
 mod benchmark;
 mod headless;
+mod photography;
 mod sample_film;
 mod tiled_exr;
 use rayweft_view::view_tools::{ViewTools, ViewToolsPlugin};
@@ -127,6 +128,7 @@ struct App {
     importer: Arc<Importers>,
     catalog: Arc<Catalog>,
     tools: Arc<ViewTools>,
+    photography: Arc<photography::Photography>,
     materials: MaterialServices,
     window: Option<Arc<Window>>,
     view: Option<Viewport>,
@@ -452,6 +454,7 @@ impl App {
         );
         if let Some(panel) = &mut view.panel {
             panel.material = Default::default();
+            panel.photo = Default::default();
         }
         if let Some(b) = &self.materials.bridge {
             b.clear();
@@ -468,6 +471,7 @@ impl App {
         });
         self.first = true;
         self.rt_frames = 0;
+        view.cancel_shot("模型已切换");
         if let Some(old) = view.trace.take() {
             self.parked = Some(old);
         }
@@ -1241,6 +1245,41 @@ impl ApplicationHandler<Message> for App {
                                 return;
                             }
                             self.rt_frames += 1;
+                            // 自动验收使用同一个注册服务和逐帧累积路径，仅跳过系统保存对话框。
+                            if self.rt_smoke
+                                && let Some(path) = std::env::var_os("RAYWEFT_TEST_PHOTO")
+                            {
+                                if self.rt_frames == 1 {
+                                    let path = PathBuf::from(&path);
+                                    let settings = photography::Settings {
+                                        frames: 8,
+                                        exr: path
+                                            .extension()
+                                            .is_some_and(|v| v.eq_ignore_ascii_case("exr")),
+                                        ev: 0.,
+                                    };
+                                    match self.photography.start(
+                                        view.trace.as_mut().unwrap(),
+                                        model.camera,
+                                        [size.width, size.height],
+                                        settings,
+                                        path,
+                                    ) {
+                                        Ok(job) => view.shot = Some(job),
+                                        Err(e) => return self.fail(el, e),
+                                    }
+                                }
+                                if view.shot.is_some() {
+                                    view.window.request_redraw();
+                                    return;
+                                }
+                                if self.rt_frames != 9 || !PathBuf::from(path).is_file() {
+                                    return self.fail(el, anyhow::anyhow!("成片验收失败"));
+                                }
+                                self.frames = 4;
+                                el.exit();
+                                return;
+                            }
                             if self.rt_smoke
                                 && self.rt_frames == 1
                                 && std::env::var_os("RAYWEFT_TEST_FRAME_SWITCH").is_some()
@@ -1351,6 +1390,45 @@ impl ApplicationHandler<Message> for App {
                             println!("captured={}", path.display());
                         }
                         if let Some(panel) = &mut view.panel {
+                            #[cfg(windows)]
+                            if std::mem::take(&mut panel.photo.start)
+                                && let Some(trace) = view.trace.as_mut().filter(|_| view.enabled)
+                            {
+                                let settings = panel.photo.settings;
+                                let ext = if settings.exr { "exr" } else { "png" };
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_parent(view.window.as_ref())
+                                    .add_filter(ext, &[ext])
+                                    .set_file_name(format!("render.{ext}"))
+                                    .save_file()
+                                {
+                                    match self.photography.start(
+                                        trace,
+                                        model.camera,
+                                        [size.width, size.height],
+                                        settings,
+                                        path.with_extension(ext),
+                                    ) {
+                                        Ok(job) => {
+                                            view.shot = Some(job);
+                                            panel.photo.progress = Some((0, settings.frames));
+                                            view.samples = 0;
+                                        }
+                                        Err(e) => panel.photo.status = format!("无法出图：{e}"),
+                                    }
+                                }
+                                view.window.request_redraw();
+                                return;
+                            }
+                            if std::mem::take(&mut panel.photo.cancel) {
+                                view.cancel_shot("已取消出图");
+                                return;
+                            }
+                            if let Some(cam) = panel.photo.recall.take() {
+                                model.camera = cam;
+                                view.window.request_redraw();
+                                return;
+                            }
                             #[cfg(windows)]
                             if std::mem::take(&mut panel.tools.export_hdr)
                                 && let Some(trace) = view.trace.as_ref().filter(|_| view.enabled)
@@ -1496,6 +1574,7 @@ fn run(
     let importer = ctx.try_service::<Importers>()?;
     let catalog = ctx.try_service::<Catalog>()?;
     let tools = ctx.try_service::<ViewTools>()?;
+    let photography = ctx.try_service::<photography::Photography>()?;
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
     let stdio = first.as_deref() == Some(std::ffi::OsStr::new("--mcp"));
@@ -1623,6 +1702,7 @@ fn run(
         importer,
         catalog,
         tools,
+        photography,
         materials,
         window: None,
         view: None,
@@ -1852,6 +1932,10 @@ fn main() -> Result<(), BoxError> {
             None
         };
     let views = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ViewToolsPlugin, ())))?;
+    let photos = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
+        photography::PhotographyPlugin,
+        (),
+    )))?;
     let plugin = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ImportPlugin, ())))?;
     // 实验后端按需安装。没有选装时不请求额外 Vulkan 能力。
     #[cfg(windows)]
@@ -1904,6 +1988,7 @@ fn main() -> Result<(), BoxError> {
         runtime.block_on(handle.dispose())?;
     }
     runtime.block_on(plugin.dispose())?;
+    runtime.block_on(photos.dispose())?;
     runtime.block_on(views.dispose())?;
     if let Some(h) = drop_plugin {
         runtime.block_on(h.dispose())?;
