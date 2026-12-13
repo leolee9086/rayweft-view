@@ -49,6 +49,8 @@ struct Host {
     root: PathBuf,
     provider: Option<Arc<DeviceProvider>>,
     gate: Arc<tokio::sync::Semaphore>,
+    // 会话仅保留 GPU 和管线；不保留上个任务的像素、reservoir 或世界空间光照缓存。
+    gpu: std::sync::Mutex<Option<Gpu>>,
 }
 fn exr(dir: &Path, name: &str, size: [u32; 2], pixels: Vec<f32>) -> Result<()> {
     ensure!(
@@ -95,11 +97,20 @@ impl Host {
         };
         let native = document.native_snapshot();
         let size = [r.width, r.height];
-        let gpu = pollster::block_on(Gpu::new_async_with_factory(
-            rayweft_view::cache::gpu_options(),
-            self.provider.as_ref().map(|p| p.open),
-            |_, _, _, _, _| {},
-        ))?;
+        let previous = self
+            .gpu
+            .lock()
+            .map_err(|_| anyhow::anyhow!("设备池异常"))?
+            .take();
+        let resident = previous.is_some();
+        let gpu = match previous {
+            Some(gpu) => gpu,
+            None => pollster::block_on(Gpu::new_async_with_factory(
+                rayweft_view::cache::gpu_options(),
+                self.provider.as_ref().map(|p| p.open),
+                |_, _, _, _, _| {},
+            ))?,
+        };
         let light = r
             .uniform_sky
             .map(rayweft_view::trace::Illumination::UniformSky)
@@ -187,8 +198,9 @@ impl Host {
         image::RgbaImage::from_raw(r.width, r.height, bytes)
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
-        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
+        *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
         Ok(Output::Json(record))
     }
 }
@@ -241,6 +253,7 @@ pub async fn serve(
         provider,
         importer,
         gate: Arc::new(tokio::sync::Semaphore::new(1)),
+        gpu: Default::default(),
     });
     let commands = ctx
         .spawn(PreparedPlugin::from_input(CommandPlugin, ()))

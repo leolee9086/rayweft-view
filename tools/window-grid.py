@@ -9,9 +9,9 @@ import OpenEXR
 from PIL import Image
 
 
-def evaluate(root, room):
+def evaluate(root, room, grid, abba):
     reference = []
-    for line in (root / "grid.txt").read_text(encoding="utf-8-sig").splitlines():
+    for line in grid.read_text(encoding="utf-8-sig").splitlines():
         label, _, data = line.split(" ", 2)
         if label.lower() == room:
             reference.append(np.array(json.loads(data)).reshape(9, 16))
@@ -24,7 +24,13 @@ def evaluate(root, room):
     for variant in ["0", "0.8"]:
         path = root / f"{room}-{variant}"
         images = []
-        for f in sorted(path.glob("*/sample-mean.exr")):
+        case = "A" if variant == "0" else "B"
+        files = (
+            root.glob(f"{room}-*-?{case}/sample-mean.exr")
+            if abba
+            else path.glob("*/sample-mean.exr")
+        )
+        for f in sorted(files):
             images.append(
                 OpenEXR.File(str(f)).channels()["RGB"].pixels.mean(2, dtype=np.float64)
             )
@@ -63,6 +69,8 @@ def evaluate(root, room):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--grid", type=Path)
+    parser.add_argument("--abba", action="store_true")
     args = parser.parse_args()
     for name in ("window", "double"):
-        evaluate(args.root, name)
+        evaluate(args.root, name, args.grid or args.root / "grid.txt", args.abba)

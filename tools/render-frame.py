@@ -64,17 +64,36 @@ def run(args):
                 "aperture",
             )
         }
-        result = request(2, "tools/call", {"name": "render_frame", "arguments": opts})
-        if result.get("isError"):
-            raise RuntimeError(result["content"])
-        record = json.loads(result["content"][0]["text"])
-        print(json.dumps(record, ensure_ascii=False), flush=True)
-        folder = args.root / args.name
-        if args.signals:
-            for channel in ["linear", "diffuse", "specular", "emission"]:
-                with (folder / (channel + ".exr")).open("rb") as image:
-                    if image.read(4) != bytes.fromhex("762f3101"):
-                        raise ValueError("EXR 格式错误")
+        jobs = [opts]
+        if args.abba:
+            if not args.aperture or not args.sample_stats:
+                raise ValueError("ABBA 要求指定 aperture 和 sample-stats")
+            # 仅首次 8 帧用于编译公共变体，不参与比较。A/B 都重建同一个场景，不能继承对方的历史。
+            jobs = [
+                {**opts, "name": args.name + "-warm", "frames": 8, "budget_ms": None}
+            ]
+            for i, case in enumerate("ABBA"):
+                jobs.append(
+                    {
+                        **opts,
+                        "name": f"{args.name}-{i}{case}",
+                        "aperture": args.aperture if case == "B" else None,
+                    }
+                )
+        for idx, job in enumerate(jobs, 2):
+            result = request(
+                idx, "tools/call", {"name": "render_frame", "arguments": job}
+            )
+            if result.get("isError"):
+                raise RuntimeError(result["content"])
+            record = json.loads(result["content"][0]["text"])
+            print(json.dumps(record, ensure_ascii=False), flush=True)
+            folder = args.root / job["name"]
+            if args.signals:
+                for channel in ["linear", "diffuse", "specular", "emission"]:
+                    with (folder / (channel + ".exr")).open("rb") as image:
+                        if image.read(4) != bytes.fromhex("762f3101"):
+                            raise ValueError("EXR 格式错误")
     finally:
         process.stdin.close()
         code = process.wait(timeout=90)
@@ -102,4 +121,5 @@ if __name__ == "__main__":
     parser.add_argument("--pilot-frames", type=int, default=0)
     parser.add_argument("--aperture", nargs=10, type=float)
     parser.add_argument("--budget-ms", type=int)
+    parser.add_argument("--abba", action="store_true")
     run(parser.parse_args())
