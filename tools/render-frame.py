@@ -59,6 +59,7 @@ def run(args):
                 "uniform_sky",
                 "bounce_cap",
                 "sample_stats",
+                "pilot_frames",
             )
         }
         result = request(2, "tools/call", {"name": "render_frame", "arguments": opts})
@@ -96,4 +97,5 @@ if __name__ == "__main__":
     parser.add_argument("--uniform-sky", type=float)
     parser.add_argument("--bounce-cap", type=int, choices=range(1, 9))
     parser.add_argument("--sample-stats", action="store_true")
+    parser.add_argument("--pilot-frames", type=int, default=0)
     run(parser.parse_args())

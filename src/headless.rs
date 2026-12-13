@@ -35,6 +35,9 @@ struct Request {
     /// 恒定天空标定：统计 view_sample，不含分离的解析灯项。
     #[serde(default)]
     sample_stats: bool,
+    /// 诊断冷启动偏差。预热照常计时，只从样本统计中排除，不影响交互默认值。
+    #[serde(default)]
+    pilot_frames: u32,
 }
 struct Host {
     importer: Arc<Importers>,
@@ -72,6 +75,10 @@ impl Host {
         );
         let dir = self.root.join(&r.name);
         ensure!(!dir.exists(), "任务名已使用");
+        ensure!(
+            r.pilot_frames <= 4096 && (r.pilot_frames == 0 || r.sample_stats),
+            "预热仅适用于样本诊断，最多 4096 帧"
+        );
         let mut document = self.importer.open(&self.input)?;
         let raster = document.extract()?;
         let (min, max) = (raster.min, raster.max);
@@ -112,6 +119,10 @@ impl Host {
         };
         let d = core.g.device.clone();
         let ready = started.elapsed();
+        for _ in 0..r.pilot_frames {
+            ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+            core.render(1, |_, _| {});
+        }
         for _ in 0..r.frames {
             ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
             if let Some(film) = &film {
@@ -150,7 +161,7 @@ impl Host {
         image::RgbaImage::from_raw(r.width, r.height, bytes)
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
-        let record = json!({"name":r.name,"path":dir,"size":size,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        let record = json!({"name":r.name,"path":dir,"size":size,"pilot_frames":r.pilot_frames,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
         Ok(Output::Json(record))
     }
