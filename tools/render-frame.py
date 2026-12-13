@@ -67,6 +67,7 @@ def run(args):
                 "uniform_sky",
                 "bounce_cap",
                 "sample_interfaces",
+                "transmission_budget",
                 "sample_stats",
                 "pilot_frames",
                 "aperture",
@@ -150,5 +151,12 @@ if __name__ == "__main__":
         "--sample-interfaces",
         action="store_true",
         help="介质界面按常规 BSDF 积分，计入反弹上限",
+    )
+    parser.add_argument(
+        "--transmission-budget",
+        type=int,
+        choices=range(17),
+        default=0,
+        help="常规界面采样下，离散透射可额外使用的反弹次数",
     )
     run(parser.parse_args())

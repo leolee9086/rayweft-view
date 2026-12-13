@@ -85,6 +85,9 @@ def run(args):
                     "sample_interfaces": [
                         m.get("sample_interfaces", False) for m in records
                     ],
+                    "transmission_budget": [
+                        m.get("transmission_budget", 0) for m in records
+                    ],
                     "ms": [m["render_wait_ms"] for m in records],
                     "regions": report,
                 }
