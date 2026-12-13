@@ -1102,6 +1102,7 @@ impl ApplicationHandler<Message> for App {
                 if self.measure_open && self.tracing {
                     println!("preview_begin={:?}", self.start.elapsed());
                 }
+                view.sync_enhancement(&mut model._document.world, model.id);
                 match view.present(
                     &model.camera,
                     self.lighting.as_ref(),
@@ -1113,6 +1114,7 @@ impl ApplicationHandler<Message> for App {
                     Err(e) => self.fail(el, e),
                     Ok(false) => {}
                     Ok(true) => {
+                        view.collect_enhancement(&mut model._document.world);
                         if self.measure_open && self.tracing {
                             println!("preview_end={:?}", self.start.elapsed());
                         }
@@ -1180,6 +1182,15 @@ impl ApplicationHandler<Message> for App {
                         }
                         if view.trace.is_some() && view.enabled {
                             self.rt_frames += 1;
+                            if self.rt_smoke
+                                && std::env::var("RAYWEFT_TEST_FRAME_SWITCH").as_deref() == Ok("1")
+                                && let Err(err) = view.smoke_enhancement(
+                                    &mut model._document.world,
+                                    self.rt_frames,
+                                )
+                            {
+                                return self.fail(el, err);
+                            }
                             if self.rt_frames == 1 {
                                 if !self.stress.is_empty() && model.id == self.generation {
                                     println!(
@@ -1387,11 +1398,12 @@ fn run(
     ctx: &Context,
     runtime: &tokio::runtime::Runtime,
     start: Instant,
-    importer: Arc<Importers>,
-    catalog: Arc<Catalog>,
-    tools: Arc<ViewTools>,
     materials: MaterialServices,
+    #[cfg(windows)] device_provider: Option<Arc<rayweft_render_device_api::DeviceProvider>>,
 ) -> Result<()> {
+    let importer = ctx.try_service::<Importers>()?;
+    let catalog = ctx.try_service::<Catalog>()?;
+    let tools = ctx.try_service::<ViewTools>()?;
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
     let stdio = first.as_deref() == Some(std::ffi::OsStr::new("--mcp"));
@@ -1454,8 +1466,14 @@ fn run(
     std::thread::spawn(move || {
         // GPU 就绪即启动预览；光追模块可在同一设备后台编译。
         let init = || {
-            pollster::block_on(Gpu::new_async_notifying(
+            #[cfg(not(windows))]
+            let device_provider: Option<
+                Arc<rayweft_render_device_api::DeviceProvider>,
+            > = None;
+            let device_factory = device_provider.as_ref().map(|p| p.open);
+            pollster::block_on(Gpu::new_async_with_factory(
                 rayweft_view::cache::gpu_options(),
+                device_factory,
                 |instance, adapter, device, queue, hwrt| {
                     println!(
                         "pipeline_cache_supported={} device_ready={:?}",
@@ -1464,6 +1482,7 @@ fn run(
                     );
                     let _ = proxy.send_event(Message::Device(viewport::Graphics {
                         instance: instance.clone(),
+                        provider: device_provider.clone(),
                         adapter: adapter.clone(),
                         device: device.clone(),
                         queue: queue.clone(),
@@ -1727,6 +1746,19 @@ fn main() -> Result<(), BoxError> {
         };
     let views = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ViewToolsPlugin, ())))?;
     let plugin = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ImportPlugin, ())))?;
+    // 实验后端按需安装。没有选装时不请求额外 Vulkan 能力。
+    #[cfg(windows)]
+    let nr = if std::env::var("RAYWEFT_OPEN_NR").as_deref() == Ok("1")
+        || (std::env::var_os("RAYWEFT_NR_RUNTIME").is_some()
+            && std::env::var("RAYWEFT_OPEN_NR").as_deref() != Ok("0"))
+    {
+        Some(runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
+            rayweft_open_dlss_nr::OpenNrPlugin,
+            (),
+        )))?)
+    } else {
+        None
+    };
     let catalog = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(CatalogPlugin, ())));
     let result = match catalog {
         Ok(handle) => {
@@ -1735,9 +1767,6 @@ fn main() -> Result<(), BoxError> {
                     &ctx,
                     &runtime,
                     start,
-                    ctx.try_service::<Importers>()?,
-                    ctx.try_service::<Catalog>()?,
-                    ctx.try_service::<ViewTools>()?,
                     MaterialServices {
                         bridge: material
                             .as_ref()
@@ -1752,6 +1781,10 @@ fn main() -> Result<(), BoxError> {
                             .map(|_| ctx.try_service::<ImageDrop>())
                             .transpose()?,
                     },
+                    #[cfg(windows)]
+                    nr.as_ref()
+                        .map(|_| ctx.try_service::<rayweft_render_device_api::DeviceProvider>())
+                        .transpose()?,
                 )
             })();
             let cleanup = runtime.block_on(handle.dispose());
@@ -1759,6 +1792,10 @@ fn main() -> Result<(), BoxError> {
         }
         Err(e) => Err(e.into()),
     };
+    #[cfg(windows)]
+    if let Some(handle) = nr {
+        runtime.block_on(handle.dispose())?;
+    }
     runtime.block_on(plugin.dispose())?;
     runtime.block_on(views.dispose())?;
     if let Some(h) = drop_plugin {

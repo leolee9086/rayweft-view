@@ -11,14 +11,31 @@ use threert_render::gpu::Gpu;
 use wgpu::{self as w, CurrentSurfaceTexture as Frame};
 use winit::window::Window;
 
+use rayweft_render_device_api::{FramePass, Sources};
 pub struct Graphics {
+    pub provider: Option<Arc<rayweft_render_device_api::DeviceProvider>>,
     pub instance: w::Instance,
     pub adapter: w::Adapter,
     pub device: w::Device,
     pub queue: w::Queue,
     pub hwrt: bool,
 }
+/// 请求属于当前文档，面板只接收快照，GPU 对象不进入 ECS。
+#[derive(bevy_ecs::prelude::Resource)]
+pub(crate) struct Enhancement {
+    pub requested: bool,
+    failure: Option<Arc<str>>,
+}
+pub struct EnhancementSnapshot {
+    pub label: &'static str,
+    pub requested: bool,
+    pub failed: bool,
+    pub status: Arc<str>,
+}
 pub struct Viewport {
+    provider: Option<Arc<rayweft_render_device_api::DeviceProvider>>,
+    enhancement_document: Option<u64>,
+    enhancement_failure: Option<Arc<str>>,
     pub panel: Option<crate::panel::Panel>,
     pub window: Arc<Window>,
     instance: w::Instance,
@@ -30,6 +47,10 @@ pub struct Viewport {
     pub enabled: bool,
     last_camera: Option<Orbit>,
     pub samples: u32,
+    enhancement: Option<Box<dyn FramePass>>,
+    // 同一文档只缓存一份。休眠实例不参与任何呈现、截图或调度。
+    parked: Option<Box<dyn FramePass>>,
+    switch_started: Option<std::time::Instant>,
     presenter: Option<Presenter>,
     surface: w::Surface<'static>,
     config: w::SurfaceConfiguration,
@@ -79,6 +100,12 @@ impl Viewport {
             samples: 0,
             gpu: None,
             transfer_gate: None,
+            provider: gpu.provider,
+            enhancement: None,
+            parked: None,
+            switch_started: None,
+            enhancement_document: None,
+            enhancement_failure: None,
             trace: None,
             presenter: None,
             surface,
@@ -87,6 +114,107 @@ impl Viewport {
             depth,
             mesh: None,
         })
+    }
+    pub fn sync_enhancement(&mut self, world: &mut bevy_ecs::world::World, id: u64) {
+        let Some(provider) = &self.provider else {
+            return;
+        };
+        let settings = world.get_resource_or_insert_with(|| Enhancement {
+            requested: provider.start_enabled,
+            failure: None,
+        });
+        if self.enhancement_document != Some(id) {
+            // 场景切换即使尺寸未变也不能沿用旧文档的神经历史。
+            self.enhancement = None;
+            self.parked = None;
+            self.switch_started = None;
+            self.enhancement_failure = None;
+            self.enhancement_document = Some(id);
+        }
+        let active = settings.requested && self.enabled && self.trace.is_some();
+        if active != self.enhancement.is_some() {
+            self.switch_started = Some(std::time::Instant::now());
+            if active {
+                self.enhancement = Some(self.parked.take().unwrap_or_else(provider.create));
+            } else if let Some(mut pass) = self.enhancement.take() {
+                pass.suspend();
+                self.parked = Some(pass);
+            }
+            self.samples = 0;
+        }
+        if let Some(panel) = self.panel.as_mut() {
+            let status = settings.failure.clone().unwrap_or_else(|| {
+                Arc::from(if !settings.requested {
+                    "启用逐帧神经渲染"
+                } else if !active {
+                    "等待光追"
+                } else if self.enhancement.as_ref().and_then(|p| p.output()).is_some() {
+                    "已输出"
+                } else {
+                    "等待增强输出"
+                })
+            });
+            panel.enhancement = Some(EnhancementSnapshot {
+                label: provider.label,
+                requested: settings.requested,
+                status,
+                failed: settings.failure.is_some(),
+            });
+        }
+    }
+    /// 冒烟测试走和面板一样的命令路径，不能把已申请当成已输出。
+    pub fn smoke_enhancement(
+        &mut self,
+        world: &mut bevy_ecs::world::World,
+        frame: u32,
+    ) -> Result<()> {
+        let requested = world
+            .get_resource::<Enhancement>()
+            .context("没有安装帧插件")?
+            .requested;
+        let active = self.enhancement.is_some();
+        let output = self.enhancement.as_ref().and_then(|p| p.output()).is_some();
+        let probe = std::env::var("RAYWEFT_NR_INPUT_PROBE").as_deref() == Ok("1");
+        let expected = frame % 2 == 1;
+        anyhow::ensure!(
+            requested == expected && active == expected && output == (expected && !probe),
+            "帧插件状态不符: frame={frame} request={requested} active={active} output={output}"
+        );
+        // 仅在测试模式等待，计时包括切换后的完整 GPU 帧，不是单纯 CPU 提交。
+        self.device.poll(w::PollType::wait_indefinitely())?;
+        let elapsed = self
+            .switch_started
+            .take()
+            .context("未发生预期的帧切换")?
+            .elapsed();
+        println!(
+            "frame_switch={frame} active={active} output={output} switch_gpu_us={}",
+            elapsed.as_micros()
+        );
+        if frame < 4 {
+            self.panel.as_mut().context("没有面板")?.request_enhancement = Some(!requested);
+            self.collect_enhancement(world);
+        }
+        Ok(())
+    }
+    pub fn collect_enhancement(&mut self, world: &mut bevy_ecs::world::World) {
+        let Some(mut settings) = world.get_resource_mut::<Enhancement>() else {
+            return;
+        };
+        let request = self
+            .panel
+            .as_mut()
+            .and_then(|panel| panel.request_enhancement.take());
+        if let Some(error) = self.enhancement_failure.take() {
+            settings.requested = false;
+            settings.failure = Some(error);
+        } else if let Some(value) = request {
+            settings.requested = value;
+            settings.failure = None;
+        } else {
+            return;
+        }
+        self.invalidate();
     }
     pub fn toggle_panel(&mut self, show: bool) {
         if let Some(panel) = &mut self.panel {
@@ -121,6 +249,8 @@ impl Viewport {
         if log {
             println!("queue_drained={:?}", start.elapsed());
         }
+        drop(self.enhancement.take());
+        drop(self.parked.take());
         drop(self.trace.take());
         if log {
             println!("scene_dropped={:?}", start.elapsed());
@@ -212,7 +342,10 @@ impl Viewport {
                 .draw(
                     &self.device,
                     &mut encoder,
-                    &trace.core.targets.out,
+                    self.enhancement
+                        .as_ref()
+                        .and_then(|p| p.output())
+                        .unwrap_or(&trace.core.targets.out),
                     size.width,
                     &color,
                 );
@@ -340,15 +473,66 @@ impl Viewport {
                 presenter.draw(
                     &self.device,
                     &mut encoder,
-                    &trace.core.targets.out,
+                    self.enhancement
+                        .as_ref()
+                        .and_then(|p| p.output())
+                        .unwrap_or(&trace.core.targets.out),
                     width,
                     &color,
                 );
                 self.queue.submit([encoder.finish()]);
             } else {
-                trace.core.render(1, |encoder, out| {
-                    presenter.draw(&self.device, encoder, out, width, &color)
+                let mut failure = None;
+                if let Some(pass) = self.enhancement.as_mut()
+                    && let Err(err) = pass.prepare(&self.device, [width, self.config.height])
+                {
+                    failure = Some(err);
+                }
+                trace.core.render_with_inputs(1, None, |encoder, frame| {
+                    if failure.is_none()
+                        && let Some(pass) = self.enhancement.as_mut()
+                    {
+                        failure = pass
+                            .encode(
+                                &self.device,
+                                &self.queue,
+                                encoder,
+                                Sources {
+                                    radiance: frame.radiance,
+                                    motion: frame.motion,
+                                    auto_exposure: frame.auto_exposure,
+                                    trace_size: frame.trace_size,
+                                    exposure: frame.exposure,
+                                    automatic: frame.automatic,
+                                },
+                                frame.reset,
+                            )
+                            .err();
+                        if failure.is_none() {
+                            return;
+                        }
+                    }
+                    presenter.draw(&self.device, encoder, frame.display, width, &color);
                 });
+                if failure.is_none()
+                    && let Some(pass) = self.enhancement.as_mut()
+                {
+                    let output = match pass.submit(&self.device, &self.queue) {
+                        Ok(buffer) => buffer.unwrap_or(&trace.core.targets.out),
+                        Err(err) => {
+                            failure = Some(err);
+                            &trace.core.targets.out
+                        }
+                    };
+                    let mut encoder = self.device.create_command_encoder(&Default::default());
+                    presenter.draw(&self.device, &mut encoder, output, width, &color);
+                    self.queue.submit([encoder.finish()]);
+                }
+                if let Some(err) = failure {
+                    eprintln!("frame_provider_disabled={err:#}");
+                    self.enhancement_failure = Some(Arc::from(format!("{err:#}")));
+                    self.enhancement = None;
+                }
                 self.samples += 1;
             }
         } else {

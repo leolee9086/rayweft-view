@@ -47,6 +47,8 @@ pub struct Panel {
     renderer: Renderer,
     pub open: bool,
     pub pending: Option<Lighting>,
+    pub enhancement: Option<crate::viewport::EnhancementSnapshot>,
+    pub request_enhancement: Option<bool>,
     pub pick: bool,
 }
 impl Panel {
@@ -85,6 +87,8 @@ impl Panel {
             renderer: Renderer::new(device, format, Default::default()),
             open: true,
             pending: None,
+            enhancement: None,
+            request_enhancement: None,
             pick: false,
             material: Default::default(),
             tools: ToolPanel::default(),
@@ -204,6 +208,20 @@ impl Panel {
                                 .clicked()
                             {
                                 self.tools.visible = !self.tools.visible;
+                            }
+                            if let Some(snapshot) = &self.enhancement {
+                                let mut requested = snapshot.requested;
+                                let response = ui.checkbox(&mut requested, snapshot.label);
+                                if response.changed() {
+                                    self.request_enhancement = Some(requested);
+                                }
+                                response.on_hover_text(snapshot.status.as_ref());
+                                if snapshot.failed {
+                                    ui.colored_label(egui::Color32::LIGHT_RED, "未启用")
+                                        .on_hover_text(snapshot.status.as_ref());
+                                } else if snapshot.requested {
+                                    ui.small(snapshot.status.as_ref());
+                                }
                             }
                             if ui.selectable_label(self.open, "环境参数  H").clicked() {
                                 self.open = !self.open;

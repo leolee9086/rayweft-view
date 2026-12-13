@@ -1,0 +1,17 @@
+[package]
+name = "rayweft-open-dlss-nr"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+cordis-rs = "0.11"
+rayweft-render-device-api = { path = "../render-device-api" }
+ash = "0.38"
+bytemuck = "1"
+wgpu = "30"
+anyhow = "1"
+libloading = "0.8"
+sha2 = "0.10"
+serde_json = "1"
