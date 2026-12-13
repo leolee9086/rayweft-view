@@ -2,14 +2,18 @@
 
 import argparse
 import struct
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 
-def check(path, scale):
-    with path.open("rb") as f:
+def check(path, scale, opposite=None):
+    with (
+        path.open("rb") as f,
+        opposite.open("rb") if opposite else nullcontext() as other,
+    ):
 
         def take(fmt):
             return struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))
@@ -48,7 +52,18 @@ def check(path, scale):
             raise ValueError("布局错误")
         nx = (w + tx - 1) // tx
         ny = (h + ty - 1) // ty
+        start = f.tell()
         offsets = take(f"{nx * ny}Q")
+        if other:
+            f.seek(0)
+            if other.read(start) != f.read(start):
+                raise ValueError("文件头不匹配")
+            f.seek(8 * len(offsets), 1)
+            alt = struct.unpack(f"<{len(offsets)}Q", other.read(8 * len(offsets)))
+            if list(alt) != sorted(alt, reverse=True):
+                raise ValueError("并非逆序文件")
+            square = largest = 0.0
+            different = 0
         expected = f.tell()
         total = 0.0
         peak = 0.0
@@ -73,6 +88,21 @@ def check(path, scale):
             )
             if not np.isfinite(a).all():
                 raise ValueError("非有限样本")
+            if other:
+                other.seek(alt[i])
+                if struct.unpack("<5I", other.read(20)) != (x, y, 0, 0, tw * th * 12):
+                    raise ValueError("逆序块异常")
+                pair = (
+                    np.frombuffer(other.read(tw * th * 12), dtype="<f4")
+                    .reshape(th, 3, tw)[:, ::-1, :]
+                    .transpose(0, 2, 1)
+                )
+                if not np.isfinite(pair).all():
+                    raise ValueError("逆序样本异常")
+                delta = pair.astype(np.float64) - a
+                square += np.sum(delta * delta)
+                largest = max(largest, np.abs(delta).max())
+                different += np.count_nonzero(delta)
             peak = max(peak, float(a.max()))
             total += a.sum(dtype=np.float64)
             expected = f.tell()
@@ -93,6 +123,15 @@ def check(path, scale):
             "max",
             peak,
         )
+        if other:
+            print(
+                "order RMSE",
+                np.sqrt(square / (w * h * 3)),
+                "max",
+                largest,
+                "different channels",
+                different,
+            )
         return preview
 
 
@@ -101,8 +140,9 @@ if __name__ == "__main__":
     p.add_argument("image", type=Path)
     p.add_argument("preview", type=Path)
     p.add_argument("--scale", type=int, required=True)
+    p.add_argument("--opposite", type=Path)
     args = p.parse_args()
-    x = np.clip(check(args.image, args.scale), 0, 1)
+    x = np.clip(check(args.image, args.scale, args.opposite), 0, 1)
     with args.preview.open("xb") as dest:
         Image.fromarray(
             np.rint(

@@ -42,6 +42,9 @@ struct Request {
     /// 先导帧覆盖全视场，仅训练世界缓存；生产阶段使用只读快照。
     #[serde(default)]
     cache_pilot: u32,
+    /// 用同一份只读世界缓存再执行一次相反顺序，独立写出供逐块校验。
+    #[serde(default)]
+    verify_order: bool,
     height: u32,
     /// 渲染帧数，不等价于独立样本数。
     frames: u32,
@@ -116,6 +119,7 @@ impl Host {
             },
             "整帧或分块预算无效；分块仅支持固定帧数、无附加信号"
         );
+        ensure!(!r.verify_order || r.cache_pilot > 0, "顺序验证需要先导快照");
         let dir = self.root.join(&r.name);
         ensure!(!dir.exists(), "任务名已使用");
         ensure!(
@@ -182,8 +186,7 @@ impl Host {
             core.path_film = true;
             let d = core.g.device.clone();
             std::fs::create_dir(&dir)?;
-            let temp = dir.join("partial.exr");
-            let mut writer = crate::tiled_exr::TiledExr::new(&temp, [r.width, r.height], t)?;
+            let mut pass_ms = Vec::new();
             let nx = r.width.div_ceil(t);
             let count = nx * r.height.div_ceil(t);
             let ready = started.elapsed();
@@ -197,28 +200,44 @@ impl Host {
                 core.freeze_film_cache()?;
             }
             let trained = started.elapsed();
-            for j in 0..count {
-                let i = if r.reverse_tiles { count - 1 - j } else { j };
-                let (x, y) = (i % nx, i / nx);
-                core.begin_film_window([x * t, y * t], [r.width, r.height])?;
-                let film = crate::sample_film::SampleFilm::new(&d, size, false)?;
-                for _ in 0..r.frames {
-                    ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
-                    let mut native = false;
-                    core.render_with_inputs(1, None, |e, frame| {
-                        if let Some((px, direct)) = frame.film {
-                            native = true;
-                            film.encode(&d, e, px, direct);
-                        }
-                    });
-                    ensure!(native, "不支持非原生瓦片");
+            for second in [false, true]
+                .into_iter()
+                .take(if r.verify_order { 2 } else { 1 })
+            {
+                let begin = Instant::now();
+                let temp = dir.join("partial.exr");
+                let mut writer = crate::tiled_exr::TiledExr::new(&temp, [r.width, r.height], t)?;
+                for j in 0..count {
+                    let i = if r.reverse_tiles ^ second {
+                        count - 1 - j
+                    } else {
+                        j
+                    };
+                    let (x, y) = (i % nx, i / nx);
+                    core.begin_film_window([x * t, y * t], [r.width, r.height])?;
+                    let film = crate::sample_film::SampleFilm::new(&d, size, false)?;
+                    for _ in 0..r.frames {
+                        ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+                        let mut native = false;
+                        core.render_with_inputs(1, None, |e, frame| {
+                            if let Some((px, direct)) = frame.film {
+                                native = true;
+                                film.encode(&d, e, px, direct);
+                            }
+                        });
+                        ensure!(native, "不支持非原生瓦片");
+                    }
+                    let layers = film.read(&d, &core.g.queue, r.frames)?;
+                    writer.push(x, y, &layers[0].1)?;
                 }
-                let layers = film.read(&d, &core.g.queue, r.frames)?;
-                writer.push(x, y, &layers[0].1)?;
+                writer.finish()?;
+                std::fs::rename(
+                    &temp,
+                    dir.join(if second { "opposite.exr" } else { "linear.exr" }),
+                )?;
+                pass_ms.push(begin.elapsed().as_secs_f64() * 1000.);
             }
-            writer.finish()?;
-            std::fs::rename(&temp, dir.join("linear.exr"))?;
-            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
             *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
             return Ok(Output::Json(record));
