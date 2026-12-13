@@ -1295,7 +1295,6 @@ impl ApplicationHandler<Message> for App {
                                     let test = if std::env::var_os("RAYWEFT_TEST_BATCH").is_some() {
                                         self.photography.batch(
                                             trace,
-                                            model.camera,
                                             [size.width, size.height],
                                             settings,
                                             path,
@@ -1317,6 +1316,12 @@ impl ApplicationHandler<Message> for App {
                                         Ok(job) => view.shot = Some(job),
                                         Err(e) => return self.fail(el, e),
                                     }
+                                }
+                                // 出图期间视口镜头变更不能混入当前相机快照，也不应终止长任务。
+                                if self.rt_frames == 12
+                                    && std::env::var_os("RAYWEFT_TEST_NAVIGATE").is_some()
+                                {
+                                    model.camera.rotate(30., 12.);
                                 }
                                 if std::env::var_os("RAYWEFT_TEST_CANCEL").is_some()
                                     && self.rt_frames >= 12
@@ -1495,7 +1500,6 @@ impl ApplicationHandler<Message> for App {
                                     let task = if panel.photo.batch {
                                         self.photography.batch(
                                             trace,
-                                            model.camera,
                                             dims,
                                             settings,
                                             path,
@@ -1988,6 +1992,23 @@ fn material_file(
 }
 fn main() -> Result<(), BoxError> {
     let start = Instant::now();
+    // 部分 Windows NVIDIA 驱动在屏蔽所有 CUDA 设备后于 vkCreateDevice 内访问冲突。
+    // 不改写调用者的设备隔离。仅在命中该环境且首选 Vulkan 设备是 NVIDIA 时提前报错。
+    #[cfg(windows)]
+    if std::env::var("CUDA_VISIBLE_DEVICES").is_ok_and(|v| v.trim() == "-1") {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(desc);
+        if let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            && adapter.get_info().vendor == 0x10de
+        {
+            return Err("CUDA_VISIBLE_DEVICES=-1 已显式屏蔽 NVIDIA 设备。当前驱动在此配置下创建 Vulkan 设备会崩溃，请从未设置该变量的环境启动光纬。".into());
+        }
+    }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--measure-open")

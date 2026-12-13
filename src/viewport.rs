@@ -240,7 +240,12 @@ impl Viewport {
         } else {
             return;
         }
-        self.invalidate();
+        // 逐帧显示后端切换不改变线性路径均值；不得废弃已完成的工作块。
+        if self.shot.as_ref().is_some_and(|job| !job.settings.enhanced) {
+            self.window.request_redraw();
+        } else {
+            self.invalidate();
+        }
     }
     pub fn toggle_panel(&mut self, show: bool) {
         if let Some(panel) = &mut self.panel {
@@ -258,6 +263,7 @@ impl Viewport {
         let Some(job) = self.shot.take() else {
             return;
         };
+        eprintln!("photo_cancel={reason} progress={:?}", job.progress());
         if let Some(trace) = self.trace.as_mut() {
             job.restore(trace);
         }
@@ -499,9 +505,9 @@ impl Viewport {
         if self
             .shot
             .as_ref()
-            .is_some_and(|job| job.original != *camera || !self.enabled || self.trace.is_none())
+            .is_some_and(|_| !self.enabled || self.trace.is_none())
         {
-            self.cancel_shot("机位或渲染状态改变，已取消出图");
+            self.cancel_shot("光追状态改变，已取消出图");
         }
         // 只在后台建场时竞争；不能拿着交换链帧等待另一个线程的提交。
         let gate = self.transfer_gate.clone().filter(|_| self.trace.is_none());
@@ -555,6 +561,9 @@ impl Viewport {
                     self.enhancement
                         .as_ref()
                         .and_then(|p| p.output())
+                        .filter(|buf| {
+                            !training && buf.size() == u64::from(dim[0]) * u64::from(dim[1]) * 4
+                        })
                         .unwrap_or(&trace.core.targets.out),
                     width,
                     &color,

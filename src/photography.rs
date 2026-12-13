@@ -91,7 +91,7 @@ impl Controls {
                             .text(format!("正在积分 {done} / {total}")),
                     );
                     ui.label(format!("第 {} / {} 张", self.sequence.0, self.sequence.1));
-                    ui.small("移动镜头或调整场景会取消后续出图。已完成文件保留。");
+                    ui.small("出图机位已锁定。更换场景或修改材质、灯光将取消后续出图，已完成文件保留。");
                     if ui
                         .button(if self.paused {
                             "继续渲染"
@@ -272,7 +272,6 @@ impl Controls {
 
 pub struct Shot {
     pub camera: Orbit,
-    pub original: Orbit,
     previous: (u32, bool, bool, u8, bool),
     pub index: usize,
     pub pending: std::collections::VecDeque<(Orbit, PathBuf)>,
@@ -287,7 +286,6 @@ impl Photography {
     pub fn batch(
         &self,
         trace: &mut Trace,
-        original: Orbit,
         size: [u32; 2],
         settings: Settings,
         dir: PathBuf,
@@ -302,7 +300,6 @@ impl Photography {
         }
         let (camera, path) = jobs.pop_front().context("没有机位")?;
         let mut job = self.start(trace, camera, size, settings, path)?;
-        job.original = original;
         job.pending = jobs;
         Ok(job)
     }
@@ -357,7 +354,6 @@ impl Photography {
         trace.core.reset_history();
         Ok(Shot {
             previous,
-            original: camera,
             index: 1,
             pending: Default::default(),
             camera,
