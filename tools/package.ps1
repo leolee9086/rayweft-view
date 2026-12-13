@@ -18,6 +18,7 @@ $goRoot=go env GOROOT
 Copy-Item -LiteralPath "$goRoot/LICENSE" -Destination "$($skpDir.FullName)/Go-LICENSE.txt"
 Copy-Item -LiteralPath 'LICENSE' -Destination "$($skpDir.FullName)/LICENSE"
 Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "target/rayweft-skp-$tag-windows-x64.zip"
+& "$PSScriptRoot/stage-oidn.ps1" -Destination "$dest/plugins/oidn"
 # 只打包运行库和开源内核产物；模型由首次主动开启的实例下载。
 $nr=(New-Item -ItemType Directory -Path "$dest/plugins/open-dlss-nr").FullName
 $build='target/OpenDLSS-NR/build'

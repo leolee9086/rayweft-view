@@ -2,7 +2,7 @@
 use wgpu::{self as w, util::DeviceExt};
 pub struct Presenter {
     pipeline: w::RenderPipeline,
-    binding: Option<(w::Buffer, u32, w::BindGroup)>,
+    binding: Option<(w::Buffer, [u32; 4], w::BindGroup)>,
 }
 impl Presenter {
     pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
@@ -41,14 +41,21 @@ impl Presenter {
         width: u32,
         color: &w::TextureView,
     ) {
+        let dest = color.texture().size();
+        let dims = [
+            width,
+            (output.size() / 4 / u64::from(width)) as u32,
+            dest.width,
+            dest.height,
+        ];
         if self
             .binding
             .as_ref()
-            .is_none_or(|(old, w, _)| old != output || *w != width)
+            .is_none_or(|(old, w, _)| old != output || *w != dims)
         {
             let stride = device.create_buffer_init(&w::util::BufferInitDescriptor {
                 label: Some("output stride"),
-                contents: &width.to_le_bytes(),
+                contents: bytemuck::cast_slice(&dims),
                 usage: w::BufferUsages::UNIFORM,
             });
             let group = device.create_bind_group(&w::BindGroupDescriptor {
@@ -65,7 +72,7 @@ impl Presenter {
                     },
                 ],
             });
-            self.binding = Some((output.clone(), width, group));
+            self.binding = Some((output.clone(), dims, group));
         }
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("present RT"),

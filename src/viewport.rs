@@ -247,14 +247,14 @@ impl Viewport {
         self.window.request_redraw();
     }
     pub fn cancel_shot(&mut self, reason: &str) {
-        if self.shot.take().is_none() {
+        let Some(job) = self.shot.take() else {
             return;
-        }
+        };
         if let Some(trace) = self.trace.as_mut() {
-            trace.core.path_film = false;
-            trace.core.reset_history();
+            job.restore(trace);
         }
         if let Some(panel) = self.panel.as_mut() {
+            panel.photo.paused = false;
             panel.photo.progress = None;
             panel.photo.status = reason.into();
         }
@@ -313,8 +313,10 @@ impl Viewport {
         }
     }
     pub fn settled(&self) -> bool {
-        self.shot.is_none()
-            && self.samples >= 128
+        if self.shot.is_some() {
+            return self.panel.as_ref().is_some_and(|p| p.photo.paused);
+        }
+        self.samples >= 128
             && !self
                 .enhancement
                 .as_ref()
@@ -388,7 +390,7 @@ impl Viewport {
                         .as_ref()
                         .and_then(|p| p.output())
                         .unwrap_or(&trace.core.targets.out),
-                    size.width,
+                    self.shot.as_ref().map_or(size.width, |job| job.size[0]),
                     &color,
                 );
         } else {
@@ -486,7 +488,7 @@ impl Viewport {
         if self
             .shot
             .as_ref()
-            .is_some_and(|job| job.camera != *camera || !self.enabled || self.trace.is_none())
+            .is_some_and(|job| job.original != *camera || !self.enabled || self.trace.is_none())
         {
             self.cancel_shot("机位或渲染状态改变，已取消出图");
         }
@@ -511,8 +513,13 @@ impl Viewport {
         }
         let settled = self.settled();
         if let Some(trace) = self.trace.as_mut().filter(|_| self.enabled) {
-            let width = self.config.width;
-            trace.update(*camera, [width, self.config.height])?;
+            let (pose, dim) = self
+                .shot
+                .as_ref()
+                .map(|job| (job.camera, job.size))
+                .unwrap_or((*camera, [self.config.width, self.config.height]));
+            let width = dim[0];
+            trace.update(pose, dim)?;
             let presenter = self
                 .presenter
                 .get_or_insert_with(|| Presenter::new(&self.device, self.config.format));
@@ -533,7 +540,7 @@ impl Viewport {
             } else {
                 let mut failure = None;
                 if let Some(pass) = self.enhancement.as_mut()
-                    && let Err(err) = pass.prepare(&self.device, [width, self.config.height])
+                    && let Err(err) = pass.prepare(&self.device, dim)
                 {
                     failure = Some(err);
                 }
@@ -601,20 +608,27 @@ impl Viewport {
                         p.photo.progress = Some((job.done, job.settings.frames));
                     }
                     if !sampled || job.done == job.settings.frames {
-                        let job = self.shot.take().unwrap();
-                        trace.core.path_film = false;
-                        trace.core.reset_history();
+                        let mut job = self.shot.take().unwrap();
                         self.samples = 0;
                         let result = if sampled {
                             job.save(trace)
+                                .and_then(|s| job.advance(trace).map(|more| (s, more)))
                         } else {
                             Err(anyhow::anyhow!("需要原生追踪分辨率"))
                         };
-                        let msg = result.unwrap_or_else(|e| format!("出图失败：{e}"));
+                        let (msg, more) =
+                            result.unwrap_or_else(|e| (format!("出图失败：{e}"), false));
                         println!("photo={msg}");
                         if let Some(p) = self.panel.as_mut() {
-                            p.photo.progress = None;
+                            p.photo.progress = more.then_some((0, job.settings.frames));
+                            p.photo.sequence = job.sequence();
                             p.photo.status = msg;
+                            p.photo.paused = false;
+                        }
+                        if more {
+                            self.shot = Some(job);
+                        } else {
+                            job.restore(trace);
                         }
                         self.window.request_redraw();
                     }

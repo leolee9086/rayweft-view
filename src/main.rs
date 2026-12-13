@@ -2,6 +2,7 @@
 macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
 mod automation;
 mod benchmark;
+mod final_denoise;
 mod headless;
 mod photography;
 mod sample_film;
@@ -1253,18 +1254,38 @@ impl ApplicationHandler<Message> for App {
                                     let path = PathBuf::from(&path);
                                     let settings = photography::Settings {
                                         frames: 8,
-                                        exr: path
-                                            .extension()
-                                            .is_some_and(|v| v.eq_ignore_ascii_case("exr")),
+                                        exr: !path.is_dir()
+                                            && path
+                                                .extension()
+                                                .is_some_and(|v| v.eq_ignore_ascii_case("exr")),
                                         ev: 0.,
+                                        resolution: std::env::var_os("RAYWEFT_TEST_BATCH")
+                                            .map(|_| [513, 289]),
+                                        denoise: true,
                                     };
-                                    match self.photography.start(
-                                        view.trace.as_mut().unwrap(),
-                                        model.camera,
-                                        [size.width, size.height],
-                                        settings,
-                                        path,
-                                    ) {
+                                    let trace = view.trace.as_mut().unwrap();
+                                    let test = if settings.resolution.is_some() {
+                                        self.photography.batch(
+                                            trace,
+                                            model.camera,
+                                            [size.width, size.height],
+                                            settings,
+                                            path,
+                                            &[
+                                                model.camera,
+                                                model.camera.with_focal_mm(50.).unwrap(),
+                                            ],
+                                        )
+                                    } else {
+                                        self.photography.start(
+                                            trace,
+                                            model.camera,
+                                            [size.width, size.height],
+                                            settings,
+                                            path,
+                                        )
+                                    };
+                                    match test {
                                         Ok(job) => view.shot = Some(job),
                                         Err(e) => return self.fail(el, e),
                                     }
@@ -1273,7 +1294,13 @@ impl ApplicationHandler<Message> for App {
                                     view.window.request_redraw();
                                     return;
                                 }
-                                if self.rt_frames != 9 || !PathBuf::from(path).is_file() {
+                                let batch = std::env::var_os("RAYWEFT_TEST_BATCH").is_some();
+                                let path = PathBuf::from(path);
+                                if if batch {
+                                    self.rt_frames != 17 || !path.join("view-002.png").is_file()
+                                } else {
+                                    self.rt_frames != 9 || !path.is_file()
+                                } {
                                     return self.fail(el, anyhow::anyhow!("成片验收失败"));
                                 }
                                 self.frames = 4;
@@ -1396,20 +1423,40 @@ impl ApplicationHandler<Message> for App {
                             {
                                 let settings = panel.photo.settings;
                                 let ext = if settings.exr { "exr" } else { "png" };
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_parent(view.window.as_ref())
-                                    .add_filter(ext, &[ext])
-                                    .set_file_name(format!("render.{ext}"))
-                                    .save_file()
-                                {
-                                    match self.photography.start(
-                                        trace,
-                                        model.camera,
-                                        [size.width, size.height],
-                                        settings,
-                                        path.with_extension(ext),
-                                    ) {
+                                let dialog =
+                                    rfd::FileDialog::new().set_parent(view.window.as_ref());
+                                let selected = if panel.photo.batch {
+                                    dialog.pick_folder()
+                                } else {
+                                    dialog
+                                        .add_filter(ext, &[ext])
+                                        .set_file_name(format!("render.{ext}"))
+                                        .save_file()
+                                };
+                                if let Some(path) = selected {
+                                    let dims = [size.width, size.height];
+                                    let task = if panel.photo.batch {
+                                        self.photography.batch(
+                                            trace,
+                                            model.camera,
+                                            dims,
+                                            settings,
+                                            path,
+                                            &panel.photo.shots,
+                                        )
+                                    } else {
+                                        self.photography.start(
+                                            trace,
+                                            model.camera,
+                                            dims,
+                                            settings,
+                                            path.with_extension(ext),
+                                        )
+                                    };
+                                    match task {
                                         Ok(job) => {
+                                            panel.photo.paused = false;
+                                            panel.photo.sequence = job.sequence();
                                             view.shot = Some(job);
                                             panel.photo.progress = Some((0, settings.frames));
                                             view.samples = 0;

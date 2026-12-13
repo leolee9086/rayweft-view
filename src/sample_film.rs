@@ -106,7 +106,7 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
         pass.dispatch_workgroups((self.size[0] * self.size[1]).div_ceil(128), 1, 1);
     }
     pub fn read(
-        self,
+        &self,
         d: &w::Device,
         q: &w::Queue,
         n: u32,
