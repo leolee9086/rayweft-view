@@ -1,11 +1,12 @@
 # 在仓库根目录运行。使用当前锁定的依赖树，同时收集第三方声明。
+param([string]$OutputDir="target")
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $meta=cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
 $app=$meta.packages | Where-Object name -eq 'rayweft-view'
 $tag="v$($app.version)"
 $name="rayweft-view-$tag-windows-x64"
-$dest="target/$name"
+$dest=Join-Path $OutputDir $name
 New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -LiteralPath 'target/release/rayweft-view.exe','LICENSE','README.md' -Destination $dest
 Copy-Item -LiteralPath 'presets','third-party' -Destination $dest -Recurse
@@ -17,7 +18,7 @@ Copy-Item -LiteralPath 'target/release/plugins/sketchup/rayweft-skp.exe' -Destin
 $goRoot=go env GOROOT
 Copy-Item -LiteralPath "$goRoot/LICENSE" -Destination "$($skpDir.FullName)/Go-LICENSE.txt"
 Copy-Item -LiteralPath 'LICENSE' -Destination "$($skpDir.FullName)/LICENSE"
-Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "target/rayweft-skp-$tag-windows-x64.zip"
+Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "$OutputDir/rayweft-skp-$tag-windows-x64.zip"
 & "$PSScriptRoot/stage-oidn.ps1" -Destination "$dest/plugins/oidn"
 # 只打包运行库和开源内核产物；模型由首次主动开启的实例下载。
 $nr=(New-Item -ItemType Directory -Path "$dest/plugins/open-dlss-nr").FullName

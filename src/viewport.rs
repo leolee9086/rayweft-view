@@ -69,6 +69,14 @@ fn extent(config: &w::SurfaceConfiguration) -> w::Extent3d {
 impl Viewport {
     pub fn new(window: Arc<Window>, gpu: Graphics) -> Result<Self> {
         let started = std::time::Instant::now();
+        anyhow::ensure!(
+            gpu.hwrt
+                && gpu
+                    .device
+                    .features()
+                    .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+            "需要支持 Vulkan 硬件光线查询的设备与驱动"
+        );
         let surface = gpu.instance.create_surface(window.clone())?;
         let size = window.inner_size();
         let mut config = surface
@@ -331,7 +339,10 @@ impl Viewport {
             return;
         }
         if size.width != self.config.width || size.height != self.config.height {
-            self.invalidate();
+            // 开始积分后工作画幅已冻结，交换链缩放无需丢弃样本。
+            if self.shot.is_none() {
+                self.invalidate();
+            }
             self.config.width = size.width;
             self.config.height = size.height;
             self.surface.configure(&self.device, &self.config);
@@ -545,14 +556,16 @@ impl Viewport {
                     failure = Some(err);
                 }
                 let preparing = self.enhancement.as_ref().is_some_and(|p| p.pending());
+                let mut enhanced = None;
                 let mut sampled = false;
                 trace.core.render_with_inputs(1, None, |encoder, frame| {
                     if let Some(job) = self.shot.as_ref()
+                        && let Some(film) = job.film.as_ref()
                         && job.size == frame.size
                         && frame.trace_size == frame.size
                         && let Some((px, direct)) = frame.film
                     {
-                        job.film.encode(&self.device, encoder, px, direct);
+                        film.encode(&self.device, encoder, px, direct);
                         sampled = true;
                     }
                     if !preparing
@@ -586,7 +599,10 @@ impl Viewport {
                     && let Some(pass) = self.enhancement.as_mut()
                 {
                     let output = match pass.submit(&self.device, &self.queue) {
-                        Ok(buffer) => buffer.unwrap_or(&trace.core.targets.out),
+                        Ok(buffer) => {
+                            enhanced = buffer.cloned();
+                            buffer.unwrap_or(&trace.core.targets.out)
+                        }
                         Err(err) => {
                             failure = Some(err);
                             &trace.core.targets.out
@@ -602,7 +618,12 @@ impl Viewport {
                     self.enhancement = None;
                 }
                 self.samples += 1;
-                if let Some(job) = self.shot.as_mut() {
+                if let Some(job) = self.shot.as_mut()
+                    && !(job.settings.enhanced && preparing && self.enhancement.is_some())
+                {
+                    if job.settings.enhanced {
+                        sampled = enhanced.is_some();
+                    }
                     job.done += u32::from(sampled);
                     if let Some(p) = self.panel.as_mut() {
                         p.photo.progress = Some((job.done, job.settings.frames));
@@ -611,10 +632,14 @@ impl Viewport {
                         let mut job = self.shot.take().unwrap();
                         self.samples = 0;
                         let result = if sampled {
-                            job.save(trace)
+                            job.save(trace, enhanced.as_ref())
                                 .and_then(|s| job.advance(trace).map(|more| (s, more)))
                         } else {
-                            Err(anyhow::anyhow!("需要原生追踪分辨率"))
+                            Err(anyhow::anyhow!(if job.settings.enhanced {
+                                "未收到本帧增强输出，请先启用并检查增强插件"
+                            } else {
+                                "需要原生追踪分辨率"
+                            }))
                         };
                         let (msg, more) =
                             result.unwrap_or_else(|e| (format!("出图失败：{e}"), false));

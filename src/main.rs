@@ -688,13 +688,11 @@ impl ApplicationHandler<Message> for App {
                         view.window.request_redraw();
                     }
                     Err(e) => {
-                        view.enabled = false;
-                        if self.rt_smoke {
-                            return self.fail(el, e);
+                        if model.id != id {
+                            self.build_rt();
+                            return;
                         }
-                        eprintln!("RT: {e:#}");
-                        view.window
-                            .set_title(&format!("{} · Preview · {e}", model.title));
+                        return self.fail(el, e.context("光追场景构建失败，未切换渲染后端"));
                     }
                 }
                 return;
@@ -716,14 +714,7 @@ impl ApplicationHandler<Message> for App {
                             self.build_rt();
                         }
                     }
-                    Err(e) => {
-                        if self.rt_smoke {
-                            return self.fail(el, e);
-                        }
-                        view.enabled = false;
-                        view.window
-                            .set_title(&format!("Rayweft View · Preview · {e}"));
-                    }
+                    Err(e) => return self.fail(el, e.context("硬件光追初始化失败")),
                 }
                 return;
             }
@@ -1262,6 +1253,9 @@ impl ApplicationHandler<Message> for App {
                                         resolution: std::env::var_os("RAYWEFT_TEST_BATCH")
                                             .map(|_| [513, 289]),
                                         denoise: true,
+                                        enhanced: std::env::var_os("RAYWEFT_TEST_ENHANCED")
+                                            .is_some(),
+                                        ..Default::default()
                                     };
                                     let trace = view.trace.as_mut().unwrap();
                                     let test = if settings.resolution.is_some() {

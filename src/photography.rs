@@ -31,12 +31,24 @@ pub struct Settings {
     pub ev: f32,
     pub resolution: Option<[u32; 2]>,
     pub denoise: bool,
+    pub device: crate::final_denoise::Device,
+    pub enhanced: bool,
+    pub bounces: u32,
+    pub fast: bool,
+    pub interfaces: bool,
+    pub transmission: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             frames: 256,
+            enhanced: false,
+            bounces: 8,
+            fast: false,
+            interfaces: true,
+            transmission: 8,
             denoise: true,
+            device: Default::default(),
             exr: false,
             ev: 0.,
             resolution: None,
@@ -79,7 +91,7 @@ impl Controls {
                             .text(format!("正在积分 {done} / {total}")),
                     );
                     ui.label(format!("第 {} / {} 张", self.sequence.0, self.sequence.1));
-                    ui.small("移动镜头、调整场景或改变窗口尺寸会取消后续出图。已完成文件保留。");
+                    ui.small("移动镜头或调整场景会取消后续出图。已完成文件保留。");
                     if ui
                         .button(if self.paused {
                             "继续渲染"
@@ -205,25 +217,31 @@ impl Controls {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("采样帧数");
-                    ui.add(egui::DragValue::new(&mut self.settings.frames).range(2..=8192));
+                    ui.add(egui::DragValue::new(&mut self.settings.frames).range(1..=16777216));
                 });
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.settings.exr, false, "PNG · sRGB");
-                    ui.selectable_value(&mut self.settings.exr, true, "EXR · 线性 HDR");
+                    ui.selectable_value(&mut self.settings.exr, true, "EXR · RGB32F");
                 });
-                if !self.settings.exr {
-                    ui.add(egui::Slider::new(&mut self.settings.ev, -10.0..=10.0).text("曝光 EV"));
-                    ui.small("PNG 按曝光转换至 sRGB，高光超出范围会截白。");
+                ui.horizontal_wrapped(|ui|{
+                    ui.label("输出来源");
+                    ui.selectable_value(&mut self.settings.enhanced,false,"路径均值");
+                    ui.selectable_value(&mut self.settings.enhanced,true,"增强插件末帧");
+                });
+                if self.settings.enhanced {ui.small("须在视口开启逐帧增强。使用最后一帧插件显示结果（已映射的 8 位颜色），不是 HDR 路径均值。EXR 仍保留该显示范围。");}
+                ui.add(egui::DragValue::new(&mut self.settings.ev).speed(0.1).suffix(" EV · 输出曝光"));
+                ui.collapsing("路径积分参数", |ui|{
+                    ui.add(egui::Slider::new(&mut self.settings.bounces,1..=8).text("反弹上限"));
+                    ui.checkbox(&mut self.settings.fast,"快速反弹");
+                    ui.checkbox(&mut self.settings.interfaces,"逐界面采样");
+                    ui.add_enabled(self.settings.interfaces,egui::Slider::new(&mut self.settings.transmission,0..=16).text("额外离散透射"));
+                });
+                ui.checkbox(&mut self.settings.denoise,"最终降噪 · Open Image Denoise");
+                if self.settings.denoise {
+                    use crate::final_denoise::Device;
+                    ui.horizontal(|ui|{ui.selectable_value(&mut self.settings.device,Device::Cuda,"CUDA");ui.selectable_value(&mut self.settings.device,Device::Cpu,"CPU");});
                 }
-                ui.small("成片：8 跳上限 + 8 次离散透射，关闭快速反弹。保留间接复用。");
-                if self.settings.exr {
-                    ui.small("EXR 保存未经降噪的线性路径均值。");
-                } else {
-                    ui.checkbox(
-                        &mut self.settings.denoise,
-                        "最终降噪 · Open Image Denoise（CPU）",
-                    );
-                }
+                if self.settings.exr {ui.small("要原始积分，请选路径均值、0 EV，并取消最终降噪。");}
                 if ui
                     .add_enabled(
                         ready && valid && self.recall.is_none(),
@@ -260,7 +278,7 @@ pub struct Shot {
     pub pending: std::collections::VecDeque<(Orbit, PathBuf)>,
     pub done: u32,
     pub settings: Settings,
-    pub film: SampleFilm,
+    pub film: Option<SampleFilm>,
     pub size: [u32; 2],
     path: PathBuf,
 }
@@ -297,7 +315,10 @@ impl Photography {
     ) -> Result<Shot> {
         ensure!(!path.try_exists()?, "文件已存在，请换一个名称");
         ensure!(
-            (2..=8192).contains(&settings.frames) && (-10.0..=10.0).contains(&settings.ev),
+            settings.frames > 0
+                && settings.frames <= 1 << 24
+                && settings.ev.exp2().is_finite()
+                && settings.ev.exp2() > 0.,
             "采样或曝光超出范围"
         );
         let size = settings.resolution.unwrap_or(size);
@@ -308,7 +329,10 @@ impl Photography {
             "画幅超出整帧预算"
         );
         ensure!(trace.core.g.view_fits(size[0], size[1]), "设备不支持该画幅");
-        let film = SampleFilm::new(&trace.core.g.device, size, false)?;
+        // 显示输出不需要路径统计缓冲，不能让统计绑定上限决定其可用性。
+        let film = (!settings.enhanced)
+            .then(|| SampleFilm::new(&trace.core.g.device, size, false))
+            .transpose()?;
         let core = &mut trace.core;
         let previous = (
             core.bounces,
@@ -317,11 +341,15 @@ impl Photography {
             core.transmission_budget,
             core.path_film,
         );
-        core.bounces = 8;
-        core.fast_bounce = false;
-        core.sample_interfaces = true;
-        core.transmission_budget = 8;
-        trace.core.path_film = true;
+        core.bounces = settings.bounces;
+        core.fast_bounce = settings.fast;
+        core.sample_interfaces = settings.interfaces;
+        core.transmission_budget = if settings.interfaces {
+            settings.transmission
+        } else {
+            0
+        };
+        trace.core.path_film = !settings.enhanced;
         trace.core.reset_history();
         Ok(Shot {
             previous,
@@ -335,6 +363,63 @@ impl Photography {
             size,
             path,
         })
+    }
+}
+/// 读取本帧插件交给 Presenter 的 BGRA8，而非交换链（无 UI、无缩放）。
+/// 逆 sRGB 仅恢复显示线性，不推测已被映射掉的场景高光。
+fn read_enhanced(trace: &Trace, src: &wgpu::Buffer, [w, h]: [u32; 2]) -> Result<Vec<f32>> {
+    let size = u64::from(w) * u64::from(h) * 4;
+    ensure!(
+        src.size() == size && src.usage().contains(wgpu::BufferUsages::COPY_SRC),
+        "增强插件未提供可读的整帧显示输出"
+    );
+    let d = &trace.core.g.device;
+    let dst = d.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("enhanced photo"),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut e = d.create_command_encoder(&Default::default());
+    e.copy_buffer_to_buffer(src, 0, &dst, 0, size);
+    trace.core.g.queue.submit([e.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    dst.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    d.poll(wgpu::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    let mapped = dst.slice(..).get_mapped_range()?;
+    Ok(decode_bgra(&mapped))
+}
+fn decode_bgra(bytes: &[u8]) -> Vec<f32> {
+    let lut: [f32; 256] = std::array::from_fn(|i| {
+        let v = i as f32 / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|b| [lut[b[2] as usize], lut[b[1] as usize], lut[b[0] as usize]])
+        .collect()
+}
+#[test]
+fn enhanced_roundtrip() {
+    let mut data = Vec::new();
+    for i in 0u8..=255 {
+        data.extend([i, 0, 255 - i, 255]);
+    }
+    let rgb = decode_bgra(&data);
+    for (i, p) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        assert_eq!(
+            [srgb(p[0]), srgb(p[1]), srgb(p[2])],
+            [255 - i as u8, 0, i as u8]
+        );
     }
 }
 fn srgb(v: f32) -> u8 {
@@ -362,7 +447,9 @@ impl Shot {
         let Some((camera, path)) = self.pending.pop_front() else {
             return Ok(false);
         };
-        self.film = SampleFilm::new(&trace.core.g.device, self.size, false)?;
+        if self.film.is_some() {
+            self.film = Some(SampleFilm::new(&trace.core.g.device, self.size, false)?);
+        }
         self.done = 0;
         self.camera = camera;
         self.path = path;
@@ -373,38 +460,52 @@ impl Shot {
     pub fn sequence(&self) -> (usize, usize) {
         (self.index, self.index + self.pending.len())
     }
-    pub fn save(&self, trace: &Trace) -> Result<String> {
+    pub fn save(&self, trace: &Trace, enhanced: Option<&wgpu::Buffer>) -> Result<String> {
         let [w, h] = self.size;
-        let mut layers = self
-            .film
-            .read(&trace.core.g.device, &trace.core.g.queue, self.done)?;
-        let pixels = std::mem::take(&mut layers[0].1);
-        drop(layers);
-        let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().context("无目标目录")?)?;
+        let dir = self.path.parent().context("无目标目录")?;
+        let mut pixels = if self.settings.enhanced {
+            read_enhanced(
+                trace,
+                enhanced.context("本帧没有增强输出；请开启并等待插件就绪")?,
+                self.size,
+            )?
+        } else {
+            let mut layers = self.film.as_ref().context("未准备路径统计缓冲")?.read(
+                &trace.core.g.device,
+                &trace.core.g.queue,
+                self.done,
+            )?;
+            std::mem::take(&mut layers[0].1)
+        };
+        let mut backend = String::new();
+        if self.settings.denoise {
+            let (filtered, label) =
+                crate::final_denoise::filter(pixels, self.size, dir, self.settings.device)?;
+            backend = format!(" · OIDN {label}");
+            pixels = filtered;
+        }
+        let gain = self.settings.ev.exp2();
+        if gain != 1. {
+            for x in &mut pixels {
+                *x *= gain;
+                ensure!(x.is_finite(), "曝光后超出浮点范围");
+            }
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         if self.settings.exr {
             let image = image::Rgb32FImage::from_raw(w, h, pixels).context("画幅不匹配")?;
             image::DynamicImage::ImageRgb32F(image)
                 .write_to(tmp.as_file_mut(), image::ImageFormat::OpenExr)?;
         } else {
-            let pixels = if self.settings.denoise {
-                crate::final_denoise::filter(
-                    pixels,
-                    [w, h],
-                    self.path.parent().context("无目标目录")?,
-                )?
-            } else {
-                pixels
-            };
-            let gain = self.settings.ev.exp2();
-            let image = image::RgbImage::from_raw(
-                w,
-                h,
-                pixels.into_iter().map(|x| srgb(x * gain)).collect(),
-            )
-            .context("画幅不匹配")?;
+            let image = image::RgbImage::from_raw(w, h, pixels.into_iter().map(srgb).collect())
+                .context("画幅不匹配")?;
             image.write_to(tmp.as_file_mut(), image::ImageFormat::Png)?;
         }
         tmp.persist_noclobber(&self.path)?;
-        Ok(format!("已完成 {} 帧：{}", self.done, self.path.display()))
+        Ok(format!(
+            "已完成 {} 帧{backend}：{}",
+            self.done,
+            self.path.display()
+        ))
     }
 }

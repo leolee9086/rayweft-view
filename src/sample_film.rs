@@ -143,6 +143,9 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
         .enumerate()
         .take(stride / 4)
         {
+            if channel == 1 && n < 2 {
+                continue;
+            }
             let mut values = Vec::with_capacity((self.size[0] * self.size[1] * 3) as usize);
             for px in bytemuck::cast_slice::<u8, f32>(&view).chunks_exact(stride) {
                 ensure!(px[3] == n as f32, "采样计数不一致");
