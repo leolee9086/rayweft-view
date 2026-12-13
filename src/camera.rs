@@ -49,6 +49,12 @@ impl Orbit {
     pub fn eye(&self) -> Vec3 {
         self.target + self.rotation() * Vec3::Z * self.distance
     }
+    /// 世界空间机位参数，可直接粘贴到随包脚本的命令末尾。只描述镜头，不隐式复制资产和环境。
+    pub fn frame_args(&self, [width, height]: [u32; 2]) -> String {
+        let [x, y, z] = self.eye().to_array();
+        let [tx, ty, tz] = self.target.to_array();
+        format!("--eye {x} {y} {z} --target {tx} {ty} {tz} --width {width} --height {height}")
+    }
     pub fn planes(&self) -> (f32, f32) {
         (
             (self.distance - self.radius * 1.5).max(self.radius * 0.0001),
@@ -76,6 +82,21 @@ impl Orbit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_args_roundtrip_after_navigation() {
+        let mut cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.5);
+        cam.rotate(13., -47.);
+        cam.pan(8., 2., 600.);
+        cam.zoom(3.);
+        let args = cam.frame_args([901, 600]);
+        let words: Vec<_> = args.split_whitespace().collect();
+        let point =
+            |i: usize| Vec3::from_array(std::array::from_fn(|j| words[i + j].parse().unwrap()));
+        let restored = cam.look_at(point(1), point(5)).unwrap();
+        assert!(cam.eye().distance(restored.eye()) < 1e-5);
+        assert_eq!(cam.target, restored.target);
+        assert!(args.ends_with("--width 901 --height 600"));
+    }
     #[test]
     fn frames_all_corners() {
         for aspect in [0.4, 1., 2.4] {

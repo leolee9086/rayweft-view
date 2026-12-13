@@ -571,6 +571,8 @@ impl Viewport {
             self.queue.submit([encoder.finish()]);
         }
         if let Some(panel) = &mut self.panel {
+            panel.tools.hdr_ready = self.enabled && self.trace.is_some();
+            panel.tools.frame_args = Some((*camera, [self.config.width, self.config.height]));
             panel.paint(
                 &self.window,
                 &self.device,

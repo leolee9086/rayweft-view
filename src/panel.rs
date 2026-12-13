@@ -9,6 +9,10 @@ use rayweft_view::view_tools::Direction;
 pub struct ToolPanel {
     pub direction: Option<Direction>,
     pub fullscreen: bool,
+    pub frame_args: Option<(rayweft_view::camera::Orbit, [u32; 2])>,
+    pub export_hdr: bool,
+    pub hdr_ready: bool,
+    pub message: Option<String>,
     visible: bool,
 }
 impl ToolPanel {
@@ -28,6 +32,29 @@ impl ToolPanel {
                 });
                 if ui.button("切换全屏  F11").clicked() {
                     self.fullscreen = true;
+                }
+                ui.separator();
+                ui.strong("当前视口出图");
+                if let Some(args) = &self.frame_args
+                    && ui
+                        .button("复制出图机位")
+                        .on_hover_text(
+                            "复制相机与画幅参数，粘贴到 render-frame.py 命令末尾。不含材质和环境。",
+                        )
+                        .clicked()
+                {
+                    ui.ctx().copy_text(args.0.frame_args(args.1));
+                    self.message = Some("已复制机位和画幅参数".into());
+                }
+                if ui
+                    .add_enabled(self.hdr_ready, egui::Button::new("保存线性 EXR…"))
+                    .clicked()
+                {
+                    self.export_hdr = true;
+                }
+                ui.small("实时光追重建帧，不含界面、显示映射与神经增强。");
+                if let Some(message) = &self.message {
+                    ui.label(message);
                 }
             });
     }

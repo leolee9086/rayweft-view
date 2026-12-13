@@ -1332,15 +1332,44 @@ impl ApplicationHandler<Message> for App {
                             && self.frames == 3
                             && let Some(path) = self.smoke_output.take()
                         {
-                            if let Err(e) = view
-                                .capture(&model.camera)
-                                .and_then(|img| save_png(&path, img))
+                            let captured = if path
+                                .extension()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("exr"))
                             {
+                                view.trace
+                                    .as_ref()
+                                    .filter(|_| view.enabled)
+                                    .context("EXR 需要光追模式")
+                                    .and_then(|t| t.save_live_hdr(&path))
+                            } else {
+                                view.capture(&model.camera)
+                                    .and_then(|img| save_png(&path, img))
+                            };
+                            if let Err(e) = captured {
                                 return self.fail(el, e);
                             }
                             println!("captured={}", path.display());
                         }
                         if let Some(panel) = &mut view.panel {
+                            #[cfg(windows)]
+                            if std::mem::take(&mut panel.tools.export_hdr)
+                                && let Some(trace) = view.trace.as_ref().filter(|_| view.enabled)
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_parent(view.window.as_ref())
+                                    .add_filter("线性 OpenEXR", &["exr"])
+                                    .set_file_name("view.exr")
+                                    .save_file()
+                                {
+                                    let path = path.with_extension("exr");
+                                    panel.tools.message = Some(match trace.save_live_hdr(&path) {
+                                        Ok(()) => format!("已保存 {}", path.display()),
+                                        Err(e) => format!("保存失败（请使用新文件名）：{e}"),
+                                    });
+                                }
+                                view.window.request_redraw();
+                                return;
+                            }
                             if let Some(viewpoint) = panel.tools.direction.take() {
                                 self.tools.orient(&mut model.camera, viewpoint);
                                 view.window.request_redraw();
