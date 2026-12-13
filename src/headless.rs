@@ -39,6 +39,9 @@ struct Request {
     tile: Option<u32>,
     #[serde(default)]
     reverse_tiles: bool,
+    /// 先导帧覆盖全视场，仅训练世界缓存；生产阶段使用只读快照。
+    #[serde(default)]
+    cache_pilot: u32,
     height: u32,
     /// 渲染帧数，不等价于独立样本数。
     frames: u32,
@@ -102,8 +105,10 @@ impl Host {
                     && !r.signals
                     && r.budget_ms.is_none()
                     && r.pilot_frames == 0
+                    && r.cache_pilot <= 4096
             } else {
                 !r.reverse_tiles
+                    && r.cache_pilot == 0
                     && (64..=4096).contains(&r.width)
                     && (64..=4096).contains(&r.height)
                     && u64::from(r.width) * u64::from(r.height) <= 4194304
@@ -182,6 +187,16 @@ impl Host {
             let nx = r.width.div_ceil(t);
             let count = nx * r.height.div_ceil(t);
             let ready = started.elapsed();
+            if r.cache_pilot > 0 {
+                core.begin_film_pilot([r.width, r.height])?;
+                for _ in 0..r.cache_pilot {
+                    ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+                    core.render(1, |_, _| {});
+                }
+                d.poll(wgpu::PollType::wait_indefinitely())?;
+                core.freeze_film_cache()?;
+            }
+            let trained = started.elapsed();
             for j in 0..count {
                 let i = if r.reverse_tiles { count - 1 - j } else { j };
                 let (x, y) = (i % nx, i / nx);
@@ -203,7 +218,7 @@ impl Host {
             }
             writer.finish()?;
             std::fs::rename(&temp, dir.join("linear.exr"))?;
-            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
             *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
             return Ok(Output::Json(record));

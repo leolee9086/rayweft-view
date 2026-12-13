@@ -53,6 +53,7 @@ def run(args):
                 "width",
                 "tile",
                 "reverse_tiles",
+                "cache_pilot",
                 "height",
                 "frames",
                 "budget_ms",
@@ -137,4 +138,5 @@ if __name__ == "__main__":
     )
     parser.add_argument("--tile", type=int)
     parser.add_argument("--reverse-tiles", action="store_true")
+    parser.add_argument("--cache-pilot", type=int, default=0)
     run(parser.parse_args())
