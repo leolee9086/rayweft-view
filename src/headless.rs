@@ -32,6 +32,9 @@ struct Request {
     uniform_sky: Option<f32>,
     /// 诊断用的反弹上限，仍受光追预设本身的上限约束。
     bounce_cap: Option<u32>,
+    /// 恒定天空标定：统计 view_sample，不含分离的解析灯项。
+    #[serde(default)]
+    sample_stats: bool,
 }
 struct Host {
     importer: Arc<Importers>,
@@ -97,15 +100,41 @@ impl Host {
             core.bounces = limit;
         }
         core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let film = if r.sample_stats {
+            ensure!(
+                r.uniform_sky.is_some() && !r.signals && r.frames >= 2,
+                "样本诊断要求恒定天空、至少两帧且关闭 signals"
+            );
+            core.view_mode = 4;
+            Some(crate::sample_film::SampleFilm::new(&core.g.device, size)?)
+        } else {
+            None
+        };
+        let d = core.g.device.clone();
         let ready = started.elapsed();
         for _ in 0..r.frames {
             ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
-            core.render(1, |_, _| {});
+            if let Some(film) = &film {
+                let mut native = false;
+                core.render_with_inputs(1, None, |e, frame| {
+                    native = frame.trace_size == frame.size;
+                    film.encode(&d, e, frame.radiance);
+                });
+                ensure!(native, "样本统计不接受低分辨率重复采样");
+            } else {
+                core.render(1, |_, _| {});
+            }
         }
         core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
         let done = started.elapsed();
         std::fs::create_dir(&dir)?;
-        exr(&dir, "linear", size, core.read_hdr()?)?;
+        if let Some(film) = film {
+            let (mean, variance) = film.read(&d, &core.g.queue, r.frames)?;
+            exr(&dir, "sample-mean", size, mean)?;
+            exr(&dir, "sample-variance", size, variance)?;
+        } else {
+            exr(&dir, "linear", size, core.read_hdr()?)?;
+        }
         if r.signals {
             for (name, pixels) in ["diffuse", "specular", "emission"]
                 .into_iter()
@@ -121,7 +150,7 @@ impl Host {
         image::RgbaImage::from_raw(r.width, r.height, bytes)
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
-        let record = json!({"name":r.name,"path":dir,"size":size,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"live-reconstructed-before-exposure","signals":r.signals});
+        let record = json!({"name":r.name,"path":dir,"size":size,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
         Ok(Output::Json(record))
     }

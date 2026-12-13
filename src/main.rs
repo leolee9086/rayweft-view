@@ -3,6 +3,7 @@ macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
 mod automation;
 mod benchmark;
 mod headless;
+mod sample_film;
 use rayweft_view::view_tools::{ViewTools, ViewToolsPlugin};
 fn fullscreen(window: &Window) {
     let next = window
