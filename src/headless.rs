@@ -28,6 +28,8 @@ struct Request {
     target: Option<[f32; 3]>,
     #[serde(default)]
     signals: bool,
+    /// 标定用恒定天空辐亮度。指定时移除影棚方向光。
+    uniform_sky: Option<f32>,
 }
 struct Host {
     importer: Arc<Importers>,
@@ -82,7 +84,11 @@ impl Host {
             self.provider.as_ref().map(|p| p.open),
             |_, _, _, _, _| {},
         ))?;
-        let mut trace = Trace::open_asset(gpu, &self.input, camera, size, native.as_ref())?;
+        let light = r
+            .uniform_sky
+            .map(rayweft_view::trace::Illumination::UniformSky)
+            .unwrap_or_default();
+        let mut trace = Trace::open_lit(gpu, &self.input, camera, size, native.as_ref(), light)?;
         let core = &mut trace.core;
         core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
         let ready = started.elapsed();
@@ -109,7 +115,7 @@ impl Host {
         image::RgbaImage::from_raw(r.width, r.height, bytes)
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
-        let record = json!({"name":r.name,"path":dir,"size":size,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"live-reconstructed-before-exposure","signals":r.signals});
+        let record = json!({"name":r.name,"path":dir,"size":size,"uniform_sky":r.uniform_sky,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"live-reconstructed-before-exposure","signals":r.signals});
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
         Ok(Output::Json(record))
     }

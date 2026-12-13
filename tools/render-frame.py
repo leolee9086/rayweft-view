@@ -48,7 +48,16 @@ def run(args):
         request(None, "notifications/initialized", {})
         opts = {
             key: getattr(args, key)
-            for key in ("name", "width", "height", "frames", "signals", "eye", "target")
+            for key in (
+                "name",
+                "width",
+                "height",
+                "frames",
+                "signals",
+                "eye",
+                "target",
+                "uniform_sky",
+            )
         }
         result = request(2, "tools/call", {"name": "render_frame", "arguments": opts})
         if result.get("isError"):
@@ -82,4 +91,5 @@ if __name__ == "__main__":
     parser.add_argument("--signals", action="store_true")
     parser.add_argument("--eye", nargs=3, type=float)
     parser.add_argument("--target", nargs=3, type=float)
+    parser.add_argument("--uniform-sky", type=float)
     run(parser.parse_args())

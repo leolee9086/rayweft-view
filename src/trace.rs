@@ -112,7 +112,19 @@ fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
     );
     Ok(())
 }
-fn studio(uri: String, camera: Orbit, native: Option<&Snapshot>) -> Result<World> {
+/// 标定光源是物理边界条件，不改变材质、相机和光追路径。
+#[derive(Clone, Copy, Default)]
+pub enum Illumination {
+    #[default]
+    Studio,
+    UniformSky(f32),
+}
+fn studio(
+    uri: String,
+    camera: Orbit,
+    native: Option<&Snapshot>,
+    light: Illumination,
+) -> Result<World> {
     let mut world = World::default();
     // 相机移动沿用同一套投影，近远面预留给缩放。
     let (_, far) = camera.planes();
@@ -146,20 +158,28 @@ fn studio(uri: String, camera: Orbit, native: Option<&Snapshot>) -> Result<World
             false,
         )?;
     }
-    world.set_environment(from_value(json!({
+    match light {
+        Illumination::UniformSky(l) => {
+            ensure!(l.is_finite() && l >= 0., "天空辐亮度必须有限且非负");
+            world.set_environment(from_value(json!({"sky":{"type":"color","color":[1.,1.,1.],"intensity":l,"skyLightIntensity":1.}}))?);
+        }
+        Illumination::Studio => {
+            world.set_environment(from_value(json!({
         "sky":{"type":"gradient","zenith":[0.8,0.88,1.0],"horizon":[1.0,0.97,0.94],"ground":[0.25,0.22,0.2],"intensity":0.8,"skyLightIntensity":1.0},
         "background":[0.055,0.066,0.086]
     }))?);
-    let key = from_value(
-        json!({"type":"directional","color":[1.0,0.96,0.9],"intensity":2.5,"angularDiameter":12.,"castShadow":true}),
-    )?;
-    world.set_object(3, "Key".into(), None, Kind::Light(key), true, false)?;
-    world.set_transform(
-        3,
-        Vec3::ZERO,
-        Quat::from_rotation_y(-0.6) * Quat::from_rotation_x(-0.8),
-        Vec3::ONE,
-    )?;
+            let key = from_value(
+                json!({"type":"directional","color":[1.0,0.96,0.9],"intensity":2.5,"angularDiameter":12.,"castShadow":true}),
+            )?;
+            world.set_object(3, "Key".into(), None, Kind::Light(key), true, false)?;
+            world.set_transform(
+                3,
+                Vec3::ZERO,
+                Quat::from_rotation_y(-0.6) * Quat::from_rotation_x(-0.8),
+                Vec3::ONE,
+            )?;
+        }
+    }
     world.set_settings(Settings {
         camera: Some(CAMERA),
         ..Default::default()
@@ -178,6 +198,16 @@ impl Trace {
         size: [u32; 2],
         native: Option<&Snapshot>,
     ) -> Result<Self> {
+        Self::open_lit(gpu, path, camera, size, native, Illumination::Studio)
+    }
+    pub fn open_lit(
+        gpu: Gpu,
+        path: &Path,
+        camera: Orbit,
+        size: [u32; 2],
+        native: Option<&Snapshot>,
+        light: Illumination,
+    ) -> Result<Self> {
         ensure!(
             gpu.hwrt
                 && gpu
@@ -191,7 +221,7 @@ impl Trace {
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
         let assets = path.parent().context("GLB parent")?;
-        let mut world = studio(name.to_owned(), camera, native)?;
+        let mut world = studio(name.to_owned(), camera, native, light)?;
         let core = LiveCore::new(
             gpu,
             &world,
@@ -222,7 +252,7 @@ impl Trace {
             .file_name()
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
-        let mut world = studio(name.to_owned(), camera, native)?;
+        let mut world = studio(name.to_owned(), camera, native, Illumination::Studio)?;
         self.core.set_background_ev(0.);
         self.core
             .open(&world, path.parent().context("GLB parent")?)?;
