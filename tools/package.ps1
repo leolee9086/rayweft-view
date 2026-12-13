@@ -9,6 +9,8 @@ $dest="target/$name"
 New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -LiteralPath 'target/release/rayweft-view.exe','LICENSE','README.md' -Destination $dest
 Copy-Item -LiteralPath 'presets','third-party' -Destination $dest -Recurse
+# 仅随包附送标准库脚本，不包含实验资产、工程路径或 Python 运行时。
+Copy-Item -LiteralPath 'tools/render-frame.py' -Destination $dest
 # 原生桥是可移除插件，不分发 SketchUp 的专有 DLL。
 $skpDir=New-Item -ItemType Directory -Path "$dest/plugins/sketchup"
 Copy-Item -LiteralPath 'target/release/plugins/sketchup/rayweft-skp.exe' -Destination $skpDir.FullName

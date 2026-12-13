@@ -69,6 +69,18 @@
 - 提取层生成派生绘制快照，保留实体与实例的映射；窗口与离屏预览共用快照接口。预览按共享网格上传顶点和索引、按实例上传矩阵。相机移动只更新相机参数。
 - ThreeRT 当前仍通过模型资产建立独立渲染表示；未来动态编辑需要增量同步，不把预览快照当成第二份场景真相。
 
+## Alpha 38：无窗口出图联调（实验）
+
+完整便携包已带 render-frame.py。在解压目录打开 PowerShell；仅命令行示例需要 Python 3.10+，不需要额外安装 Python 包。把模型路径换成本机文件，每次使用新任务名。
+
+~~~powershell
+python .\render-frame.py 'D:\Models\room.skp' .\renders test01 --exe .\rayweft-view.exe --width 960 --height 540 --frames 64 --sample-stats --signals
+~~~
+
+查看 renders/test01 下的 display.png（实时显示）、sample-mean.exr（曝光前原生路径均值）、sample-variance.exr（帧间方差）、分量及 result.json。linear.exr 在整帧模式为实时重建结果，并非上述均值。固定机位加 --eye X Y Z --target X Y Z，Y 向上。默认自动取景可能在室外。SKP 透明度不等于已知介质属性，不按名称自动补偿。
+
+支持 MCP stdio：rayweft-view.exe --mcp --headless <模型路径> <输出根目录>，调用 render_frame。超大图用 --tile 768 --cache-pilot 64 --halo 5 代替 --sample-stats --signals；此时 linear.exr 为分块原生均值。需至少两帧，20480×11520 单张约 2.83 GB。只读缓存、透射独立预算和采光口均为实验项；不包含分块神经增强。不是 GUI 新增导出按钮。
+
 ## 命令系统与 MCP（可选）
 
 在 MCP 客户端中以 stdio 启动独立的查看器进程。示例（按实际位置改写绝对路径）：
