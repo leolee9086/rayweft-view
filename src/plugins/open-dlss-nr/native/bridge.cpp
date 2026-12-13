@@ -1,5 +1,10 @@
 // Windows x64 C ABI：句柄借自宿主，不跨 DLL 传递 STL 对象或异常。
 #include "nr_pass.h"
+#include "prefetch.h"
+#include "model_loader.h"
+#ifdef RW_PROFILE
+#include "profile.h"
+#endif
 #include "reference.h"
 #include <atomic>
 #include <memory>
@@ -23,13 +28,13 @@ template<class F> int guarded(char* error, size_t cap, F fn) noexcept {
 }
 
 
-API int rw_nr_open_v2(VkInstance i, VkPhysicalDevice p, VkDevice d, uint32_t family,
+API int rw_nr_open_v3(VkInstance i, VkPhysicalDevice p, VkDevice d, uint32_t family,
                       const char* shaders, Session** out, char* err, size_t cap) noexcept {
     return guarded(err,cap,[&]{
         if (!i || !p || !d || !shaders || !out) throw std::invalid_argument("invalid device");
         *out = nullptr;
         if (busy.test_and_set()) throw std::runtime_error("NR session already active");
-        try { *out = new Session{{i,p,d,family,0,0,false},shaders}; }
+        try { *out = new Session{{i,p,d,family,0,1,false},shaders}; }
         catch (...) { busy.clear(); throw; }
     });
 }
@@ -38,25 +43,37 @@ API int rw_nr_probe_v2(Session* s,char* err,size_t cap) noexcept {
     return guarded(err,cap,[&]{
         if (!s || s->pass) throw std::invalid_argument("invalid probe state");
         auto& d=s->device;
-        vk::Context context((VkInstance)d.instance,(VkPhysicalDevice)d.physicalDevice,(VkDevice)d.device,d.queueFamily);
+        vk::Context context((VkInstance)d.instance,(VkPhysicalDevice)d.physicalDevice,(VkDevice)d.device,d.queueFamily,d.nrQueueIndex);
         nr::Kernels kernels(context,s->shaders);
         kernels.setSiluTable(ref::siluTable());
         for(auto name:{"nr_preprocess","nr_composite","velocity_unpack"})
             context.loadShaderModule(s->shaders+"/"+name+".comp.spv");
     });
 }
-API int rw_nr_prepare_v2(Session* s, const char* dir, uint32_t w,uint32_t h,char* err,size_t cap) noexcept {
+API int rw_nr_prepare_v3(Session* s, const char* dir, uint32_t w,uint32_t h,rw_model::Cancel check,const void* data,char* err,size_t cap) noexcept {
+    rw_model::Scope binding(check,data);
     return guarded(err,cap,[&]{
         if (!s || s->pending || !dir || !w || !h || w>65535 || h>65535) throw std::invalid_argument("invalid frame");
+#ifdef RW_PROFILE
+        rw_profile::Scope scope;
+#endif
         auto g=nr::Geometry::fromValid(w,h);
         if (uint64_t(g.fullWidth)*g.fullHeight > UINT32_MAX/64) throw std::overflow_error("feature buffer too large");
         if (!s->pass) {
+            // 首次构造 Context 时 volk 尚未装载实例函数，先初始化设备查询入口。
+            if(volkInitialize()!=VK_SUCCESS) throw std::runtime_error("Vulkan loader unavailable");
+            volkLoadInstance((VkInstance)s->device.instance);
+            rw_cache::begin((VkPhysicalDevice)s->device.physicalDevice,s->shaders);
+            rw_cache::Batch batch(s->shaders);
             s->model=dir;
             s->pass=std::make_unique<NrPass>(s->device,w,h,s->model,s->shaders,s->shaders);
         } else {
+            // resize 在新的准备线程执行，必须恢复该线程的设备标识和离线模块路径。
+            rw_cache::begin((VkPhysicalDevice)s->device.physicalDevice,s->shaders);
             if (s->model!=dir) throw std::invalid_argument("model switch requires new session");
             if (s->pass->width()!=w || s->pass->height()!=h) s->pass->resize(w,h);
         }
+        std::fprintf(stderr,"nr_cache_hits=%u writes=%u aot=%u\n",rw_cache::hits,rw_cache::writes,rw_cache::nativeHits);
         s->pass->resetHistory();
     });
 }

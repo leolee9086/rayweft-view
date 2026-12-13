@@ -3,11 +3,10 @@ use std::ffi::CStr;
 mod device;
 mod features;
 pub mod inputs;
-mod model;
 pub mod native;
 mod pass;
 pub use device::open;
-pub use pass::check_interop;
+pub use pass::{check_interop, new as create_pass};
 
 pub struct OpenNrPlugin;
 impl cordis::Plugin for OpenNrPlugin {

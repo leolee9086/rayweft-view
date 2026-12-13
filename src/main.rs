@@ -162,6 +162,7 @@ struct App {
     tracing: bool,
     parked: Option<Box<Trace>>,
     rt_frames: u32,
+    prepare_test_frames: u32,
     frames: u32,
     error: Option<anyhow::Error>,
 }
@@ -1181,13 +1182,72 @@ impl ApplicationHandler<Message> for App {
                             }
                         }
                         if view.trace.is_some() && view.enabled {
+                            if self.rt_smoke
+                                && self.rt_frames == 0
+                                && let Ok(mode) = std::env::var("RAYWEFT_TEST_PREPARE")
+                            {
+                                self.prepare_test_frames += 1;
+                                let n = self.prepare_test_frames;
+                                if mode == "resize" && (n == 3 || n == 9) {
+                                    let (width, height) = if n == 3 {
+                                        (960u32, 640u32)
+                                    } else {
+                                        (1001, 673)
+                                    };
+                                    let _ = view.window.request_inner_size(
+                                        winit::dpi::PhysicalSize::new(width, height),
+                                    );
+                                    println!("nr_resize_request={width}x{height}");
+                                }
+                                if mode == "cancel" && (n == 2 || n == 4) {
+                                    if let Some(panel) = view.panel.as_mut() {
+                                        panel.request_enhancement = Some(n == 4);
+                                    }
+                                    view.collect_enhancement(&mut model._document.world);
+                                    println!(
+                                        "nr_cancel_frame={n} pending={}",
+                                        view.preparing_enhancement()
+                                    );
+                                }
+                                if mode == "cancel" && (2..=4).contains(&n) {
+                                    view.window.request_redraw();
+                                    return;
+                                }
+                                if mode == "close" && n == 4 && view.preparing_enhancement() {
+                                    println!("nr_close_pending=1");
+                                    self.frames = 4;
+                                    el.exit();
+                                    return;
+                                }
+                                if n == 128 || !view.preparing_enhancement() {
+                                    println!(
+                                        "nr_check_frame={n} samples={} pending={}",
+                                        view.samples,
+                                        view.preparing_enhancement()
+                                    );
+                                }
+                            }
+                            if self.rt_smoke && view.preparing_enhancement() {
+                                if std::env::var_os("RAYWEFT_TEST_FRAME_SWITCH").is_some() {
+                                    eprintln!("nr_native_us={}", self.start.elapsed().as_micros());
+                                    model.camera.rotate(0.25, 0.);
+                                    view.window.request_redraw();
+                                } else if !view.settled() {
+                                    view.window.request_redraw();
+                                }
+                                return;
+                            }
                             self.rt_frames += 1;
                             if self.rt_smoke
+                                && self.rt_frames == 1
+                                && std::env::var_os("RAYWEFT_TEST_FRAME_SWITCH").is_some()
+                            {
+                                eprintln!("nr_handoff_us={}", self.start.elapsed().as_micros());
+                            }
+                            if self.rt_smoke
                                 && std::env::var("RAYWEFT_TEST_FRAME_SWITCH").as_deref() == Ok("1")
-                                && let Err(err) = view.smoke_enhancement(
-                                    &mut model._document.world,
-                                    self.rt_frames,
-                                )
+                                && let Err(err) = view
+                                    .smoke_enhancement(&mut model._document.world, self.rt_frames)
                             {
                                 return self.fail(el, err);
                             }
@@ -1559,6 +1619,7 @@ fn run(
         tracing: false,
         parked: None,
         rt_frames: 0,
+        prepare_test_frames: 0,
         frames: 0,
         error: None,
     };

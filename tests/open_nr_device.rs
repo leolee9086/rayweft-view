@@ -39,6 +39,9 @@ fn shared_device() -> Result<()> {
             println!("NR kernels loaded and released");
         }
     }
+    if let Some(output) = std::env::var_os("RAYWEFT_NR_REPLAY") {
+        replay(&device, &queue, std::path::Path::new(&output))?;
+    }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 256,
@@ -53,5 +56,91 @@ fn shared_device() -> Result<()> {
         "{}: ray query + NR, queue complete",
         adapter.get_info().name
     );
+    Ok(())
+}
+
+/// 固定输入和运动轨迹，隔离相机、光追采样数及窗口节奏。输出供独立进程逐像素比较。
+fn replay(d: &wgpu::Device, q: &wgpu::Queue, path: &std::path::Path) -> Result<()> {
+    use rayweft_render_device_api::Sources;
+    use std::{
+        io::Write,
+        sync::{Arc, mpsc},
+    };
+    use wgpu::util::DeviceExt;
+    let mut pass = rayweft_open_dlss_nr::create_pass();
+    let (send, recv) = mpsc::channel();
+    pass.set_waker(Arc::new(move || {
+        let _ = send.send(());
+    }));
+    let size = [768, 768];
+    pass.prepare(d, size)?;
+    recv.recv_timeout(std::time::Duration::from_secs(45))?;
+    pass.prepare(d, size)?;
+    anyhow::ensure!(!pass.pending(), "prepare not finished");
+    let storage = |data: &[[f32; 4]]| {
+        d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("NR replay"),
+            contents: bytemuck::cast_slice(data),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    };
+    let ae = storage(&[[1., 0., 0., 0.]]);
+    let mv = storage(&vec![[1., 0., 4., 0.]; 768 * 768]);
+    let read = d.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 768 * 768 * 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut file = std::fs::File::create_new(path)?;
+    for frame in 0..4 {
+        let mut rgb = Vec::with_capacity(768 * 768);
+        for y in 0..768 {
+            for x in 0..768 {
+                let u = (x + 768 - frame) % 768;
+                let value = if (u / 32 + y / 32) % 2 == 0 { 0.1 } else { 1.5 };
+                rgb.push([u as f32 / 512., value, y as f32 / 512., 1.]);
+            }
+        }
+        let hdr = storage(&rgb);
+        let mut e = d.create_command_encoder(&Default::default());
+        pass.encode(
+            d,
+            q,
+            &mut e,
+            Sources {
+                radiance: hdr.as_entire_binding(),
+                motion: mv.as_entire_binding(),
+                auto_exposure: ae.as_entire_binding(),
+                trace_size: size,
+                exposure: 1.,
+                automatic: false,
+            },
+            frame == 0,
+        )?;
+        q.submit([e.finish()]);
+        let result = pass.submit(d, q)?.expect("missing neural image");
+        let mut copy = d.create_command_encoder(&Default::default());
+        copy.copy_buffer_to_buffer(result, 0, &read, 0, read.size());
+        q.submit([copy.finish()]);
+        let (tx, rx) = mpsc::channel();
+        read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        d.poll(wgpu::PollType::wait_indefinitely())?;
+        rx.recv()??;
+        {
+            let pixels = read.slice(..).get_mapped_range()?;
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|s| s[..3] != pixels[..3])
+            );
+            file.write_all(&pixels)?;
+        }
+        read.unmap();
+    }
     Ok(())
 }

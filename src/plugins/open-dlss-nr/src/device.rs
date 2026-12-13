@@ -131,9 +131,14 @@ pub fn open(
         let mut features = hal.physical_device_features(&extensions, f);
         extensions.extend(crate::missing_extensions(extensions.iter().copied()));
         let names: Vec<_> = extensions.iter().map(|e| e.as_ptr()).collect();
+        // 0 号队列只交给 wgpu，1 号专用于模型上传和预热，同族无需所有权转移。
+        ensure!(
+            instance.get_physical_device_queue_family_properties(gpu)[0].queue_count >= 2,
+            "NR 需要同族第二条队列"
+        );
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(0)
-            .queue_priorities(&[1.0])];
+            .queue_priorities(&[1.0, 0.25])];
         let info = features.add_to_device_create(
             vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)

@@ -78,11 +78,34 @@ pub fn new() -> Box<dyn FramePass> {
 struct Pass {
     // 会话持有纹理视图，必须先于纹理析构。
     session: Option<Session>,
+    preparing: Option<Preparation>,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     targets: Option<Targets>,
     flight: VecDeque<w::SubmissionIndex>,
     device: Option<w::Device>,
     reset: bool,
     ready: bool,
+}
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+struct Preparation {
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    task: std::thread::JoinHandle<Result<Option<(Session, Targets)>>>,
+}
+struct Notify {
+    done: Arc<AtomicBool>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+impl Drop for Notify {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
 }
 struct Targets {
     images: Images,
@@ -146,13 +169,35 @@ impl Targets {
 }
 impl Drop for Pass {
     fn drop(&mut self) {
-        if let Some(d) = &self.device {
-            let _ = d.poll(w::PollType::wait_indefinitely());
+        // 退出时必须回收工作线程，不能让其与设备或 DLL 的析构竞态。
+        if let Some(job) = self.preparing.take() {
+            job.cancel.store(true, Ordering::Release);
+            let _ = job.task.join();
+        }
+        if let (Some(d), Some(index)) = (&self.device, self.flight.pop_back()) {
+            let _ = d.poll(w::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            });
         }
     }
 }
 impl FramePass for Pass {
+    fn pending(&self) -> bool {
+        self.preparing.is_some()
+    }
+    fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
+    }
+    fn completed(&self) -> bool {
+        self.preparing
+            .as_ref()
+            .is_some_and(|p| p.done.load(Ordering::Acquire))
+    }
     fn suspend(&mut self) {
+        if let Some(job) = &self.preparing {
+            job.cancel.store(true, Ordering::Release);
+        }
         // 保留权重、管线与完成序号，恢复后的第一帧不采样暂停前的历史。
         self.reset = true;
         self.ready = false;
@@ -166,30 +211,94 @@ impl FramePass for Pass {
             return Ok(());
         }
         self.ready = false;
-        d.poll(w::PollType::wait_indefinitely())?;
-        self.flight.clear();
-        self.device = Some(d.clone());
         if std::env::var("RAYWEFT_NR_INPUT_PROBE").as_deref() != Ok("1") {
+            if let Some(job) = &self.preparing {
+                if !job.done.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let job = self.preparing.take().unwrap();
+                let result = job
+                    .task
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("NR 准备线程异常"))?;
+                if let Some((session, targets)) = result? {
+                    let actual = [targets.images.hdr.width(), targets.images.hdr.height()];
+                    self.session = Some(session);
+                    self.targets = Some(targets);
+                    self.reset = true;
+                    if actual == size {
+                        return Ok(());
+                    }
+                }
+            }
             let dir = PathBuf::from(
                 std::env::var_os("RAYWEFT_NR_RUNTIME").context("未配置 RAYWEFT_NR_RUNTIME")?,
             );
             let model = PathBuf::from(
                 std::env::var_os("RAYWEFT_NR_MODEL").context("未配置 RAYWEFT_NR_MODEL")?,
             );
-            if self.session.is_none() {
-                crate::model::verify(&model)?;
-            }
-            // 仅在渲染线程的设备空闲边界初始化。模型目录与 DLL 由本机配置指定。
-            unsafe {
-                if self.session.is_none() {
-                    self.session = Some(Session::open(d, &dir)?);
-                }
-                self.session
-                    .as_mut()
-                    .unwrap()
-                    .prepare(&model, size[0], size[1])?;
-            }
+            self.device = Some(d.clone());
+            let device = d.clone();
+            let session = self.session.take();
+            let previous = std::mem::take(&mut self.flight);
+            let keep_alive = self.targets.take();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancelled = cancel.clone();
+            let done = Arc::new(AtomicBool::new(false));
+            let notify = Notify {
+                done: done.clone(),
+                wake: self.wake.clone(),
+            };
+            let task = std::thread::Builder::new()
+                .name("rayweft-nr-prepare".into())
+                .spawn(move || {
+                    let _notify = notify;
+                    if let Some(index) = previous.back() {
+                        device.poll(w::PollType::Wait {
+                            submission_index: Some(index.clone()),
+                            timeout: None,
+                        })?;
+                    }
+                    // 保证借用图像的原生会话先析构。中途取消不能打断驱动调用，在资源边界检查。
+                    let old_images = keep_alive;
+                    let session = session;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let mut session = match session {
+                        Some(s) => s,
+                        None => {
+                            anyhow::ensure!(
+                                model.join("manifest.json").is_file(),
+                                "缺少 NR 模型清单"
+                            );
+                            if cancelled.load(Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            unsafe { Session::open(&device, &dir)? }
+                        }
+                    };
+                    unsafe {
+                        let result =
+                            session.prepare_with_cancel(&model, size[0], size[1], &cancelled);
+                        if cancelled.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        result?;
+                    }
+                    drop(old_images);
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let targets = Targets::new(&device, size);
+                    session.signal_upload()?;
+                    eprintln!("nr_targets={size:?} inference=true");
+                    Ok(Some((session, targets)))
+                })?;
+            self.preparing = Some(Preparation { cancel, done, task });
+            return Ok(());
         }
+        self.device = Some(d.clone());
         self.targets = Some(Targets::new(d, size));
         self.reset = true;
         eprintln!("nr_targets={size:?} inference={}", self.session.is_some());
@@ -257,6 +366,7 @@ impl FramePass for Pass {
         let raw = e.finish();
         let mut e = d.create_command_encoder(&Default::default());
         t.convert(&mut e);
+        session.publish(q)?;
         self.flight.push_back(q.submit([raw, e.finish()]));
         session.finish(true);
         self.reset = false;

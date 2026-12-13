@@ -125,8 +125,12 @@ impl Viewport {
         });
         if self.enhancement_document != Some(id) {
             // 场景切换即使尺寸未变也不能沿用旧文档的神经历史。
-            self.enhancement = None;
-            self.parked = None;
+            // 设备绑定的图可跨文档复用，历史与呈现结果必须失效。保留唯一所有者，
+            // 不能在上一份准备任务尚未释放 volk 表时启动第二个会话。
+            if let Some(mut pass) = self.enhancement.take() {
+                pass.suspend();
+                self.parked = Some(pass);
+            }
             self.switch_started = None;
             self.enhancement_failure = None;
             self.enhancement_document = Some(id);
@@ -135,7 +139,16 @@ impl Viewport {
         if active != self.enhancement.is_some() {
             self.switch_started = Some(std::time::Instant::now());
             if active {
-                self.enhancement = Some(self.parked.take().unwrap_or_else(provider.create));
+                self.enhancement = Some(self.parked.take().unwrap_or_else(|| {
+                    let mut pass = (provider.create)();
+                    let window = Arc::downgrade(&self.window);
+                    pass.set_waker(Arc::new(move || {
+                        if let Some(w) = window.upgrade() {
+                            w.request_redraw();
+                        }
+                    }));
+                    pass
+                }));
             } else if let Some(mut pass) = self.enhancement.take() {
                 pass.suspend();
                 self.parked = Some(pass);
@@ -280,6 +293,13 @@ impl Viewport {
     }
     pub fn settled(&self) -> bool {
         self.samples >= 128
+            && !self
+                .enhancement
+                .as_ref()
+                .is_some_and(|pass| pass.completed())
+    }
+    pub fn preparing_enhancement(&self) -> bool {
+        self.enhancement.as_ref().is_some_and(|p| p.pending())
     }
     pub fn resize(&mut self) {
         let size = self.window.inner_size();
@@ -488,8 +508,10 @@ impl Viewport {
                 {
                     failure = Some(err);
                 }
+                let preparing = self.enhancement.as_ref().is_some_and(|p| p.pending());
                 trace.core.render_with_inputs(1, None, |encoder, frame| {
-                    if failure.is_none()
+                    if !preparing
+                        && failure.is_none()
                         && let Some(pass) = self.enhancement.as_mut()
                     {
                         failure = pass
@@ -514,7 +536,8 @@ impl Viewport {
                     }
                     presenter.draw(&self.device, encoder, frame.display, width, &color);
                 });
-                if failure.is_none()
+                if !preparing
+                    && failure.is_none()
                     && let Some(pass) = self.enhancement.as_mut()
                 {
                     let output = match pass.submit(&self.device, &self.queue) {

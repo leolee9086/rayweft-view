@@ -21,7 +21,23 @@ type Open = unsafe extern "C" fn(
     usize,
 ) -> i32;
 type Probe = unsafe extern "C" fn(Raw, *mut c_char, usize) -> i32;
-type Prepare = unsafe extern "C" fn(Raw, *const c_char, u32, u32, *mut c_char, usize) -> i32;
+type Prepare = unsafe extern "C" fn(
+    Raw,
+    *const c_char,
+    u32,
+    u32,
+    extern "C" fn(*const c_void) -> i32,
+    *const c_void,
+    *mut c_char,
+    usize,
+) -> i32;
+use std::sync::atomic::{AtomicBool, Ordering};
+extern "C" fn cancelled(data: *const c_void) -> i32 {
+    // 同步调用期间 C++ 的分片工作线程全部在 prepare 返回前回收。
+    unsafe { &*data.cast::<AtomicBool>() }
+        .load(Ordering::Acquire)
+        .into()
+}
 type Record = unsafe extern "C" fn(
     Raw,
     vk::CommandBuffer,
@@ -48,6 +64,8 @@ pub struct Frame {
 }
 pub struct Session {
     raw: NonNull<c_void>,
+    upload: vk::Semaphore,
+    published: bool,
     probe: Probe,
     finish: Finish,
     prepare: Prepare,
@@ -56,6 +74,8 @@ pub struct Session {
     _device: wgpu::Device,
     _library: Library,
 }
+// Session 只按值在线程间交接。volk 只允许一个所有者，永不同时录制和准备。
+unsafe impl Send for Session {}
 fn checked(call: impl FnOnce(*mut c_char, usize) -> i32) -> Result<()> {
     let mut msg = [0i8; 1024];
     let status = call(msg.as_mut_ptr(), msg.len());
@@ -72,7 +92,7 @@ fn path(p: &Path) -> Result<CString> {
 }
 impl Session {
     /// # Safety
-    /// 目录必须包含可信的 v2 桥和着色器。仅用于插件创建的设备，初始化与析构时
+    /// 目录必须包含可信的 v3 桥和着色器。仅用于插件创建的设备，初始化与析构时
     /// 独占队列，销毁或改变尺寸前确保引用旧资源的提交已完成。
     pub unsafe fn open(device: &wgpu::Device, dir: &Path) -> Result<Self> {
         ensure!(dir.is_absolute(), "请使用绝对路径加载推理桥");
@@ -84,10 +104,10 @@ impl Session {
         );
         unsafe {
             let lib = Library::new(dir.join("rayweft_nr.dll"))?;
-            let open = *lib.get::<Open>(b"rw_nr_open_v2")?;
+            let open = *lib.get::<Open>(b"rw_nr_open_v3")?;
             let probe = *lib.get::<Probe>(b"rw_nr_probe_v2")?;
             let finish = *lib.get::<Finish>(b"rw_nr_finish_v2")?;
-            let prepare = *lib.get::<Prepare>(b"rw_nr_prepare_v2")?;
+            let prepare = *lib.get::<Prepare>(b"rw_nr_prepare_v3")?;
             let record = *lib.get::<Record>(b"rw_nr_frame_v2")?;
             let close = *lib.get::<Close>(b"rw_nr_close_v2")?;
             let mut raw = std::ptr::null_mut();
@@ -104,6 +124,8 @@ impl Session {
                 )
             })?;
             Ok(Self {
+                upload: vk::Semaphore::null(),
+                published: false,
                 raw: NonNull::new(raw).context("空 NR 会话")?,
                 probe,
                 finish,
@@ -123,8 +145,28 @@ impl Session {
     /// # Safety
     /// 独占队列，在所有旧帧完成后调用。尺寸或权重初始化失败须丢弃会话。
     pub unsafe fn prepare(&mut self, model: &Path, w: u32, h: u32) -> Result<()> {
+        unsafe { self.prepare_with_cancel(model, w, h, &AtomicBool::new(false)) }
+    }
+    pub(crate) unsafe fn prepare_with_cancel(
+        &mut self,
+        model: &Path,
+        w: u32,
+        h: u32,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
         let dir = path(model)?;
-        checked(|e, n| unsafe { (self.prepare)(self.raw.as_ptr(), dir.as_ptr(), w, h, e, n) })
+        checked(|e, n| unsafe {
+            (self.prepare)(
+                self.raw.as_ptr(),
+                dir.as_ptr(),
+                w,
+                h,
+                cancelled,
+                std::ptr::from_ref(cancel).cast(),
+                e,
+                n,
+            )
+        })
     }
     /// # Safety
     /// 图像均为 SHADER_READ_ONLY_OPTIMAL、单采样单层。输入 RGBA16F、RGBA32Uint，输出
@@ -162,12 +204,50 @@ impl Session {
         );
         Ok(())
     }
+    /// 在插件独占的 1 号队列尾部发布全部上传写入。只在首次创建时调用。
+    pub(crate) fn signal_upload(&mut self) -> Result<()> {
+        unsafe {
+            let hal = self._device.as_hal::<Vulkan>().context("需要 Vulkan")?;
+            let d = hal.raw_device();
+            let q = d.get_device_queue(hal.queue_family_index(), 1);
+            if self.upload != vk::Semaphore::null() {
+                d.destroy_semaphore(self.upload, None);
+                self.upload = vk::Semaphore::null();
+            }
+            self.published = false;
+            self.upload = d.create_semaphore(&Default::default(), None)?;
+            let signals = [self.upload];
+            d.queue_submit(
+                q,
+                &[vk::SubmitInfo::default().signal_semaphores(&signals)],
+                vk::Fence::null(),
+            )?;
+            d.queue_wait_idle(q)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn publish(&mut self, q: &wgpu::Queue) -> Result<()> {
+        if !self.published && self.upload != vk::Semaphore::null() {
+            unsafe { q.as_hal::<Vulkan>() }
+                .context("需要 Vulkan 队列")?
+                .add_wait_semaphore(self.upload, None, vk::PipelineStageFlags::ALL_COMMANDS);
+            self.published = true;
+        }
+        Ok(())
+    }
     pub fn finish(&mut self, submitted: bool) {
         unsafe { (self.finish)(self.raw.as_ptr(), submitted.into()) }
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        unsafe { (self.close)(self.raw.as_ptr()) }
+        unsafe {
+            (self.close)(self.raw.as_ptr());
+            if self.upload != vk::Semaphore::null()
+                && let Some(d) = self._device.as_hal::<Vulkan>()
+            {
+                d.raw_device().destroy_semaphore(self.upload, None);
+            }
+        }
     }
 }
