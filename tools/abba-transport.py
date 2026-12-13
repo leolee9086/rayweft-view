@@ -28,6 +28,25 @@ def run(args):
             {"reference_mean_noise_rms": float(np.sqrt(np.mean((a - b) ** 2)) * 0.5)}
         )
     )
+    if args.roi:
+        x0, y0, x1, y1 = args.roi
+        if not 0 <= x0 < x1 <= ref.shape[1] or not 0 <= y0 < y1 <= ref.shape[0]:
+            raise ValueError("区域越界")
+        region = np.s_[y0:y1, x0:x1]
+    else:
+        region = np.s_[:, :]
+    print(
+        json.dumps(
+            {
+                "roi": args.roi,
+                "roi_mean": float(ref[region].mean()),
+                "roi_reference_floor": float(
+                    np.sqrt(np.mean((a[region] - b[region]) ** 2)) * 0.5
+                ),
+            }
+        )
+    )
+    variable = "aperture" if args.aperture else "transmission_budget"
     seeds = set()
     baseline = None
     totals = {"A": [], "B": []}
@@ -61,7 +80,7 @@ def run(args):
                     "approx",
                     "bounce_cap",
                     "sample_interfaces",
-                    "aperture",
+                    "transmission_budget" if args.aperture else "aperture",
                     "signals",
                     "budget_ms",
                     "pilot_frames",
@@ -70,9 +89,18 @@ def run(args):
             ]
             if baseline is None:
                 baseline = contract
-            if contract != baseline or m["transmission_budget"] != (
-                args.extra if key == "B" else 0
-            ):
+            expected = (
+                (args.aperture if key == "B" else None)
+                if args.aperture
+                else (args.extra if key == "B" else 0)
+            )
+            actual = m[variable]
+            match = (
+                actual == expected
+                if expected is None or actual is None
+                else np.array_equal(np.float32(expected), np.float32(actual))
+            )
+            if contract != baseline or not match:
                 raise ValueError(f"控制变量不一致：{folder}")
             x = load(folder / "sample-mean.exr")
             if x.shape != ref.shape:
@@ -82,6 +110,8 @@ def run(args):
                 m["render_wait_ms"],
                 np.sqrt(np.mean((x - ref) ** 2)),
                 np.mean(x - ref),
+                np.sqrt(np.mean((x[region] - ref[region]) ** 2)),
+                np.mean(x[region] - ref[region]),
             ]
             group[key].append(row)
             totals[key].append(row)
@@ -93,7 +123,9 @@ def run(args):
     print(
         json.dumps(
             {
-                "columns": ["frames", "ms", "rmse", "bias"],
+                "columns": ["frames", "ms", "rmse", "bias", "roi_rmse", "roi_bias"],
+                "variable": variable,
+                "B": args.aperture or args.extra,
                 "mean": {k: np.mean(v, axis=0).tolist() for k, v in totals.items()},
             }
         )
@@ -116,5 +148,8 @@ if __name__ == "__main__":
     p.add_argument("output", type=Path)
     p.add_argument("--reference", nargs=2, type=Path, required=True)
     p.add_argument("--prefix", nargs="+", type=Path, required=True)
-    p.add_argument("--extra", type=int, required=True)
+    var = p.add_mutually_exclusive_group(required=True)
+    var.add_argument("--extra", type=int, choices=range(1, 17))
+    var.add_argument("--aperture", type=float, nargs=10)
+    p.add_argument("--roi", type=int, nargs=4, help="左上至右下，不含右下边界")
     run(p.parse_args())
