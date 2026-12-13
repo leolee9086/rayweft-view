@@ -4,6 +4,7 @@ mod automation;
 mod benchmark;
 mod final_denoise;
 mod headless;
+mod photo_tiles;
 mod photography;
 mod sample_film;
 mod tiled_exr;
@@ -358,7 +359,11 @@ impl App {
         let prior = self.parked.take();
         let gpu = view.gpu.take();
         let (id, path, camera) = (model.id, model.path.clone(), model.camera);
-        let native = model.native.clone();
+        let mut native = model.native.clone();
+        let calibration = self
+            .rt_smoke
+            .then(|| std::env::var_os("RAYWEFT_TEST_SURFACES"))
+            .flatten();
         let render_asset = model._document.render_asset.clone();
         let size = view.window.inner_size();
         let dims = [size.width.max(1), size.height.max(1)];
@@ -384,12 +389,21 @@ impl App {
                     trace.reopen_asset(&path, camera, dims, native.as_ref())?;
                     Ok(trace)
                 } else {
-                    Ok(Box::new(Trace::open_asset(
+                    let illumination = if let Some(path) = calibration {
+                        let surfaces: Vec<headless::SurfaceBinding> =
+                            serde_json::from_slice(&std::fs::read(path)?)?;
+                        headless::apply_surfaces(&mut native, &surfaces)?;
+                        rayweft_view::trace::Illumination::UniformSky(1.)
+                    } else {
+                        Default::default()
+                    };
+                    Ok(Box::new(Trace::open_lit(
                         gpu.context("RT device unavailable")?,
                         &path,
                         camera,
                         dims,
                         native.as_ref(),
+                        illumination,
                     )?))
                 }
             };
@@ -1244,21 +1258,41 @@ impl ApplicationHandler<Message> for App {
                                 if self.rt_frames == 1 {
                                     let path = PathBuf::from(&path);
                                     let settings = photography::Settings {
-                                        frames: 8,
+                                        frames: std::env::var("RAYWEFT_TEST_FRAMES")
+                                            .ok()
+                                            .and_then(|v| v.parse().ok())
+                                            .unwrap_or(8),
                                         exr: !path.is_dir()
                                             && path
                                                 .extension()
                                                 .is_some_and(|v| v.eq_ignore_ascii_case("exr")),
                                         ev: 0.,
-                                        resolution: std::env::var_os("RAYWEFT_TEST_BATCH")
-                                            .map(|_| [513, 289]),
-                                        denoise: true,
+                                        resolution: std::env::var("RAYWEFT_TEST_SIZE")
+                                            .ok()
+                                            .and_then(|v| {
+                                                let (w, h) = v.split_once('x')?;
+                                                Some([w.parse().ok()?, h.parse().ok()?])
+                                            })
+                                            .or_else(|| {
+                                                std::env::var_os("RAYWEFT_TEST_BATCH")
+                                                    .map(|_| [513, 289])
+                                            }),
+                                        denoise: std::env::var_os("RAYWEFT_TEST_RAW").is_none(),
                                         enhanced: std::env::var_os("RAYWEFT_TEST_ENHANCED")
                                             .is_some(),
                                         ..Default::default()
                                     };
                                     let trace = view.trace.as_mut().unwrap();
-                                    let test = if settings.resolution.is_some() {
+                                    if std::env::var_os("RAYWEFT_TEST_SIDE").is_some() {
+                                        model.camera = model
+                                            .camera
+                                            .look_at(
+                                                [6.54, 1.53, -1.65].into(),
+                                                [1.8, 1.15, -3.05].into(),
+                                            )
+                                            .unwrap();
+                                    }
+                                    let test = if std::env::var_os("RAYWEFT_TEST_BATCH").is_some() {
                                         self.photography.batch(
                                             trace,
                                             model.camera,
@@ -1284,13 +1318,42 @@ impl ApplicationHandler<Message> for App {
                                         Err(e) => return self.fail(el, e),
                                     }
                                 }
+                                if std::env::var_os("RAYWEFT_TEST_CANCEL").is_some()
+                                    && self.rt_frames >= 12
+                                {
+                                    if self.rt_frames == 12 && view.shot.is_some() {
+                                        view.cancel_shot("验收取消");
+                                        return;
+                                    }
+                                    if view.shot.is_some()
+                                        || PathBuf::from(path).exists()
+                                        || self.rt_frames != 13
+                                    {
+                                        return self
+                                            .fail(el, anyhow::anyhow!("取消后残留任务或输出"));
+                                    }
+                                    println!("photo_cancel_resume=ok");
+                                    self.frames = 4;
+                                    el.exit();
+                                    return;
+                                }
                                 if view.shot.is_some() {
                                     view.window.request_redraw();
                                     return;
                                 }
                                 let batch = std::env::var_os("RAYWEFT_TEST_BATCH").is_some();
                                 let path = PathBuf::from(path);
-                                if if batch {
+                                if std::env::var_os("RAYWEFT_TEST_SIZE").is_some() {
+                                    if !path.is_file() {
+                                        return self.fail(el, anyhow::anyhow!("缺少分块成片"));
+                                    }
+                                    // 再呈现一帧，验证从工作块恢复交互尺寸。
+                                    if self.frames == 0 {
+                                        self.frames = 1;
+                                        view.window.request_redraw();
+                                        return;
+                                    }
+                                } else if if batch {
                                     self.rt_frames != 17 || !path.join("view-002.png").is_file()
                                 } else {
                                     self.rt_frames != 9 || !path.is_file()
@@ -1452,7 +1515,8 @@ impl ApplicationHandler<Message> for App {
                                             panel.photo.paused = false;
                                             panel.photo.sequence = job.sequence();
                                             view.shot = Some(job);
-                                            panel.photo.progress = Some((0, settings.frames));
+                                            panel.photo.progress =
+                                                Some((0, settings.frames.into()));
                                             view.samples = 0;
                                         }
                                         Err(e) => panel.photo.status = format!("无法出图：{e}"),

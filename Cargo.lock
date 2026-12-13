@@ -1624,7 +1624,7 @@ dependencies = [
 [[package]]
 name = "glamx"
 version = "0.3.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=82a5ec856a8b2cf590709155c018e058d0c39ead#82a5ec856a8b2cf590709155c018e058d0c39ead"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=96eddc487288ffd442602b15fa49e0fbc1c2657f#96eddc487288ffd442602b15fa49e0fbc1c2657f"
 dependencies = [
  "approx",
  "glam 0.33.12",
@@ -2963,7 +2963,7 @@ dependencies = [
 [[package]]
 name = "parry3d"
 version = "0.31.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=82a5ec856a8b2cf590709155c018e058d0c39ead#82a5ec856a8b2cf590709155c018e058d0c39ead"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=96eddc487288ffd442602b15fa49e0fbc1c2657f#96eddc487288ffd442602b15fa49e0fbc1c2657f"
 dependencies = [
  "approx",
  "arrayvec",
@@ -3044,7 +3044,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "physics-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=82a5ec856a8b2cf590709155c018e058d0c39ead#82a5ec856a8b2cf590709155c018e058d0c39ead"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=96eddc487288ffd442602b15fa49e0fbc1c2657f#96eddc487288ffd442602b15fa49e0fbc1c2657f"
 dependencies = [
  "libm",
  "rapier3d",
@@ -3401,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "rayweft-view"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3421,6 +3421,7 @@ dependencies = [
  "md5",
  "percent-encoding",
  "ply-rs",
+ "png 0.18.1",
  "pollster",
  "rayon",
  "rayweft-albedo-drop",
@@ -4282,7 +4283,7 @@ dependencies = [
 [[package]]
 name = "threert-canvas2d-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=82a5ec856a8b2cf590709155c018e058d0c39ead#82a5ec856a8b2cf590709155c018e058d0c39ead"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=96eddc487288ffd442602b15fa49e0fbc1c2657f#96eddc487288ffd442602b15fa49e0fbc1c2657f"
 dependencies = [
  "cosmic-text",
  "image",
@@ -4296,7 +4297,7 @@ dependencies = [
 [[package]]
 name = "threert-render"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=82a5ec856a8b2cf590709155c018e058d0c39ead#82a5ec856a8b2cf590709155c018e058d0c39ead"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=96eddc487288ffd442602b15fa49e0fbc1c2657f#96eddc487288ffd442602b15fa49e0fbc1c2657f"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4726,7 +4727,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "voxel-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=82a5ec856a8b2cf590709155c018e058d0c39ead#82a5ec856a8b2cf590709155c018e058d0c39ead"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=96eddc487288ffd442602b15fa49e0fbc1c2657f#96eddc487288ffd442602b15fa49e0fbc1c2657f"
 
 [[package]]
 name = "walkdir"
@@ -5007,7 +5008,7 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=82a5ec856a8b2cf590709155c018e058d0c39ead#82a5ec856a8b2cf590709155c018e058d0c39ead"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=96eddc487288ffd442602b15fa49e0fbc1c2657f#96eddc487288ffd442602b15fa49e0fbc1c2657f"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -5036,7 +5037,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=82a5ec856a8b2cf590709155c018e058d0c39ead#82a5ec856a8b2cf590709155c018e058d0c39ead"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=96eddc487288ffd442602b15fa49e0fbc1c2657f#96eddc487288ffd442602b15fa49e0fbc1c2657f"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -5096,7 +5097,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=82a5ec856a8b2cf590709155c018e058d0c39ead#82a5ec856a8b2cf590709155c018e058d0c39ead"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=96eddc487288ffd442602b15fa49e0fbc1c2657f#96eddc487288ffd442602b15fa49e0fbc1c2657f"
 dependencies = [
  "android_system_properties",
  "arrayvec",

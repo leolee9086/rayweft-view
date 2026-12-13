@@ -13,6 +13,7 @@ pub fn filter(
     [w, h]: [u32; 2],
     directory: &std::path::Path,
     device: Device,
+    tiled: bool,
 ) -> Result<(Vec<f32>, &'static str)> {
     let start = std::time::Instant::now();
     let exe = std::env::current_exe()?
@@ -39,6 +40,10 @@ pub fn filter(
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
+        }
+        // 分块时不可逐块自动估计亮度；统一 HDR 输入标尺，防止局部增益跳变。
+        if tiled {
+            cmd.args(["--input_scale", "1"]);
         }
         let result = cmd
             .current_dir(tmp.path())

@@ -14,11 +14,34 @@ use std::{
     time::Instant,
 };
 use threert_render::gpu::Gpu;
+/// 窗口与无窗口标定复用同一显式表面映射，绝不按名称猜材质类型。
+pub(crate) fn apply_surfaces(
+    native: &mut Option<rayweft_view::native::Snapshot>,
+    bindings: &[SurfaceBinding],
+) -> Result<()> {
+    for s in bindings {
+        native.as_mut().context("需要原生材质表")?.set_surface(
+            s.id,
+            &s.expected_name,
+            rayweft_material_api::Settings {
+                base: s.base,
+                metal: s.metal,
+                rough: s.rough,
+                transmission: s.transmission,
+                ior: s.ior,
+                thin: s.thin,
+                double: s.double,
+                ..Default::default()
+            },
+        )?;
+    }
+    Ok(())
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[derive(serde::Serialize)]
-struct SurfaceBinding {
+pub(crate) struct SurfaceBinding {
     id: usize,
     expected_name: String,
     base: [f32; 4],
@@ -175,22 +198,7 @@ impl Host {
             _ => anyhow::bail!("eye 和 target 必须同时指定"),
         };
         let mut native = document.native_snapshot();
-        for s in &r.surfaces {
-            native.as_mut().context("需要原生材质表")?.set_surface(
-                s.id,
-                &s.expected_name,
-                rayweft_material_api::Settings {
-                    base: s.base,
-                    metal: s.metal,
-                    rough: s.rough,
-                    transmission: s.transmission,
-                    ior: s.ior,
-                    thin: s.thin,
-                    double: s.double,
-                    ..Default::default()
-                },
-            )?;
-        }
+        apply_surfaces(&mut native, &r.surfaces)?;
         let size = r.tile.map_or([r.width, r.height], |t| [t, t]);
         let previous = self
             .gpu

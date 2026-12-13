@@ -531,10 +531,22 @@ impl Viewport {
                 .unwrap_or((*camera, [self.config.width, self.config.height]));
             let width = dim[0];
             trace.update(pose, dim)?;
+            if !settled
+                && let Some(job) = self.shot.as_mut()
+                && let Err(e) = job.prepare_tile(trace)
+            {
+                self.cancel_shot(&format!("分块准备失败：{e:#}"));
+                return Ok(false);
+            }
+            let training = self
+                .shot
+                .as_ref()
+                .and_then(|job| job.tiles.as_ref())
+                .is_some_and(|t| t.pilot > 0);
             let presenter = self
                 .presenter
                 .get_or_insert_with(|| Presenter::new(&self.device, self.config.format));
-            if settled {
+            if settled || training {
                 // 窗口遮挡恢复或仅有面板变化时复用最后的 GPU 输出，禁止继续注入随机样本。
                 let mut encoder = self.device.create_command_encoder(&Default::default());
                 presenter.draw(
@@ -626,14 +638,16 @@ impl Viewport {
                     }
                     job.done += u32::from(sampled);
                     if let Some(p) = self.panel.as_mut() {
-                        p.photo.progress = Some((job.done, job.settings.frames));
+                        p.photo.progress = Some(job.progress());
                     }
                     if !sampled || job.done == job.settings.frames {
                         let mut job = self.shot.take().unwrap();
                         self.samples = 0;
                         let result = if sampled {
-                            job.save(trace, enhanced.as_ref())
-                                .and_then(|s| job.advance(trace).map(|more| (s, more)))
+                            job.save(trace, enhanced.as_ref()).and_then(|s| match s {
+                                Some(s) => job.advance(trace).map(|more| (s, more)),
+                                None => Ok((String::new(), true)),
+                            })
                         } else {
                             Err(anyhow::anyhow!(if job.settings.enhanced {
                                 "未收到本帧增强输出，请先启用并检查增强插件"
@@ -643,9 +657,11 @@ impl Viewport {
                         };
                         let (msg, more) =
                             result.unwrap_or_else(|e| (format!("出图失败：{e}"), false));
-                        println!("photo={msg}");
+                        if !msg.is_empty() {
+                            println!("photo={msg}");
+                        }
                         if let Some(p) = self.panel.as_mut() {
-                            p.photo.progress = more.then_some((0, job.settings.frames));
+                            p.photo.progress = more.then(|| job.progress());
                             p.photo.sequence = job.sequence();
                             p.photo.status = msg;
                             p.photo.paused = false;

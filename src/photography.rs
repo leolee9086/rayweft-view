@@ -65,7 +65,7 @@ pub struct Controls {
     pub batch: bool,
     pub sequence: (usize, usize),
     pub recall: Option<Orbit>,
-    pub progress: Option<(u32, u32)>,
+    pub progress: Option<(u64, u64)>,
     pub status: String,
     pub shots: Vec<Orbit>,
 }
@@ -167,6 +167,7 @@ impl Controls {
                         ("720p", [1280, 720]),
                         ("1080p", [1920, 1080]),
                         ("1440p", [2560, 1440]),
+                        ("4K",[3840,2160]),("8K",[7680,4320]),("16K",[15360,8640]),("20K",[20480,11520]),
                         ("方图", [1536, 1536]),
                     ] {
                         if ui.button(label).clicked() {
@@ -177,11 +178,11 @@ impl Controls {
                 let mut dim = self.settings.resolution.unwrap_or([w, h]);
                 ui.horizontal(|ui| {
                     let x = ui
-                        .add(egui::DragValue::new(&mut dim[0]).range(64..=4096))
+                        .add(egui::DragValue::new(&mut dim[0]).range(1..=32768))
                         .changed();
                     ui.label("×");
                     let y = ui
-                        .add(egui::DragValue::new(&mut dim[1]).range(64..=4096))
+                        .add(egui::DragValue::new(&mut dim[1]).range(1..=32768))
                         .changed();
                     let swap = ui.button("横竖互换").clicked();
                     if swap {
@@ -191,13 +192,12 @@ impl Controls {
                         self.settings.resolution = Some(dim);
                     }
                 });
-                let valid =
-                    dim[0] as u64 * dim[1] as u64 <= 4194304 || self.settings.resolution.is_none();
-                if !valid {
-                    ui.colored_label(
-                        egui::Color32::LIGHT_RED,
-                        "超出整帧预算，请减小尺寸或使用分块脚本",
-                    );
+                let valid=dim.iter().all(|n|*n>0 && *n<=32768);
+                if crate::photo_tiles::tiled(dim){
+                    let n=dim[0].div_ceil(crate::photo_tiles::EDGE)*dim[1].div_ceil(crate::photo_tiles::EDGE);
+                    ui.label(format!("自动分块 · {n} 块 · 每块 {} 帧",self.settings.frames));
+                    if self.settings.exr{ui.small(format!("RGB32F 约 {:.2} GiB",dim[0] as f64 * dim[1] as f64 *12. /1073741824.));}
+                    if self.settings.enhanced||self.settings.denoise {ui.small("增强和降噪使用真实重叠邻域，局部推理与全幅推理可能有差异。");}
                 }
                 if dim[0] as u64 * h as u64 != dim[1] as u64 * w as u64 {
                     ui.small("画幅比例已改变，保持垂直视角，左右取景范围会变化。");
@@ -278,6 +278,7 @@ pub struct Shot {
     pub pending: std::collections::VecDeque<(Orbit, PathBuf)>,
     pub done: u32,
     pub settings: Settings,
+    pub tiles: Option<crate::photo_tiles::Tiles>,
     pub film: Option<SampleFilm>,
     pub size: [u32; 2],
     path: PathBuf,
@@ -321,16 +322,19 @@ impl Photography {
                 && settings.ev.exp2() > 0.,
             "采样或曝光超出范围"
         );
-        let size = settings.resolution.unwrap_or(size);
+        let full = settings.resolution.unwrap_or(size);
         ensure!(
-            settings.resolution.is_none()
-                || (size.iter().all(|n| (64..=4096).contains(n))
-                    && u64::from(size[0]) * u64::from(size[1]) <= 4194304),
-            "画幅超出整帧预算"
+            full.iter().all(|n| (1..=32768).contains(n)),
+            "输出边长应在1到32768之间"
         );
-        ensure!(trace.core.g.view_fits(size[0], size[1]), "设备不支持该画幅");
-        // 显示输出不需要路径统计缓冲，不能让统计绑定上限决定其可用性。
-        let film = (!settings.enhanced)
+        let tiles = crate::photo_tiles::tiled(full)
+            .then(|| {
+                crate::photo_tiles::Tiles::new(&path, full, settings, trace.core.has_film_cache())
+            })
+            .transpose()?;
+        let size = tiles.as_ref().map_or(full, |t| [t.side; 2]);
+        ensure!(trace.core.g.view_fits(size[0], size[1]), "设备不支持工作块");
+        let film = (!settings.enhanced && tiles.is_none())
             .then(|| SampleFilm::new(&trace.core.g.device, size, false))
             .transpose()?;
         let core = &mut trace.core;
@@ -349,7 +353,7 @@ impl Photography {
         } else {
             0
         };
-        trace.core.path_film = !settings.enhanced;
+        trace.core.path_film = tiles.is_some() || !settings.enhanced;
         trace.core.reset_history();
         Ok(Shot {
             previous,
@@ -359,6 +363,7 @@ impl Photography {
             camera,
             done: 0,
             settings,
+            tiles,
             film,
             size,
             path,
@@ -422,7 +427,7 @@ fn enhanced_roundtrip() {
         );
     }
 }
-fn srgb(v: f32) -> u8 {
+pub(super) fn srgb(v: f32) -> u8 {
     let v = v.clamp(0., 1.);
     let x = if v <= 0.0031308 {
         12.92 * v
@@ -434,6 +439,9 @@ fn srgb(v: f32) -> u8 {
 impl Shot {
     pub fn restore(&self, trace: &mut Trace) {
         let core = &mut trace.core;
+        if self.tiles.is_some() {
+            core.end_film_window();
+        }
         (
             core.bounces,
             core.fast_bounce,
@@ -447,7 +455,15 @@ impl Shot {
         let Some((camera, path)) = self.pending.pop_front() else {
             return Ok(false);
         };
-        if self.film.is_some() {
+        if let Some(t) = self.tiles.as_ref() {
+            self.tiles = Some(crate::photo_tiles::Tiles::new(
+                &path,
+                t.full(),
+                self.settings,
+                trace.core.has_film_cache(),
+            )?);
+            self.film = None;
+        } else if self.film.is_some() {
             self.film = Some(SampleFilm::new(&trace.core.g.device, self.size, false)?);
         }
         self.done = 0;
@@ -460,7 +476,49 @@ impl Shot {
     pub fn sequence(&self) -> (usize, usize) {
         (self.index, self.index + self.pending.len())
     }
-    pub fn save(&self, trace: &Trace, enhanced: Option<&wgpu::Buffer>) -> Result<String> {
+    pub fn progress(&self) -> (u64, u64) {
+        self.tiles
+            .as_ref()
+            .map_or((self.done.into(), self.settings.frames.into()), |t| {
+                t.progress(self.done, self.settings.frames)
+            })
+    }
+    /// 与窗口共用设备、场景和材质。一次只在开始新机位或换块时清屏幕历史。
+    pub fn prepare_tile(&mut self, trace: &mut Trace) -> Result<()> {
+        let Some(t) = self.tiles.as_mut() else {
+            return Ok(());
+        };
+        let core = &mut trace.core;
+        if !t.started {
+            if t.pilot > 0 {
+                core.begin_film_pilot(t.full())?;
+            }
+            t.started = true;
+        }
+        if t.pilot > 0 {
+            for _ in 0..t.pilot.min(4) {
+                core.render(1, |_, _| {});
+                t.pilot -= 1;
+            }
+            if t.pilot == 0 {
+                core.freeze_film_cache()?;
+            } else {
+                return Ok(());
+            }
+        }
+        if self.done == 0 && self.film.is_none() {
+            core.begin_film_window(t.origin(), t.full())?;
+            if !self.settings.enhanced {
+                self.film = Some(SampleFilm::new(&core.g.device, self.size, false)?);
+            }
+        }
+        Ok(())
+    }
+    pub fn save(
+        &mut self,
+        trace: &Trace,
+        enhanced: Option<&wgpu::Buffer>,
+    ) -> Result<Option<String>> {
         let [w, h] = self.size;
         let dir = self.path.parent().context("无目标目录")?;
         let mut pixels = if self.settings.enhanced {
@@ -479,8 +537,13 @@ impl Shot {
         };
         let mut backend = String::new();
         if self.settings.denoise {
-            let (filtered, label) =
-                crate::final_denoise::filter(pixels, self.size, dir, self.settings.device)?;
+            let (filtered, label) = crate::final_denoise::filter(
+                pixels,
+                self.size,
+                dir,
+                self.settings.device,
+                self.tiles.is_some(),
+            )?;
             backend = format!(" · OIDN {label}");
             pixels = filtered;
         }
@@ -490,6 +553,20 @@ impl Shot {
                 *x *= gain;
                 ensure!(x.is_finite(), "曝光后超出浮点范围");
             }
+        }
+        if let Some(t) = self.tiles.as_mut() {
+            if !t.push(&pixels, &self.path)? {
+                self.done = 0;
+                self.film = None;
+                return Ok(None);
+            }
+            return Ok(Some(format!(
+                "已完成 {}×{} · 每块 {} 帧{backend}：{}",
+                t.full()[0],
+                t.full()[1],
+                self.done,
+                self.path.display()
+            )));
         }
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         if self.settings.exr {
@@ -502,10 +579,10 @@ impl Shot {
             image.write_to(tmp.as_file_mut(), image::ImageFormat::Png)?;
         }
         tmp.persist_noclobber(&self.path)?;
-        Ok(format!(
+        Ok(Some(format!(
             "已完成 {} 帧{backend}：{}",
             self.done,
             self.path.display()
-        ))
+        )))
     }
 }
