@@ -38,6 +38,8 @@ struct Request {
     /// 诊断冷启动偏差。预热照常计时，只从样本统计中排除，不影响交互默认值。
     #[serde(default)]
     pilot_frames: u32,
+    /// 世界中心 xyz、两条正交半轴 xyz、采样概率。不是光源。
+    aperture: Option<[f32; 10]>,
 }
 struct Host {
     importer: Arc<Importers>,
@@ -102,6 +104,9 @@ impl Host {
             .unwrap_or_default();
         let mut trace = Trace::open_lit(gpu, &self.input, camera, size, native.as_ref(), light)?;
         let core = &mut trace.core;
+        if let Some([x, y, z, ux, uy, uz, vx, vy, vz, p]) = r.aperture {
+            core.set_sky_aperture([x, y, z], [ux, uy, uz], [vx, vy, vz], p)?;
+        }
         if let Some(limit) = r.bounce_cap {
             ensure!((1..=8).contains(&limit), "反弹上限必须是 1 到 8");
             core.bounces = limit;
@@ -161,7 +166,7 @@ impl Host {
         image::RgbaImage::from_raw(r.width, r.height, bytes)
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
-        let record = json!({"name":r.name,"path":dir,"size":size,"pilot_frames":r.pilot_frames,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
         Ok(Output::Json(record))
     }

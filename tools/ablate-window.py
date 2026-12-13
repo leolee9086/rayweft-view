@@ -56,6 +56,22 @@ def render(args, variant, seed):
         "--bounce-cap",
         str(args.depth),
     ]
+    if args.aperture:
+        command.extend(
+            [
+                "--aperture",
+                "0",
+                "1.5",
+                "2",
+                "1",
+                "0",
+                "0",
+                "0",
+                "0.75",
+                "0",
+                str(args.aperture),
+            ]
+        )
     with (args.root / (name + ".log")).open("xb") as log:
         subprocess.run(
             command,
@@ -93,6 +109,7 @@ def run(args):
             "variant": variant,
             "frames": args.frames,
             "pilot_frames": args.pilot_frames,
+            "aperture": args.aperture,
             "cap": args.depth,
             "seeds": seeds[: args.trials],
             "center": center.tolist(),
@@ -120,4 +137,5 @@ if __name__ == "__main__":
     p.add_argument("--depth", type=int, default=4)
     p.add_argument("--trials", type=int, choices=[2, 3, 4], default=4)
     p.add_argument("--pilot-frames", type=int, default=0)
+    p.add_argument("--aperture", type=float, default=0.0)
     run(p.parse_args())
