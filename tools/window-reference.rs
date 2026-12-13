@@ -77,13 +77,13 @@ fn hit(p: V, d: V, room: Room) -> Option<(V, usize, f64)> {
     }
     Some((q, axis, -d[axis].signum()))
 }
-fn batch(room: Room, lut: &[f64], seed: u64, n: usize) -> [f64; DEPTH + 1] {
+fn batch(room: Room, lut: &[f64], seed: u64, n: usize, region: [f64; 3]) -> [f64; DEPTH + 1] {
     let mut rng = Rng(seed);
     let mut sums = [0.; DEPTH + 1];
-    let span = (PI / 8.).tan() * 30. / 180.;
+    let unit = (PI / 8.).tan() / 90.;
     for _ in 0..n {
-        let x = (2. * rng.next() - 1.) * span;
-        let y = (2. * rng.next() - 1.) * span;
+        let x = (region[0] + (rng.next() - 0.5) * region[2]) * unit;
+        let y = (region[1] + (rng.next() - 0.5) * region[2]) * unit;
         let norm = (1. + x * x + y * y).sqrt();
         let mut incoming = [x / norm, y / norm, -1. / norm];
         let mut pos = [1.75 * x, 1.75 * y, -2.];
@@ -127,12 +127,46 @@ fn main() {
         .map_or(65536, |s| s.parse::<usize>().unwrap());
     assert!(n > 0);
     let lut = directional_albedo();
+    if std::env::args().nth(2).as_deref() == Some("grid") {
+        // 每格独立均匀积分20×20个像素；两套独立种子估计参考图自身误差底。
+        for room in [Room::Window, Room::Double] {
+            for rep in 0..2 {
+                let values = std::thread::scope(|scope| {
+                    let jobs: Vec<_> = (0..9)
+                        .map(|row| {
+                            let table = &lut[..];
+                            scope.spawn(move || {
+                                (0..16)
+                                    .map(|col| {
+                                        let seed = 123456789 + rep * 144 + row * 16 + col;
+                                        let sums = batch(
+                                            room,
+                                            table,
+                                            seed,
+                                            n,
+                                            [col as f64 * 20. - 150., 80. - row as f64 * 20., 20.],
+                                        );
+                                        sums[..DEPTH].iter().sum::<f64>()
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    jobs.into_iter()
+                        .flat_map(|j| j.join().unwrap())
+                        .collect::<Vec<_>>()
+                });
+                println!("{room:?} {rep} {values:?}");
+            }
+        }
+        return;
+    }
     for room in [Room::Closed, Room::Window, Room::Open, Room::Double] {
         let runs = std::thread::scope(|scope| {
             let jobs: Vec<_> = (0..GROUPS)
                 .map(|i| {
                     let table = &lut[..];
-                    scope.spawn(move || batch(room, table, 1234567 + i as u64, n))
+                    scope.spawn(move || batch(room, table, 1234567 + i as u64, n, [0., 0., 30.]))
                 })
                 .collect();
             jobs.into_iter()

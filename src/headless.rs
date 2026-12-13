@@ -24,6 +24,8 @@ struct Request {
     height: u32,
     /// 渲染帧数，不等价于独立样本数。
     frames: u32,
+    /// 可选渲染时间预算（含预热），每批 GPU 完成后检查，帧数仍作硬上限。
+    budget_ms: Option<u32>,
     eye: Option<[f32; 3]>,
     target: Option<[f32; 3]>,
     #[serde(default)]
@@ -128,6 +130,11 @@ impl Host {
             ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
             core.render(1, |_, _| {});
         }
+        let mut frames = 0u32;
+        let budget = r
+            .budget_ms
+            .map(|ms| std::time::Duration::from_millis(ms.into()));
+        let mut next_check = 4;
         for _ in 0..r.frames {
             ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
             if let Some(film) = &film {
@@ -140,12 +147,26 @@ impl Host {
             } else {
                 core.render(1, |_, _| {});
             }
+            frames += 1;
+            if let Some(limit) = budget
+                && frames == next_check
+            {
+                d.poll(wgpu::PollType::wait_indefinitely())?;
+                let elapsed = started.elapsed() - ready;
+                if elapsed >= limit {
+                    break;
+                }
+                // 远离截止点分批提交，临近预算按单帧检测，记录实际耗时而非标称值。
+                let left = (limit - elapsed).as_secs_f64() / elapsed.as_secs_f64().max(1e-6)
+                    * f64::from(frames);
+                next_check += ((left * 0.5) as u32).clamp(1, 16);
+            }
         }
         core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
         let done = started.elapsed();
         std::fs::create_dir(&dir)?;
         if let Some(film) = film {
-            let (mean, variance) = film.read(&d, &core.g.queue, r.frames)?;
+            let (mean, variance) = film.read(&d, &core.g.queue, frames)?;
             exr(&dir, "sample-mean", size, mean)?;
             exr(&dir, "sample-variance", size, variance)?;
         } else {
@@ -166,7 +187,7 @@ impl Host {
         image::RgbaImage::from_raw(r.width, r.height, bytes)
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
-        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"view_sample-mean-display-is-last-frame"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
         Ok(Output::Json(record))
     }

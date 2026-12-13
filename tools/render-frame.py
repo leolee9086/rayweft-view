@@ -53,6 +53,7 @@ def run(args):
                 "width",
                 "height",
                 "frames",
+                "budget_ms",
                 "signals",
                 "eye",
                 "target",
@@ -100,4 +101,5 @@ if __name__ == "__main__":
     parser.add_argument("--sample-stats", action="store_true")
     parser.add_argument("--pilot-frames", type=int, default=0)
     parser.add_argument("--aperture", nargs=10, type=float)
+    parser.add_argument("--budget-ms", type=int)
     run(parser.parse_args())

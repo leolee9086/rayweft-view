@@ -56,6 +56,8 @@ def render(args, variant, seed):
         "--bounce-cap",
         str(args.depth),
     ]
+    if args.budget_ms:
+        command.extend(["--budget-ms", str(args.budget_ms)])
     if args.aperture:
         command.extend(
             [
@@ -93,7 +95,7 @@ def render(args, variant, seed):
 
     rgb = pixels("sample-mean")
     temporal = pixels("sample-variance")[75:105, 145:175].mean()
-    return rgb, temporal, record["render_wait_ms"]
+    return rgb, temporal, record["render_wait_ms"], record["frames"]
 
 
 def run(args):
@@ -107,7 +109,9 @@ def run(args):
         result = {
             "room": args.room,
             "variant": variant,
-            "frames": args.frames,
+            "frame_cap": args.frames,
+            "frames": [t[3] for t in trials],
+            "budget_ms": args.budget_ms,
             "pilot_frames": args.pilot_frames,
             "aperture": args.aperture,
             "cap": args.depth,
@@ -138,4 +142,5 @@ if __name__ == "__main__":
     p.add_argument("--trials", type=int, choices=[2, 3, 4], default=4)
     p.add_argument("--pilot-frames", type=int, default=0)
     p.add_argument("--aperture", type=float, default=0.0)
+    p.add_argument("--budget-ms", type=int)
     run(p.parse_args())
