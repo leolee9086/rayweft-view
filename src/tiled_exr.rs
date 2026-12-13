@@ -58,11 +58,22 @@ impl TiledExr {
             tile,
         })
     }
-    pub fn push(&mut self, x: u32, y: u32, rgb: &[f32]) -> Result<()> {
+    pub fn push(
+        &mut self,
+        x: u32,
+        y: u32,
+        rgb: &[f32],
+        side: u32,
+        [left, top]: [u32; 2],
+    ) -> Result<()> {
         let t = self.tile;
         let [width, height] = self.size;
         ensure!(
-            x < width.div_ceil(t) && y < height.div_ceil(t) && rgb.len() == (3 * t * t) as usize,
+            x < width.div_ceil(t)
+                && y < height.div_ceil(t)
+                && left + t <= side
+                && top + t <= side
+                && rgb.len() == (3 * side * side) as usize,
             "非法块"
         );
         let off = &mut self.offsets[(y * width.div_ceil(t) + x) as usize];
@@ -74,10 +85,20 @@ impl TiledExr {
             self.out.write_all(&val.to_le_bytes())?;
         }
         let mut row = Vec::with_capacity((12 * w) as usize);
-        for line in rgb.chunks_exact(3 * t as usize).take(h as usize) {
+        for line in rgb
+            .chunks_exact(3 * side as usize)
+            .skip(top as usize)
+            .take(h as usize)
+        {
             row.clear();
             for channel in [2, 1, 0] {
-                for px in line.as_chunks::<3>().0.iter().take(w as usize) {
+                for px in line
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .skip(left as usize)
+                    .take(w as usize)
+                {
                     row.extend(px[channel].to_le_bytes());
                 }
             }

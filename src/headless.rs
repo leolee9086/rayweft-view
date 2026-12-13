@@ -45,6 +45,11 @@ struct Request {
     /// 用同一份只读世界缓存再执行一次相反顺序，独立写出供逐块校验。
     #[serde(default)]
     verify_order: bool,
+    /// 同一份世界快照下，改用另一块宽作对照。
+    compare_tile: Option<u32>,
+    /// 每侧额外追踪的真实邻域。只写回内部，不混合重复像素。
+    #[serde(default)]
+    halo: u32,
     height: u32,
     /// 渲染帧数，不等价于独立样本数。
     frames: u32,
@@ -120,6 +125,19 @@ impl Host {
             "整帧或分块预算无效；分块仅支持固定帧数、无附加信号"
         );
         ensure!(!r.verify_order || r.cache_pilot > 0, "顺序验证需要先导快照");
+        ensure!(
+            r.halo <= 64 && (r.tile.is_some() || r.halo == 0),
+            "非法分块邻域"
+        );
+        if let Some(other) = r.compare_tile {
+            ensure!(
+                (64..=1024).contains(&other)
+                    && r.cache_pilot > 0
+                    && !r.verify_order
+                    && Some(other) != r.tile,
+                "分块尺寸验证需要独立先导和不同边长"
+            );
+        }
         let dir = self.root.join(&r.name);
         ensure!(!dir.exists(), "任务名已使用");
         ensure!(
@@ -186,6 +204,10 @@ impl Host {
             core.path_film = true;
             let d = core.g.device.clone();
             std::fs::create_dir(&dir)?;
+            ensure!(
+                !core.g.merged || (r.halo == 0 && r.compare_tile.is_none()),
+                "合并式 GPU 布局不支持带缓存换尺寸"
+            );
             let mut pass_ms = Vec::new();
             let nx = r.width.div_ceil(t);
             let count = nx * r.height.div_ceil(t);
@@ -200,22 +222,38 @@ impl Host {
                 core.freeze_film_cache()?;
             }
             let trained = started.elapsed();
-            for second in [false, true]
-                .into_iter()
-                .take(if r.verify_order { 2 } else { 1 })
+            for second in
+                [false, true]
+                    .into_iter()
+                    .take(if r.verify_order || r.compare_tile.is_some() {
+                        2
+                    } else {
+                        1
+                    })
             {
                 let begin = Instant::now();
+                let t = if second {
+                    r.compare_tile.unwrap_or(t)
+                } else {
+                    t
+                };
+                let nx = r.width.div_ceil(t);
+                let count = nx * r.height.div_ceil(t);
+                let side = t + 2 * r.halo;
+                core.resize(side, side)?;
                 let temp = dir.join("partial.exr");
                 let mut writer = crate::tiled_exr::TiledExr::new(&temp, [r.width, r.height], t)?;
                 for j in 0..count {
-                    let i = if r.reverse_tiles ^ second {
+                    let i = if r.reverse_tiles ^ (second && r.verify_order) {
                         count - 1 - j
                     } else {
                         j
                     };
                     let (x, y) = (i % nx, i / nx);
-                    core.begin_film_window([x * t, y * t], [r.width, r.height])?;
-                    let film = crate::sample_film::SampleFilm::new(&d, size, false)?;
+                    let left = (x * t).min(r.halo);
+                    let top = (y * t).min(r.halo);
+                    core.begin_film_window([x * t - left, y * t - top], [r.width, r.height])?;
+                    let film = crate::sample_film::SampleFilm::new(&d, [side; 2], false)?;
                     for _ in 0..r.frames {
                         ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
                         let mut native = false;
@@ -228,16 +266,22 @@ impl Host {
                         ensure!(native, "不支持非原生瓦片");
                     }
                     let layers = film.read(&d, &core.g.queue, r.frames)?;
-                    writer.push(x, y, &layers[0].1)?;
+                    writer.push(x, y, &layers[0].1, side, [left, top])?;
                 }
                 writer.finish()?;
                 std::fs::rename(
                     &temp,
-                    dir.join(if second { "opposite.exr" } else { "linear.exr" }),
+                    dir.join(if !second {
+                        "linear.exr"
+                    } else if r.verify_order {
+                        "opposite.exr"
+                    } else {
+                        "alternate.exr"
+                    }),
                 )?;
                 pass_ms.push(begin.elapsed().as_secs_f64() * 1000.);
             }
-            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
             *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
             return Ok(Output::Json(record));
