@@ -1099,7 +1099,7 @@ impl ApplicationHandler<Message> for App {
                 if event.state.is_pressed()
                     && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("f")) =>
             {
-                model.camera = Orbit::fit(
+                model.camera = model.camera.refit(
                     model.min,
                     model.max,
                     size.width.max(1) as f32 / size.height.max(1) as f32,

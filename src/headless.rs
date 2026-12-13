@@ -60,6 +60,8 @@ struct Request {
     surfaces: Vec<SurfaceBinding>,
     eye: Option<[f32; 3]>,
     target: Option<[f32; 3]>,
+    /// 垂直视角（度），省略保持原45度构图。
+    vertical_fov: Option<f32>,
     #[serde(default)]
     signals: bool,
     /// 标定用恒定天空辐亮度。指定时移除影棚方向光。
@@ -159,6 +161,12 @@ impl Host {
         let (min, max) = (raster.min, raster.max);
         drop(raster);
         let fit = Orbit::fit(min, max, r.width as f32 / r.height as f32);
+        let fit = if let Some(fov) = r.vertical_fov {
+            fit.with_vertical_fov(fov)?
+                .refit(min, max, r.width as f32 / r.height as f32)
+        } else {
+            fit
+        };
         let camera = match (r.eye, r.target) {
             (None, None) => fit,
             (Some(eye), Some(target)) => fit.look_at(eye.into(), target.into())?,
@@ -293,7 +301,7 @@ impl Host {
                 )?;
                 pass_ms.push(begin.elapsed().as_secs_f64() * 1000.);
             }
-            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
             *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
             return Ok(Output::Json(record));
@@ -374,7 +382,7 @@ impl Host {
         image::RgbaImage::from_raw(r.width, r.height, bytes)
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
-        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":Orbit::FOV,"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
         *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
         Ok(Output::Json(record))

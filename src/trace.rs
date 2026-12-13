@@ -143,7 +143,7 @@ fn studio(
     // 相机移动沿用同一套投影，近远面预留给缩放。
     let (_, far) = camera.planes();
     let lens = from_value(
-        json!({"near":far*0.00001,"far":far*100.,"fov":Orbit::FOV,"exposure":{"mode":"manual","ev100":0}}),
+        json!({"near":far*0.00001,"far":far*100.,"fov":camera.vertical_fov(),"exposure":{"mode":"manual","ev100":0}}),
     )?;
     world.set_object(
         CAMERA,
@@ -281,7 +281,14 @@ impl Trace {
             self.size = size;
         }
         let pose = (camera.eye(), camera.rotation());
-        if pose != self.pose {
+        let lens = self.world.scene_camera().context("缺少当前相机")?;
+        let changed = lens.fov != camera.vertical_fov();
+        if changed {
+            let mut lens = lens.clone();
+            lens.fov = camera.vertical_fov();
+            self.world.set_camera_desc(CAMERA, lens)?;
+        }
+        if changed || pose != self.pose {
             self.world
                 .set_transform(CAMERA, pose.0, pose.1, Vec3::ONE)?;
             ensure!(
@@ -289,7 +296,8 @@ impl Trace {
                 "unexpected rebuild on orbit"
             );
             // 大步滚轮和取景跳转容易在细轮廓留下上帧残影；平滑漫游保留时域累积。
-            if self.pose.1.angle_between(pose.1) > 0.08
+            if changed
+                || self.pose.1.angle_between(pose.1) > 0.08
                 || self.pose.0.distance(pose.0) > camera.distance() * 0.045
             {
                 self.core.reset_history();

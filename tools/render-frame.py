@@ -64,6 +64,7 @@ def run(args):
                 "signals",
                 "eye",
                 "target",
+                "vertical_fov",
                 "uniform_sky",
                 "bounce_cap",
                 "sample_interfaces",
@@ -191,5 +192,8 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--sweep-ms", type=int, nargs="+", help="多个毫秒预算，各执行一组常驻ABBA"
+    )
+    parser.add_argument(
+        "--vertical-fov", type=float, help="垂直视角，5至120度；默认45度"
     )
     run(parser.parse_args())

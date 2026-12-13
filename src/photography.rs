@@ -61,7 +61,10 @@ impl Controls {
                     ui.label("请先打开模型");
                     return;
                 };
-                ui.strong(format!("当前镜头 · {w} × {h} · 垂直视角 {}°", Orbit::FOV));
+                ui.strong(format!(
+                    "当前镜头 · {w} × {h} · 垂直视角 {:.1}°",
+                    camera.vertical_fov()
+                ));
                 if let Some((done, total)) = self.progress {
                     ui.add(
                         egui::ProgressBar::new(done as f32 / total as f32)
@@ -73,6 +76,28 @@ impl Controls {
                     }
                     return;
                 }
+                let mut mm = camera.focal_mm();
+                ui.horizontal(|ui| {
+                    ui.label("焦距（24 mm 片高）");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut mm)
+                                .speed(0.1)
+                                .range(7.0..=274.)
+                                .suffix(" mm"),
+                        )
+                        .changed()
+                    {
+                        self.recall = camera.with_focal_mm(mm).ok();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for mm in [16., 24., 35., 50., 85.] {
+                        if ui.button(format!("{mm} mm")).clicked() {
+                            self.recall = camera.with_focal_mm(mm).ok();
+                        }
+                    }
+                });
                 if ui.button("＋ 记住当前机位").clicked() {
                     self.shots.push(camera);
                 }
@@ -83,7 +108,10 @@ impl Controls {
                         for (i, pose) in self.shots.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 if ui
-                                    .selectable_label(*pose == camera, format!("机位 {}", i + 1))
+                                    .selectable_label(
+                                        *pose == camera,
+                                        format!("机位 {} · {:.1} mm", i + 1, pose.focal_mm()),
+                                    )
                                     .clicked()
                                 {
                                     self.recall = Some(*pose);

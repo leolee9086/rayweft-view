@@ -173,9 +173,11 @@ def run(args):
     bg = scene.world.node_tree.nodes.get("Background")
     bg.inputs[0].default_value = (1, 1, 1, 1)
     bg.inputs[1].default_value = 1.0
-    camera = bpy.data.cameras.new("45deg")
+    if not 5 <= args.vertical_fov <= 120:
+        raise ValueError("垂直视角需在5至120度")
+    camera = bpy.data.cameras.new("reference")
     camera.sensor_fit = "VERTICAL"
-    camera.lens = camera.sensor_height / (2 * np.tan(np.pi / 8))
+    camera.lens = camera.sensor_height / (2 * np.tan(np.deg2rad(args.vertical_fov) / 2))
     cam = bpy.data.objects.new("view", camera)
     scene.collection.objects.link(cam)
     scene.camera = cam
@@ -226,6 +228,7 @@ p.add_argument(
 )
 p.add_argument("--seed", type=int, default=24301)
 p.add_argument("--samples", type=int, default=64)
+p.add_argument("--vertical-fov", type=float, default=45.0)
 p.add_argument("--width", type=int, default=384)
 p.add_argument("--height", type=int, default=216)
 run(p.parse_args(sys.argv[sys.argv.index("--") + 1 :]))
