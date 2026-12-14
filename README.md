@@ -44,6 +44,11 @@
 
 默认阴影仍沿直线评估，不求折射焦散；有厚度或粗糙界面不是完整体积输运。
 
+### 从线性 EXR 显影（开发版）
+
+`rayweft-view.exe --develop ./sample-mean.exr ./新输出目录` 直接使用已积分的线性 RGB EXR，调用完整包内的 CUDA OIDN RT high（仅颜色），不重新渲染。末尾可追加曝光补偿档数，例如 `5`，否则用原图亮度直方图 80%–95% 区间测光。
+输出未曝光的 `denoised.exr`、共享曝光与白点的 `raw.png` 和 `final.png`、记录后端与时间的 `develop.json`。曝光只用于观看，测量仍以输入 EXR 为准；降噪均值不能替代物理参考。目录必须不存在。
+
 ### 隔间漏光诊断
 
 `uv run --no-project --with numpy --with OpenEXR --with pillow python tools/partition-leak.py --out target/partition-run` 在同一几何上保留两套机位。`inside-*` 为封闭暗室内零能量参考；其余四帧的针孔恰在两墙交线上，属于主射线零距离自交压力测试，不应将其暗侧条纹解释为普通房间中的缓存漏光。统计源为线性 Film，图像从上至下为单跳、八跳无缓存、八跳仅缓存、默认八跳。

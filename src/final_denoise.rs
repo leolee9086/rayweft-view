@@ -98,3 +98,78 @@ pub fn filter(
     );
     Ok((data, label))
 }
+
+/// 从已保存的线性 Film 显影，不重新采样，不改写源 EXR。仅在显示副本使用测光。
+pub fn develop(source: &std::path::Path, out: &std::path::Path, ev: Option<f32>) -> Result<()> {
+    use image::{DynamicImage, ImageFormat, Rgb32FImage};
+    let reader = image::ImageReader::open(source)?.with_guessed_format()?;
+    ensure!(
+        reader.format() == Some(ImageFormat::OpenExr),
+        "请输入线性 RGB EXR"
+    );
+    let raw = reader.decode()?.into_rgb32f();
+    let (w, h) = raw.dimensions();
+    ensure!(
+        raw.as_raw().iter().all(|v| v.is_finite()),
+        "输入包含非有限值"
+    );
+    let gain = ev.map_or_else(|| meter(raw.as_raw()), f32::exp2);
+    ensure!(gain.is_finite() && gain > 0., "曝光超出有效范围");
+    std::fs::create_dir(out).context("请指定不存在的新显影目录")?;
+    let start = std::time::Instant::now();
+    let (pixels, backend) = filter(raw.as_raw().clone(), [w, h], out, Device::Cuda, false)?;
+    let denoise_ms = start.elapsed().as_secs_f64() * 1000.;
+    let filtered = Rgb32FImage::from_raw(w, h, pixels).context("降噪画幅不符")?;
+    let publish = |image: DynamicImage, name: &str, format: ImageFormat| -> Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(out)?;
+        image.write_to(tmp.as_file_mut(), format)?;
+        tmp.persist_noclobber(out.join(name))?;
+        Ok(())
+    };
+    for (name, im) in [("raw.png", &raw), ("final.png", &filtered)] {
+        let display = image::RgbImage::from_fn(w, h, |x, y| {
+            let p = im[(x, y)].0;
+            // 两幅图共用同一个增益和白点，绝不对滤波结果重新测光。
+            let s = f64::from(luma(&p).max(0.)) * f64::from(gain);
+            let k = f64::from(gain) * (1. + s / 9.) / (1. + s);
+            image::Rgb(p.map(|v| crate::photography::srgb((f64::from(v) * k) as f32)))
+        });
+        publish(DynamicImage::ImageRgb8(display), name, ImageFormat::Png)?;
+    }
+    publish(
+        DynamicImage::ImageRgb32F(filtered),
+        "denoised.exr",
+        ImageFormat::OpenExr,
+    )?;
+    let info = serde_json::json!({"source":source,"size":[w,h],"backend":backend,"filter":"OIDN RT HDR high color-only","denoise_ms":denoise_ms,"display_ev":gain.log2(),"gain":gain,"auto":ev.is_none(),"white_point":3.0});
+    std::fs::write(out.join("develop.json"), serde_json::to_vec_pretty(&info)?)?;
+    println!("{info}");
+    Ok(())
+}
+
+fn luma(p: &[f32]) -> f32 {
+    0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+}
+
+// 与前期 RTXDI 稳态观看实验相同：以原图 80–95 分位区间的亮度为曝光依据。
+fn meter(rgb: &[f32]) -> f32 {
+    let mut bins = [0u64; 257];
+    for p in rgb.chunks_exact(3) {
+        let t = ((luma(p).max(0.).log2() + 10.) / 14.).clamp(0., 1.) * 255.;
+        let i = t as usize;
+        let w = (t.fract() * 64.) as u64;
+        bins[i] += 64 - w;
+        bins[i + 1] += w;
+    }
+    let n = bins.iter().sum::<u64>() as f64;
+    let (mut cdf, mut sum, mut weight) = (0., 0., 0.);
+    for (i, count) in bins.into_iter().enumerate() {
+        let w = count as f64;
+        if cdf + w >= 0.8 * n && cdf <= 0.95 * n {
+            sum += w * (14. * i as f64 / 256. - 10.).exp2();
+            weight += w;
+        }
+        cdf += w;
+    }
+    0.5 / (sum / weight).clamp(0.002, 0.2) as f32
+}

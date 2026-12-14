@@ -1705,6 +1705,16 @@ fn run(
     let photography = ctx.try_service::<photography::Photography>()?;
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--develop")) {
+        let source = PathBuf::from(args.next().context("缺少线性 EXR")?);
+        let out = PathBuf::from(args.next().context("缺少新输出目录")?);
+        let ev = args
+            .next()
+            .map(|x| x.to_string_lossy().parse::<f32>())
+            .transpose()?;
+        anyhow::ensure!(args.next().is_none(), "显影参数过多");
+        return final_denoise::develop(&source, &out, ev);
+    }
     // 只由启动者授权场景与光度目录。MCP 请求不能借助灯具参数打开任意文件。
     let rig = if first.as_deref() == Some(std::ffi::OsStr::new("--light-rig")) {
         let path = PathBuf::from(args.next().context("需要灯组 JSON")?);
