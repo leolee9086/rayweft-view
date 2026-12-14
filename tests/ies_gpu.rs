@@ -45,6 +45,13 @@ fn photometric_roll_on_hardware() -> Result<()> {
         }
         sum / 16.
     };
+    // 原始 Umbrella 轴向 5122 cd，调光 0.002。白板正入射 L = I / (πr²)。
+    // 正交比和旋转都不能发现全局能量缩放错误；中心 4×4 像素允许有限足迹偏差。
+    let reference = 5122. * 0.002 / (4. * std::f32::consts::PI);
+    let center = mean(190, 190);
+    let relative = (center / reference - 1.).abs();
+    ensure!(relative < 0.01, "白板中心实测 {center}，参考 {reference}");
+    println!("中心亮度 {center}，理论 {reference}，相对误差 {relative}");
     let ratio = mean(286, 190) / mean(190, 94);
     let expected = 3056. / 1017.;
     ensure!(
