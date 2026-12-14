@@ -100,8 +100,7 @@ impl Document {
                 "buffer view exceeds embedded data"
             );
         }
-        // 仅读取图片尺寸。限制展开后的像素数量，避免后台一次解码过多大图。
-        let mut pixels = 0u64;
+        // 按图校验文件头。累计像素数并不代表同时驻留的内存或显存。
         for image in gltf.images() {
             let gltf::image::Source::View { view, mime_type } = image.source() else {
                 bail!("expected embedded PNG/JPEG images")
@@ -118,11 +117,6 @@ impl Document {
             ensure!(
                 (1..=16384).contains(&width) && (1..=16384).contains(&height),
                 "image dimension outside 1..=16384"
-            );
-            pixels += u64::from(width) * u64::from(height);
-            ensure!(
-                pixels <= 128 * 1024 * 1024,
-                "embedded texture budget exceeded"
             );
         }
         for accessor in gltf.accessors() {
@@ -287,5 +281,31 @@ impl Document {
             images,
             render_asset: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shared_texture_views_do_not_exhaust_pixel_budget() -> Result<()> {
+        // 同一份合法 PNG 可以被多个图像描述符引用，不能累加逻辑面积拒载。
+        let mut bin =
+            bytemuck::cast_slice::<f32, u8>(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]).to_vec();
+        let offset = bin.len();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::GrayImage::new(1024, 1024).write_to(&mut png, image::ImageFormat::Png)?;
+        bin.extend(png.into_inner());
+        let images = vec![json!({"bufferView":1,"mimeType":"image/png"}); 129];
+        let desc = json!({"asset":{"version":"2.0"},"buffers":[{"byteLength":bin.len()}],
+            "bufferViews":[{"buffer":0,"byteLength":offset},{"buffer":0,"byteOffset":offset,"byteLength":bin.len()-offset}],
+            "images":images,"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3,"min":[0,0,0],"max":[1,1,0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}]});
+        let mut gltf = Gltf::from_slice(&serde_json::to_vec(&desc)?)?;
+        gltf.blob = Some(bin);
+        Document::from_gltf(gltf)?;
+        Ok(())
     }
 }
