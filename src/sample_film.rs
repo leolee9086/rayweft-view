@@ -63,16 +63,20 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
     let lighting=direct[i].rgb;
     let radiance=diffuse+specular+emission+lighting;
     let delta=radiance-prev.mean.rgb;
-    AOV_WRITE
     let next=prev.mean.rgb+delta/count;
+    let y=vec3<f32>(0.2126,0.7152,0.0722);
+    let dy=dot(radiance-next,y);
+    AOV_WRITE
     film[i].mean=vec4<f32>(next,count);
-    film[i].m2=vec4<f32>(prev.m2.rgb+delta*(radiance-next),0.);
+    film[i].m2=vec4<f32>(prev.m2.rgb+delta*(radiance-next),prev.m2.w+dot(delta,y)*dy);
 }"#.replace("AOV_FIELDS",&if n>0 {format!("layers:array<vec4<f32>,{n}>,")}else{String::new()})
 .replace("AOV_WRITE",if n>0 {r#"
     let layers=array<vec3<f32>,NUM>(LAYERS);
     for(var j=0u;j<NUMu;j++) {
         let old=prev.layers[j].rgb;
-        film[i].layers[j]=vec4<f32>(old+(layers[j]-old)/count,0.);
+        // Welford 交叉矩：Cov(Y_i,Y_total) 保留负相关，四项之和是总亮度方差。
+        let diff=layers[j]-old;
+        film[i].layers[j]=vec4<f32>(old+diff/count,prev.layers[j].w+dot(diff,y)*dy);
     }"#}else{""}).replace("NUM",&n.to_string()).replace("LAYERS",&layers.join(",")).into(),
             ),
         });
@@ -171,6 +175,23 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
                 }
             }
             out.push((*name, values));
+        }
+        if self.signals && n > 1 {
+            // 沿用各 vec4 的 w，不额外占用 GPU 统计缓冲。两个浮点 RGB 容器不是颜色。
+            let mut dse = Vec::new();
+            let mut total = Vec::new();
+            for px in bytemuck::cast_slice::<u8, f32>(&view).chunks_exact(stride) {
+                let [d, s, e, l, v] = [11, 15, 19, 23, 7].map(|i| px[i] / (n - 1) as f32);
+                let residual = v - (d + s + e + l);
+                ensure!(
+                    [d, s, e, l, v, residual].iter().all(|a| a.is_finite()),
+                    "非有限亮度协方差"
+                );
+                dse.extend([d, s, e]);
+                total.extend([l, v, residual]);
+            }
+            out.push(("cov-diffuse-specular-emission", dse));
+            out.push(("cov-direct-variance-residual", total));
         }
         Ok(out)
     }

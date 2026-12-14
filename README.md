@@ -44,6 +44,12 @@
 
 默认阴影仍沿直线评估，不求折射焦散；有厚度或粗糙界面不是完整体积输运。
 
+### 最终积分噪声定位
+
+整帧 `--sample-stats --signals` 至少两帧时，额外输出两个有符号浮点 EXR 数据容器。`cov-diffuse-specular-emission` 的 RGB 是各分量亮度与总亮度的样本协方差；`cov-direct-variance-residual` 的 RGB 依次为分离直射协方差、总亮度样本方差、总方差减四项之和。复用帧相关，不能除以帧数冒充独立估计误差。通道按 Film 存储归类，镜面含透射，分离直射不是全部直接照明。
+
+`uv run --no-project --with numpy --with OpenEXR --with pillow python tools/film-covariance.py ./任务目录 --out ./分析目录 --roi wall:255,480,94,130`。分析目录须为新目录。区域四项顺序为漫、镜、自发光、分离直射；最大贡献颜色依次为绿、蓝、橙、紫。数值包含抗锯齿抖动和高亮边界变化，不直接代表显示后可见噪声。
+
 ### 从线性 EXR 显影（开发版）
 
 整帧 `--render` 使用 `--sample-stats --guides`（MCP 对应 `sample_stats`、`guides`）会从同一组原生 GPU 样本累积反照率和世界法线，输出 `guide-albedo.exr` 与 `guide-normal.exr`。可与 `--signals` 并用，额外占用每像素 32 字节统计缓冲。
