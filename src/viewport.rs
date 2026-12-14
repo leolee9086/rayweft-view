@@ -356,14 +356,16 @@ impl Viewport {
         }
         self.window.request_redraw();
     }
-    pub fn texture(&mut self, id: usize, img: &image::RgbaImage) {
+    pub fn texture(&mut self, id: usize, img: &rayweft_view::preview::Albedo) -> Result<()> {
+        let (w, h) = img.dimensions();
         if let Some(mesh) = &mut self.mesh
-            && img.width().max(img.height()) <= self.device.limits().max_texture_dimension_2d
+            && w.max(h) <= self.device.limits().max_texture_dimension_2d
         {
             mesh.textures
-                .insert(id, self.preview.texture(&self.device, &self.queue, img));
+                .insert(id, self.preview.albedo(&self.device, &self.queue, img)?);
             self.window.request_redraw();
         }
+        Ok(())
     }
     pub fn upload(&mut self, data: &RasterData) -> Result<()> {
         let mesh = Mesh::from_snapshot(&self.device, data)?;

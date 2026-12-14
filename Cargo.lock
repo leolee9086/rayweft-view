@@ -211,6 +211,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "astc-decode"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d6058e6202e20b7fa445692ec4b77ca8eb02508091fcd479ea753d9f60e376b"
+
+[[package]]
 name = "async-task"
 version = "4.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1004,6 +1010,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dds"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e917a58e17b27d2f15626c490754ccced7f46592dc5b5f39a3013b89cba5f068"
+dependencies = [
+ "astc-decode",
+ "bitflags 2.13.2",
+ "glam 0.25.0",
+ "resize",
+ "zerocopy",
+]
+
+[[package]]
 name = "derive_more"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1600,6 +1619,12 @@ dependencies = [
 
 [[package]]
 name = "glam"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "151665d9be52f9bb40fc7966565d39666f2d1e69233571b71b87791c7e0528b3"
+
+[[package]]
+name = "glam"
 version = "0.30.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
@@ -1633,7 +1658,7 @@ dependencies = [
 [[package]]
 name = "glamx"
 version = "0.3.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=7f1088bee42779131fc0e13ab1677e10586f19d1#7f1088bee42779131fc0e13ab1677e10586f19d1"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=8e5c5010ec3ad092d185533516fc66f424418772#8e5c5010ec3ad092d185533516fc66f424418772"
 dependencies = [
  "approx",
  "glam 0.33.12",
@@ -1915,6 +1940,15 @@ name = "inflections"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
+
+[[package]]
+name = "inventory"
+version = "0.3.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -3021,7 +3055,7 @@ dependencies = [
 [[package]]
 name = "parry3d"
 version = "0.31.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=7f1088bee42779131fc0e13ab1677e10586f19d1#7f1088bee42779131fc0e13ab1677e10586f19d1"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=8e5c5010ec3ad092d185533516fc66f424418772#8e5c5010ec3ad092d185533516fc66f424418772"
 dependencies = [
  "approx",
  "arrayvec",
@@ -3102,7 +3136,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "physics-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=7f1088bee42779131fc0e13ab1677e10586f19d1#7f1088bee42779131fc0e13ab1677e10586f19d1"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=8e5c5010ec3ad092d185533516fc66f424418772#8e5c5010ec3ad092d185533516fc66f424418772"
 dependencies = [
  "libm",
  "rapier3d",
@@ -3459,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "rayweft-view"
-version = "0.1.0-alpha.44"
+version = "0.1.0-alpha.45"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3470,12 +3504,14 @@ dependencies = [
  "cordis-process-messages",
  "cordis-rs",
  "cordis-shm",
+ "dds",
  "egui",
  "egui-wgpu",
  "egui-winit",
  "glam 0.30.10",
  "gltf",
  "image",
+ "inventory",
  "md5",
  "openusd",
  "percent-encoding",
@@ -3611,6 +3647,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "resize"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71725ecd5e0197b54fe859055b108688472ab6a358f8fbe5cee4a556b1b5bfea"
+dependencies = [
+ "rgb",
+]
+
+[[package]]
 name = "rfd"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3633,6 +3678,12 @@ dependencies = [
  "web-sys",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "rgb"
+version = "0.8.53"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 
 [[package]]
 name = "ring"
@@ -4370,7 +4421,7 @@ dependencies = [
 [[package]]
 name = "threert-canvas2d-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=7f1088bee42779131fc0e13ab1677e10586f19d1#7f1088bee42779131fc0e13ab1677e10586f19d1"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=8e5c5010ec3ad092d185533516fc66f424418772#8e5c5010ec3ad092d185533516fc66f424418772"
 dependencies = [
  "cosmic-text",
  "image",
@@ -4384,7 +4435,7 @@ dependencies = [
 [[package]]
 name = "threert-render"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=7f1088bee42779131fc0e13ab1677e10586f19d1#7f1088bee42779131fc0e13ab1677e10586f19d1"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=8e5c5010ec3ad092d185533516fc66f424418772#8e5c5010ec3ad092d185533516fc66f424418772"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4826,7 +4877,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "voxel-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=7f1088bee42779131fc0e13ab1677e10586f19d1#7f1088bee42779131fc0e13ab1677e10586f19d1"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=8e5c5010ec3ad092d185533516fc66f424418772#8e5c5010ec3ad092d185533516fc66f424418772"
 
 [[package]]
 name = "walkdir"
@@ -5107,7 +5158,7 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=7f1088bee42779131fc0e13ab1677e10586f19d1#7f1088bee42779131fc0e13ab1677e10586f19d1"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=8e5c5010ec3ad092d185533516fc66f424418772#8e5c5010ec3ad092d185533516fc66f424418772"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -5136,7 +5187,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=7f1088bee42779131fc0e13ab1677e10586f19d1#7f1088bee42779131fc0e13ab1677e10586f19d1"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=8e5c5010ec3ad092d185533516fc66f424418772#8e5c5010ec3ad092d185533516fc66f424418772"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -5196,7 +5247,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=7f1088bee42779131fc0e13ab1677e10586f19d1#7f1088bee42779131fc0e13ab1677e10586f19d1"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=8e5c5010ec3ad092d185533516fc66f424418772#8e5c5010ec3ad092d185533516fc66f424418772"
 dependencies = [
  "android_system_properties",
  "arrayvec",

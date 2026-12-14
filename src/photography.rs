@@ -503,7 +503,7 @@ impl Shot {
             }
         }
         if self.done == 0 && self.film.is_none() {
-            core.begin_film_window(t.origin(), t.full())?;
+            core.begin_film_window(t.origin()?, t.full())?;
             if !self.settings.enhanced {
                 self.film = Some(SampleFilm::new(&core.g.device, self.size, false)?);
             }

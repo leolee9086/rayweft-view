@@ -1,7 +1,7 @@
 //! 摄像窗口大画幅：光追只保留一个工作块。EXR 直接写块，PNG 每次只拼一条块带。
 use crate::{
     photography::{Settings, srgb},
-    tiled_exr::TiledExr,
+    tiled_exr::{TileLayout, TileRegion, TiledExr},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -30,8 +30,8 @@ pub struct Tiles {
     dir: TempDir,
     full: [u32; 2],
     pub side: u32,
-    halo: u32,
-    nx: u32,
+    layout: TileLayout,
+    current: Option<TileRegion>,
     index: u32,
     count: u32,
     pub pilot: u32,
@@ -42,8 +42,10 @@ impl Tiles {
         let [w, h] = full;
         let dir = tempfile::tempdir_in(path.parent().context("无输出目录")?)?;
         let file = dir.path().join("image.partial");
+        let halo = if s.denoise || s.enhanced { 96 } else { 16 };
+        let layout = TileLayout::new(full, EDGE, halo)?;
         let sink = if s.exr {
-            Sink::Exr(TiledExr::new(&file, full, EDGE)?)
+            Sink::Exr(TiledExr::new(&file, layout)?)
         } else {
             let mut enc = png::Encoder::new(BufWriter::new(File::create_new(file)?), w, h);
             enc.set_color(png::ColorType::Rgb);
@@ -54,18 +56,15 @@ impl Tiles {
                 strip: vec![0; (w * EDGE.min(h) * 3) as usize],
             }
         };
-        let nx = w.div_ceil(EDGE);
-        // 真实邻域而非拼缝混色。神经处理需要更宽的上下文，偏移与块边按 16 对齐。
-        let halo = if s.denoise || s.enhanced { 96 } else { 16 };
         Ok(Self {
             sink: Some(sink),
             dir,
             full,
-            side: EDGE + 2 * halo,
-            halo,
-            nx,
+            side: layout.side(),
+            layout,
+            current: layout.region(0),
             index: 0,
-            count: nx * h.div_ceil(EDGE),
+            count: layout.count(),
             pilot: if cache { PILOT } else { 0 },
             started: false,
         })
@@ -79,27 +78,21 @@ impl Tiles {
     pub fn full(&self) -> [u32; 2] {
         self.full
     }
-    pub fn origin(&self) -> [u32; 2] {
-        [
-            (self.index % self.nx * EDGE).saturating_sub(self.halo),
-            (self.index / self.nx * EDGE).saturating_sub(self.halo),
-        ]
+    pub fn origin(&self) -> Result<[u32; 2]> {
+        Ok(self.current.context("分块已完成")?.origin())
     }
     pub fn push(&mut self, px: &[f32], dest: &Path) -> Result<bool> {
-        let x = self.index % self.nx;
-        let y = self.index / self.nx;
-        let [ox, oy] = self.origin();
-        let left = x * EDGE - ox;
-        let top = y * EDGE - oy;
-        let [w, h] = self.full;
+        let region = self.current.context("已结束分块写出")?;
         match self.sink.as_mut().context("已结束分块写出")? {
-            Sink::Exr(out) => out.push(x, y, px, self.side, [left, top])?,
+            Sink::Exr(out) => out.push(region, px)?,
             Sink::Png { stream, strip } => {
-                let cols = EDGE.min(w - x * EDGE);
-                let rows = EDGE.min(h - y * EDGE);
+                region.validate(px.len())?;
+                let w = self.full[0];
+                let [cols, rows] = region.extent();
+                let [left, top] = region.offset();
                 for j in 0..rows {
                     let src = (((top + j) * self.side + left) * 3) as usize;
-                    let dst = ((j * w + x * EDGE) * 3) as usize;
+                    let dst = ((j * w + region.start_x()) * 3) as usize;
                     for (out, v) in strip[dst..dst + (cols * 3) as usize]
                         .iter_mut()
                         .zip(&px[src..])
@@ -107,12 +100,13 @@ impl Tiles {
                         *out = srgb(*v);
                     }
                 }
-                if x + 1 == self.nx {
+                if region.last_col() {
                     stream.write_all(&strip[..(rows * w * 3) as usize])?;
                 }
             }
         }
         self.index += 1;
+        self.current = self.layout.region(self.index);
         if self.index < self.count {
             return Ok(false);
         }
@@ -125,5 +119,93 @@ impl Tiles {
         ensure!(!dest.try_exists()?, "目标文件已经存在");
         tempfile::TempPath::try_from_path(pending)?.persist_noclobber(dest)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pixel(x: u32, y: u32) -> [f32; 3] {
+        [
+            (x % 251) as f32 / 256.,
+            (y % 241) as f32 / 256.,
+            ((x * 31 + y * 13) % 239) as f32 / 256.,
+        ]
+    }
+    #[test]
+    fn tiled_pixel_baseline() -> Result<()> {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        for [w, h] in [[EDGE * 2, EDGE], [4097, 2161], [EDGE + 1, EDGE + 1]] {
+            for halo in [16, 96] {
+                let mut sinks = Vec::new();
+                for exr in [false, true] {
+                    let ext = if exr { "exr" } else { "png" };
+                    let p = tmp.path().join(format!("{w}-{h}-{halo}.{ext}"));
+                    let t = Tiles::new(
+                        &p,
+                        [w, h],
+                        Settings {
+                            exr,
+                            denoise: halo == 96,
+                            ..Default::default()
+                        },
+                        false,
+                    )?;
+                    sinks.push((p, t));
+                }
+                let side = EDGE + halo * 2;
+                let mut data = vec![-1.; (side * side * 3) as usize];
+                let mut hits = vec![0u8; (w * h) as usize];
+                // 独立按全图像素区间生成真值；邻域哨兵不得出现在任何成片中。
+                for y in (0..h).step_by(EDGE as usize) {
+                    for x in (0..w).step_by(EDGE as usize) {
+                        data.fill(-1.);
+                        let origin = [x.saturating_sub(halo), y.saturating_sub(halo)];
+                        for j in y..h.min(y + EDGE) {
+                            for i in x..w.min(x + EDGE) {
+                                let at = (((j - origin[1]) * side + i - origin[0]) * 3) as usize;
+                                data[at..at + 3].copy_from_slice(&pixel(i, j));
+                                hits[(j * w + i) as usize] += 1;
+                            }
+                        }
+                        for (p, t) in &mut sinks {
+                            assert_eq!(t.origin()?, origin);
+                            assert_eq!(t.push(&data, p)?, x + EDGE >= w && y + EDGE >= h);
+                        }
+                    }
+                }
+                assert!(hits.iter().all(|n| *n == 1));
+                for (p, t) in sinks {
+                    let img = image::open(&p)?;
+                    let exr = p.extension().unwrap() == "exr";
+                    let digest = md5::compute(img.as_bytes());
+                    println!("{} {digest:x}", p.file_name().unwrap().to_string_lossy());
+                    assert_eq!([img.width(), img.height()], t.full());
+                    if exr {
+                        for (x, y, q) in img.into_rgb32f().enumerate_pixels() {
+                            assert_eq!(q.0, pixel(x, y));
+                        }
+                    } else {
+                        for (x, y, q) in img.into_rgb8().enumerate_pixels() {
+                            assert_eq!(q.0, pixel(x, y).map(srgb));
+                        }
+                    }
+                    if let Some(dir) = std::env::var_os("RAYWEFT_TILE_BASELINE") {
+                        let ref_path = Path::new(&dir).join(p.file_name().unwrap());
+                        if std::env::var_os("RAYWEFT_TILE_RECORD").is_some() {
+                            ensure!(!ref_path.exists(), "拒绝覆盖基线");
+                            std::fs::copy(&p, ref_path)?;
+                        } else {
+                            assert_eq!(
+                                image::open(ref_path)?.as_bytes(),
+                                image::open(&p)?.as_bytes(),
+                                "基线不同"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

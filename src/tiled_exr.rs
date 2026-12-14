@@ -5,12 +5,107 @@ use std::{
     io::{BufWriter, Seek, SeekFrom, Write},
     path::Path,
 };
+/// 所有成片路径共用的整数像素布局。只有这里裁定末行、末列和边界邻域。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TileLayout {
+    full: [u32; 2],
+    edge: u32,
+    halo: u32,
+    nx: u32,
+    count: u32,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct TileRegion {
+    layout: TileLayout,
+    index: [u32; 2],
+    origin: [u32; 2],
+    offset: [u32; 2],
+    extent: [u32; 2],
+}
+impl TileLayout {
+    pub fn new(full: [u32; 2], edge: u32, halo: u32) -> Result<Self> {
+        let [w, h] = full;
+        ensure!(edge > 0 && w > 0 && h > 0, "空画幅或块");
+        let nx = w.div_ceil(edge);
+        let count = nx
+            .checked_mul(h.div_ceil(edge))
+            .ok_or_else(|| anyhow::anyhow!("块数溢出"))?;
+        ensure!(
+            edge.checked_add(halo)
+                .and_then(|v| v.checked_add(halo))
+                .is_some(),
+            "邻域溢出"
+        );
+        Ok(Self {
+            full,
+            edge,
+            halo,
+            nx,
+            count,
+        })
+    }
+    pub fn count(self) -> u32 {
+        self.count
+    }
+    pub fn side(self) -> u32 {
+        self.edge + 2 * self.halo
+    }
+    pub fn region(self, id: u32) -> Option<TileRegion> {
+        if id >= self.count {
+            return None;
+        }
+        let index = [id % self.nx, id / self.nx];
+        let start = index.map(|v| v * self.edge);
+        let origin = start.map(|v| v.saturating_sub(self.halo));
+        let offset = start.map(|v| v.min(self.halo));
+        let extent = std::array::from_fn(|k| self.edge.min(self.full[k] - start[k]));
+        Some(TileRegion {
+            layout: self,
+            index,
+            origin,
+            offset,
+            extent,
+        })
+    }
+}
+impl TileRegion {
+    pub fn origin(self) -> [u32; 2] {
+        self.origin
+    }
+    pub fn offset(self) -> [u32; 2] {
+        self.offset
+    }
+    pub fn extent(self) -> [u32; 2] {
+        self.extent
+    }
+    pub fn start_x(self) -> u32 {
+        self.origin[0] + self.offset[0]
+    }
+    pub fn last_col(self) -> bool {
+        self.index[0] + 1 == self.layout.nx
+    }
+    pub fn validate(self, len: usize) -> Result<()> {
+        let [x, y] = self.index;
+        let l = self.layout;
+        let side = l.side();
+        ensure!(
+            x < l.nx
+                && y < l.full[1].div_ceil(l.edge)
+                && self.offset.iter().all(|v| *v <= side - l.edge)
+                && (side as usize)
+                    .checked_mul(side as usize)
+                    .and_then(|n| n.checked_mul(3))
+                    == Some(len),
+            "非法块"
+        );
+        Ok(())
+    }
+}
 pub struct TiledExr {
     out: BufWriter<File>,
     table: u64,
     offsets: Vec<u64>,
-    size: [u32; 2],
-    tile: u32,
+    layout: TileLayout,
 }
 fn attr(out: &mut impl Write, name: &str, kind: &str, bytes: &[u8]) -> Result<()> {
     write!(out, "{name}\0{kind}\0")?;
@@ -19,8 +114,9 @@ fn attr(out: &mut impl Write, name: &str, kind: &str, bytes: &[u8]) -> Result<()
     Ok(())
 }
 impl TiledExr {
-    pub fn new(path: &Path, size: [u32; 2], tile: u32) -> Result<Self> {
-        let [w, h] = size;
+    pub fn new(path: &Path, layout: TileLayout) -> Result<Self> {
+        let [w, h] = layout.full;
+        let tile = layout.edge;
         let mut out = BufWriter::with_capacity(1 << 20, File::create_new(path)?);
         out.write_all(&20000630u32.to_le_bytes())?;
         out.write_all(&0x202u32.to_le_bytes())?;
@@ -48,39 +144,26 @@ impl TiledExr {
         attr(&mut out, "tiles", "tiledesc", &desc)?;
         out.write_all(&[0])?;
         let table = out.stream_position()?;
-        let offsets = vec![0u64; (w.div_ceil(tile) * h.div_ceil(tile)) as usize];
+        let offsets = vec![0u64; layout.count() as usize];
         out.seek(SeekFrom::Current((offsets.len() * 8) as i64))?;
         Ok(Self {
             out,
             table,
             offsets,
-            size,
-            tile,
+            layout,
         })
     }
-    pub fn push(
-        &mut self,
-        x: u32,
-        y: u32,
-        rgb: &[f32],
-        side: u32,
-        [left, top]: [u32; 2],
-    ) -> Result<()> {
-        let t = self.tile;
-        let [width, height] = self.size;
-        ensure!(
-            x < width.div_ceil(t)
-                && y < height.div_ceil(t)
-                && left + t <= side
-                && top + t <= side
-                && rgb.len() == (3 * side * side) as usize,
-            "非法块"
-        );
-        let off = &mut self.offsets[(y * width.div_ceil(t) + x) as usize];
+    pub fn push(&mut self, region: TileRegion, rgb: &[f32]) -> Result<()> {
+        ensure!(region.layout == self.layout, "输出布局不匹配");
+        region.validate(rgb.len())?;
+        let [x, y] = region.index;
+        let [left, top] = region.offset;
+        let [w, h] = region.extent;
+        let side = self.layout.side();
+        let off = &mut self.offsets[(y * self.layout.nx + x) as usize];
         ensure!(*off == 0, "重复块");
         *off = self.out.stream_position()?;
-        let w = t.min(width - x * t);
-        let h = t.min(height - y * t);
+
         for val in [x, y, 0, 0, 12 * w * h] {
             self.out.write_all(&val.to_le_bytes())?;
         }
@@ -116,4 +199,23 @@ impl TiledExr {
         self.out.get_ref().sync_all()?;
         Ok(())
     }
+}
+#[test]
+fn exr_rejects_invalid_tiles() -> Result<()> {
+    let d = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let layout = TileLayout::new([5, 5], 4, 1)?;
+    let mut out = TiledExr::new(&d.path().join("test.exr"), layout)?;
+    let data = [0.; 108];
+    let last = layout.region(3).unwrap();
+    assert_eq!(last.extent(), [1, 1]);
+    assert!(layout.region(4).is_none());
+    assert!(out.push(last, &data[..107]).is_err());
+    assert!(
+        out.push(TileLayout::new([6, 6], 4, 1)?.region(3).unwrap(), &data)
+            .is_err()
+    );
+    out.push(last, &data)?;
+    assert!(out.push(last, &data).is_err());
+    assert!(out.finish().is_err());
+    Ok(())
 }

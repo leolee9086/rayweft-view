@@ -8,7 +8,21 @@
 
 ## 快速上手
 
-将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入静态模型，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
+将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入静态模型，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG，以及通过扩展声明的 DDS。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
+
+### Alpha 45 · 导入插件
+
+按 H，在「导入插件」中搜索扩展名、名称或格式，查看启用状态与本次会话是否已使用。开关在下次打开模型时生效，不改变已打开的场景。设置保存在 %APPDATA%/Rayweft 下，可用 RAYWEFT_SETTINGS_DIR 指定独立配置目录。
+
+```powershell
+./rayweft-view.exe --texture-plugins
+./rayweft-view.exe --texture-plugins disable MSFT_texture_dds
+./rayweft-view.exe --texture-plugins enable MSFT_texture_dds
+```
+
+窗口、CLI 和 MCP 共用内置纹理插件注册表。按 glTF/GLB 纹理引用选择扩展源，不要求同时存在备用 PNG。禁用后可选扩展使用核心备用图，必需扩展不可用时明确报错。链接时发现内置插件，不从模型目录加载 DLL。
+
+支持二维 8 位 DDS（包括 BC7）。保留顶层尺寸和 alpha；兼容设备可直接用 BC7 块预览，光追图集仍使用 RGBA8 并重新生成 mip，须预留显存。高精度 DDS 不静默降精度。镜面光泽工作流读取彩色镜面反射率和光泽度。窗口与无窗口出图共用分块布局，PNG、EXR 不写入工作块邻域。
 
 | 操作 | 功能 |
 | --- | --- |

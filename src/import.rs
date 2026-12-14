@@ -22,7 +22,7 @@ impl ModelFormat for Glb {
         &["glb"]
     }
     fn open(&self, path: &Path) -> Result<Document> {
-        Document::open(path)
+        crate::formats::open_scene(path, &crate::texture_plugins::Catalog::discover())
     }
 }
 #[derive(Default)]
@@ -52,8 +52,27 @@ format_plugin!(Obj, "obj", crate::formats::obj);
 format_plugin!(Gltf, "gltf", crate::formats::gltf);
 format_plugin!(Stl, "stl", crate::formats::stl);
 format_plugin!(Ply, "ply", crate::formats::ply);
-#[derive(Default)]
-pub struct Importers(Vec<Arc<dyn ModelFormat>>);
+pub struct Importers {
+    formats: Vec<Arc<dyn ModelFormat>>,
+    pub textures: Arc<crate::texture_plugins::Catalog>,
+}
+impl Default for Importers {
+    fn default() -> Self {
+        Self {
+            formats: Vec::new(),
+            textures: crate::texture_plugins::Catalog::discover(),
+        }
+    }
+}
+struct SceneFormat(Arc<crate::texture_plugins::Catalog>);
+impl ModelFormat for SceneFormat {
+    fn extensions(&self) -> &'static [&'static str] {
+        &["gltf", "glb"]
+    }
+    fn open(&self, path: &Path) -> Result<Document> {
+        crate::formats::open_scene(path, &self.0)
+    }
+}
 impl Service for Importers {
     const NAME: &'static str = "rayweft/document/importers";
 }
@@ -65,11 +84,13 @@ impl Importers {
                 "重复或空格式：{ext}"
             );
         }
-        self.0.push(Arc::new(plugin));
+        self.formats.push(Arc::new(plugin));
         Ok(())
     }
     pub fn extensions(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.0.iter().flat_map(|p| p.extensions().iter().copied())
+        self.formats
+            .iter()
+            .flat_map(|p| p.extensions().iter().copied())
     }
     pub fn open(&self, path: &Path) -> Result<Document> {
         self.open_reporting(path, &|_| {})
@@ -84,7 +105,7 @@ impl Importers {
             .and_then(|x| x.to_str())
             .context("缺少模型扩展名")?;
         let plugin = self
-            .0
+            .formats
             .iter()
             .find(|p| p.extensions().iter().any(|x| x.eq_ignore_ascii_case(ext)))
             .with_context(|| format!("不支持的模型格式：{ext}"))?;
@@ -106,10 +127,12 @@ impl Plugin for ImportPlugin {
         formats
             .register(crate::archive::Usd)
             .expect("OpenUSD 插件冲突");
-        formats.register(Glb).expect("GLB 插件冲突");
+        formats
+            .register(SceneFormat(formats.textures.clone()))
+            .expect("glTF 插件冲突");
         formats.register(Fbx).expect("FBX 插件冲突");
         formats.register(Obj).expect("OBJ 插件冲突");
-        formats.register(Gltf).expect("glTF 插件冲突");
+
         formats.register(Stl).expect("STL 插件冲突");
         formats.register(Ply).expect("PLY 插件冲突");
         // 便携目录中安装或移除插件后，重启即更新文件过滤器和所有导入入口。

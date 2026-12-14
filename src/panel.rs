@@ -68,6 +68,10 @@ pub struct Progress {
 pub struct Panel {
     pub material: rayweft_material_panel::MaterialPanel,
     pub progress: Option<Progress>,
+    pub texture_plugins: Option<std::sync::Arc<rayweft_view::texture_plugins::Catalog>>,
+    plugins_visible: bool,
+    plugin_filter: String,
+    plugin_message: String,
     pub tools: ToolPanel,
     pub photo: crate::photography::Controls,
     pub browser: crate::browser::Browser,
@@ -119,6 +123,10 @@ impl Panel {
             request_enhancement: None,
             pick: false,
             material: Default::default(),
+            texture_plugins: None,
+            plugins_visible: false,
+            plugin_filter: String::new(),
+            plugin_message: String::new(),
             tools: ToolPanel::default(),
             photo: Default::default(),
             progress: None,
@@ -241,6 +249,12 @@ impl Panel {
                             {
                                 self.tools.visible = !self.tools.visible;
                             }
+                            if ui
+                                .selectable_label(self.plugins_visible, "导入插件")
+                                .clicked()
+                            {
+                                self.plugins_visible = !self.plugins_visible;
+                            }
                             if let Some(snapshot) = &self.enhancement {
                                 let mut requested = snapshot.requested;
                                 let response = ui.checkbox(&mut requested, snapshot.label);
@@ -268,6 +282,53 @@ impl Panel {
                 self.material.show(root.ctx(), layer, rt);
             } else {
                 self.material.cancel();
+            }
+            if let Some(catalog) = &self.texture_plugins {
+                egui::Window::new("导入插件 · glTF 纹理")
+                    .open(&mut self.plugins_visible)
+                    .show(root.ctx(), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.plugin_filter)
+                                .hint_text("搜索名称、扩展或格式"),
+                        );
+                        let query = self.plugin_filter.trim().to_lowercase();
+                        let mut found = false;
+                        for plugin in &catalog.plugins {
+                            if ![plugin.title, plugin.id, plugin.description]
+                                .iter()
+                                .any(|s| s.to_lowercase().contains(&query))
+                            {
+                                continue;
+                            }
+                            found = true;
+                            ui.separator();
+                            let mut on = catalog.enabled(plugin.id);
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut on, plugin.title).changed() {
+                                    self.plugin_message = match catalog.set_enabled(plugin.id, on) {
+                                        Ok(()) => "下次打开模型生效；当前文档保持不变。".into(),
+                                        Err(e) => format!("无法保存：{e:#}"),
+                                    };
+                                }
+                                ui.small(if !on {
+                                    "已禁用"
+                                } else if catalog.active(plugin.id) {
+                                    "本会话已使用"
+                                } else {
+                                    "按需加载"
+                                });
+                            });
+                            ui.monospace(plugin.id);
+                            ui.label(plugin.description);
+                        }
+                        if !found {
+                            ui.label("没有匹配的插件");
+                        }
+                        if let Some(e) = catalog.error() {
+                            ui.colored_label(egui::Color32::LIGHT_RED, e);
+                        }
+                        ui.small(&self.plugin_message);
+                    });
             }
             self.tools.show(root.ctx());
             self.photo

@@ -18,5 +18,6 @@ pub mod native;
 pub mod preview;
 pub mod scene;
 mod sketchup;
+pub mod texture_plugins;
 pub mod trace;
 pub mod view_tools;

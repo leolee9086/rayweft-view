@@ -236,7 +236,15 @@ impl Host {
             .uniform_sky
             .map(rayweft_view::trace::Illumination::UniformSky)
             .unwrap_or_default();
-        let mut trace = Trace::open_lit(gpu, &self.input, camera, size, native.as_ref(), light)?;
+        let resolved = document.render_asset.as_deref().map(|a| a.to_path_buf());
+        let mut trace = Trace::open_lit(
+            gpu,
+            resolved.as_deref().unwrap_or(&self.input),
+            camera,
+            size,
+            native.as_ref(),
+            light,
+        )?;
         let core = &mut trace.core;
         if let Some(fast) = r.fast_bounce {
             core.fast_bounce = fast;
@@ -288,22 +296,20 @@ impl Host {
                 } else {
                     t
                 };
-                let nx = r.width.div_ceil(t);
-                let count = nx * r.height.div_ceil(t);
-                let side = t + 2 * r.halo;
+                let layout = crate::tiled_exr::TileLayout::new([r.width, r.height], t, r.halo)?;
+                let count = layout.count();
+                let side = layout.side();
                 core.resize(side, side)?;
                 let temp = dir.join("partial.exr");
-                let mut writer = crate::tiled_exr::TiledExr::new(&temp, [r.width, r.height], t)?;
+                let mut writer = crate::tiled_exr::TiledExr::new(&temp, layout)?;
                 for j in 0..count {
                     let i = if r.reverse_tiles ^ (second && r.verify_order) {
                         count - 1 - j
                     } else {
                         j
                     };
-                    let (x, y) = (i % nx, i / nx);
-                    let left = (x * t).min(r.halo);
-                    let top = (y * t).min(r.halo);
-                    core.begin_film_window([x * t - left, y * t - top], [r.width, r.height])?;
+                    let region = layout.region(i).context("分块越界")?;
+                    core.begin_film_window(region.origin(), [r.width, r.height])?;
                     let film = crate::sample_film::SampleFilm::new(&d, [side; 2], false)?;
                     for _ in 0..r.frames {
                         ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
@@ -317,7 +323,7 @@ impl Host {
                         ensure!(native, "不支持非原生瓦片");
                     }
                     let layers = film.read(&d, &core.g.queue, r.frames)?;
-                    writer.push(x, y, &layers[0].1, side, [left, top])?;
+                    writer.push(region, &layers[0].1)?;
                 }
                 writer.finish()?;
                 std::fs::rename(

@@ -98,6 +98,7 @@ pub fn export(importer: &Importers, path: &Path, out: &Path, start: Instant) -> 
             Ok((device, queue, preview))
         });
         let mut doc = importer.open(path)?;
+        let asset = doc.render_asset.clone();
         let images = std::mem::take(&mut doc.images);
         let (raster, decoded) = rayon::join(
             || doc.extract(),
@@ -105,7 +106,12 @@ pub fn export(importer: &Importers, path: &Path, out: &Path, start: Instant) -> 
                 use rayon::prelude::*;
                 images
                     .into_par_iter()
-                    .map(|(id, bytes)| Ok((id, image::load_from_memory(&bytes)?.into_rgba8())))
+                    .map(|(id, bytes)| {
+                        Ok((
+                            id,
+                            rayweft_view::scene::preview_pixels(asset.as_deref(), id, &bytes)?,
+                        ))
+                    })
                     .collect::<Result<Vec<_>>>()
             },
         );

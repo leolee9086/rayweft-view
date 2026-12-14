@@ -75,7 +75,7 @@ enum Message {
     Saved(u64, String),
     ImportStage(u64, &'static str),
     Warming(u64),
-    Texture(u64, usize, Result<Arc<image::RgbaImage>>),
+    Texture(u64, usize, Result<rayweft_view::preview::Albedo>),
     Browser(Result<browser::Reply>),
     Sky(u64, Result<Panorama>),
     Traced(u64, Result<Box<Trace>>),
@@ -141,7 +141,7 @@ struct App {
     warming: Option<u64>,
     progress_tick: Instant,
     latest: Arc<std::sync::atomic::AtomicU64>,
-    textures: Vec<(usize, Arc<image::RgbaImage>)>,
+    textures: Vec<(usize, rayweft_view::preview::Albedo)>,
     remaining: usize,
     texture_count: usize,
     texture_logged: bool,
@@ -293,6 +293,10 @@ impl App {
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("invalid model: decoder failed")));
             // native_snapshot 已提取完毕。由导入线程移交原有字节，不等待 UI 完成交换链配置或网格上传。
             let native = result.as_ref().is_ok_and(|m| m.native.is_some());
+            let asset = result
+                .as_ref()
+                .ok()
+                .and_then(|m| m.document.render_asset.clone());
             let images = result
                 .as_mut()
                 .ok()
@@ -315,10 +319,9 @@ impl App {
                 }
                 let img = if native {
                     rayweft_view::trace::decode_embedded(bytes)
+                        .map(rayweft_view::preview::Albedo::Rgba)
                 } else {
-                    image::load_from_memory(&bytes)
-                        .map(|i| Arc::new(i.into_rgba8()))
-                        .map_err(Into::into)
+                    rayweft_view::preview::Albedo::from_source(asset.as_ref(), key, bytes)
                 };
                 if current() {
                     let _ = proxy.send_event(Message::Texture(generation, key, img));
@@ -453,7 +456,7 @@ impl App {
         };
         view.upload(&raster)?;
         for (key, img) in self.textures.drain(..) {
-            view.texture(key, &img);
+            view.texture(key, &img)?;
         }
         let size = view.window.inner_size();
         let (min, max) = (raster.min, raster.max);
@@ -759,7 +762,9 @@ impl ApplicationHandler<Message> for App {
                         if let Some(view) = &mut self.view
                             && self.active.as_ref().is_some_and(|m| m.id == id)
                         {
-                            view.texture(key, &img);
+                            if let Err(e) = view.texture(key, &img) {
+                                return self.fail(el, e);
+                            }
                         } else {
                             self.textures.push((key, img));
                         }
@@ -991,6 +996,9 @@ impl ApplicationHandler<Message> for App {
                 }
             }
             if let Some(panel) = &mut view.panel {
+                panel
+                    .texture_plugins
+                    .get_or_insert_with(|| self.importer.textures.clone());
                 panel.progress = stage.map(|(done, label)| crate::panel::Progress {
                     done,
                     label,
@@ -1686,6 +1694,25 @@ fn run(
     let photography = ctx.try_service::<photography::Photography>()?;
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--texture-plugins")) {
+        if let Some(op) = args.next() {
+            let key = args.next().context("需要扩展 ID")?;
+            anyhow::ensure!(args.next().is_none(), "多余参数");
+            let on = match op.to_str() {
+                Some("enable") => true,
+                Some("disable") => false,
+                _ => anyhow::bail!("使用 enable 或 disable"),
+            };
+            importer
+                .textures
+                .set_enabled(key.to_str().context("无效扩展 ID")?, on)?;
+        }
+        if let Some(error) = importer.textures.error() {
+            anyhow::bail!("插件配置错误：{error}");
+        }
+        println!("{}", importer.textures.list());
+        return Ok(());
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--render")) {
         return headless::once(importer, device_provider, args);
     }

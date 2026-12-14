@@ -36,13 +36,31 @@ pub struct Primitive {
 }
 pub enum RenderAsset {
     File(tempfile::TempPath),
+    Decoded(
+        threert_render::scene::HostModel,
+        Vec<Option<&'static crate::texture_plugins::Plugin>>,
+    ),
 }
 impl RenderAsset {
     pub fn to_path_buf(&self) -> std::path::PathBuf {
         match self {
             Self::File(path) => path.to_path_buf(),
+            Self::Decoded(model, _) => model.uri().into(),
         }
     }
+}
+/// 对宿主已经解码的图像只做上传所需的拷贝，不重新打开 DDS、也不寻找 PNG 替代图。
+pub fn preview_pixels(
+    asset: Option<&RenderAsset>,
+    index: usize,
+    bytes: &[u8],
+) -> Result<image::RgbaImage> {
+    if let Some(RenderAsset::Decoded(m, _)) = asset {
+        let img = m.model().gltf.2.get(index).context("纹理槽越界")?;
+        return image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone())
+            .context("纹理尺寸无效");
+    }
+    Ok(image::load_from_memory(bytes)?.into_rgba8())
 }
 pub struct Document {
     /// 非原生格式的临时渲染资产。后台任务也持有引用，防止切换模型时提前删除。
@@ -70,6 +88,9 @@ impl Document {
         Self::from_gltf(gltf)
     }
     fn from_gltf(gltf: Gltf) -> Result<Self> {
+        Self::build(&gltf, None)
+    }
+    pub(crate) fn build(gltf: &Gltf, resolved: Option<&[Arc<Vec<u8>>]>) -> Result<Self> {
         let (max_vertices, max_indices) = (MAX_VERTICES, MAX_INDICES);
         let bin = gltf.blob.as_deref().context("missing GLB binary chunk")?;
         for ext in gltf.extensions_required() {
@@ -77,6 +98,7 @@ impl Document {
                 matches!(
                     ext,
                     "KHR_materials_ior"
+                        | "KHR_materials_pbrSpecularGlossiness"
                         | "KHR_materials_transmission"
                         | "KHR_materials_emissive_strength"
                         | "KHR_texture_transform"
@@ -101,7 +123,7 @@ impl Document {
             );
         }
         // 按图校验文件头。累计像素数并不代表同时驻留的内存或显存。
-        for image in gltf.images() {
+        for image in gltf.images().filter(|_| resolved.is_none()) {
             let gltf::image::Source::View { view, mime_type } = image.source() else {
                 bail!("expected embedded PNG/JPEG images")
             };
@@ -208,8 +230,11 @@ impl Document {
                             let material = p.material();
                             let mut uv = Vec::new();
                             let mut image = None;
-                            if let Some(info) =
-                                material.pbr_metallic_roughness().base_color_texture()
+                            let sg = material.pbr_specular_glossiness();
+                            if let Some(info) = sg
+                                .as_ref()
+                                .and_then(|s| s.diffuse_texture())
+                                .or_else(|| material.pbr_metallic_roughness().base_color_texture())
                             {
                                 let transform = info.texture_transform();
                                 let channel = transform
@@ -232,7 +257,14 @@ impl Document {
                                         }
                                     }
                                     let src = info.texture().source();
-                                    if let gltf::image::Source::View { view, .. } = src.source() {
+                                    if let Some(all) = resolved {
+                                        images
+                                            .entry(src.index())
+                                            .or_insert_with(|| all[src.index()].clone());
+                                        image = Some(src.index());
+                                    } else if let gltf::image::Source::View { view, .. } =
+                                        src.source()
+                                    {
                                         images.entry(src.index()).or_insert_with(|| {
                                             Arc::new(
                                                 bin[view.offset()..view.offset() + view.length()]
@@ -258,7 +290,9 @@ impl Document {
                                 image,
                                 positions,
                                 indices,
-                                color: material.pbr_metallic_roughness().base_color_factor(),
+                                color: sg.map(|s| s.diffuse_factor()).unwrap_or_else(|| {
+                                    material.pbr_metallic_roughness().base_color_factor()
+                                }),
                                 material: material.index(),
                             });
                         }
