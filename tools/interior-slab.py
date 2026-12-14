@@ -42,7 +42,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--angle", type=int, choices=[0, 45, 60], default=0, help="相机主轴与平板法向夹角（度）")
     args = parser.parse_args()
+    angle = np.deg2rad(args.angle)
     root = args.out
     root.mkdir(parents=True, exist_ok=False)
     thickness = 0.004
@@ -50,7 +52,7 @@ def main():
     # 在各像素中心独立积分：斯涅尔折射、非偏振菲涅耳、斜程吸收。
     # 两侧辐亮度相同，入口反射 R，余下逐程贡献 (1-R)^2 T (RT)^k。
     xy = ((np.arange(256)+0.5)/128-1)*np.tan(np.deg2rad(2.5))
-    ci = 1/np.sqrt(1+xy[:, None]**2+xy[None, :]**2)
+    ci = (np.cos(angle)+xy[None, :]*np.sin(angle))/np.sqrt(1+xy[:, None]**2+xy[None, :]**2)
     n = 1.5
     ct = np.sqrt(1-(1-ci**2)/n**2)
     rs = ((ci-n*ct)/(ci+n*ct))**2
@@ -65,10 +67,11 @@ def main():
         path = root / (name+".gltf")
         path.write_text(json.dumps(model), encoding="utf-8")
         cmd = [str(args.exe), "--render", str(path), str(root), name,
-               "--eye", str(x), "0", str(z+2), "--target", str(x), "0", str(z)]
+               "--eye", str(x+2*np.sin(angle)), "0", str(z+2*np.cos(angle)),
+               "--target", str(x), "0", str(z)]
         cmd += "--vertical-fov 5 --width 256 --height 256 --frames 64 --uniform-sky 1".split()
         cmd += " --bounce-cap 8 --transmission-budget 16 --sample-interfaces --sample-stats --no-fast-bounce".split()
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         with OpenEXR.File(str(root/name/"sample-mean.exr")) as image:
             rgb = image.channels()["RGB"].pixels
             assert rgb.shape == (256,256,3) and np.isfinite(rgb).all()
