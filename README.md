@@ -44,6 +44,10 @@
 
 默认阴影仍沿直线评估，不求折射焦散；有厚度或粗糙界面不是完整体积输运。
 
+### 隔间漏光诊断
+
+`uv run --no-project --with numpy --with OpenEXR --with pillow python tools/partition-leak.py --out target/partition-run` 在同一几何上保留两套机位。`inside-*` 为封闭暗室内零能量参考；其余四帧的针孔恰在两墙交线上，属于主射线零距离自交压力测试，不应将其暗侧条纹解释为普通房间中的缓存漏光。统计源为线性 Film，图像从上至下为单跳、八跳无缓存、八跳仅缓存、默认八跳。
+
 ### 多跳漫反射校验
 
 研究脚本 `uv run --no-project --with numpy --with OpenEXR python tools/parallel-radiosity.py --out target/radiosity-run` 在新目录创建独立夹具：两块 4×4 米平行朗伯板，相距 2 米，反射率 0.8，四周单位天空。以零填充 FFT 计算两板间的形状因子积分，比较 128 和 256 网格及 1、2、4、8 跳硬件测量。无需将 Python 打入发行包。
