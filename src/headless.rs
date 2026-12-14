@@ -343,6 +343,7 @@ impl Host {
             light,
         )?;
         let core = &mut trace.core;
+        core.enable_static_contact_probe();
         if let Some(fast) = r.fast_bounce {
             core.fast_bounce = fast;
         }

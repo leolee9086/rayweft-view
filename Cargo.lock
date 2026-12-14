@@ -3136,7 +3136,6 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "physics-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=5cce6ea88aadcc482859423e90a50c55ac0f4a51#5cce6ea88aadcc482859423e90a50c55ac0f4a51"
 dependencies = [
  "libm",
  "rapier3d",
@@ -4421,7 +4420,6 @@ dependencies = [
 [[package]]
 name = "threert-canvas2d-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=5cce6ea88aadcc482859423e90a50c55ac0f4a51#5cce6ea88aadcc482859423e90a50c55ac0f4a51"
 dependencies = [
  "cosmic-text",
  "image",
@@ -4435,7 +4433,6 @@ dependencies = [
 [[package]]
 name = "threert-render"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=5cce6ea88aadcc482859423e90a50c55ac0f4a51#5cce6ea88aadcc482859423e90a50c55ac0f4a51"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4877,7 +4874,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "voxel-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=5cce6ea88aadcc482859423e90a50c55ac0f4a51#5cce6ea88aadcc482859423e90a50c55ac0f4a51"
 
 [[package]]
 name = "walkdir"
