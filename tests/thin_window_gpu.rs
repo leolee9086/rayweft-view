@@ -2,15 +2,10 @@
 use anyhow::{Result, ensure};
 use std::process::Command;
 
-#[test]
-#[ignore = "需要硬件光追设备"]
-fn thin_window_preserves_projection() -> Result<()> {
-    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
-    let dir = tmp.path();
-    let model = dir.join("pane.gltf");
+fn pane_scene() -> serde_json::Value {
     // 相机 z=2，透明面 z=0，白色发光条 z=-2、宽 2。90° 正方形画幅投影应为 64 像素。
     // 夹具使用与资产完全独立的白光、黑天空，不用房间材质名推断厚度。
-    let scene = serde_json::json!({
+    serde_json::json!({
           "asset": {
             "version": "2.0"
           },
@@ -137,7 +132,65 @@ fn thin_window_preserves_projection() -> Result<()> {
             }
           ],
           "scene": 0
-    });
+    })
+}
+
+// 与原单层投影夹具共用几何，不更改任何外部资产。双面薄片之间能发生往返反射。
+#[test]
+#[ignore = "需要硬件光追设备"]
+fn parallel_panes_energy() -> Result<()> {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let dir = tmp.path();
+    let mut failed = Vec::new();
+    for count in [1u32, 2, 4] {
+        let mut scene = pane_scene();
+        scene["materials"][0]["doubleSided"] = true.into();
+        for k in 1..count {
+            scene["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"mesh":0,"translation":[0,0,-0.35*k as f32]}));
+            scene["scenes"][0]["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push((k + 1).into());
+        }
+        let name = format!("stack-{count}");
+        let model = dir.join(format!("{name}.gltf"));
+        std::fs::write(&model, serde_json::to_vec(&scene)?)?;
+        let output=Command::new(env!("CARGO_BIN_EXE_rayweft-view")).env_remove("THREERT_APPROX")
+            .arg("--render").arg(&model).arg(dir).arg(&name)
+            .args("--eye 0 0 2 --target 0 0 0 --vertical-fov 10 --width 128 --height 128 --uniform-sky 0 --frames 512 --bounce-cap 8 --sample-interfaces --transmission-budget 16 --sample-stats --no-fast-bounce".split_whitespace()).output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let im = image::open(dir.join(&name).join("sample-mean.exr"))?.into_rgb32f();
+        let mut measured = 0.;
+        for y in 32..96 {
+            for x in 32..96 {
+                measured += f64::from(im[(x, y)][0]) / 4096.;
+            }
+        }
+        // 正入射每片 R=1/13、T=12/13。对称无损系统串联时 R/T 相加。
+        let expected = 12. / (12. + f64::from(count));
+        println!("{name}: {measured:.7} vs {expected:.7}");
+        if (measured - expected).abs() > 0.005 {
+            failed.push((count, measured, expected));
+        }
+    }
+    ensure!(failed.is_empty(), "多层透射超差：{failed:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要硬件光追设备"]
+fn thin_window_preserves_projection() -> Result<()> {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let dir = tmp.path();
+    let model = dir.join("pane.gltf");
+    let scene = pane_scene();
     std::fs::write(&model, serde_json::to_vec(&scene)?)?;
     let status=Command::new(env!("CARGO_BIN_EXE_rayweft-view")).env_remove("THREERT_APPROX").arg("--render").arg(&model).arg(dir).arg("window")
         .args("--eye 0 0 2 --target 0 0 0 --vertical-fov 90 --width 256 --height 256 --uniform-sky 0 --frames 96 --bounce-cap 4 --sample-interfaces --transmission-budget 8 --sample-stats --no-fast-bounce".split_whitespace()).status()?;
