@@ -14,6 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--contacts", action="store_true", help="改测接触面及其两侧可精确表示的微小间距")
     args = parser.parse_args()
     root = args.out
     root.mkdir(parents=True, exist_ok=False)
@@ -29,13 +30,22 @@ def main():
     errors = []
     # A 占 [-0.5,0.5]；从 +Z 看，交叠时依次为入 A、入 B、出 A、出 B。
     # 独立给出各介质实际占用的轴向长度，不用渲染器的状态机求参考。
-    for name, z, depth, priorities, lengths in [
+    cases = [
         ("nested", 0., 0.5, [2, 1], [0.5, 0.5]),
         ("outer", 0., 0.5, [1, 2], [1., 0.]),
         ("overlap", -0.5, 1., [1, 2], [1., 0.5]),
         ("reverse", -0.5, 1., [2, 1], [0.5, 1.]),
         ("tie", -0.5, 1., [1, 1], [0.5, 1.]),
-    ]:
+    ]
+    if args.contacts:
+        # B 的前表面在 -0.5 + delta。用 2 的幂让节点平移在 float32 中仍精确，
+        # 排除导出时几何已经被舍入到同一位置。交叠时 A 优先，只扣除 B 被覆盖的部分。
+        cases = []
+        for step in (-32, -1, 0, 1, 32):
+            delta = step * 2.0**-23
+            name = f"gap-{abs(step)}" if step < 0 else (f"overlap-{step}" if step else "touch")
+            cases.append((name, -1. + delta, 1., [1, 2], [1., 1.-max(delta, 0.)]))
+    for name, z, depth, priorities, lengths in cases:
         scene["nodes"] = [dict(mesh=0), dict(mesh=1, scale=[0.7, 0.7, depth], translation=[0, 0, z])]
         for i, mat in enumerate(scene["materials"]):
             ext = mat["extensions"]
@@ -53,7 +63,9 @@ def main():
             assert rgb.shape == expected.shape and np.isfinite(rgb).all()
             error = np.abs(rgb-expected).max()
             errors.append(error)
-            print(name, rgb.mean((0, 1), dtype=float), expected.mean((0, 1)), "max", error, flush=True)
+            bad = np.any(np.abs(rgb-expected) > 0.0001, axis=2).sum()
+            print(name, rgb.mean((0, 1), dtype=float), expected.mean((0, 1)),
+                  "max", error, "failed pixels", bad, flush=True)
     if max(errors) > 0.0001:
         raise SystemExit("合批介质逐像素误差超限")
 
