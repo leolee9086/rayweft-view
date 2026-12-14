@@ -54,7 +54,9 @@
 ```
 
 系数为每米 RGB 非负值，`-1 < g < 1`，优先级为 0–65535，数值小者优先。实际路径长度由网格决定，体积厚度标记不代替几何。使用外部相机、法线朝外、每个边界独立实例。当前未自动验证闭合与相机初始介质，重叠集合最多同时 8 个，失配或溢出会终止该路径。不能把该版本用作复杂嵌套场景的无偏参考。
-仅相函数采样，尚无介质内光源 MIS；直线阴影不模拟穿越折射实体的焦散。散射受路径上限影响，高光学厚度下可能明显失能。不要把低采样验证图当作最终材质效果。
+仅相函数采样，尚无介质内光源 MIS；直线阴影不模拟穿越折射实体的焦散。显式实体内部的碰撞和内反射不消耗普通表面反弹额度，按折射率补偿后的路径权重做俄罗斯轮盘。高光学厚度仍可能有高方差与长尾成本。不要把低采样验证图当作最终材质效果。
+
+`uv run --no-project --with numpy --with trimesh --with OpenEXR --with pillow python tools/interior-furnace.py --out target/furnace-demo`：独立白炉测试，单位均匀环境、无吸收，三档散射系数下球心和环带线性均值应为 1，允许 2% 采样误差。
 
 在项目根目录运行 `uv run --no-project --with numpy --with trimesh --with pillow --with OpenEXR python tools/interior-sphere.py --out target/sss-demo`，对比同一网格的无色、纯吸收和吸收加散射，保留未降噪线性 EXR 与同曝光预览。
 

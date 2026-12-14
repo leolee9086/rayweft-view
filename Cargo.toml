@@ -72,15 +72,15 @@ openusd = "0.9"
 roxmltree = "0.21"
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "exr", "webp"] }
-threert-render = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "031d291dcb43298b31bfba4d2c26926a314b3c31", default-features = false }
+threert-render = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "66d889fffd6f4f082fbfc24f096a51c9c2749e8d", default-features = false }
 wgpu = "30"
 
 # Cargo 只采用根清单的补丁。保持与 renderer/Cargo.toml 一致，
 # 包括增量 TLAS 与定时呈现所需的 wgpu 扩展。
 [patch.crates-io]
 
-glamx = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "031d291dcb43298b31bfba4d2c26926a314b3c31" }
-parry3d = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "031d291dcb43298b31bfba4d2c26926a314b3c31" }
-wgpu = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "031d291dcb43298b31bfba4d2c26926a314b3c31" }
-wgpu-core = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "031d291dcb43298b31bfba4d2c26926a314b3c31" }
-wgpu-hal = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "031d291dcb43298b31bfba4d2c26926a314b3c31" }
+glamx = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "66d889fffd6f4f082fbfc24f096a51c9c2749e8d" }
+parry3d = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "66d889fffd6f4f082fbfc24f096a51c9c2749e8d" }
+wgpu = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "66d889fffd6f4f082fbfc24f096a51c9c2749e8d" }
+wgpu-core = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "66d889fffd6f4f082fbfc24f096a51c9c2749e8d" }
+wgpu-hal = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "66d889fffd6f4f082fbfc24f096a51c9c2749e8d" }
