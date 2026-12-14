@@ -100,6 +100,12 @@ def main():
     for key in ("direct", "inside-1"):
         if results[key]["peak"] > 1e-6:
             raise ValueError(f"{key} 暗室直接光不为零：{results[key]}")
+    # 暗侧必须低于亮侧万分之一；独立检查亮侧，避免整体变暗造成假通过。
+    for key in ("cache", "default"):
+        if results[key]["ratio"] > 1e-4:
+            raise ValueError(f"{key} 跨隔墙污染：{results[key]}")
+        if abs(results[key]["lit"] / results["paths"]["lit"] - 1) > 0.02:
+            raise ValueError(f"{key} 亮侧与显式八跳偏差超过 2%")
 
 
 if __name__ == "__main__":
