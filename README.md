@@ -44,6 +44,12 @@
 
 默认阴影仍沿直线评估，不求折射焦散；有厚度或粗糙界面不是完整体积输运。
 
+### 分量显影对照（研究工具）
+
+在仓库根目录用 `uv run --no-project --with numpy --with OpenEXR --with pillow python tools/denoise-pair.py --source 采样目录 --out 新实验目录`，输入为同时启用 `--guides --signals --sample-stats` 的整帧结果，实验目录与输入须支持同卷硬链接。先检验线性分量重构，再用 CUDA 比较保留自发光或并入镜面两种方案。
+
+再次运行同一命令并追加 `--joint 整图双引导显影目录 --reference 独立种子更高帧数的采样目录 --roi 名称:x,y,宽,高`，对比同曝光的线性和显示误差。需自行保证同一资产、版本及相机；参考仍有噪声。自发光直加可能重新引入亮点，分量方案不作为默认输出。
+
 ### 最终积分噪声定位
 
 整帧 `--sample-stats --signals` 至少两帧时，额外输出两个有符号浮点 EXR 数据容器。`cov-diffuse-specular-emission` 的 RGB 是各分量亮度与总亮度的样本协方差；`cov-direct-variance-residual` 的 RGB 依次为分离直射协方差、总亮度样本方差、总方差减四项之和。复用帧相关，不能除以帧数冒充独立估计误差。通道按 Film 存储归类，镜面含透射，分离直射不是全部直接照明。
