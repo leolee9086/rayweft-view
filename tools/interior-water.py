@@ -39,6 +39,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--contact", choices=["exact", "metric"],
+                        help="直接接触：二进制精确尺寸，或常用 4/80 mm 尺寸")
     args = parser.parse_args()
     root = args.out
     root.mkdir(parents=True, exist_ok=False)
@@ -49,8 +51,11 @@ def main():
     model["materials"].append(copy.deepcopy(model["materials"][0]))
     model["scenes"][0]["nodes"] = [0, 1, 2]
     # R 无吸收，G 只在玻璃吸收，B 只在水中吸收，便于分开归因。
-    glass = (1.52, .004, np.array([0., 80., 0.]))
-    water = (1.333, .08, np.array([0., 0., 12.]))
+    # 接触夹具用二进制可精确表示的尺寸，避免节点变换本身生成微小空气层。
+    wall = 1/256 if args.contact == "exact" else .004
+    depth = 20/256 if args.contact == "exact" else .08
+    glass = (1.52, wall, np.array([0., 80., 0.]))
+    water = (1.333, depth, np.array([0., 0., 12.]))
     for i, (ior, width, rates) in enumerate([glass, water]):
         ext = model["materials"][i]["extensions"]
         ext["KHR_materials_ior"]["ior"] = ior
@@ -63,12 +68,13 @@ def main():
         np.testing.assert_allclose(expected[..., 0], 1., atol=1e-12, rtol=0)
         means = []
         first = None
-        for mm in [0.25, 3.0]:
+        for mm in ([0.] if args.contact else [0.25, 3.0]):
             # 玻璃优先。移动藏在两侧玻璃内部的水面，不得改变 80 mm 有效水程。
             name = f"a{deg}-overlap{round(mm*1000)}um"
-            model["nodes"] = [dict(mesh=0, scale=[1,1,.004], translation=[0,0,z])
-                              for z in [.042,-.042]]
-            model["nodes"].append(dict(mesh=1, scale=[.9,.9,.08+.002*mm]))
+            center = (depth+wall)/2
+            model["nodes"] = [dict(mesh=0, scale=[1,1,wall], translation=[0,0,z])
+                              for z in [center,-center]]
+            model["nodes"].append(dict(mesh=1, scale=[.9,.9,depth+.002*mm]))
             path = root / (name+".gltf")
             path.write_text(json.dumps(model), encoding="utf-8")
             cmd = [str(args.exe), "--render", str(path), str(root), name,
@@ -93,6 +99,8 @@ def main():
             print(name, "mean", means[-1], "bias", error, "rmse", rmse, flush=True)
             if np.max(np.abs(error)) > .002 or rmse.max() > .025:
                 failures.append(name)
+        if args.contact:
+            continue
         drift = np.abs(means[0]-means[1]).max()
         print("drift", deg, drift, flush=True)
         if drift > .001:
