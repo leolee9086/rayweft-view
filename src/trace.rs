@@ -127,11 +127,12 @@ fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
     Ok(())
 }
 /// 标定光源是物理边界条件，不改变材质、相机和光追路径。
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub enum Illumination {
     #[default]
     Studio,
     UniformSky(f32),
+    Rig(std::sync::Arc<crate::light_rig::Rig>, f32),
 }
 fn studio(
     uri: String,
@@ -173,6 +174,23 @@ fn studio(
         )?;
     }
     match light {
+        Illumination::Rig(rig, l) => {
+            ensure!(l.is_finite() && l >= 0., "环境辐亮度必须有限且非负");
+            world.set_environment(from_value(json!({"sky":{"type":"color","color":[1.,1.,1.],"intensity":l,"skyLightIntensity":1.}}))?);
+            // 3 是可编辑环境主灯的固定句柄，空场强度为零，不能覆盖场景太阳。
+            let key = from_value(
+                json!({"type":"directional","color":[1.,1.,1.],"intensity":0.,"angularDiameter":0.,"castShadow":true}),
+            )?;
+            world.set_object(
+                3,
+                "Environment key".into(),
+                None,
+                Kind::Light(key),
+                true,
+                false,
+            )?;
+            rig.install(&mut world)?;
+        }
         Illumination::UniformSky(l) => {
             ensure!(l.is_finite() && l >= 0., "天空辐亮度必须有限且非负");
             world.set_environment(from_value(json!({"sky":{"type":"color","color":[1.,1.,1.],"intensity":l,"skyLightIntensity":1.}}))?);
@@ -262,11 +280,21 @@ impl Trace {
         size: [u32; 2],
         native: Option<&Snapshot>,
     ) -> Result<()> {
+        self.reopen_lit(path, camera, size, native, Illumination::Studio)
+    }
+    pub fn reopen_lit(
+        &mut self,
+        path: &Path,
+        camera: Orbit,
+        size: [u32; 2],
+        native: Option<&Snapshot>,
+        light: Illumination,
+    ) -> Result<()> {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
-        let mut world = studio(name.to_owned(), camera, native, Illumination::Studio)?;
+        let mut world = studio(name.to_owned(), camera, native, light)?;
         self.core.set_background_ev(0.);
         self.core
             .open(&world, path.parent().context("GLB parent")?)?;

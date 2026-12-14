@@ -24,6 +24,23 @@
 
 支持二维 8 位 DDS（包括 BC7）。保留顶层尺寸和 alpha；兼容设备可直接用 BC7 块预览，光追图集仍使用 RGBA8 并重新生成 mip，须预留显存。高精度 DDS 不静默降精度。镜面光泽工作流读取彩色镜面反射率和光泽度。窗口与无窗口出图共用分块布局，PNG、EXR 不写入工作块邻域。
 
+### 静态灯组与 IES（开发版，待硬件画面验收）
+
+在启动参数前指定 **--light-rig 灯组JSON 配光根目录**，可用于窗口、--render 和 --mcp --headless。灯组在启动时固定；使用新模型时仍沿用本次进程的灯组。没有显式环境时，灯组使用零辐亮度背景而不是 Studio 主光。仅解析图中的静态灯光，不自动加载其他模型、动画或环境。
+
+~~~powershell
+./rayweft-view.exe --light-rig lamps.json ./ies ./room.glb
+./rayweft-view.exe --light-rig lamps.json ./ies --render ./room.glb ./renders test01 --frames 64 --sample-stats
+~~~
+
+~~~json
+{"graph":[{"type":"PhotometricLight","profile":"washer.ies","translation":[0,3,0],"rotation":[-0.70710678,0,0,0.70710678],"intensity":1,"tiltDegrees":0}]}
+~~~
+
+- PhotometricLight 直接读取光强网，intensity 是调光倍率，省略为 1。局部 −Z 为光轴，+X 为 C0，+Y 为 C90。旋转是 xyzw 四元数，位置为米。tiltDegrees 是 TILT 的灯泡倾角参数，不是灯具姿态。支持 NONE、INCLUDE 或同目录内外部倾角表。色彩需由场景指定，未提供时白光。
+- Donut 风格的 PointLight / SpotLight 指定 profile 时以峰值归一化并乘场景强度；仅显式 innerAngle / outerAngle 形成额外角度遮罩。光度表按原始非均匀网格双线性插值，不用聚光锥拟合；无配光时普通聚光灯使用其角度参数。缺失指定文件时报错，不替换成默认灯。
+- IES 为远场测量，不足以重建发光面的近场空间分布。数据源来自 [RTXDI-Assets](https://github.com/NVIDIA-RTX/RTXDI-Assets/tree/1da7b749ef0e3fb606ab46dde8e5bfbacd078a02/ies-profiles)，不随包提供。19 份真实样本都是 Type C；Type A/B 仍需实测仪器数据对照，不能把解析测试当作全标准合规认证。
+
 | 操作 | 功能 |
 | --- | --- |
 | 左键拖动 / 右键拖动 / 滚轮 | 环绕 / 平移 / 缩放 |

@@ -147,7 +147,9 @@ impl RenderWait {
         json!({"host_submit_and_control":total-wait,"explicit_wait":wait})
     }
 }
+type Rig = Option<Arc<rayweft_view::light_rig::Rig>>;
 struct Host {
+    rig: Rig,
     importer: Arc<Importers>,
     input: PathBuf,
     root: PathBuf,
@@ -171,6 +173,7 @@ impl Host {
         input: PathBuf,
         root: PathBuf,
         provider: Option<Arc<DeviceProvider>>,
+        rig: Rig,
     ) -> Result<Self> {
         let input = input.canonicalize()?;
         ensure!(input.is_file(), "需要模型文件");
@@ -178,6 +181,7 @@ impl Host {
         Ok(Self {
             input,
             root: root.canonicalize()?,
+            rig,
             provider,
             importer,
             gate: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -277,10 +281,13 @@ impl Host {
             ))?,
         };
         clock.mark("device");
-        let light = r
-            .uniform_sky
-            .map(rayweft_view::trace::Illumination::UniformSky)
-            .unwrap_or_default();
+        let light = if let Some(rig) = &self.rig {
+            rayweft_view::trace::Illumination::Rig(rig.clone(), r.uniform_sky.unwrap_or(0.))
+        } else {
+            r.uniform_sky
+                .map(rayweft_view::trace::Illumination::UniformSky)
+                .unwrap_or_default()
+        };
         let resolved = document.render_asset.as_deref().map(|a| a.to_path_buf());
         let mut trace = Trace::open_lit(
             gpu,
@@ -413,6 +420,9 @@ impl Host {
                 passes.push(json!({"edge":t,"tiles":count,"render_detail_ms":wait.breakdown(pass.stages["render"]),"render_wait_ms":pass.stages["render"],"stage_ms":pass.stages}));
             }
             let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            if let Some(rig) = &self.rig {
+                record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":r.uniform_sky.unwrap_or(0.)});
+            }
             record["scene_diagnostics"] = json!(scene_details);
             clock.finish(&mut record, started);
             std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
@@ -512,6 +522,9 @@ impl Host {
             .save(dir.join("display.png"))?;
         clock.mark("png_write");
         let mut record = json!({"name":r.name,"path":dir,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":r.pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        if let Some(rig) = &self.rig {
+            record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":r.uniform_sky.unwrap_or(0.)});
+        }
         record["scene_diagnostics"] = json!(scene_details);
         clock.finish(&mut record, started);
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
@@ -603,11 +616,12 @@ pub fn once(
     importer: Arc<Importers>,
     provider: Option<Arc<DeviceProvider>>,
     mut args: impl Iterator<Item = std::ffi::OsString>,
+    rig: Rig,
 ) -> Result<()> {
     let input = PathBuf::from(args.next().context("--render <模型> <输出目录> <任务名>")?);
     let root = PathBuf::from(args.next().context("缺少输出目录")?);
     let job = parse_job(args.map(|v| v.to_string_lossy().into_owned()))?;
-    let host = Host::new(importer, input, root, provider)?;
+    let host = Host::new(importer, input, root, provider, rig)?;
     if let Output::Json(record) = host.render(job, &Default::default())? {
         println!("{record}");
     }
@@ -666,8 +680,9 @@ pub async fn serve(
     input: PathBuf,
     root: PathBuf,
     provider: Option<Arc<DeviceProvider>>,
+    rig: Rig,
 ) -> Result<()> {
-    let host = Arc::new(Host::new(importer, input, root, provider)?);
+    let host = Arc::new(Host::new(importer, input, root, provider, rig)?);
     let commands = ctx
         .spawn(PreparedPlugin::from_input(CommandPlugin, ()))
         .await?;

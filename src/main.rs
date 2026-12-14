@@ -147,6 +147,7 @@ struct App {
     texture_logged: bool,
     sky_id: u64,
     lighting: Option<Lighting>,
+    rig: Option<Arc<rayweft_view::light_rig::Rig>>,
     import_stage: &'static str,
     loading: bool,
     queued: Option<PathBuf>,
@@ -359,6 +360,7 @@ impl App {
             return;
         }
         let lighting = self.lighting.clone();
+        let rig = self.rig.clone();
         let prior = self.parked.take();
         let gpu = view.gpu.take();
         let (id, path, camera) = (model.id, model.path.clone(), model.camera);
@@ -389,10 +391,19 @@ impl App {
             let started = Instant::now();
             let build = || -> Result<Box<Trace>> {
                 if let Some(mut trace) = prior {
-                    trace.reopen_asset(&path, camera, dims, native.as_ref())?;
+                    trace.reopen_lit(
+                        &path,
+                        camera,
+                        dims,
+                        native.as_ref(),
+                        rig.map(|r| rayweft_view::trace::Illumination::Rig(r, 0.))
+                            .unwrap_or_default(),
+                    )?;
                     Ok(trace)
                 } else {
-                    let illumination = if let Some(path) = calibration {
+                    let illumination = if let Some(r) = rig {
+                        rayweft_view::trace::Illumination::Rig(r, 0.)
+                    } else if let Some(path) = calibration {
                         let surfaces: Vec<headless::SurfaceBinding> =
                             serde_json::from_slice(&std::fs::read(path)?)?;
                         headless::apply_surfaces(&mut native, &surfaces)?;
@@ -1694,6 +1705,17 @@ fn run(
     let photography = ctx.try_service::<photography::Photography>()?;
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
+    // 只由启动者授权场景与光度目录。MCP 请求不能借助灯具参数打开任意文件。
+    let rig = if first.as_deref() == Some(std::ffi::OsStr::new("--light-rig")) {
+        let path = PathBuf::from(args.next().context("需要灯组 JSON")?);
+        let dir = PathBuf::from(args.next().context("需要配光根目录")?);
+        let rig = rayweft_view::light_rig::Rig::open(&path, &dir)?;
+        eprintln!("rig_lights={} ies_lights={}", rig.count(), rig.profiled);
+        first = args.next();
+        Some(Arc::new(rig))
+    } else {
+        None
+    };
     if first.as_deref() == Some(std::ffi::OsStr::new("--texture-plugins")) {
         if let Some(op) = args.next() {
             let key = args.next().context("需要扩展 ID")?;
@@ -1714,7 +1736,7 @@ fn run(
         return Ok(());
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--render")) {
-        return headless::once(importer, device_provider, args);
+        return headless::once(importer, device_provider, args, rig);
     }
     let stdio = first.as_deref() == Some(std::ffi::OsStr::new("--mcp"));
     if stdio {
@@ -1731,6 +1753,7 @@ fn run(
                 input.into(),
                 root.into(),
                 device_provider,
+                rig,
             ));
         }
     }
@@ -1858,6 +1881,7 @@ fn run(
         texture_logged: false,
         sky_id: 0,
         lighting: None,
+        rig,
         import_stage: "读取模型与材质",
         loading: false,
         queued: None,
