@@ -74,8 +74,8 @@ struct Request {
     #[serde(default)]
     halo: u32,
     height: u32,
-    /// 渲染帧数，不等价于独立样本数。
-    frames: u32,
+    /// 可选帧数上限。未设置时间与帧数时默认 64 帧。
+    frames: Option<u32>,
     /// 生产采样墙钟预算（不含加载、预热、回读和写盘），每批 GPU 完成后检查，帧数仍作硬上限。
     budget_ms: Option<u32>,
     /// 明确给出的表面参数，不通过名字或 alpha 猜测材质类型。
@@ -149,6 +149,28 @@ impl RenderWait {
         json!({"host_submit_and_control":total-wait,"explicit_wait":wait})
     }
 }
+impl Request {
+    fn frame_limit(&self) -> Result<u32> {
+        ensure!(self.budget_ms != Some(0), "采样时间必须大于零");
+        if let Some(n) = self.frames {
+            ensure!((1..=8192).contains(&n), "帧数应在 1–8192 之间");
+            return Ok(n);
+        }
+        // 原生 Film 以 f32 精确计数；时间模式不继承默认 64 帧。
+        Ok(if self.budget_ms.is_some() {
+            1 << 24
+        } else {
+            64
+        })
+    }
+}
+
+// 按已完成吞吐估计剩余工作，逐渐放大批次；避免每帧排空队列。
+fn batch_size(done: u32, elapsed: std::time::Duration, budget: std::time::Duration) -> u32 {
+    let left = budget.saturating_sub(elapsed).as_secs_f64();
+    let estimate = left * f64::from(done) / elapsed.as_secs_f64().max(1e-6);
+    ((estimate * 0.5) as u32).clamp(1, done.clamp(1, 64))
+}
 type Rig = Option<Arc<rayweft_view::light_rig::Rig>>;
 struct Host {
     rig: Rig,
@@ -205,6 +227,7 @@ impl Host {
         })
     }
     fn render(&self, r: Request, stop: &std::sync::atomic::AtomicBool) -> Result<Output> {
+        let cap = r.frame_limit()?;
         let started = Instant::now();
         let mut clock = StageClock::new(started);
         ensure!(
@@ -220,7 +243,6 @@ impl Host {
                 (64..=1024).contains(&t)
                     && (64..=32768).contains(&r.width)
                     && (64..=32768).contains(&r.height)
-                    && (1..=8192).contains(&r.frames)
                     && !r.signals
                     && r.budget_ms.is_none()
                     && r.pilot_frames == 0
@@ -231,7 +253,6 @@ impl Host {
                     && (64..=4096).contains(&r.width)
                     && (64..=4096).contains(&r.height)
                     && u64::from(r.width) * u64::from(r.height) <= 4194304
-                    && (1..=8192).contains(&r.frames)
             },
             "整帧或分块预算无效；分块仅支持固定帧数、无附加信号"
         );
@@ -404,7 +425,7 @@ impl Host {
                     let film = crate::sample_film::SampleFilm::new(&d, [side; 2], false)?;
                     d.poll(wgpu::PollType::wait_indefinitely())?;
                     pass.mark("tile_prepare");
-                    for _ in 0..r.frames {
+                    for _ in 0..cap {
                         ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
                         let mut native = false;
                         core.render_with_inputs(1, None, |e, frame| {
@@ -417,7 +438,7 @@ impl Host {
                     }
                     wait.sync(&d)?;
                     pass.mark("render");
-                    let layers = film.read(&d, &core.g.queue, r.frames)?;
+                    let layers = film.read(&d, &core.g.queue, cap)?;
                     pass.mark("readback");
                     writer.push(region, &layers[0].1)?;
                     drop(layers);
@@ -443,7 +464,7 @@ impl Host {
                 }
                 passes.push(json!({"edge":t,"tiles":count,"render_detail_ms":wait.breakdown(pass.stages["render"]),"render_wait_ms":pass.stages["render"],"stage_ms":pass.stages}));
             }
-            let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":cap,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             if let Some(rig) = &self.rig {
                 record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":if rig.has_sample_sky(){json!("rtxdi-full-sample")}else{json!(r.uniform_sky.unwrap_or(0.))}});
             }
@@ -484,8 +505,10 @@ impl Host {
         let budget = r
             .budget_ms
             .map(|ms| std::time::Duration::from_millis(ms.into()));
-        let mut next_check = 4;
-        for _ in 0..r.frames {
+        let mut next_check = 1;
+        let mut checks = 0u32;
+        let mut synced = 0;
+        for _ in 0..cap {
             ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
             if let Some(film) = &film {
                 let mut native = false;
@@ -504,17 +527,18 @@ impl Host {
                 && frames == next_check
             {
                 wait.sync(&d)?;
+                checks += 1;
+                synced = frames;
                 let elapsed = sampling.elapsed();
                 if elapsed >= limit {
                     break;
                 }
-                // 远离截止点分批提交，临近预算按单帧检测，记录实际耗时而非标称值。
-                let left = (limit - elapsed).as_secs_f64() / elapsed.as_secs_f64().max(1e-6)
-                    * f64::from(frames);
-                next_check += ((left * 0.5) as u32).clamp(1, 16);
+                next_check += batch_size(frames, elapsed, limit);
             }
         }
-        wait.sync(&d)?;
+        if synced != frames {
+            wait.sync(&d)?;
+        }
         clock.mark("render");
         std::fs::create_dir(&dir)?;
         clock.mark("output_prepare");
@@ -547,7 +571,17 @@ impl Host {
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
         clock.mark("png_write");
-        let mut record = json!({"name":r.name,"path":dir,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":r.pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        let mut record = json!({"name":r.name,"path":dir,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":r.pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        record["budget_checks"] = json!(checks);
+        let actual = clock.stages["render"];
+        record["stop_reason"] = json!(if r.budget_ms.is_some_and(|ms| actual >= f64::from(ms)) {
+            "time_budget"
+        } else if r.frames.is_none() && budget.is_some() {
+            "sample_counter_limit"
+        } else {
+            "frame_cap"
+        });
+        record["budget_overrun_ms"] = json!(r.budget_ms.map(|ms| (actual - f64::from(ms)).max(0.)));
         if let Some(rig) = &self.rig {
             record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":if rig.has_sample_sky(){json!("rtxdi-full-sample")}else{json!(r.uniform_sky.unwrap_or(0.))}});
         }
@@ -595,8 +629,7 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
 }
 // CLI 只做参数转换，与 render_frame 共享 Request、校验和渲染器。
 fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
-    let mut job =
-        json!({"name":args.next().context("缺少任务名")?,"width":960,"height":540,"frames":64});
+    let mut job = json!({"name":args.next().context("缺少任务名")?,"width":960,"height":540});
     while let Some(arg) = args.next() {
         let key = arg
             .strip_prefix("--")
@@ -658,6 +691,21 @@ pub fn once(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+    #[test]
+    fn time_budget_is_independent() {
+        let limit = |s: &str| {
+            parse_job(s.split_whitespace().map(str::to_owned))
+                .unwrap()
+                .frame_limit()
+        };
+        assert_eq!(limit("job").unwrap(), 64);
+        assert_eq!(limit("job --budget-ms 5000").unwrap(), 1 << 24);
+        assert_eq!(limit("job --budget-ms 5000 --frames 9").unwrap(), 9);
+        assert!(limit("job --budget-ms 0").is_err());
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(batch_size(128, ms(300), ms(5000)), 64);
+        assert_eq!(batch_size(128, ms(4999), ms(5000)), 1);
+    }
     #[test]
     fn stage_times_do_not_overlap() {
         let start = Instant::now();

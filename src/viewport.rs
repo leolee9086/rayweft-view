@@ -531,6 +531,9 @@ impl Viewport {
             self.last_camera = Some(*camera);
         }
         let settled = self.settled();
+        if settled && let Some(job) = self.shot.as_mut() {
+            job.tick(true);
+        }
         if let Some(trace) = self.trace.as_mut().filter(|_| self.enabled) {
             let (pose, dim) = self
                 .shot
@@ -582,6 +585,11 @@ impl Viewport {
                 let preparing = self.enhancement.as_ref().is_some_and(|p| p.pending());
                 let mut enhanced = None;
                 let mut sampled = false;
+                if let Some(job) = self.shot.as_mut() {
+                    job.begin_tick(
+                        job.settings.enhanced && preparing && self.enhancement.is_some(),
+                    );
+                }
                 trace.core.render_with_inputs(1, None, |encoder, frame| {
                     if let Some(job) = self.shot.as_ref()
                         && let Some(film) = job.film.as_ref()
@@ -649,10 +657,11 @@ impl Viewport {
                         sampled = enhanced.is_some();
                     }
                     job.done += u32::from(sampled);
+                    job.tick(false);
                     if let Some(p) = self.panel.as_mut() {
                         p.photo.progress = Some(job.progress());
                     }
-                    if !sampled || job.done == job.settings.frames {
+                    if !sampled || job.finished() {
                         let mut job = self.shot.take().unwrap();
                         self.samples = 0;
                         let result = if sampled {

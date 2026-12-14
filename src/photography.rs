@@ -26,6 +26,8 @@ impl Plugin for PhotographyPlugin {
 
 #[derive(Clone, Copy)]
 pub struct Settings {
+    pub timed: bool,
+    pub seconds: u32,
     pub frames: u32,
     pub exr: bool,
     pub ev: f32,
@@ -41,6 +43,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            timed: false,
+            seconds: 60,
             frames: 256,
             enhanced: false,
             bounces: 8,
@@ -88,7 +92,7 @@ impl Controls {
                 if let Some((done, total)) = self.progress {
                     ui.add(
                         egui::ProgressBar::new(done as f32 / total as f32)
-                            .text(format!("正在积分 {done} / {total}")),
+                            .text(if self.settings.timed {format!("正在积分 {:.1} / {} 秒",done as f64/1000.,total/1000)}else{format!("正在积分 {done} / {total}")}),
                     );
                     ui.label(format!("第 {} / {} 张", self.sequence.0, self.sequence.1));
                     ui.small("出图机位已锁定。更换场景或修改材质、灯光将取消后续出图，已完成文件保留。");
@@ -192,16 +196,27 @@ impl Controls {
                         self.settings.resolution = Some(dim);
                     }
                 });
-                let valid=dim.iter().all(|n|*n>0 && *n<=32768);
+                let valid=dim.iter().all(|n|*n>0 && *n<=32768) && !(self.settings.timed && crate::photo_tiles::tiled(dim));
                 if crate::photo_tiles::tiled(dim){
                     let n=dim[0].div_ceil(crate::photo_tiles::EDGE)*dim[1].div_ceil(crate::photo_tiles::EDGE);
-                    ui.label(format!("自动分块 · {n} 块 · 每块 {} 帧",self.settings.frames));
+                    if self.settings.timed {ui.label("分块出图请切换到按帧数，保证各块采样量一致。");} else {ui.label(format!("自动分块 · {n} 块 · 每块 {} 帧",self.settings.frames));}
                     if self.settings.exr{ui.small(format!("RGB32F 约 {:.2} GiB",dim[0] as f64 * dim[1] as f64 *12. /1073741824.));}
                     if self.settings.enhanced||self.settings.denoise {ui.small("增强和降噪使用真实重叠邻域，局部推理与全幅推理可能有差异。");}
                 }
                 if dim[0] as u64 * h as u64 != dim[1] as u64 * w as u64 {
                     ui.small("画幅比例已改变，保持垂直视角，左右取景范围会变化。");
                 }
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.settings.timed,false,"按帧数");
+                    ui.selectable_value(&mut self.settings.timed,true,"按时间");
+                });
+                if self.settings.timed {
+                    ui.horizontal(|ui| {
+                        ui.label("每个机位采样");
+                        ui.add(egui::DragValue::new(&mut self.settings.seconds).range(1..=u32::MAX).suffix(" 秒"));
+                    });
+                    ui.small("不含暂停、降噪与保存。到时停止提交，已提交的工作仍需完成。");
+                } else {
                 ui.horizontal(|ui| {
                     for (name, n) in [
                         ("草稿 16", 16),
@@ -219,6 +234,7 @@ impl Controls {
                     ui.label("采样帧数");
                     ui.add(egui::DragValue::new(&mut self.settings.frames).range(1..=16777216));
                 });
+                }
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.settings.exr, false, "PNG · sRGB");
                     ui.selectable_value(&mut self.settings.exr, true, "EXR · RGB32F");
@@ -271,6 +287,7 @@ impl Controls {
 }
 
 pub struct Shot {
+    clock: ShotClock,
     pub camera: Orbit,
     previous: (u32, bool, bool, u8, bool),
     pub index: usize,
@@ -321,6 +338,10 @@ impl Photography {
         );
         let full = settings.resolution.unwrap_or(size);
         ensure!(
+            !settings.timed || (settings.seconds > 0 && !crate::photo_tiles::tiled(full)),
+            "时间模式需要正秒数且为整帧输出"
+        );
+        ensure!(
             full.iter().all(|n| (1..=32768).contains(n)),
             "输出边长应在1到32768之间"
         );
@@ -357,6 +378,7 @@ impl Photography {
             index: 1,
             pending: Default::default(),
             camera,
+            clock: ShotClock::default(),
             done: 0,
             settings,
             tiles,
@@ -436,7 +458,57 @@ pub enum Preparation {
     Training,
     Ready,
 }
+// 窗口本身受交换链节流；复用逐帧进度更新，不为计时等待 GPU。
+#[derive(Default)]
+struct ShotClock {
+    started: Option<std::time::Instant>,
+    elapsed: std::time::Duration,
+    ms: u64,
+}
+impl ShotClock {
+    fn update(&mut self, now: std::time::Instant, paused: bool) {
+        if let Some(t) = self.started.take() {
+            self.elapsed += now.saturating_duration_since(t);
+        }
+        self.ms = self.elapsed.as_millis() as u64;
+        if !paused {
+            self.started = Some(now);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shot_clock_excludes_pause() {
+    let mut c = ShotClock::default();
+    let t = std::time::Instant::now();
+    let at = |ms| t + std::time::Duration::from_millis(ms);
+    c.update(t, false);
+    c.update(at(200), true);
+    c.update(at(3000), true);
+    c.update(at(4000), false);
+    c.update(at(4800), false);
+    assert_eq!(c.ms, 1000);
+}
+
 impl Shot {
+    pub fn begin_tick(&mut self, paused: bool) {
+        if paused || self.clock.started.is_none() {
+            self.tick(paused);
+        }
+    }
+    pub fn tick(&mut self, paused: bool) {
+        if self.settings.timed {
+            self.clock.update(std::time::Instant::now(), paused);
+        }
+    }
+    pub fn finished(&self) -> bool {
+        if self.settings.timed {
+            self.clock.ms >= u64::from(self.settings.seconds) * 1000 || self.done >= 1 << 24
+        } else {
+            self.done >= self.settings.frames
+        }
+    }
     pub fn restore(&self, trace: &mut Trace) {
         let core = &mut trace.core;
         if self.tiles.is_some() {
@@ -467,6 +539,7 @@ impl Shot {
             self.film = Some(SampleFilm::new(&trace.core.g.device, self.size, false)?);
         }
         self.done = 0;
+        self.clock = ShotClock::default();
         self.camera = camera;
         self.path = path;
         self.index += 1;
@@ -477,6 +550,9 @@ impl Shot {
         (self.index, self.index + self.pending.len())
     }
     pub fn progress(&self) -> (u64, u64) {
+        if self.settings.timed {
+            return (self.clock.ms, u64::from(self.settings.seconds) * 1000);
+        }
         self.tiles
             .as_ref()
             .map_or((self.done.into(), self.settings.frames.into()), |t| {
