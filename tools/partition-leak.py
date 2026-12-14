@@ -96,6 +96,10 @@ def main():
     linear = np.clip(np.vstack(images),0,1)
     srgb = np.where(linear <= 0.0031308,12.92*linear,1.055*linear**(1/2.4)-0.055)
     Image.fromarray(np.rint(255*srgb).astype(np.uint8)).save(root/"panels.png")
+    # 只对物理零值的一跳设门槛。多跳缓存串光单独报告，不能混进首段裁剪验收。
+    for key in ("direct", "inside-1"):
+        if results[key]["peak"] > 1e-6:
+            raise ValueError(f"{key} 暗室直接光不为零：{results[key]}")
 
 
 if __name__ == "__main__":
