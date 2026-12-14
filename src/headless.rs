@@ -87,6 +87,8 @@ struct Request {
     vertical_fov: Option<f32>,
     #[serde(default)]
     signals: bool,
+    #[serde(default)]
+    guides: bool,
     /// 标定用恒定天空辐亮度。指定时移除影棚方向光。
     uniform_sky: Option<f32>,
     /// 诊断用的反弹上限，仍受光追预设本身的上限约束。
@@ -236,6 +238,10 @@ impl Host {
         ensure!(
             r.uniform_sky.is_none() || !self.rig.as_ref().is_some_and(|rig| rig.has_sample_sky()),
             "不能同时指定均匀天空与 RTXDI 程序天空"
+        );
+        ensure!(
+            !r.guides || (r.sample_stats && r.tile.is_none()),
+            "引导通道需要整帧 --sample-stats"
         );
         ensure!(!r.verify_order || r.cache_pilot > 0, "顺序验证需要先导快照");
         ensure!(
@@ -451,10 +457,11 @@ impl Host {
         let film = if r.sample_stats {
             // 单帧有均值但无样本方差；SampleFilm::read 仅在 n>=2 时输出方差。
             core.path_film = true;
-            Some(crate::sample_film::SampleFilm::new(
+            Some(crate::sample_film::SampleFilm::with_guides(
                 &core.g.device,
                 size,
                 r.signals,
+                r.guides,
             )?)
         } else {
             None
@@ -544,6 +551,7 @@ impl Host {
         if let Some(rig) = &self.rig {
             record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":if rig.has_sample_sky(){json!("rtxdi-full-sample")}else{json!(r.uniform_sky.unwrap_or(0.))}});
         }
+        record["guides"] = json!(r.guides);
         record["transport"] = transport_settings(core, false);
         record["scene_diagnostics"] = json!(scene_details);
         clock.finish(&mut record, started);
@@ -597,7 +605,7 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
         let mut take = || args.next().with_context(|| format!("{arg} 缺少参数"));
         let val = match key.as_str() {
             "signals" | "sample_stats" | "sample_interfaces" | "reverse_tiles" | "verify_order"
-            | "fast_bounce" => json!(true),
+            | "guides" | "fast_bounce" => json!(true),
             "no_fast_bounce" => {
                 job["fast_bounce"] = json!(false);
                 continue;

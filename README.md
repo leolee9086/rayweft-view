@@ -46,6 +46,10 @@
 
 ### 从线性 EXR 显影（开发版）
 
+整帧 `--render` 使用 `--sample-stats --guides`（MCP 对应 `sample_stats`、`guides`）会从同一组原生 GPU 样本累积反照率和世界法线，输出 `guide-albedo.exr` 与 `guide-normal.exr`。可与 `--signals` 并用，额外占用每像素 32 字节统计缓冲。
+
+`rayweft-view.exe --develop --guides ./任务目录/sample-mean.exr ./引导显影目录` 要求同目录内的两个引导文件与原图来自同一任务。只检查尺寸及数值，不验证外部文件的相机姿态；不要混用任务。按有噪辅助层处理，不把玻璃后所有物体视为已正确引导。当前此选项不改变窗口和分块输出。
+
 `rayweft-view.exe --develop ./sample-mean.exr ./新输出目录` 直接使用已积分的线性 RGB EXR，调用完整包内的 CUDA OIDN RT high（仅颜色），不重新渲染。末尾可追加曝光补偿档数，例如 `5`，否则用原图亮度直方图 80%–95% 区间测光。
 输出未曝光的 `denoised.exr`、共享曝光与白点的 `raw.png` 和 `final.png`、记录后端与时间的 `develop.json`。曝光只用于观看，测量仍以输入 EXR 为准；降噪均值不能替代物理参考。目录必须不存在。
 

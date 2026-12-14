@@ -1706,6 +1706,8 @@ fn run(
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("--develop")) {
+        let mut args = args.peekable();
+        let guided = args.next_if(|v| v == "--guides").is_some();
         let source = PathBuf::from(args.next().context("缺少线性 EXR")?);
         let out = PathBuf::from(args.next().context("缺少新输出目录")?);
         let ev = args
@@ -1713,7 +1715,7 @@ fn run(
             .map(|x| x.to_string_lossy().parse::<f32>())
             .transpose()?;
         anyhow::ensure!(args.next().is_none(), "显影参数过多");
-        return final_denoise::develop(&source, &out, ev);
+        return final_denoise::develop(&source, &out, ev, guided);
     }
     // 只由启动者授权场景与光度目录。MCP 请求不能借助灯具参数打开任意文件。
     let rig = if first.as_deref() == Some(std::ffi::OsStr::new("--light-rig")) {

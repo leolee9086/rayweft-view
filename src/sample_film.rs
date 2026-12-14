@@ -8,10 +8,26 @@ pub struct SampleFilm {
     moments: w::Buffer,
     size: [u32; 2],
     signals: bool,
+    guides: bool,
 }
 impl SampleFilm {
     pub fn new(d: &w::Device, size: [u32; 2], signals: bool) -> Result<Self> {
-        let bytes = u64::from(size[0]) * u64::from(size[1]) * if signals { 96 } else { 32 };
+        Self::with_guides(d, size, signals, false)
+    }
+    pub fn with_guides(d: &w::Device, size: [u32; 2], signals: bool, guides: bool) -> Result<Self> {
+        // 直接从同一次光线采样读取属性；不借用末帧或经过时域混合的屏幕引导。
+        let mut layers = Vec::new();
+        if signals {
+            layers.extend(["diffuse", "specular", "emission", "lighting"]);
+        }
+        if guides {
+            layers.extend([
+                "clamp(px.albedo.rgb,vec3<f32>(0.),vec3<f32>(1.))",
+                "clamp(px.normal.xyz,vec3<f32>(-1.),vec3<f32>(1.))",
+            ]);
+        }
+        let n = layers.len();
+        let bytes = u64::from(size[0]) * u64::from(size[1]) * (32 + 16 * n as u64);
         ensure!(
             bytes <= d.limits().max_storage_buffer_binding_size,
             "样本统计超出设备绑定限制"
@@ -51,13 +67,13 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
     let next=prev.mean.rgb+delta/count;
     film[i].mean=vec4<f32>(next,count);
     film[i].m2=vec4<f32>(prev.m2.rgb+delta*(radiance-next),0.);
-}"#.replace("AOV_FIELDS",if signals {"layers:array<vec4<f32>,4>,"}else{""})
-.replace("AOV_WRITE",if signals {r#"
-    let layers=array<vec3<f32>,4>(diffuse,specular,emission,lighting);
-    for(var j=0u;j<4u;j++) {
+}"#.replace("AOV_FIELDS",&if n>0 {format!("layers:array<vec4<f32>,{n}>,")}else{String::new()})
+.replace("AOV_WRITE",if n>0 {r#"
+    let layers=array<vec3<f32>,NUM>(LAYERS);
+    for(var j=0u;j<NUMu;j++) {
         let old=prev.layers[j].rgb;
         film[i].layers[j]=vec4<f32>(old+(layers[j]-old)/count,0.);
-    }"#}else{""}).into(),
+    }"#}else{""}).replace("NUM",&n.to_string()).replace("LAYERS",&layers.join(",")).into(),
             ),
         });
         let pipeline = d.create_compute_pipeline(&w::ComputePipelineDescriptor {
@@ -73,6 +89,7 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
             moments,
             size,
             signals,
+            guides,
         })
     }
     pub fn encode(
@@ -128,21 +145,17 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
         d.poll(w::PollType::wait_indefinitely())?;
         rx.recv()??;
         let view = dst.slice(..).get_mapped_range()?;
-        let stride = if self.signals { 24 } else { 8 };
+        let mut names = vec!["sample-mean", "sample-variance"];
+        if self.signals {
+            names.extend(["diffuse", "specular", "emission", "direct"]);
+        }
+        if self.guides {
+            names.extend(["guide-albedo", "guide-normal"]);
+        }
+        let stride = names.len() * 4;
         let mut out = Vec::new();
         // 直接从交错数据提取，不以颜色相减重建漫反射。
-        for (channel, name) in [
-            "sample-mean",
-            "sample-variance",
-            "diffuse",
-            "specular",
-            "emission",
-            "direct",
-        ]
-        .iter()
-        .enumerate()
-        .take(stride / 4)
-        {
+        for (channel, name) in names.iter().enumerate() {
             if channel == 1 && n < 2 {
                 continue;
             }

@@ -9,11 +9,21 @@ pub enum Device {
 }
 
 pub fn filter(
+    data: Vec<f32>,
+    size: [u32; 2],
+    directory: &std::path::Path,
+    device: Device,
+    tiled: bool,
+) -> Result<(Vec<f32>, &'static str)> {
+    filter_guided(data, size, directory, device, tiled, None)
+}
+fn filter_guided(
     mut data: Vec<f32>,
     [w, h]: [u32; 2],
     directory: &std::path::Path,
     device: Device,
     tiled: bool,
+    guides: Option<&std::path::Path>,
 ) -> Result<(Vec<f32>, &'static str)> {
     let start = std::time::Instant::now();
     let exe = std::env::current_exe()?
@@ -23,14 +33,29 @@ pub fn filter(
     ensure!(exe.is_file(), "未安装 OIDN，请解压完整包或关闭最终降噪");
     let tmp = tempfile::tempdir_in(directory)?;
     let stride = w as usize * 3;
-    {
-        let mut out =
-            std::io::BufWriter::new(std::fs::File::create_new(tmp.path().join("source.pfm"))?);
+    let write = |name: &str, data: &[f32]| -> Result<()> {
+        ensure!(
+            data.len() == stride * h as usize && data.iter().all(|v| v.is_finite()),
+            "非法浮点图像 {name}"
+        );
+        let mut out = std::io::BufWriter::new(std::fs::File::create_new(tmp.path().join(name))?);
         writeln!(out, "PF\n{w} {h}\n-1.0")?;
         for row in data.chunks_exact(stride).rev() {
             out.write_all(bytemuck::cast_slice(row))?;
         }
         out.flush()?;
+        Ok(())
+    };
+    write("source.pfm", &data)?;
+    if let Some(root) = guides {
+        for (name, min) in [("albedo", 0.), ("normal", -1.)] {
+            let aux = image::open(root.join(format!("guide-{name}.exr")))?.into_rgb32f();
+            ensure!(
+                aux.dimensions() == (w, h) && aux.as_raw().iter().all(|x| (min..=1.).contains(x)),
+                "引导尺寸或数值范围错误：{name}"
+            );
+            write(&format!("{name}.pfm"), aux.as_raw())?;
+        }
     }
     // 失败时使用独立输出名，永不消费上一次尝试留下的部分像素。
     let run = |backend: &str, data: &mut [f32]| -> Result<()> {
@@ -44,6 +69,10 @@ pub fn filter(
         // 分块时不可逐块自动估计亮度；统一 HDR 输入标尺，防止局部增益跳变。
         if tiled {
             cmd.args(["--input_scale", "1"]);
+        }
+        // 这些是抖动采样的均值，不能宣称无噪声。
+        if guides.is_some() {
+            cmd.args(["--alb", "albedo.pfm", "--nrm", "normal.pfm"]);
         }
         let result = cmd
             .current_dir(tmp.path())
@@ -100,7 +129,12 @@ pub fn filter(
 }
 
 /// 从已保存的线性 Film 显影，不重新采样，不改写源 EXR。仅在显示副本使用测光。
-pub fn develop(source: &std::path::Path, out: &std::path::Path, ev: Option<f32>) -> Result<()> {
+pub fn develop(
+    source: &std::path::Path,
+    out: &std::path::Path,
+    ev: Option<f32>,
+    guided: bool,
+) -> Result<()> {
     use image::{DynamicImage, ImageFormat, Rgb32FImage};
     let reader = image::ImageReader::open(source)?.with_guessed_format()?;
     ensure!(
@@ -117,7 +151,19 @@ pub fn develop(source: &std::path::Path, out: &std::path::Path, ev: Option<f32>)
     ensure!(gain.is_finite() && gain > 0., "曝光超出有效范围");
     std::fs::create_dir(out).context("请指定不存在的新显影目录")?;
     let start = std::time::Instant::now();
-    let (pixels, backend) = filter(raw.as_raw().clone(), [w, h], out, Device::Cuda, false)?;
+    let guides = if guided {
+        Some(source.parent().context("源目录缺失")?)
+    } else {
+        None
+    };
+    let (pixels, backend) = filter_guided(
+        raw.as_raw().clone(),
+        [w, h],
+        out,
+        Device::Cuda,
+        false,
+        guides,
+    )?;
     let denoise_ms = start.elapsed().as_secs_f64() * 1000.;
     let filtered = Rgb32FImage::from_raw(w, h, pixels).context("降噪画幅不符")?;
     let publish = |image: DynamicImage, name: &str, format: ImageFormat| -> Result<()> {
@@ -141,7 +187,7 @@ pub fn develop(source: &std::path::Path, out: &std::path::Path, ev: Option<f32>)
         "denoised.exr",
         ImageFormat::OpenExr,
     )?;
-    let info = serde_json::json!({"source":source,"size":[w,h],"backend":backend,"filter":"OIDN RT HDR high color-only","denoise_ms":denoise_ms,"display_ev":gain.log2(),"gain":gain,"auto":ev.is_none(),"white_point":3.0});
+    let info = serde_json::json!({"source":source,"size":[w,h],"backend":backend,"filter":"OIDN RT HDR high","guides":guided,"denoise_ms":denoise_ms,"display_ev":gain.log2(),"gain":gain,"auto":ev.is_none(),"white_point":3.0});
     std::fs::write(out.join("develop.json"), serde_json::to_vec_pretty(&info)?)?;
     println!("{info}");
     Ok(())
