@@ -219,6 +219,10 @@ impl Host {
             },
             "整帧或分块预算无效；分块仅支持固定帧数、无附加信号"
         );
+        ensure!(
+            r.uniform_sky.is_none() || !self.rig.as_ref().is_some_and(|rig| rig.has_sample_sky()),
+            "不能同时指定均匀天空与 RTXDI 程序天空"
+        );
         ensure!(!r.verify_order || r.cache_pilot > 0, "顺序验证需要先导快照");
         ensure!(
             r.halo <= 64 && (r.tile.is_some() || r.halo == 0),
@@ -421,7 +425,7 @@ impl Host {
             }
             let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             if let Some(rig) = &self.rig {
-                record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":r.uniform_sky.unwrap_or(0.)});
+                record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":if rig.has_sample_sky(){json!("rtxdi-full-sample")}else{json!(r.uniform_sky.unwrap_or(0.))}});
             }
             record["scene_diagnostics"] = json!(scene_details);
             clock.finish(&mut record, started);
@@ -523,7 +527,7 @@ impl Host {
         clock.mark("png_write");
         let mut record = json!({"name":r.name,"path":dir,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":r.pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
         if let Some(rig) = &self.rig {
-            record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":r.uniform_sky.unwrap_or(0.)});
+            record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":if rig.has_sample_sky(){json!("rtxdi-full-sample")}else{json!(r.uniform_sky.unwrap_or(0.))}});
         }
         record["scene_diagnostics"] = json!(scene_details);
         clock.finish(&mut record, started);

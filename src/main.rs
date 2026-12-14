@@ -1710,8 +1710,19 @@ fn run(
         let path = PathBuf::from(args.next().context("需要灯组 JSON")?);
         let dir = PathBuf::from(args.next().context("需要配光根目录")?);
         let rig = rayweft_view::light_rig::Rig::open(&path, &dir)?;
-        eprintln!("rig_lights={} ies_lights={}", rig.count(), rig.profiled);
         first = args.next();
+        let rig = if first.as_deref() == Some(std::ffi::OsStr::new("--rtxdi-sky")) {
+            first = args.next();
+            rig.with_sample_sky()?
+        } else {
+            rig
+        };
+        eprintln!(
+            "rig_lights={} ies_lights={} rtxdi_sky={}",
+            rig.count(),
+            rig.profiled,
+            rig.has_sample_sky()
+        );
         Some(Arc::new(rig))
     } else {
         None

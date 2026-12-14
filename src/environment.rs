@@ -30,6 +30,51 @@ pub struct Lighting {
     pub linked: bool,
 }
 impl Panorama {
+    /// RTXDI FullSample 环境参考（Donut 52efbe37）。这是兼容预设，不是物理日光模型。
+    pub(crate) fn sample_sky(sun: glam::Vec3, color: glam::Vec3, diameter: f32) -> Self {
+        use glam::Vec3;
+        use std::f32::consts::{PI, TAU};
+        const H: u32 = 1024;
+        const W: u32 = 2 * H;
+        let radius = diameter.clamp(0.1, 90.).to_radians() * 0.5;
+        let peak = color * (1. / (4. * PI * radius.sin().powi(2))).min(100.);
+        let smooth = |x: f32| {
+            let t = x.clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        };
+        let mut rgba = Vec::with_capacity((W * H) as usize);
+        let azimuth: Vec<_> = (0..W)
+            .map(|x| (TAU * ((x as f32 + 0.5) / W as f32 - 0.5)).sin_cos())
+            .collect();
+        for y in 0..H {
+            let lat = PI * (0.5 - (y as f32 + 0.5) / H as f32);
+            let (sy, cy) = lat.sin_cos();
+            let pole = if lat > 0. {
+                Vec3::new(0.017, 0.037, 0.065)
+            } else {
+                Vec3::new(0.062, 0.059, 0.055)
+            };
+            let base = Vec3::new(0.05, 0.07, 0.092).lerp(pole, smooth(lat.abs() / (PI / 6.)));
+            for &(sx, cx) in &azimuth {
+                // 输入纹理遵循 three.js atan2(z, x)，不是烘焙后着色器的 atan2(x, -z)。
+                let cos = Vec3::new(cx * cy, sy, sx * cy).dot(sun);
+                let mut rgb = base;
+                if cos > (radius + 5f32.to_radians()).cos() {
+                    let d = cos.min(1.).acos() - radius;
+                    let disc = smooth(0.5 - d / (16. * PI / H as f32));
+                    let halo = (2. * smooth(0.5 - d / 10f32.to_radians())).min(1.);
+                    rgb += peak * disc.max(0.1 * halo.powi(4));
+                }
+                rgba.push(rgb.extend(1.).to_array());
+            }
+        }
+        Self {
+            name: "RTXDI FullSample".into(),
+            width: W,
+            height: H,
+            rgba: Arc::new(rgba),
+        }
+    }
     pub fn accepts(path: &Path) -> bool {
         path.extension()
             .and_then(|x| x.to_str())

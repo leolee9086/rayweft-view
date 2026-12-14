@@ -21,6 +21,7 @@ struct Fixture {
 }
 #[derive(Clone)]
 pub struct Rig {
+    sky: Option<crate::environment::Panorama>,
     fixtures: Vec<Fixture>,
     pub source: PathBuf,
     pub profiled: usize,
@@ -228,15 +229,45 @@ impl Rig {
         }
         ensure!(!b.fixtures.is_empty(), "未找到灯光节点");
         Ok(Self {
+            sky: None,
             source: path.to_owned(),
             fixtures: b.fixtures,
             profiled: b.profiled,
         })
     }
+    pub fn with_sample_sky(mut self) -> Result<Self> {
+        let f = self
+            .fixtures
+            .iter_mut()
+            .find(|f| matches!(f.light, Light::Directional { .. }))
+            .context("RTXDI 天空需要场景方向灯")?;
+        if let Light::Directional {
+            color,
+            angular_diameter,
+            intensity,
+            ..
+        } = &mut f.light
+        {
+            // FullSample 的程序天空模式将太阳法向照度设为 1。
+            *intensity = 1.;
+            self.sky = Some(crate::environment::Panorama::sample_sky(
+                f.rotation * Vec3::Z,
+                Vec3::from(*color),
+                *angular_diameter,
+            ));
+        }
+        Ok(self)
+    }
+    pub fn has_sample_sky(&self) -> bool {
+        self.sky.is_some()
+    }
     pub fn count(&self) -> usize {
         self.fixtures.len()
     }
     pub fn install(&self, w: &mut World) -> Result<()> {
+        if let Some(map) = &self.sky {
+            crate::environment::Lighting::new(map.clone()).apply(w)?;
+        }
         let mut id = w.objects.keys().next_back().copied().unwrap_or(0).max(3);
         for f in &self.fixtures {
             id = id.checked_add(1).context("灯具 ID 耗尽")?;

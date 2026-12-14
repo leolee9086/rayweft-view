@@ -8,12 +8,8 @@ fn photometric_roll_on_hardware() -> Result<()> {
         .canonicalize()?;
     let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     let dir = tmp.path();
-    // 16 米正方形标定板，零镜面白色漫反射；灯距 2 米，相机距 4 米。
     let plate = dir.join("plate.gltf");
-    std::fs::write(
-        &plate,
-        r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":72,"uri":"data:application/octet-stream;base64,AAAAwQAAAMEAAAAAAAAAQQAAAMEAAAAAAAAAQQAAAEEAAAAAAAAAwQAAAMEAAAAAAAAAQQAAAEEAAAAAAAAAwQAAAEEAAAAA"}],"bufferViews":[{"buffer":0,"byteLength":72}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":6,"min":[-8,-8,0],"max":[8,8,0]}],"materials":[{"extensions":{"KHR_materials_pbrSpecularGlossiness":{"diffuseFactor":[1,1,1,1],"specularFactor":[0,0,0],"glossinessFactor":0}}}],"extensionsUsed":["KHR_materials_pbrSpecularGlossiness"],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#,
-    )?;
+    write_plate(&plate)?;
     let run = |name: &str, angle: f32| -> Result<image::Rgb32FImage> {
         let file = dir.join(format!("{name}.json"));
         let q = glam::Quat::from_rotation_z(angle).to_array();
@@ -59,5 +55,50 @@ fn photometric_roll_on_hardware() -> Result<()> {
         "正交配光比值：{ratio}"
     );
     println!("relative L2={err}, C0/C90={ratio}");
+    Ok(())
+}
+
+fn write_plate(plate: &std::path::Path) -> Result<()> {
+    // 16 米正方形标定板，零镜面白色漫反射；灯距 2 米，相机距 4 米。
+    std::fs::write(
+        plate,
+        r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":72,"uri":"data:application/octet-stream;base64,AAAAwQAAAMEAAAAAAAAAQQAAAMEAAAAAAAAAQQAAAEEAAAAAAAAAwQAAAMEAAAAAAAAAQQAAAEEAAAAAAAAAwQAAAEEAAAAA"}],"bufferViews":[{"buffer":0,"byteLength":72}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":6,"min":[-8,-8,0],"max":[8,8,0]}],"materials":[{"extensions":{"KHR_materials_pbrSpecularGlossiness":{"diffuseFactor":[1,1,1,1],"specularFactor":[0,0,0],"glossinessFactor":0}}}],"extensionsUsed":["KHR_materials_pbrSpecularGlossiness"],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#,
+    )?;
+    Ok(())
+}
+
+/// 独立观察 -Z 日盘。只测天顶和地面，无法发现经纬图方位错了四分之一圈。
+#[test]
+#[ignore = "需要硬件光追设备"]
+fn sample_sky_on_hardware() -> Result<()> {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let dir = tmp.path();
+    let plate = dir.join("plate.gltf");
+    write_plate(&plate)?;
+    let rig = dir.join("sun.json");
+    std::fs::write(
+        &rig,
+        r#"{"graph":[{"type":"DirectionalLight","rotation":[0,1,0,0],"angularSize":1,"irradiance":1}]}"#,
+    )?;
+    // 标定板在相机背后，避免几何遮挡。四个区域都直接检查线性 Film。
+    let status=Command::new(env!("CARGO_BIN_EXE_rayweft-view"))
+        .arg("--light-rig").arg(rig).arg(dir).args(["--rtxdi-sky","--render"]).arg(plate).arg(dir).arg("sky")
+        .args("--eye 0 0 -4 --target 0 0 -5 --vertical-fov 100 --width 256 --height 256 --frames 16 --sample-stats --bounce-cap 2".split_whitespace()).status()?;
+    ensure!(status.success(), "天空光追失败：{status}");
+    let a = image::open(dir.join("sky/sample-mean.exr"))?.into_rgb32f();
+    for (x, y, expected) in [
+        (128, 5, [0.017, 0.037, 0.065]),
+        (128, 250, [0.062, 0.059, 0.055]),
+        (20, 128, [0.05, 0.07, 0.092]),
+    ] {
+        let rgb = a[(x, y)].0;
+        for i in 0..3 {
+            ensure!(
+                (rgb[i] - expected[i]).abs() < 0.001,
+                "天空辐亮度异常 {x},{y}: {rgb:?}"
+            );
+        }
+    }
+    ensure!(a[(128, 128)][0] > 40., "日盘方位或强度错误");
     Ok(())
 }

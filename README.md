@@ -24,14 +24,19 @@
 
 支持二维 8 位 DDS（包括 BC7）。保留顶层尺寸和 alpha；兼容设备可直接用 BC7 块预览，光追图集仍使用 RGBA8 并重新生成 mip，须预留显存。高精度 DDS 不静默降精度。镜面光泽工作流读取彩色镜面反射率和光泽度。窗口与无窗口出图共用分块布局，PNG、EXR 不写入工作块邻域。
 
-### 静态灯组与 IES（开发版，待硬件画面验收）
+### 静态灯组与 IES（开发版）
 
 在启动参数前指定 **--light-rig 灯组JSON 配光根目录**，可用于窗口、--render 和 --mcp --headless。灯组在启动时固定；使用新模型时仍沿用本次进程的灯组。没有显式环境时，灯组使用零辐亮度背景而不是 Studio 主光。仅解析图中的静态灯光，不自动加载其他模型、动画或环境。
 
 ~~~powershell
 ./rayweft-view.exe --light-rig lamps.json ./ies ./room.glb
 ./rayweft-view.exe --light-rig lamps.json ./ies --render ./room.glb ./renders test01 --frames 64 --sample-stats
+./rayweft-view.exe --light-rig bistro-rtxdi.scene.json ./ies-profiles --rtxdi-sky --render ./bistro.gltf ./renders sky01 --frames 256 --sample-stats
 ~~~
+
+`--rtxdi-sky` 是显式的对照预设，放在配光目录后，与 `--uniform-sky` 互斥。按 RTXDI FullSample fdbd9b36 与 Donut 52efbe37 的默认参数生成 2048×1024 线性环境，使用第一盏方向灯作为太阳，法向照度设为 1，保留环境日盘及单独方向光。它不是物理日光模型，也不包含自动曝光或场景动画。原始线性均值不作显示补偿。
+
+硬件回归 `cargo test --release --test ies_gpu -- --ignored` 需要将 `RAYWEFT_IES_TEST_DIR` 指向 NVIDIA RTXDI-Assets 的 ies-profiles 目录；检查 Umbrella 轴向白板绝对亮度、正交光强比和灯具旋转。
 
 ~~~json
 {"graph":[{"type":"PhotometricLight","profile":"washer.ies","translation":[0,3,0],"rotation":[-0.70710678,0,0,0.70710678],"intensity":1,"tiltDegrees":0}]}
