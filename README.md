@@ -44,6 +44,12 @@
 
 默认阴影仍沿直线评估，不求折射焦散；有厚度或粗糙界面不是完整体积输运。
 
+### 多跳漫反射校验
+
+研究脚本 `uv run --no-project --with numpy --with OpenEXR python tools/parallel-radiosity.py --out target/radiosity-run` 在新目录创建独立夹具：两块 4×4 米平行朗伯板，相距 2 米，反射率 0.8，四周单位天空。以零填充 FFT 计算两板间的形状因子积分，比较 128 和 256 网格及 1、2、4、8 跳硬件测量。无需将 Python 打入发行包。
+
+`bounce_cap` 限制显式路径，并不截断缓存提供的后续光照。`result.json` 的 `transport` 标明缓存模式与复用配置（可用不代表每个像素都命中）。仅本夹具在关闭缓存时按对应阶数验收；开启缓存时一跳以直接光为准，二跳及以上对比接近收敛的 16 阶参考。这个判据不外推到其他场景。
+
 ### 天空穿窗积分验收
 
 `cargo test --release --locked --test sky_window_gpu -- --ignored --nocapture` 在独立黑壁夹具上分别验证开孔和 IOR 1.5 光滑薄窗。白板与 2×2 米窗平行、间距 2 米。每个像素按中心位置独立对窗面作 64×64 中点积分，权重为 `T cos²θ / (π r²)`；不含微小接收板和玻璃之间的高阶互反射。

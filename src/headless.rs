@@ -167,6 +167,20 @@ fn exr(dir: &Path, name: &str, size: [u32; 2], pixels: Vec<f32>) -> Result<()> {
     img.save(dir.join(format!("{name}.exr")))?;
     Ok(())
 }
+// 反弹上限只约束显式路径。缓存可补足余下光照，不能把两种记录按相同跳数比较。
+fn transport_settings(core: &threert_render::live::LiveCore, frozen: bool) -> serde_json::Value {
+    let cache = core.has_film_cache();
+    json!({
+        "radiance_cache":if !cache {"off"} else if frozen {"frozen"} else {"online"},
+        "bounce_cap_scope":"explicit_path",
+        "adaptive_cache":cache && core.adaptive_cache,
+        "indirect_reuse_requested":core.indirect_reuse,
+        "indirect_reuse_available":cache && core.indirect_reuse,
+        "adaptive_indirect_requested":core.adaptive_indirect,
+        "light_reuse_requested":core.light_reuse
+    })
+}
+
 impl Host {
     fn new(
         importer: Arc<Importers>,
@@ -427,6 +441,7 @@ impl Host {
             if let Some(rig) = &self.rig {
                 record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":if rig.has_sample_sky(){json!("rtxdi-full-sample")}else{json!(r.uniform_sky.unwrap_or(0.))}});
             }
+            record["transport"] = transport_settings(core, r.cache_pilot > 0);
             record["scene_diagnostics"] = json!(scene_details);
             clock.finish(&mut record, started);
             std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
@@ -529,6 +544,7 @@ impl Host {
         if let Some(rig) = &self.rig {
             record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":if rig.has_sample_sky(){json!("rtxdi-full-sample")}else{json!(r.uniform_sky.unwrap_or(0.))}});
         }
+        record["transport"] = transport_settings(core, false);
         record["scene_diagnostics"] = json!(scene_details);
         clock.finish(&mut record, started);
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
