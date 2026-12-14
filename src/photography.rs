@@ -59,6 +59,25 @@ impl Default for Settings {
         }
     }
 }
+impl Settings {
+    // 插件末帧仅有已映射的 BGRA8。逆 sRGB 不会还原场景辐亮度，不能送入 HDR 滤波器。
+    fn use_hdr_denoise(&self) -> bool {
+        self.denoise && !self.enhanced
+    }
+}
+
+#[test]
+fn display_output_never_inherits_hdr_filter() {
+    let mut s = Settings::default();
+    assert!(s.use_hdr_denoise());
+    s.enhanced = true;
+    assert!(!s.use_hdr_denoise());
+    s.enhanced = false;
+    assert!(s.use_hdr_denoise());
+    s.denoise = false;
+    assert!(!s.use_hdr_denoise());
+}
+
 #[derive(Default)]
 pub struct Controls {
     pub open: bool,
@@ -252,8 +271,12 @@ impl Controls {
                     ui.checkbox(&mut self.settings.interfaces,"逐界面采样");
                     ui.add_enabled(self.settings.interfaces,egui::Slider::new(&mut self.settings.transmission,0..=16).text("额外离散透射"));
                 });
-                ui.checkbox(&mut self.settings.denoise,"最终降噪 · Open Image Denoise");
-                if self.settings.denoise {
+                if self.settings.enhanced {
+                    ui.small("增强末帧已做显示映射，不再叠加 HDR 降噪。切回路径均值可恢复原降噪设置。");
+                } else {
+                    ui.checkbox(&mut self.settings.denoise,"最终降噪 · Open Image Denoise");
+                }
+                if self.settings.use_hdr_denoise() {
                     use crate::final_denoise::Device;
                     ui.horizontal(|ui|{ui.selectable_value(&mut self.settings.device,Device::Cuda,"CUDA");ui.selectable_value(&mut self.settings.device,Device::Cpu,"CPU");});
                 }
@@ -611,7 +634,7 @@ impl Shot {
             std::mem::take(&mut layers[0].1)
         };
         let mut backend = String::new();
-        if self.settings.denoise {
+        if self.settings.use_hdr_denoise() {
             let (filtered, label) = crate::final_denoise::filter(
                 pixels,
                 self.size,
