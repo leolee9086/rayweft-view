@@ -44,6 +44,20 @@
 
 默认阴影仍沿直线评估，不求折射焦散；有厚度或粗糙界面不是完整体积输运。
 
+### 实验性实体介质（开发版）
+
+光纬通过 ThreeRT 主路径追踪封闭网格内的 RGB 吸收和散射。仅对明确声明 `RAYWEFT_interior` 的 glTF 材质启用，未标注资产不推断厚度或散射。不是 Khronos 标准扩展。
+在 `extensionsUsed` 中声明扩展，材质使用白色无纹理、无涂层、非金属、粗糙度零、完全透射且 `KHR_materials_volume.thicknessFactor` 为正的闭合边界。示例材质扩展：
+
+```json
+"RAYWEFT_interior": {"absorption":[0.08,0.45,1.1],"scattering":[1.2,1.2,1.2],"g":0.4,"priority":1}
+```
+
+系数为每米 RGB 非负值，`-1 < g < 1`，优先级为 0–65535，数值小者优先。实际路径长度由网格决定，体积厚度标记不代替几何。使用外部相机、法线朝外、每个边界独立实例。当前未自动验证闭合与相机初始介质，重叠集合最多同时 8 个，失配或溢出会终止该路径。不能把该版本用作复杂嵌套场景的无偏参考。
+仅相函数采样，尚无介质内光源 MIS；直线阴影不模拟穿越折射实体的焦散。散射受路径上限影响，高光学厚度下可能明显失能。不要把低采样验证图当作最终材质效果。
+
+在项目根目录运行 `uv run --no-project --with numpy --with trimesh --with pillow --with OpenEXR python tools/interior-sphere.py --out target/sss-demo`，对比同一网格的无色、纯吸收和吸收加散射，保留未降噪线性 EXR 与同曝光预览。
+
 ### 分量显影对照（研究工具）
 
 在仓库根目录用 `uv run --no-project --with numpy --with OpenEXR --with pillow python tools/denoise-pair.py --source 采样目录 --out 新实验目录`，输入为同时启用 `--guides --signals --sample-stats` 的整帧结果，实验目录与输入须支持同卷硬链接。先检验线性分量重构，再用 CUDA 比较保留自发光或并入镜面两种方案。
