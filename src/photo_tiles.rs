@@ -36,6 +36,8 @@ pub struct Tiles {
     count: u32,
     pub pilot: u32,
     pub started: bool,
+    initialized: Option<u32>,
+    window_starts: u32,
 }
 impl Tiles {
     pub fn new(path: &Path, full: [u32; 2], s: Settings, cache: bool) -> Result<Self> {
@@ -67,6 +69,8 @@ impl Tiles {
             count: layout.count(),
             pilot: if cache { PILOT } else { 0 },
             started: false,
+            initialized: None,
+            window_starts: 0,
         })
     }
     pub fn progress(&self, done: u32, frames: u32) -> (u64, u64) {
@@ -77,6 +81,22 @@ impl Tiles {
     }
     pub fn full(&self) -> [u32; 2] {
         self.full
+    }
+    /// 初始化与计数归属于当前画幅的块序号，而非样本数或可选增强缓冲。
+    pub fn begin_once(
+        &mut self,
+        begin: impl FnOnce([u32; 2], [u32; 2]) -> Result<()>,
+    ) -> Result<bool> {
+        if self.initialized == Some(self.index) {
+            return Ok(false);
+        }
+        begin(self.origin()?, self.full)?;
+        self.initialized = Some(self.index);
+        self.window_starts += 1;
+        Ok(true)
+    }
+    pub fn window_starts(&self) -> u32 {
+        self.window_starts
     }
     pub fn origin(&self) -> Result<[u32; 2]> {
         Ok(self.current.context("分块已完成")?.origin())
@@ -131,6 +151,39 @@ mod tests {
             (y % 241) as f32 / 256.,
             ((x * 31 + y * 13) % 239) as f32 / 256.,
         ]
+    }
+    #[test]
+    fn waiting_for_enhancement_does_not_restart_window() -> Result<()> {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let path = tmp.path().join("wait.exr");
+        let mut t = Tiles::new(
+            &path,
+            [EDGE + 1, 3],
+            Settings {
+                enhanced: true,
+                exr: true,
+                ..Default::default()
+            },
+            false,
+        )?;
+        let mut calls = 0;
+        assert!(t.begin_once(|_, _| anyhow::bail!("模拟失败")).is_err());
+        for block in 0..2 {
+            for wait in 0..8 {
+                assert_eq!(
+                    t.begin_once(|_, _| {
+                        calls += 1;
+                        Ok(())
+                    })?,
+                    wait == 0
+                );
+            }
+            assert_eq!(calls, block + 1);
+            assert_eq!(t.window_starts(), calls);
+            let data = vec![0.; (3 * t.side * t.side) as usize];
+            assert_eq!(t.push(&data, &path)?, block == 1);
+        }
+        Ok(())
     }
     #[test]
     fn tiled_pixel_baseline() -> Result<()> {

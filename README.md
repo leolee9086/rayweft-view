@@ -119,7 +119,15 @@
 
 查看 renders/test01 下的 display.png（实时显示）、sample-mean.exr（曝光前原生路径均值）、sample-variance.exr（帧间方差）、分量及 result.json。linear.exr 在整帧模式为实时重建结果，并非上述均值。固定机位加 --eye X Y Z --target X Y Z，Y 向上。默认自动取景可能在室外。SKP 透明度不等于已知介质属性，不按名称自动补偿。
 
-支持 MCP stdio：rayweft-view.exe --mcp --headless <模型路径> <输出根目录>，调用 render_frame。超大图用 --tile 768 --cache-pilot 64 --halo 5 代替 --sample-stats --signals；此时 linear.exr 为分块原生均值。需至少两帧，20480×11520 单张约 2.83 GB。只读缓存、透射独立预算和采光口均为实验项；不包含分块神经增强。不是 GUI 新增导出按钮。
+支持 MCP stdio：rayweft-view.exe --mcp --headless <模型路径> <输出根目录>，调用 render_frame。超大图用 --tile 768 --cache-pilot 64 --halo 5 代替 --sample-stats --signals；此时 linear.exr 为分块原生均值。整帧原生均值和分块均值均可只渲染 1 帧；整帧 --sample-stats 只有实际采到至少 2 帧才写出样本方差，单帧不生成虚假零方差。20480×11520 单张约 2.83 GB。只读缓存、透射独立预算和采光口均为实验项；不包含分块神经增强。不是 GUI 新增导出按钮。
+
+### 如何测渲染性能（CLI / MCP，timing_version = 2）
+
+**比较生产采样请用 render_wait_ms**，从采样循环开始到设备完成。包括主机编码、提交、路径积分、同帧重建与统计、同步等待；不是纯 GPU 时间戳。--budget-ms 只约束此阶段，按批同步检查，实际值可能略超预算。需要预热时整帧配合 --sample-stats --pilot-frames N，分块用 --cache-pilot N。没有显式预热时首帧成本仍在生产采样内，比较时固定预热策略、画幅、缓存、种子、帧数及信号开关。旧版含预热的计时不要与新版合并。
+
+- stage_ms 按时间顺序切分为输入校验、导入（含解码）、几何提取、相机与材质、设备、建场同步、工作缓冲、先导（如有）、生产采样、回读及各格式输出。未执行阶段可缺省。全字段相加为 through_write_ms：从任务开始到图像写出，不含记录本身和设备销毁，**不是渲染耗时**。
+- setup_ms 为准备累计值，pilot_ms 为先导。scene_diagnostics 是 ThreeRT 内部建场诊断（保留每项名称与单位，含顶点数、MB 和可能嵌套的毫秒数）；render_detail_ms 将采样墙钟拆成主机提交与控制（可能含驱动阻塞）和显式等待。CPU 与 GPU 并行，显式等待不能代表 GPU 总工作量。这些明细都不再加到 stage_ms 上。
+- 分块 passes 按遍记录工作块边长、块数、各阶段累计值及采样明细；render_wait_ms 顶层只报第一遍，stage_ms 汇总含对照遍在内的整项任务。pass_ms 包括该遍回读与写盘，不作积分性能指标。分块阶段间的显式同步会影响流水重叠，比较时保持分块配置一致。
 
 ## 命令系统与 MCP（可选）
 

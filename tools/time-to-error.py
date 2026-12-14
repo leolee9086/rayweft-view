@@ -57,7 +57,7 @@ def run(args):
                     "frame_cap",
                 )
             ]
-            key.append(m.get("fast_bounce"))
+            key.extend((m.get("fast_bounce"), m.get("timing_version", 1)))
             if contract is None:
                 contract = key
             if key != contract or m["budget_ms"] != ms:

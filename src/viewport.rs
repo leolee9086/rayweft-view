@@ -539,18 +539,19 @@ impl Viewport {
                 .unwrap_or((*camera, [self.config.width, self.config.height]));
             let width = dim[0];
             trace.update(pose, dim)?;
-            if !settled
-                && let Some(job) = self.shot.as_mut()
-                && let Err(e) = job.prepare_tile(trace)
-            {
-                self.cancel_shot(&format!("分块准备失败：{e:#}"));
-                return Ok(false);
-            }
-            let training = self
+            let training = match self
                 .shot
-                .as_ref()
-                .and_then(|job| job.tiles.as_ref())
-                .is_some_and(|t| t.pilot > 0);
+                .as_mut()
+                .filter(|_| !settled)
+                .map(|job| job.prepare_tile(trace))
+            {
+                Some(Err(e)) => {
+                    self.cancel_shot(&format!("分块准备失败：{e:#}"));
+                    return Ok(false);
+                }
+                Some(Ok(crate::photography::Preparation::Training)) => true,
+                _ => false,
+            };
             let presenter = self
                 .presenter
                 .get_or_insert_with(|| Presenter::new(&self.device, self.config.format));

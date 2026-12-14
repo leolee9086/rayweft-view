@@ -67,6 +67,7 @@ def run(args):
                     "surfaces",
                 )
             ]
+            key.extend((m.get("timing_version", 1), m.get("pilot_frames", 0)))
             if camera is None:
                 camera = key
             if key != camera or not m["linear"].startswith("native-path-mean-before"):

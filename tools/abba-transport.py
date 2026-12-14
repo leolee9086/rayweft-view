@@ -88,6 +88,8 @@ def run(args):
                     "linear",
                 )
             ]
+            # 旧版预算包含先导帧，不能与只计生产采样的新结果拼成一组。
+            contract.append(m.get("timing_version", 1))
             if args.photo:
                 if [m[k] for k in settings] != profile[key] or m[
                     "aperture"

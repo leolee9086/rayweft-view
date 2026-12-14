@@ -432,6 +432,10 @@ pub(super) fn srgb(v: f32) -> u8 {
     };
     (255. * x).round() as u8
 }
+pub enum Preparation {
+    Training,
+    Ready,
+}
 impl Shot {
     pub fn restore(&self, trace: &mut Trace) {
         let core = &mut trace.core;
@@ -480,9 +484,9 @@ impl Shot {
             })
     }
     /// 与窗口共用设备、场景和材质。一次只在开始新机位或换块时清屏幕历史。
-    pub fn prepare_tile(&mut self, trace: &mut Trace) -> Result<()> {
+    pub fn prepare_tile(&mut self, trace: &mut Trace) -> Result<Preparation> {
         let Some(t) = self.tiles.as_mut() else {
-            return Ok(());
+            return Ok(Preparation::Ready);
         };
         let core = &mut trace.core;
         if !t.started {
@@ -499,16 +503,15 @@ impl Shot {
             if t.pilot == 0 {
                 core.freeze_film_cache()?;
             } else {
-                return Ok(());
+                return Ok(Preparation::Training);
             }
         }
-        if self.done == 0 && self.film.is_none() {
-            core.begin_film_window(t.origin()?, t.full())?;
-            if !self.settings.enhanced {
-                self.film = Some(SampleFilm::new(&core.g.device, self.size, false)?);
-            }
+        if t.begin_once(|origin, full| core.begin_film_window(origin, full))?
+            && !self.settings.enhanced
+        {
+            self.film = Some(SampleFilm::new(&core.g.device, self.size, false)?);
         }
-        Ok(())
+        Ok(Preparation::Ready)
     }
     pub fn save(
         &mut self,
@@ -556,6 +559,7 @@ impl Shot {
                 self.film = None;
                 return Ok(None);
             }
+            println!("film_window_starts={}", t.window_starts());
             return Ok(Some(format!(
                 "已完成 {}×{} · 每块 {} 帧{backend}：{}",
                 t.full()[0],

@@ -76,7 +76,7 @@ struct Request {
     height: u32,
     /// 渲染帧数，不等价于独立样本数。
     frames: u32,
-    /// 可选渲染时间预算（含预热），每批 GPU 完成后检查，帧数仍作硬上限。
+    /// 生产采样墙钟预算（不含加载、预热、回读和写盘），每批 GPU 完成后检查，帧数仍作硬上限。
     budget_ms: Option<u32>,
     /// 明确给出的表面参数，不通过名字或 alpha 猜测材质类型。
     #[serde(default)]
@@ -102,11 +102,50 @@ struct Request {
     /// 原生网格逐路径统计，含分离直射；signals 同时导出四个可加分量。
     #[serde(default)]
     sample_stats: bool,
-    /// 诊断冷启动偏差。预热照常计时，只从样本统计中排除，不影响交互默认值。
+    /// 诊断冷启动偏差。预热独立计时，不占用采样预算或进入样本统计，不影响交互默认值。
     #[serde(default)]
     pilot_frames: u32,
     /// 世界中心 xyz、两条正交半轴 xyz、采样概率。不是光源。
     aperture: Option<[f32; 10]>,
+}
+/// 仅记录相邻时间点之间的非重叠区间。渲染是 CPU 提交到 GPU 完成的墙钟时间，
+/// 不是 GPU 时间戳；加载、缓存训练、输出均不能计入采样预算。
+struct StageClock {
+    last: Instant,
+    stages: std::collections::BTreeMap<&'static str, f64>,
+}
+impl StageClock {
+    fn new(last: Instant) -> Self {
+        Self {
+            last,
+            stages: Default::default(),
+        }
+    }
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        *self.stages.entry(name).or_default() += (now - self.last).as_secs_f64() * 1000.;
+        self.last = now;
+    }
+    fn finish(self, record: &mut serde_json::Value, started: Instant) {
+        record["timing_version"] = json!(2);
+        record["through_write_ms"] = json!((self.last - started).as_secs_f64() * 1000.);
+        record["stage_ms"] = json!(self.stages);
+    }
+}
+/// poll 仅统计显式同步阻塞。提交期间 GPU 已并行工作，不能把等待当作 GPU 总耗时。
+#[derive(Default)]
+struct RenderWait(std::time::Duration);
+impl RenderWait {
+    fn sync(&mut self, device: &wgpu::Device) -> Result<()> {
+        let start = Instant::now();
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        self.0 += start.elapsed();
+        Ok(())
+    }
+    fn breakdown(&self, total: f64) -> serde_json::Value {
+        let wait = self.0.as_secs_f64() * 1000.;
+        json!({"host_submit_and_control":total-wait,"explicit_wait":wait})
+    }
 }
 struct Host {
     importer: Arc<Importers>,
@@ -147,6 +186,7 @@ impl Host {
     }
     fn render(&self, r: Request, stop: &std::sync::atomic::AtomicBool) -> Result<Output> {
         let started = Instant::now();
+        let mut clock = StageClock::new(started);
         ensure!(
             !r.name.is_empty()
                 && r.name.len() <= 64
@@ -160,7 +200,7 @@ impl Host {
                 (64..=1024).contains(&t)
                     && (64..=32768).contains(&r.width)
                     && (64..=32768).contains(&r.height)
-                    && (2..=8192).contains(&r.frames)
+                    && (1..=8192).contains(&r.frames)
                     && !r.signals
                     && r.budget_ms.is_none()
                     && r.pilot_frames == 0
@@ -199,10 +239,13 @@ impl Host {
             r.pilot_frames <= 4096 && (r.pilot_frames == 0 || r.sample_stats),
             "预热仅适用于样本诊断，最多 4096 帧"
         );
+        clock.mark("validate");
         let mut document = self.importer.open(&self.input)?;
+        clock.mark("import");
         let raster = document.extract()?;
         let (min, max) = (raster.min, raster.max);
         drop(raster);
+        clock.mark("extract");
         let fit = Orbit::fit(min, max, r.width as f32 / r.height as f32);
         let fit = if let Some(fov) = r.vertical_fov {
             fit.with_vertical_fov(fov)?
@@ -218,6 +261,7 @@ impl Host {
         let mut native = document.native_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
         let size = r.tile.map_or([r.width, r.height], |t| [t, t]);
+        clock.mark("camera_materials");
         let previous = self
             .gpu
             .lock()
@@ -232,6 +276,7 @@ impl Host {
                 |_, _, _, _, _| {},
             ))?,
         };
+        clock.mark("device");
         let light = r
             .uniform_sky
             .map(rayweft_view::trace::Illumination::UniformSky)
@@ -259,6 +304,8 @@ impl Host {
             core.bounces = limit;
         }
         core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let scene_details = core.load_timings().to_vec();
+        clock.mark("scene_build_sync");
         if let Some(t) = r.tile {
             core.path_film = true;
             let d = core.g.device.clone();
@@ -268,9 +315,11 @@ impl Host {
                 "合并式 GPU 布局不支持带缓存换尺寸"
             );
             let mut pass_ms = Vec::new();
-            let nx = r.width.div_ceil(t);
-            let count = nx * r.height.div_ceil(t);
-            let ready = started.elapsed();
+            let primary = crate::tiled_exr::TileLayout::new([r.width, r.height], t, r.halo)?;
+            let count = primary.count();
+            let mut passes = Vec::new();
+            clock.mark("output_prepare");
+            let ready = clock.last - started;
             if r.cache_pilot > 0 {
                 core.begin_film_pilot([r.width, r.height])?;
                 for _ in 0..r.cache_pilot {
@@ -279,8 +328,10 @@ impl Host {
                 }
                 d.poll(wgpu::PollType::wait_indefinitely())?;
                 core.freeze_film_cache()?;
+                d.poll(wgpu::PollType::wait_indefinitely())?;
+                clock.mark("cache_pilot");
             }
-            let trained = started.elapsed();
+            let trained = clock.last - started;
             for second in
                 [false, true]
                     .into_iter()
@@ -290,18 +341,27 @@ impl Host {
                         1
                     })
             {
-                let begin = Instant::now();
+                let begin = clock.last;
+                let mut pass = StageClock::new(begin);
+                let mut wait = RenderWait::default();
                 let t = if second {
                     r.compare_tile.unwrap_or(t)
                 } else {
                     t
                 };
-                let layout = crate::tiled_exr::TileLayout::new([r.width, r.height], t, r.halo)?;
+                let layout = if second && r.compare_tile.is_some() {
+                    crate::tiled_exr::TileLayout::new([r.width, r.height], t, r.halo)?
+                } else {
+                    primary
+                };
                 let count = layout.count();
                 let side = layout.side();
                 core.resize(side, side)?;
+                d.poll(wgpu::PollType::wait_indefinitely())?;
+                pass.mark("resize_sync");
                 let temp = dir.join("partial.exr");
                 let mut writer = crate::tiled_exr::TiledExr::new(&temp, layout)?;
+                pass.mark("exr_open");
                 for j in 0..count {
                     let i = if r.reverse_tiles ^ (second && r.verify_order) {
                         count - 1 - j
@@ -311,6 +371,8 @@ impl Host {
                     let region = layout.region(i).context("分块越界")?;
                     core.begin_film_window(region.origin(), [r.width, r.height])?;
                     let film = crate::sample_film::SampleFilm::new(&d, [side; 2], false)?;
+                    d.poll(wgpu::PollType::wait_indefinitely())?;
+                    pass.mark("tile_prepare");
                     for _ in 0..r.frames {
                         ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
                         let mut native = false;
@@ -322,8 +384,14 @@ impl Host {
                         });
                         ensure!(native, "不支持非原生瓦片");
                     }
+                    wait.sync(&d)?;
+                    pass.mark("render");
                     let layers = film.read(&d, &core.g.queue, r.frames)?;
+                    pass.mark("readback");
                     writer.push(region, &layers[0].1)?;
+                    drop(layers);
+                    drop(film);
+                    pass.mark("exr_write_release");
                 }
                 writer.finish()?;
                 std::fs::rename(
@@ -336,15 +404,23 @@ impl Host {
                         "alternate.exr"
                     }),
                 )?;
-                pass_ms.push(begin.elapsed().as_secs_f64() * 1000.);
+                pass.mark("exr_finish");
+                pass_ms.push((pass.last - begin).as_secs_f64() * 1000.);
+                clock.last = pass.last;
+                for (&key, &ms) in &pass.stages {
+                    *clock.stages.entry(key).or_default() += ms;
+                }
+                passes.push(json!({"edge":t,"tiles":count,"render_detail_ms":wait.breakdown(pass.stages["render"]),"render_wait_ms":pass.stages["render"],"stage_ms":pass.stages}));
             }
-            let record = json!({"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":r.frames,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            record["scene_diagnostics"] = json!(scene_details);
+            clock.finish(&mut record, started);
             std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
             *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
             return Ok(Output::Json(record));
         }
         let film = if r.sample_stats {
-            ensure!(r.frames >= 2, "样本方差至少需要两帧");
+            // 单帧有均值但无样本方差；SampleFilm::read 仅在 n>=2 时输出方差。
             core.path_film = true;
             Some(crate::sample_film::SampleFilm::new(
                 &core.g.device,
@@ -355,11 +431,19 @@ impl Host {
             None
         };
         let d = core.g.device.clone();
-        let ready = started.elapsed();
+        d.poll(wgpu::PollType::wait_indefinitely())?;
+        clock.mark("film_prepare");
+        let ready = clock.last - started;
         for _ in 0..r.pilot_frames {
             ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
             core.render(1, |_, _| {});
         }
+        if r.pilot_frames > 0 {
+            d.poll(wgpu::PollType::wait_indefinitely())?;
+            clock.mark("pilot");
+        }
+        let mut wait = RenderWait::default();
+        let sampling = clock.last;
         let mut frames = 0u32;
         let budget = r
             .budget_ms
@@ -383,8 +467,8 @@ impl Host {
             if let Some(limit) = budget
                 && frames == next_check
             {
-                d.poll(wgpu::PollType::wait_indefinitely())?;
-                let elapsed = started.elapsed() - ready;
+                wait.sync(&d)?;
+                let elapsed = sampling.elapsed();
                 if elapsed >= limit {
                     break;
                 }
@@ -394,32 +478,42 @@ impl Host {
                 next_check += ((left * 0.5) as u32).clamp(1, 16);
             }
         }
-        core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
-        let done = started.elapsed();
+        wait.sync(&d)?;
+        clock.mark("render");
         std::fs::create_dir(&dir)?;
+        clock.mark("output_prepare");
         if let Some(film) = film {
-            for (channel, rgb) in film.read(&d, &core.g.queue, frames)? {
+            let layers = film.read(&d, &core.g.queue, frames)?;
+            clock.mark("readback");
+            for (channel, rgb) in layers {
                 exr(&dir, channel, size, rgb)?;
             }
         } else {
-            exr(&dir, "linear", size, core.read_hdr()?)?;
+            let hdr = core.read_hdr()?;
+            clock.mark("readback");
+            exr(&dir, "linear", size, hdr)?;
         }
+        clock.mark("exr_write");
         if r.signals && !r.sample_stats {
-            for (name, pixels) in ["diffuse", "specular", "emission"]
-                .into_iter()
-                .zip(core.read_signals()?)
-            {
+            let signals = core.read_signals()?;
+            clock.mark("signals_readback");
+            for (name, pixels) in ["diffuse", "specular", "emission"].into_iter().zip(signals) {
                 exr(&dir, name, size, pixels)?;
             }
+            clock.mark("signals_write");
         }
         let mut bytes = core.read_bgra()?;
+        clock.mark("display_readback");
         for px in bytes.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         image::RgbaImage::from_raw(r.width, r.height, bytes)
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
-        let record = json!({"name":r.name,"path":dir,"size":size,"aperture":r.aperture,"pilot_frames":r.pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"render_wait_ms":(done-ready).as_secs_f64()*1000.,"through_write_ms":started.elapsed().as_secs_f64()*1000.,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        clock.mark("png_write");
+        let mut record = json!({"name":r.name,"path":dir,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":r.pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":r.frames,"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        record["scene_diagnostics"] = json!(scene_details);
+        clock.finish(&mut record, started);
         std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
         *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
         Ok(Output::Json(record))
@@ -522,6 +616,35 @@ pub fn once(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+    #[test]
+    fn stage_times_do_not_overlap() {
+        let start = Instant::now();
+        let mut clock = StageClock::new(start);
+        for key in [
+            "import",
+            "pilot",
+            "render",
+            "readback",
+            "render",
+            "exr_write",
+        ] {
+            clock.mark(key);
+        }
+        let mut r = json!({});
+        clock.finish(&mut r, start);
+        let sum = r["stage_ms"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_f64().unwrap())
+            .sum::<f64>();
+        assert!((r["through_write_ms"].as_f64().unwrap() - sum).abs() < 1e-6);
+        let wait = RenderWait(std::time::Duration::from_millis(3));
+        assert_eq!(
+            wait.breakdown(10.),
+            json!({"host_submit_and_control":7.,"explicit_wait":3.})
+        );
+    }
     #[test]
     fn copied_camera() -> Result<()> {
         let r = parse_job(
