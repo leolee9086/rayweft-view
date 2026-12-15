@@ -153,6 +153,7 @@ struct App {
     loading: bool,
     queued: Option<PathBuf>,
     stress: Vec<PathBuf>,
+    audit_output: Option<PathBuf>,
     switches: usize,
     pointer: Pointer,
     first: bool,
@@ -1654,9 +1655,27 @@ impl ApplicationHandler<Message> for App {
                             if model.id != self.generation || self.rt_frames == 0 {
                                 return;
                             }
-                            if self.rt_frames < 4 {
+                            if self.rt_frames < 4 || self.remaining != 0 {
                                 model.camera.rotate(4., 0.);
+                                view.window.request_redraw();
                                 return;
+                            }
+                            if let Some(root) = &self.audit_output {
+                                let target = root.join(format!("{:03}.png", self.switches));
+                                let result = view
+                                    .capture(&model.camera)
+                                    .and_then(|pixels| save_png(&target, pixels));
+                                if let Err(err) = result {
+                                    return self.fail(el, err);
+                                }
+                                println!(
+                                    "audit_frame={} textures={} rt_frames={} load_ms={} path={:?}",
+                                    self.switches,
+                                    self.texture_count,
+                                    self.rt_frames,
+                                    self.load_started.elapsed().as_millis(),
+                                    model.path
+                                );
                             }
                             println!(
                                 "switch={} generation={} triangles_source={:?} elapsed={:?}",
@@ -1667,7 +1686,12 @@ impl ApplicationHandler<Message> for App {
                             );
                             #[cfg(windows)]
                             benchmark::memory();
-                            if self.switches == 50 {
+                            if self.switches
+                                == self
+                                    .audit_output
+                                    .as_ref()
+                                    .map_or(50, |_| self.stress.len() - 1)
+                            {
                                 self.frames = 4;
                                 el.exit();
                                 return;
@@ -1787,7 +1811,15 @@ fn run(
     }
 
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
-    let stress = first.as_deref() == Some(std::ffi::OsStr::new("--stress-rt"));
+    let audit_output = if first.as_deref() == Some(std::ffi::OsStr::new("--audit-rt")) {
+        let dir = PathBuf::from(args.next().context("--audit-rt <新目录> <模型...>")?);
+        std::fs::create_dir(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
+    let stress =
+        audit_output.is_some() || first.as_deref() == Some(std::ffi::OsStr::new("--stress-rt"));
     let idle_test = first.as_deref() == Some(std::ffi::OsStr::new("--smoke-idle"));
     let measure_open = first.as_deref() == Some(std::ffi::OsStr::new("--measure-open"));
     let rt_smoke = measure_open
@@ -1848,7 +1880,7 @@ fn run(
                 Arc<rayweft_render_device_api::DeviceProvider>,
             > = None;
             let device_factory = device_provider.as_ref().map(|p| p.open);
-            pollster::block_on(Gpu::new_async_with_factory(
+            let gpu = pollster::block_on(Gpu::new_async_with_factory(
                 rayweft_view::cache::gpu_options(),
                 device_factory,
                 |instance, adapter, device, queue, hwrt| {
@@ -1866,7 +1898,12 @@ fn run(
                         hwrt,
                     }));
                 },
-            ))
+            ))?;
+            if smoke && !rt_smoke {
+                return Ok(gpu);
+            }
+            device_task.stage("准备固定光追管线 · 可继续操作预览");
+            gpu.into_fixed_view()
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(init))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("GPU initialization failed")));
@@ -1918,6 +1955,7 @@ fn run(
         loading: false,
         queued: None,
         stress: models,
+        audit_output,
         switches: 0,
         pointer: Pointer::default(),
         first: false,

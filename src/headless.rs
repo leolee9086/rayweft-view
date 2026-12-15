@@ -323,7 +323,8 @@ impl Host {
                 rayweft_view::cache::gpu_options(),
                 self.provider.as_ref().map(|p| p.open),
                 |_, _, _, _, _| {},
-            ))?,
+            ))?
+            .into_fixed_view()?,
         };
         clock.mark("device");
         let light = if let Some(rig) = &self.rig {
