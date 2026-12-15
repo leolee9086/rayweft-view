@@ -7,6 +7,7 @@ mod headless;
 mod photo_tiles;
 mod photography;
 mod sample_film;
+mod status;
 mod tiled_exr;
 use rayweft_view::view_tools::{ViewTools, ViewToolsPlugin};
 fn fullscreen(window: &Window) {
@@ -74,7 +75,6 @@ enum Message {
     DropError(u64, String),
     Saved(u64, String),
     ImportStage(u64, &'static str),
-    Warming(u64),
     Texture(u64, usize, Result<rayweft_view::preview::Albedo>),
     Browser(Result<browser::Reply>),
     Sky(u64, Result<Panorama>),
@@ -125,6 +125,7 @@ struct Pointer {
     pan: bool,
 }
 struct App {
+    status: Arc<status::Status>,
     start: Instant,
     proxy: EventLoopProxy<Message>,
     importer: Arc<Importers>,
@@ -138,7 +139,8 @@ struct App {
     active: Option<ActiveModel>,
     generation: u64,
     load_started: Instant,
-    warming: Option<u64>,
+    import_task: Option<status::Task>,
+    texture_task: Option<status::Task>,
     progress_tick: Instant,
     latest: Arc<std::sync::atomic::AtomicU64>,
     textures: Vec<(usize, rayweft_view::preview::Albedo)>,
@@ -148,7 +150,6 @@ struct App {
     sky_id: u64,
     lighting: Option<Lighting>,
     rig: Option<Arc<rayweft_view::light_rig::Rig>>,
-    import_stage: &'static str,
     loading: bool,
     queued: Option<PathBuf>,
     stress: Vec<PathBuf>,
@@ -181,9 +182,12 @@ impl App {
             self.sky_id += 1;
         }
         let sky_id = self.sky_id;
+        let work =
+            matches!(request, Request::Apply(..)).then(|| self.status.begin("获取 HDR 天球"));
         let provider = self.catalog.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
+            let _work = work;
             let r = match request {
                 Request::List(refresh) => provider.list(refresh).map(Reply::List),
                 Request::Thumb(entry) => provider
@@ -230,7 +234,9 @@ impl App {
             self.sky_id += 1;
             let id = self.sky_id;
             let proxy = self.proxy.clone();
+            let work = self.status.begin("解码 HDR 天球");
             std::thread::spawn(move || {
+                let _work = work;
                 let result = Panorama::load(&path);
                 let _ = proxy.send_event(Message::Sky(id, result));
             });
@@ -238,8 +244,8 @@ impl App {
         }
         self.generation += 1;
         self.load_started = Instant::now();
-        self.import_stage = "读取模型与材质";
-        self.warming = None;
+        self.import_task = Some(self.status.begin("读取模型与材质"));
+        self.texture_task = None;
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -374,6 +380,7 @@ impl App {
         let dims = [size.width.max(1), size.height.max(1)];
         let proxy = self.proxy.clone();
         self.tracing = true;
+        let work = self.status.begin("准备场景与光追管线");
         view.window
             .set_title(&format!("{} · Preview → RT…", model.title));
         std::thread::spawn(move || {
@@ -433,10 +440,11 @@ impl App {
                 if std::env::var_os("THREERT_GPU_TIMING").is_some() {
                     println!("scene_timings={:?}", trace.core.load_timings());
                 }
-                let _ = proxy.send_event(Message::Warming(id));
+                work.stage("渲染光追首帧");
                 trace.core.render(1, |_, _| {});
                 let warmed = started.elapsed();
                 println!("rt_phase=warmed generation={id}");
+                work.stage("保存管线缓存");
                 drop(batch);
                 println!(
                     "rt_build={constructed:?} warm={:?} persist={:?}",
@@ -447,6 +455,7 @@ impl App {
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(warm))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("RT initialization panicked")));
+            drop(work);
             let _ = proxy.send_event(Message::Traced(id, result));
         });
     }
@@ -465,6 +474,7 @@ impl App {
         else {
             return Ok(());
         };
+        self.import_task = None;
         view.upload(&raster)?;
         for (key, img) in self.textures.drain(..) {
             view.texture(key, &img)?;
@@ -524,14 +534,7 @@ impl ApplicationHandler<Message> for App {
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         // 不让等待驱动的阶段停在一张静态预览，也不在就绪后持续轮询。
-        let busy = self.loading
-            || self.pending.is_some()
-            || self.tracing
-            || self.remaining > 0
-            || self
-                .view
-                .as_ref()
-                .is_some_and(|v| v.enabled && v.trace.is_none() && self.active.is_some());
+        let busy = self.status.busy();
         if busy && let Some(view) = &self.view {
             let now = Instant::now();
             if now >= self.progress_tick {
@@ -653,15 +656,6 @@ impl ApplicationHandler<Message> for App {
                 }
                 return;
             }
-            Message::Warming(id) => {
-                if id == self.generation {
-                    self.warming = Some(id);
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
-                    }
-                }
-                return;
-            }
             Message::Browser(r) => {
                 if let Some(view) = &mut self.view
                     && let Some(panel) = &mut view.panel
@@ -687,7 +681,6 @@ impl ApplicationHandler<Message> for App {
             }
             Message::Traced(id, result) => {
                 self.tracing = false;
-                self.warming = None;
                 let (Some(view), Some(model)) = (&mut self.view, &mut self.active) else {
                     return;
                 };
@@ -768,6 +761,9 @@ impl ApplicationHandler<Message> for App {
                     return;
                 }
                 self.remaining -= 1;
+                if let Some(task) = &self.texture_task {
+                    task.count(self.texture_count - self.remaining, self.texture_count);
+                }
                 match result {
                     Ok(img) => {
                         if let Some(view) = &mut self.view
@@ -789,6 +785,7 @@ impl ApplicationHandler<Message> for App {
                     }
                 }
                 if self.remaining == 0 {
+                    self.texture_task = None;
                     println!(
                         "albedo_decode_done={:?} maps={}",
                         self.start.elapsed(),
@@ -799,7 +796,9 @@ impl ApplicationHandler<Message> for App {
             }
             Message::ImportStage(id, label) => {
                 if id == self.generation && self.loading {
-                    self.import_stage = label;
+                    if let Some(task) = &self.import_task {
+                        task.stage(label);
+                    }
                 }
             }
             Message::Loaded(id, result) => {
@@ -815,9 +814,17 @@ impl ApplicationHandler<Message> for App {
                     Ok(model) => {
                         self.remaining = model.image_count;
                         self.texture_count = model.image_count;
+                        if let Some(task) = &self.import_task {
+                            task.stage("上传模型预览");
+                        }
+                        self.texture_task =
+                            (model.image_count > 0).then(|| self.status.begin("加载贴图"));
                         self.pending = Some(model);
                     }
-                    Err(e) => return self.model_error(el, e),
+                    Err(e) => {
+                        self.import_task = None;
+                        return self.model_error(el, e);
+                    }
                 }
                 println!("geometry={:?}", self.start.elapsed());
             }
@@ -987,20 +994,9 @@ impl ApplicationHandler<Message> for App {
         if matches!(event, WindowEvent::RedrawRequested)
             && let Some(view) = &mut self.view
         {
-            let stage = if self.loading || self.pending.is_some() {
-                Some((0, self.import_stage))
-            } else if self.warming == Some(self.generation) {
-                Some((3, "预热光追首帧"))
-            } else if self.tracing {
-                Some((2, "构建光追场景与渲染管线"))
-            } else if self.active.is_some() && view.enabled && view.trace.is_none() {
-                Some((1, "准备光追引擎"))
-            } else if self.remaining > 0 {
-                Some((3, "加载贴图"))
-            } else {
-                None
-            };
-            if view.panel.is_none() && self.active.is_none() && self.loading {
+            let tasks = self.status.snapshot();
+            if view.panel.is_none() && self.active.is_none() && (self.loading || !tasks.is_empty())
+            {
                 view.toggle_panel(true);
                 if let Some(p) = &mut view.panel {
                     p.open = false;
@@ -1010,15 +1006,8 @@ impl ApplicationHandler<Message> for App {
                 panel
                     .texture_plugins
                     .get_or_insert_with(|| self.importer.textures.clone());
-                panel.progress = stage.map(|(done, label)| crate::panel::Progress {
-                    done,
-                    label,
-                    elapsed: self.load_started.elapsed().as_secs_f32(),
-                    textures: (
-                        self.texture_count.saturating_sub(self.remaining),
-                        self.texture_count,
-                    ),
-                });
+                panel.tasks = tasks;
+                panel.loading_only = self.active.is_none();
             }
             if self.active.is_none() {
                 if let Err(e) = view.present_loading() {
@@ -1402,6 +1391,22 @@ impl ApplicationHandler<Message> for App {
                                 return self.fail(el, err);
                             }
                             if self.rt_frames == 1 {
+                                // 用真实视口复现“先看模型，再加载 HDR”，而不是带天空重建场景。
+                                if self.rt_smoke
+                                    && let Some(path) = std::env::var_os("RAYWEFT_TEST_HDR")
+                                {
+                                    let sky = match Panorama::load(std::path::Path::new(&path)) {
+                                        Ok(map) => Lighting::new(map),
+                                        Err(e) => return self.fail(el, e),
+                                    };
+                                    let start = Instant::now();
+                                    self.set_lighting(sky);
+                                    if self.lighting.is_none() {
+                                        return self.fail(el, anyhow::anyhow!("应用测试 HDR 失败"));
+                                    }
+                                    println!("hdr_apply_us={}", start.elapsed().as_micros());
+                                    return;
+                                }
                                 if !self.stress.is_empty() && model.id == self.generation {
                                     println!(
                                         "switch_rt_us={} generation={}",
@@ -1832,6 +1837,8 @@ fn run(
             });
     }
     // GPU 初始化只依赖事件投递端，不必串行等待命令和材质消费者注册。
+    let status = ctx.try_service::<status::Status>()?;
+    let device_task = status.begin("初始化光追设备");
     let proxy = events.create_proxy();
     std::thread::spawn(move || {
         // GPU 就绪即启动预览；光追模块可在同一设备后台编译。
@@ -1863,6 +1870,7 @@ fn run(
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(init))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("GPU initialization failed")));
+        drop(device_task);
         println!("engine_ready={:?}", start.elapsed());
         let _ = proxy.send_event(Message::Engine(Box::new(result)));
     });
@@ -1882,6 +1890,7 @@ fn run(
         }));
     }
     let mut app = App {
+        status,
         start,
         proxy: events.create_proxy(),
         importer,
@@ -1895,7 +1904,8 @@ fn run(
         active: None,
         generation: 0,
         load_started: start,
-        warming: None,
+        import_task: None,
+        texture_task: None,
         progress_tick: start,
         latest: Arc::default(),
         textures: vec![],
@@ -1905,7 +1915,6 @@ fn run(
         sky_id: 0,
         lighting: None,
         rig,
-        import_stage: "读取模型与材质",
         loading: false,
         queued: None,
         stress: models,
@@ -2134,6 +2143,8 @@ fn main() -> Result<(), BoxError> {
         } else {
             None
         };
+    let status_plugin =
+        runtime.block_on(ctx.spawn(PreparedPlugin::from_input(status::StatusPlugin, ())))?;
     let views = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ViewToolsPlugin, ())))?;
     let photos = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
         photography::PhotographyPlugin,
@@ -2193,6 +2204,7 @@ fn main() -> Result<(), BoxError> {
     runtime.block_on(plugin.dispose())?;
     runtime.block_on(photos.dispose())?;
     runtime.block_on(views.dispose())?;
+    runtime.block_on(status_plugin.dispose())?;
     if let Some(h) = drop_plugin {
         runtime.block_on(h.dispose())?;
     }

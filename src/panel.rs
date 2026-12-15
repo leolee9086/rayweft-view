@@ -59,15 +59,10 @@ impl ToolPanel {
             });
     }
 }
-pub struct Progress {
-    pub done: u8,
-    pub label: &'static str,
-    pub elapsed: f32,
-    pub textures: (usize, usize),
-}
 pub struct Panel {
+    pub tasks: Vec<crate::status::Row>,
     pub material: rayweft_material_panel::MaterialPanel,
-    pub progress: Option<Progress>,
+    pub loading_only: bool,
     pub texture_plugins: Option<std::sync::Arc<rayweft_view::texture_plugins::Catalog>>,
     plugins_visible: bool,
     plugin_filter: String,
@@ -129,7 +124,8 @@ impl Panel {
             plugin_message: String::new(),
             tools: ToolPanel::default(),
             photo: Default::default(),
-            progress: None,
+            tasks: Vec::new(),
+            loading_only: false,
             browser: Default::default(),
         }
     }
@@ -180,7 +176,7 @@ impl Panel {
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();
         let output = ctx.run_ui(raw, |root| {
-            if let Some(p) = &self.progress {
+            if !self.tasks.is_empty() {
                 egui::Area::new("model-progress".into())
                     .anchor(egui::Align2::CENTER_BOTTOM, [0., -24.])
                     .interactable(false)
@@ -188,30 +184,29 @@ impl Panel {
                     .show(root.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.set_width(320.);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.strong(format!("{}/4  {}", p.done + 1, p.label));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(format!("{:.1} 秒", p.elapsed));
-                                    },
-                                );
-                            });
-                            // 条长表示已完成阶段，驱动没有返回编译工作量，不能虚构进度百分比。
-                            ui.add(
-                                egui::ProgressBar::new(f32::from(p.done) / 4.)
-                                    .desired_width(320.)
-                                    .desired_height(6.),
-                            );
-                            let (loaded, total) = p.textures;
-                            if total > 0 {
-                                ui.small(format!("贴图 {loaded}/{total} · 预览可继续操作"));
+                            for row in &self.tasks {
+                                ui.horizontal(|ui| {
+                                    if row.failed {
+                                        ui.colored_label(egui::Color32::LIGHT_RED, "失败");
+                                    } else {
+                                        ui.spinner();
+                                    }
+                                    ui.label(row.label);
+                                    if let Some((done, total)) = row.count {
+                                        ui.small(format!("{done}/{total}"));
+                                    }
+                                    if !row.failed {
+                                        ui.weak(format!(
+                                            "{:.1} 秒",
+                                            row.start.elapsed().as_secs_f32()
+                                        ));
+                                    }
+                                });
                             }
                         });
                     });
             }
-            if self.progress.as_ref().is_some_and(|p| p.done == 0) {
+            if self.loading_only {
                 return;
             }
             // 独立于环境窗口；关闭参数或资源浏览器后仍可直接添加天球。
@@ -409,7 +404,7 @@ impl Panel {
         self.state
             .handle_platform_output(window, output.platform_output);
         // egui 首次测量浮层后需要再绘一帧；静止时没有连续光追帧兜底。
-        if self.progress.is_none() && ctx.has_requested_repaint() {
+        if self.tasks.is_empty() && ctx.has_requested_repaint() {
             window.request_redraw();
         }
         let size = window.inner_size();
