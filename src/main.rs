@@ -154,6 +154,7 @@ struct App {
     queued: Option<PathBuf>,
     stress: Vec<PathBuf>,
     audit_output: Option<PathBuf>,
+    audit_fixed_frames: Option<std::num::NonZeroU32>,
     switches: usize,
     pointer: Pointer,
     first: bool,
@@ -1655,8 +1656,12 @@ impl ApplicationHandler<Message> for App {
                             if model.id != self.generation || self.rt_frames == 0 {
                                 return;
                             }
-                            if self.rt_frames < 4 || self.remaining != 0 {
-                                model.camera.rotate(4., 0.);
+                            // 保留原旋转压力测试。固定机位按已提交帧计数，不代表每像素样本数。
+                            let target = self.audit_fixed_frames.map_or(4, |n| n.get());
+                            if self.rt_frames < target || self.remaining != 0 {
+                                if self.audit_fixed_frames.is_none() {
+                                    model.camera.rotate(4., 0.);
+                                }
                                 view.window.request_redraw();
                                 return;
                             }
@@ -1811,9 +1816,23 @@ fn run(
     }
 
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
-    let audit_output = if first.as_deref() == Some(std::ffi::OsStr::new("--audit-rt")) {
+    let audit_fixed_frames = if first.as_deref() == Some(std::ffi::OsStr::new("--audit-fixed-rt")) {
+        let count = args
+            .next()
+            .context("--audit-fixed-rt <正帧数> <新目录> <模型...>")?;
+        Some(
+            count
+                .to_string_lossy()
+                .parse::<std::num::NonZeroU32>()
+                .context("帧数必须为正整数")?,
+        )
+    } else {
+        None
+    };
+    let audit_output = if audit_fixed_frames.is_some()
+        || first.as_deref() == Some(std::ffi::OsStr::new("--audit-rt"))
+    {
         let dir = PathBuf::from(args.next().context("--audit-rt <新目录> <模型...>")?);
-        std::fs::create_dir(&dir)?;
         Some(dir)
     } else {
         None
@@ -1844,9 +1863,12 @@ fn run(
         models.push(PathBuf::from(file.as_ref().context("missing model")?));
         models.extend(args.by_ref().map(PathBuf::from));
         anyhow::ensure!(
-            models.len() >= 2,
+            audit_output.is_some() || models.len() >= 2,
             "--stress-rt requires two or more model paths"
         );
+        if let Some(dir) = &audit_output {
+            std::fs::create_dir(dir)?;
+        }
     }
     let events = EventLoop::<Message>::with_user_event().build()?;
     // 这两张积分表与场景和设备无关。与驱动初始化并行，避免首次 upload 才串行计算。
@@ -1956,6 +1978,7 @@ fn run(
         queued: None,
         stress: models,
         audit_output,
+        audit_fixed_frames,
         switches: 0,
         pointer: Pointer::default(),
         first: false,
