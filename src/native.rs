@@ -369,20 +369,44 @@ mod tests {
             crate::trace::Illumination::UniformSky(0.),
         )?;
         // 仅有几何灯板。读曝光前线性 HDR，避开灯板与接收墙的接缝。
+        // 诊断只改变最后一次撤销的历史标志；对照两次运行保持相同帧序。
+        let probe = std::env::var("RAYWEFT_EMISSION_PROBE").ok();
         let measure = |t: &mut Trace| -> Result<[f32; 2]> {
-            for _ in 0..48 {
-                t.core.render(1, |_, _| {});
-            }
-            let rgb = t.core.read_hdr()?;
-            Ok([44usize, 79].map(|start| {
-                let mut sum = 0.;
-                for y in 60..100 {
-                    for x in start..start + 10 {
-                        sum += rgb[3 * (y * 160 + x)];
-                    }
+            let mut last = [0.; 2];
+            let mut tail = 0.;
+            let mut curve = Vec::new();
+            for frame in 1..=48 {
+                let reuse = t.core.light_reuse;
+                if frame == 1 && probe.as_deref() == Some("one-frame") {
+                    t.core.light_reuse = false;
                 }
-                sum / 400.
-            }))
+                t.core.render(1, |_, _| {});
+                t.core.light_reuse = reuse;
+                let checkpoint = matches!(frame, 1 | 4 | 16 | 32 | 48);
+                if frame != 48 && (probe.is_none() || (!checkpoint && frame <= 32)) {
+                    continue;
+                }
+                let rgb = t.core.read_hdr()?;
+                last = [44usize, 79].map(|start| {
+                    let mut sum = 0.;
+                    for y in 60..100 {
+                        for x in start..start + 10 {
+                            sum += rgb[3 * (y * 160 + x)];
+                        }
+                    }
+                    sum / 400.
+                });
+                if checkpoint {
+                    curve.push(last[1]);
+                }
+                if frame > 32 {
+                    tail += last[1];
+                }
+            }
+            if probe.is_some() {
+                println!("wall@1/4/16/32/48 {curve:?} mean33-48={:.6}", tail / 16.);
+            }
+            Ok(last)
         };
         let initial = measure(&mut t)?;
         let b = Bridge::default();
@@ -453,6 +477,23 @@ mod tests {
                 let ids = Transforms.undo(&mut doc.world)?;
                 t.sync_transforms(&doc.world, &ids)?
             };
+            if states.len() == 3 && probe.as_deref() == Some("reset") {
+                t.core.reset_history();
+            }
+            if states.len() == 3
+                && let Some(mode @ ("no-reuse" | "no-light" | "no-indirect")) = probe.as_deref()
+            {
+                println!(
+                    "before: light_reuse={}, indirect_reuse={}",
+                    t.core.light_reuse, t.core.indirect_reuse
+                );
+                if mode != "no-indirect" {
+                    t.core.light_reuse = false;
+                }
+                if mode != "no-light" {
+                    t.core.indirect_reuse = false;
+                }
+            }
             let live = measure(&mut t)?;
             if edit.is_some() {
                 // 保留现场的连贯编辑历史；动态序列结束后才重建参考场景。
@@ -463,6 +504,8 @@ mod tests {
             states.push((status, live));
         }
         println!("panel move,undo,quarter,undo: {states:?}");
+        // 旧直接光历史跨越面积突变时，撤销后第 48 帧仍偏暗约 4%。
+        assert!((states[3].1[1] / reopened[1] - 1.).abs() < 0.025);
         for (reference, (_, live)) in references.iter().zip(states.iter().step_by(2)) {
             t.reopen_lit(
                 path,
