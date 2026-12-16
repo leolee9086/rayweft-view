@@ -7,14 +7,26 @@ pub struct SampleFilm {
     pipeline: w::ComputePipeline,
     moments: w::Buffer,
     size: [u32; 2],
-    signals: bool,
-    guides: bool,
+    output: FilmOutput,
+}
+#[derive(Clone, Copy)]
+enum FilmOutput {
+    Mean,
+    Stats { signals: bool, guides: bool },
 }
 impl SampleFilm {
-    pub fn new(d: &w::Device, size: [u32; 2], signals: bool) -> Result<Self> {
-        Self::with_guides(d, size, signals, false)
+    /// 成片只消费 RGB 均值和计数；不分配、累积或回读未使用的二阶矩。
+    pub fn mean(d: &w::Device, size: [u32; 2]) -> Result<Self> {
+        Self::create(d, size, FilmOutput::Mean)
     }
     pub fn with_guides(d: &w::Device, size: [u32; 2], signals: bool, guides: bool) -> Result<Self> {
+        Self::create(d, size, FilmOutput::Stats { signals, guides })
+    }
+    fn create(d: &w::Device, size: [u32; 2], output: FilmOutput) -> Result<Self> {
+        let (signals, guides, variance) = match output {
+            FilmOutput::Mean => (false, false, false),
+            FilmOutput::Stats { signals, guides } => (signals, guides, true),
+        };
         // 直接从同一次光线采样读取属性；不借用末帧或经过时域混合的屏幕引导。
         let mut layers = Vec::new();
         if signals {
@@ -27,7 +39,8 @@ impl SampleFilm {
             ]);
         }
         let n = layers.len();
-        let bytes = u64::from(size[0]) * u64::from(size[1]) * (32 + 16 * n as u64);
+        let bytes =
+            u64::from(size[0]) * u64::from(size[1]) * 16 * (1 + u64::from(variance) + n as u64);
         ensure!(
             bytes <= d.limits().max_storage_buffer_binding_size,
             "样本统计超出设备绑定限制"
@@ -35,14 +48,14 @@ impl SampleFilm {
         let moments = d.create_buffer(&w::BufferDescriptor {
             label: Some("film mean/m2"),
             size: bytes,
-            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
+            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Welford RGB"),
             source: w::ShaderSource::Wgsl(
                 r#"
-struct Stats { mean: vec4<f32>, m2: vec4<f32>, AOV_FIELDS }
+struct Stats { mean: vec4<f32>, MOMENT_FIELD AOV_FIELDS }
 // 与 ThreeRT records.wgsl 中 Pixel 保持一致。仅绑定原生一帧一采样的网格。
 struct Pixel { diffuse:vec4<f32>, albedo:vec4<f32>, normal:vec4<f32>, emission:vec4<f32>, specular:vec4<f32> }
 @group(0) @binding(0) var<storage,read> frame: array<Pixel>;
@@ -68,8 +81,10 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
     let dy=dot(radiance-next,y);
     AOV_WRITE
     film[i].mean=vec4<f32>(next,count);
-    film[i].m2=vec4<f32>(prev.m2.rgb+delta*(radiance-next),prev.m2.w+dot(delta,y)*dy);
-}"#.replace("AOV_FIELDS",&if n>0 {format!("layers:array<vec4<f32>,{n}>,")}else{String::new()})
+    MOMENT_WRITE
+}"#.replace("MOMENT_FIELD", if variance {"m2: vec4<f32>,"} else {""})
+.replace("MOMENT_WRITE", if variance {"film[i].m2=vec4<f32>(prev.m2.rgb+delta*(radiance-next),prev.m2.w+dot(delta,y)*dy);"} else {""})
+.replace("AOV_FIELDS",&if n>0 {format!("layers:array<vec4<f32>,{n}>,")}else{String::new()})
 .replace("AOV_WRITE",if n>0 {r#"
     let layers=array<vec3<f32>,NUM>(LAYERS);
     for(var j=0u;j<NUMu;j++) {
@@ -92,9 +107,11 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
             pipeline,
             moments,
             size,
-            signals,
-            guides,
+            output,
         })
+    }
+    pub fn clear(&self, encoder: &mut w::CommandEncoder) {
+        encoder.clear_buffer(&self.moments, 0, None);
     }
     pub fn encode(
         &self,
@@ -149,11 +166,18 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
         d.poll(w::PollType::wait_indefinitely())?;
         rx.recv()??;
         let view = dst.slice(..).get_mapped_range()?;
-        let mut names = vec!["sample-mean", "sample-variance"];
-        if self.signals {
+        let mut names = vec!["sample-mean"];
+        let (signals, guides) = match self.output {
+            FilmOutput::Mean => (false, false),
+            FilmOutput::Stats { signals, guides } => {
+                names.push("sample-variance");
+                (signals, guides)
+            }
+        };
+        if signals {
             names.extend(["diffuse", "specular", "emission", "direct"]);
         }
-        if self.guides {
+        if guides {
             names.extend(["guide-albedo", "guide-normal"]);
         }
         let stride = names.len() * 4;
@@ -176,7 +200,7 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
             }
             out.push((*name, values));
         }
-        if self.signals && n > 1 {
+        if signals && n > 1 {
             // 沿用各 vec4 的 w，不额外占用 GPU 统计缓冲。两个浮点 RGB 容器不是颜色。
             let mut dse = Vec::new();
             let mut total = Vec::new();

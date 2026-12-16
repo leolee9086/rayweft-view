@@ -424,6 +424,8 @@ impl Host {
                 let temp = dir.join("partial.exr");
                 let writer = crate::tiled_exr::TiledExr::new(&temp, layout)?;
                 pass.mark("exr_open");
+                // 尺寸在整个遍历中固定；清零和下一块首帧在同一队列有序执行。
+                let film = crate::sample_film::SampleFilm::mean(&d, [side; 2])?;
                 writer.pipeline(|send| {
                     for j in 0..count {
                         let i = if r.reverse_tiles ^ (second && r.verify_order) {
@@ -433,14 +435,15 @@ impl Host {
                         };
                         let region = layout.region(i).context("分块越界")?;
                         core.begin_film_window(region.origin(), [r.width, r.height])?;
-                        let film = crate::sample_film::SampleFilm::new(&d, [side; 2], false)?;
-                        d.poll(wgpu::PollType::wait_indefinitely())?;
                         pass.mark("tile_prepare");
-                        for _ in 0..cap {
+                        for sample in 0..cap {
                             ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
                             let mut native = false;
                             core.render_with_inputs(1, None, |e, frame| {
                                 if let Some((px, direct)) = frame.film {
+                                    if sample == 0 && j > 0 {
+                                        film.clear(e);
+                                    }
                                     native = true;
                                     film.encode(&d, e, px, direct);
                                 }
@@ -453,7 +456,6 @@ impl Host {
                         pass.mark("readback");
                         send(region, std::mem::take(&mut layers[0].1))?;
                         drop(layers);
-                        drop(film);
                         pass.mark("exr_handoff_release");
                     }
                     Ok(())
