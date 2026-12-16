@@ -70,9 +70,15 @@ if __name__ == "__main__":
             data = image.channels()["RGB"].pixels.astype(float)
         if name == "bare":
             baseline = data
+            assert np.isfinite(data).all() and data.mean() > 0
+        elif name in ("opaque", "absorbing"):
+            # 无内部光源的封闭房间。容差覆盖数字误差，而非经验亮度修正。
+            assert np.abs(data).max() < 1e-6, (name, data.max())
         for col in (0,40,80):
             area = np.s_[48:80,col:col+32]
             ratio = data[area].mean((0,1))/baseline[area].mean((0,1))
             print(name, col, ratio)
             if name == "glass":
                 print("direct only", reference(col))
+                # BRDF、回返光与直接照度模型并不完全相同；拦截百分点级额外直通。
+                assert np.max(np.abs(ratio-reference(col))) < .01, (col, ratio)
