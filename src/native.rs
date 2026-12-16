@@ -351,15 +351,22 @@ mod tests {
             }))
         };
         let a = measure(&mut trace)?;
-        let forward = trace.edit_world(
-            &Transforms,
-            w,
-            &[group.entity.clone(), id.to_bits().to_string()],
-            crate::transforms::WorldEdit {
-                translation: Some([1., 0., 0.]),
-                ..Default::default()
-            },
-        )?;
+        let selection = [group.entity.clone(), id.to_bits().to_string()];
+        trace.start_world_drag(&Transforms, w, &selection)?;
+        assert_eq!(
+            trace.drag_world(&Transforms, w, [0.25, 0., 0.], None)?,
+            (3, false)
+        );
+        assert_eq!(
+            trace.drag_world(&Transforms, w, [0.; 3], Some(false))?,
+            (3, false)
+        );
+        trace.start_world_drag(&Transforms, w, &selection)?;
+        assert_eq!(
+            trace.drag_world(&Transforms, w, [0.5, 0., 0.], None)?,
+            (3, false)
+        );
+        let forward = trace.drag_world(&Transforms, w, [1., 0., 0.], Some(true))?;
         let moved = children(w, &trace)?;
         for old in &before {
             let new = moved.iter().find(|n| n.entity == old.entity).unwrap();

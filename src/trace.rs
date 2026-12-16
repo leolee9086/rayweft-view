@@ -575,16 +575,14 @@ impl Trace {
             },
         )
     }
-    pub fn edit_world(
-        &mut self,
-        api: &crate::transforms::Transforms,
-        w: &mut bevy_ecs::world::World,
+    fn world_ids(
+        &self,
+        w: &bevy_ecs::world::World,
         handles: &[String],
-        edit: crate::transforms::WorldEdit,
-    ) -> Result<(usize, bool)> {
+    ) -> Result<Vec<bevy_ecs::entity::Entity>> {
         let b = self.bindings.as_ref().context("场景缺少实体绑定")?;
         ensure!(b.world == w.id(), "文档已切换");
-        let ids = handles
+        handles
             .iter()
             .map(|s| {
                 let id =
@@ -596,7 +594,45 @@ impl Trace {
                 );
                 Ok(id)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect()
+    }
+    pub fn start_world_drag(
+        &self,
+        api: &crate::transforms::Transforms,
+        w: &mut bevy_ecs::world::World,
+        handles: &[String],
+    ) -> Result<()> {
+        let ids = self.world_ids(w, handles)?;
+        api.begin_world(w, &ids)
+    }
+    pub fn drag_world(
+        &mut self,
+        api: &crate::transforms::Transforms,
+        w: &mut bevy_ecs::world::World,
+        offset: [f32; 3],
+        finish: Option<bool>,
+    ) -> Result<(usize, bool)> {
+        let delta = if finish == Some(false) {
+            glam::Mat4::IDENTITY
+        } else {
+            glam::Mat4::from_translation(offset.into())
+        };
+        let result = api.preview_world(w, delta, |source, changed| {
+            self.sync_transforms(source, changed)
+        })?;
+        if let Some(commit) = finish {
+            api.finish_world(w, commit)?;
+        }
+        Ok(result)
+    }
+    pub fn edit_world(
+        &mut self,
+        api: &crate::transforms::Transforms,
+        w: &mut bevy_ecs::world::World,
+        handles: &[String],
+        edit: crate::transforms::WorldEdit,
+    ) -> Result<(usize, bool)> {
+        let ids = self.world_ids(w, handles)?;
         api.world_batch(w, &ids, edit.matrix()?, |source, changed| {
             self.sync_transforms(source, changed)
         })

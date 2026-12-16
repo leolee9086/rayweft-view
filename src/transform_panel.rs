@@ -1,6 +1,8 @@
 //! UI 仅缓存可见页和输入草稿。提交在视口线程复用自动化命令，绝不在绘制中修改场景。
 use rayweft_view::trace::TransformRow;
 pub enum Action {
+    StartDrag(Vec<String>),
+    Drag([f32; 3], Option<bool>),
     World(Vec<String>, rayweft_view::transforms::WorldEdit),
     Reparent(String, Option<String>),
     Apply(String, rayweft_view::transforms::PoseEdit),
@@ -8,6 +10,11 @@ pub enum Action {
 }
 #[derive(Default)]
 pub struct Editor {
+    pub deferred_cancel: bool,
+    drag: Option<(usize, f32)>,
+    last_offset: Option<[f32; 3]>,
+    #[cfg(test)]
+    drag_rect: Option<egui::Rect>,
     marked: std::collections::BTreeSet<String>,
     shift: [f32; 3],
     pivot: [f32; 3],
@@ -28,6 +35,19 @@ pub struct Editor {
     scale: [f32; 3],
 }
 impl Editor {
+    pub fn abort_input(&mut self) {
+        self.drag = None;
+        self.last_offset = None;
+    }
+    pub fn cancel_drag(&mut self) {
+        if self.drag.take().is_some() {
+            self.pending = if matches!(self.pending, Some(Action::StartDrag(_))) {
+                None
+            } else {
+                Some(Action::Drag([0.; 3], Some(false)))
+            };
+        }
+    }
     pub fn load(&mut self, rows: Vec<TransformRow>) {
         self.rows = rows;
         self.selected = self
@@ -104,6 +124,39 @@ impl Editor {
                             }
                         }
                     });
+                if let Some(row) = self.rows.get(self.selected) {
+                    ui.horizontal(|ui| {
+                        ui.label(if self.marked.is_empty() {
+                            "拖动当前"
+                        } else {
+                            "拖动多选"
+                        });
+                        for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                            let r = ui
+                                .add(
+                                    egui::Button::new(format!("↔ {label}"))
+                                        .sense(egui::Sense::drag()),
+                                )
+                                .on_hover_text("沿世界轴左右拖动，1 点 = 1 cm；松开提交，Esc 还原");
+                            #[cfg(test)]
+                            if axis == 0 {
+                                self.drag_rect = Some(r.rect);
+                            }
+                            if r.drag_started()
+                                && let Some(origin) = ctx.input(|i| i.pointer.press_origin())
+                            {
+                                let ids = if self.marked.is_empty() {
+                                    vec![row.entity.clone()]
+                                } else {
+                                    self.marked.iter().cloned().collect()
+                                };
+                                self.last_offset = None;
+                                self.drag = Some((axis, origin.x));
+                                self.pending = Some(Action::StartDrag(ids));
+                            }
+                        }
+                    });
+                }
                 ui.collapsing(format!("世界多选 · {} 项", self.marked.len()), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if let Some(row) = self.rows.get(self.selected) {
@@ -243,6 +296,28 @@ impl Editor {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);
                 }
             });
+        if let Some((axis, start)) = self.drag {
+            let (cancel, pos, released) = ctx.input(|i| {
+                (
+                    !i.focused || i.key_pressed(egui::Key::Escape),
+                    i.pointer.interact_pos(),
+                    i.pointer.primary_released(),
+                )
+            });
+            if cancel || !self.open || pos.is_none() {
+                self.cancel_drag();
+            } else if !matches!(self.pending, Some(Action::StartDrag(_))) {
+                let mut offset = [0.; 3];
+                offset[axis] = (pos.unwrap().x - start) * 0.01;
+                if released || !ctx.input(|i| i.pointer.primary_down()) {
+                    self.drag = None;
+                    self.pending = Some(Action::Drag(offset, Some(true)));
+                } else if self.last_offset != Some(offset) {
+                    self.last_offset = Some(offset);
+                    self.pending = Some(Action::Drag(offset, None));
+                }
+            }
+        }
         if self.refresh || self.pending.is_some() {
             ctx.request_repaint();
         }
@@ -301,5 +376,32 @@ mod tests {
         };
         assert_eq!(entity, "41");
         assert_eq!(position.position, Some([1., 2., 3.]));
+        let start = editor.drag_rect.unwrap().center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        frame(
+            &mut editor,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        frame(
+            &mut editor,
+            vec![egui::Event::PointerMoved(start + egui::vec2(20., 0.))],
+        );
+        assert!(matches!(editor.pending.take(),Some(Action::StartDrag(ids)) if ids==["41"]));
+        let end = start + egui::vec2(50., 0.);
+        frame(&mut editor, vec![egui::Event::PointerMoved(end)]);
+        assert!(matches!(
+            editor.pending.take(),
+            Some(Action::Drag([0.5, 0., 0.], None))
+        ));
+        frame(&mut editor, vec![button(end, false)]);
+        assert!(matches!(
+            editor.pending.take(),
+            Some(Action::Drag([0.5, 0., 0.], Some(true)))
+        ));
     }
 }

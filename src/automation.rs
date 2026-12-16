@@ -281,19 +281,45 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
 }
 
 pub(super) fn panel_tick(app: &mut App) {
+    let ready = !app.loading
+        && !app.tracing
+        && app
+            .view
+            .as_ref()
+            .is_some_and(|v| v.enabled && v.trace.is_some() && v.shot.is_none());
     let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) else {
         return;
     };
+    if panel.transform.deferred_cancel {
+        if !ready {
+            return;
+        }
+        panel.transform.deferred_cancel = false;
+        panel.transform.pending = Some(Action::Drag([0.; 3], Some(false)));
+    }
     if !panel.transform.open {
-        return;
+        panel.transform.cancel_drag();
+        if panel.transform.pending.is_none() {
+            return;
+        }
     }
     let Some(document) = app.active.as_ref().map(|m| m.id) else {
         return;
     };
     if let Some(action) = panel.transform.pending.take() {
+        let dragging = matches!(action, Action::Drag(..));
+        let cancelling = matches!(action, Action::Drag(_, Some(false)));
+        let starting = matches!(action, Action::StartDrag(_));
         let api = app.transforms.clone();
         let result = execute_transform(app, document, &api, action);
         if let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            if result.is_err() && (starting || dragging) {
+                panel.transform.abort_input();
+                // 宿主临时切换管线或正在出图时保留取消请求，等下一次可用的视口帧恢复。
+                if dragging && (!ready || !cancelling) {
+                    panel.transform.deferred_cancel = true;
+                }
+            }
             panel.transform.error = result.err().map(|err| err.to_string());
         }
     }
@@ -331,7 +357,13 @@ fn execute_transform(
     );
     let trace = view.trace.as_mut().context("等待光追")?;
     let w = &mut model._document.world;
+    let preview = matches!(action, Action::StartDrag(_) | Action::Drag(_, None));
     let (updated, rebuilt) = match action {
+        Action::StartDrag(ids) => {
+            trace.start_world_drag(api, w, &ids)?;
+            (0, false)
+        }
+        Action::Drag(offset, finish) => trace.drag_world(api, w, offset, finish)?,
         Action::World(handles, edit) => trace.edit_world(api, w, &handles, edit)?,
         Action::Apply(entity, edit) => trace.edit_entity(api, w, &entity, edit)?,
         Action::Reparent(entity, parent) => {
@@ -353,6 +385,7 @@ fn execute_transform(
     // 光度节点的纯缩放可能只改变 ECS，仍需重置倍率草稿。
     if let Some(panel) = &mut view.panel
         && panel.transform.open
+        && !preview
     {
         panel.transform.refresh = true;
         view.window.request_redraw();
