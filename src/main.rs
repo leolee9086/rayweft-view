@@ -2183,6 +2183,9 @@ fn main() -> Result<(), BoxError> {
         .enable_all()
         .build()?;
     let ctx = Context::new();
+    let _transforms = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
+        rayweft_view::transforms::TransformPlugin, (),
+    )))?;
     #[cfg(windows)]
     let shm = if std::env::var_os("RAYWEFT_NO_SHM").is_none() {
         Some(

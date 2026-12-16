@@ -23,4 +23,5 @@ pub mod scene;
 mod sketchup;
 pub mod texture_plugins;
 pub mod trace;
+pub mod transforms;
 pub mod view_tools;
