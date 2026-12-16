@@ -351,6 +351,17 @@ mod tests {
             }))
         };
         let a = measure(&mut trace)?;
+        // 只滚转镜头，灯光、几何、眼点和目标点均相同；亮区应从左移至右。
+        let rolled = cam.with_pose(
+            cam.eye(),
+            glam::Quat::from_rotation_z(std::f32::consts::PI),
+            cam.distance(),
+        )?;
+        trace.update(rolled, [128, 128])?;
+        let upside = measure(&mut trace)?;
+        println!("camera roll before={a:?} after={upside:?}");
+        assert!(upside[1] > upside[0] * 4. && (a[0] - upside[1]).abs() < 5.);
+        trace.update(cam, [128, 128])?;
         let selection = [group.entity.clone(), id.to_bits().to_string()];
         if std::env::var_os("RAYWEFT_MOTION_COST").is_some() {
             use std::time::Instant;

@@ -91,6 +91,9 @@ struct Request {
     surfaces: Vec<SurfaceBinding>,
     eye: Option<[f32; 3]>,
     target: Option<[f32; 3]>,
+    /// 世界方向四元数 xyzw，与 target 二选一。
+    orientation: Option<[f32; 4]>,
+    orbit_distance: Option<f32>,
     /// 垂直视角（度），省略保持原45度构图。
     vertical_fov: Option<f32>,
     #[serde(default)]
@@ -318,10 +321,13 @@ impl Host {
         } else {
             fit
         };
-        let camera = match (r.eye, r.target) {
-            (None, None) => fit,
-            (Some(eye), Some(target)) => fit.look_at(eye.into(), target.into())?,
-            _ => anyhow::bail!("eye 和 target 必须同时指定"),
+        let camera = match (r.eye, r.target, r.orientation, r.orbit_distance) {
+            (None, None, None, None) => fit,
+            (Some(eye), Some(target), None, None) => fit.look_at(eye.into(), target.into())?,
+            (Some(eye), None, Some(q), Some(distance)) => {
+                fit.with_pose(eye.into(), glam::Quat::from_array(q), distance)?
+            }
+            _ => anyhow::bail!("指定 eye + target 或 eye + orientation + orbit_distance"),
         };
         let mut native = document.native_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
@@ -486,7 +492,7 @@ impl Host {
                 }
                 passes.push(json!({"edge":t,"tiles":count,"render_detail_ms":wait.breakdown(pass.stages["render"]),"render_wait_ms":pass.stages["render"],"stage_ms":pass.stages}));
             }
-            let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":cap,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":cap,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||(camera.eye()-camera.rotation()*glam::Vec3::Z*camera.distance()).to_array()),"orientation":camera.rotation().to_array(),"orbit_distance":camera.distance(),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             if let Some(rig) = &self.rig {
                 record["light_rig"] = light_record(rig, r.uniform_sky);
             }
@@ -593,7 +599,7 @@ impl Host {
             .context("显示缓冲尺寸不符")?
             .save(dir.join("display.png"))?;
         clock.mark("png_write");
-        let mut record = json!({"name":r.name,"path":dir,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":r.pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        let mut record = json!({"name":r.name,"path":dir,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":r.pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||(camera.eye()-camera.rotation()*glam::Vec3::Z*camera.distance()).to_array()),"orientation":camera.rotation().to_array(),"orbit_distance":camera.distance(),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
         record["budget_checks"] = json!(checks);
         let actual = clock.stages["render"];
         record["stop_reason"] = json!(if r.budget_ms.is_some_and(|ms| actual >= f64::from(ms)) {
@@ -665,8 +671,12 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
                 job["fast_bounce"] = json!(false);
                 continue;
             }
-            "eye" | "target" | "aperture" => {
-                let n = if key == "aperture" { 10 } else { 3 };
+            "eye" | "target" | "aperture" | "orientation" => {
+                let n = match key.as_str() {
+                    "aperture" => 10,
+                    "orientation" => 4,
+                    _ => 3,
+                };
                 let mut v = vec![];
                 for _ in 0..n {
                     v.push(take()?.parse::<f32>()?);
@@ -677,7 +687,7 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
                 let s = std::fs::read_to_string(take()?)?;
                 serde_json::from_str(s.trim_start_matches('\u{feff}'))?
             }
-            "uniform_sky" | "vertical_fov" => json!(take()?.parse::<f32>()?),
+            "orbit_distance" | "uniform_sky" | "vertical_fov" => json!(take()?.parse::<f32>()?),
             "width"
             | "height"
             | "frames"
@@ -759,6 +769,13 @@ mod cli_tests {
     }
     #[test]
     fn copied_camera() -> Result<()> {
+        let cam = rayweft_view::camera::Orbit::fit(-glam::Vec3::ONE, glam::Vec3::ONE, 1.)
+            .with_pose(glam::Vec3::Y, glam::Quat::from_rotation_z(0.6), 2.)?;
+        let args = format!("rolled {}", cam.frame_args([640, 480]));
+        let pose = parse_job(args.split_whitespace().map(str::to_owned))?;
+        assert_eq!(pose.orientation, Some(cam.rotation().to_array()));
+        assert_eq!(pose.orbit_distance, Some(2.));
+        assert!(pose.target.is_none());
         let r = parse_job(
             "office --eye -1 0 1 --target 0 2 3 --vertical-fov 40 --sample-stats --no-fast-bounce"
                 .split_whitespace()

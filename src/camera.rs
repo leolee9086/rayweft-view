@@ -2,6 +2,8 @@
 use glam::{Mat4, Quat, Vec3};
 #[derive(Clone, Copy, PartialEq)]
 pub struct Orbit {
+    // 传统无滚转导航仍沿用 yaw/pitch；实体机位直接保存四元数，避免极点分解。
+    pose: Option<(Vec3, Quat)>,
     target: Vec3,
     radius: f32,
     distance: f32,
@@ -26,11 +28,13 @@ impl Orbit {
             radius,
             distance: radius * 1.06 / half_angle.sin(),
             yaw: 0.45,
+            pose: None,
             pitch: -0.25,
             vertical_fov,
         }
     }
     pub(crate) fn orient(&mut self, yaw: f32, pitch: f32) {
+        self.pose = None;
         self.yaw = yaw;
         self.pitch = pitch;
     }
@@ -43,6 +47,7 @@ impl Orbit {
             "无效机位"
         );
         self.target = target;
+        self.pose = None;
         self.distance = distance;
         self.yaw = back.x.atan2(back.z);
         self.pitch = (-back.y).atan2(back.x.hypot(back.z));
@@ -66,18 +71,61 @@ impl Orbit {
     pub fn with_focal_mm(self, mm: f32) -> anyhow::Result<Self> {
         self.with_vertical_fov(2. * (12. / mm).atan().to_degrees())
     }
+    /// 从刚性世界位姿恢复镜头，保留绕光轴的滚转及轨道中心距离。
+    pub fn with_pose(
+        mut self,
+        eye: Vec3,
+        orientation: Quat,
+        distance: f32,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            eye.is_finite()
+                && orientation.is_finite()
+                && (orientation.length_squared() - 1.).abs() < 1e-3
+                && distance.is_finite()
+                && distance > 1e-5,
+            "无效相机位姿或轨道距离"
+        );
+        let q = orientation.normalize();
+        self.distance = distance;
+        self.target = eye - q * Vec3::Z * distance;
+        anyhow::ensure!(self.target.is_finite(), "相机目标点溢出");
+        self.pose = Some((eye, q));
+        Ok(self)
+    }
+    pub fn world_matrix(&self) -> Mat4 {
+        Mat4::from_rotation_translation(self.rotation(), self.eye())
+    }
+    fn update_pose_eye(&mut self) {
+        if let Some((eye, q)) = &mut self.pose {
+            *eye = self.target + *q * Vec3::Z * self.distance;
+        }
+    }
     pub fn rotation(&self) -> Quat {
+        if let Some((_, q)) = self.pose {
+            return q;
+        }
         Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
     }
     pub fn distance(&self) -> f32 {
         self.distance
     }
     pub fn eye(&self) -> Vec3 {
+        if let Some((p, _)) = self.pose {
+            return p;
+        }
         self.target + self.rotation() * Vec3::Z * self.distance
     }
     /// 世界空间机位参数，可直接粘贴到随包脚本的命令末尾。只描述镜头，不隐式复制资产和环境。
     pub fn frame_args(&self, [width, height]: [u32; 2]) -> String {
         let [x, y, z] = self.eye().to_array();
+        if let Some((_, q)) = self.pose {
+            let [a, b, c, d] = q.to_array();
+            return format!(
+                "--eye {x} {y} {z} --orientation {a} {b} {c} {d} --orbit-distance {} --vertical-fov {} --width {width} --height {height}",
+                self.distance, self.vertical_fov
+            );
+        }
         let [tx, ty, tz] = self.target.to_array();
         format!(
             "--eye {x} {y} {z} --target {tx} {ty} {tz} --vertical-fov {} --width {width} --height {height}",
@@ -96,6 +144,12 @@ impl Orbit {
             * Mat4::from_rotation_translation(self.rotation(), self.eye()).inverse()
     }
     pub fn rotate(&mut self, dx: f32, dy: f32) {
+        if let Some((_, q)) = &mut self.pose {
+            *q = (Quat::from_rotation_y(-dx * 0.006) * *q * Quat::from_rotation_x(-dy * 0.006))
+                .normalize();
+            self.update_pose_eye();
+            return;
+        }
         self.yaw -= dx * 0.006;
         self.pitch = (self.pitch - dy * 0.006).clamp(-1.56, 1.56);
     }
@@ -103,15 +157,43 @@ impl Orbit {
         let scale =
             2. * self.distance * (self.vertical_fov.to_radians() * 0.5).tan() / height.max(1.);
         self.target += self.rotation() * Vec3::new(-dx, dy, 0.) * scale;
+        self.update_pose_eye();
     }
     pub fn zoom(&mut self, lines: f32) {
         self.distance =
             (self.distance * (-lines * 0.12).exp()).clamp(self.radius * 0.001, self.radius * 100.);
+        self.update_pose_eye();
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rolled_pose_navigation() {
+        let q = Quat::from_rotation_y(0.4)
+            * Quat::from_rotation_x(1.5707964)
+            * Quat::from_rotation_z(0.9);
+        let eye = Vec3::new(1., 2., 3.);
+        let mut cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.)
+            .with_pose(eye, q, 2.)
+            .unwrap();
+        assert_eq!(cam.eye(), eye);
+        assert!(
+            cam.world_matrix()
+                .abs_diff_eq(Mat4::from_rotation_translation(q, eye), 1e-5)
+        );
+        cam.pan(23., 5., 600.);
+        cam.zoom(1.);
+        assert!(cam.rotation().abs_diff_eq(q, 1e-5));
+        let center = cam.target;
+        cam.rotate(5., -3.);
+        assert_eq!(center, cam.target);
+        assert!((cam.eye().distance(center) - cam.distance()).abs() < 1e-5);
+        assert!(
+            cam.with_pose(eye, Quat::from_xyzw(0., 0., 0., 0.), 2.)
+                .is_err()
+        );
+    }
     #[test]
     fn frame_args_roundtrip_after_navigation() {
         let mut cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.5);
