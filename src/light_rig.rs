@@ -1,4 +1,4 @@
-//! 静态灯组导入，不导入动画、模型或环境。显式灯组取代影棚主灯，不偷偷补光。
+//! 静态灯组或独立全景天空。显式光源取代影棚主灯，不偷偷补光。
 use crate::ies::Profile;
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Quat, Vec3};
@@ -20,8 +20,13 @@ struct Fixture {
     light: Light,
 }
 #[derive(Clone)]
+enum SkySource {
+    Sample(crate::environment::Panorama),
+    Panorama(crate::environment::Panorama),
+}
+#[derive(Clone)]
 pub struct Rig {
-    sky: Option<crate::environment::Panorama>,
+    sky: Option<SkySource>,
     fixtures: Vec<Fixture>,
     pub source: PathBuf,
     pub profiled: usize,
@@ -222,6 +227,17 @@ impl Builder {
     }
 }
 impl Rig {
+    /// 启动时只解码一次，后续镜头共享同一幅线性全景。
+    pub fn panorama(path: &Path) -> Result<Self> {
+        Ok(Self {
+            sky: Some(SkySource::Panorama(crate::environment::Panorama::load(
+                path,
+            )?)),
+            source: path.to_owned(),
+            fixtures: Vec::new(),
+            profiled: 0,
+        })
+    }
     pub fn open(path: &Path, profiles: &Path) -> Result<Self> {
         let mut b = Builder::default();
         for node in graph(std::fs::read(path)?)?.graph {
@@ -250,22 +266,28 @@ impl Rig {
         {
             // FullSample 的程序天空模式将太阳法向照度设为 1。
             *intensity = 1.;
-            self.sky = Some(crate::environment::Panorama::sample_sky(
+            self.sky = Some(SkySource::Sample(crate::environment::Panorama::sample_sky(
                 f.rotation * Vec3::Z,
                 Vec3::from(*color),
                 *angular_diameter,
-            ));
+            )));
         }
         Ok(self)
     }
     pub fn has_sample_sky(&self) -> bool {
-        self.sky.is_some()
+        matches!(self.sky, Some(SkySource::Sample(_)))
+    }
+    pub fn sky_kind(&self) -> Option<&'static str> {
+        self.sky.as_ref().map(|sky| match sky {
+            SkySource::Sample(_) => "rtxdi-full-sample",
+            SkySource::Panorama(_) => "panorama",
+        })
     }
     pub fn count(&self) -> usize {
         self.fixtures.len()
     }
     pub fn install(&self, w: &mut World) -> Result<()> {
-        if let Some(map) = &self.sky {
+        if let Some(SkySource::Sample(map) | SkySource::Panorama(map)) = &self.sky {
             crate::environment::Lighting::new(map.clone()).apply(w)?;
         }
         let mut id = w.objects.keys().next_back().copied().unwrap_or(0).max(3);

@@ -1752,7 +1752,18 @@ fn run(
         return final_denoise::develop(&source, &out, ev, guided);
     }
     // 只由启动者授权场景与光度目录。MCP 请求不能借助灯具参数打开任意文件。
-    let rig = if first.as_deref() == Some(std::ffi::OsStr::new("--light-rig")) {
+    let rig = if first.as_deref() == Some(std::ffi::OsStr::new("--panorama")) {
+        let path = PathBuf::from(args.next().context("需要 HDR 或 EXR 全景路径")?);
+        first = args.next();
+        anyhow::ensure!(
+            matches!(
+                first.as_deref().and_then(|v| v.to_str()),
+                Some("--render" | "--mcp")
+            ),
+            "--panorama 后应接 --render 或 --mcp"
+        );
+        Some(Arc::new(rayweft_view::light_rig::Rig::panorama(&path)?))
+    } else if first.as_deref() == Some(std::ffi::OsStr::new("--light-rig")) {
         let path = PathBuf::from(args.next().context("需要灯组 JSON")?);
         let dir = PathBuf::from(args.next().context("需要配光根目录")?);
         let rig = rayweft_view::light_rig::Rig::open(&path, &dir)?;

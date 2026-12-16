@@ -172,6 +172,14 @@ fn batch_size(done: u32, elapsed: std::time::Duration, budget: std::time::Durati
     ((estimate * 0.5) as u32).clamp(1, done.clamp(1, 64))
 }
 type Rig = Option<Arc<rayweft_view::light_rig::Rig>>;
+
+fn light_record(rig: &rayweft_view::light_rig::Rig, uniform: Option<f32>) -> serde_json::Value {
+    let sky = match rig.sky_kind() {
+        Some(kind) => json!(kind),
+        None => json!(uniform.unwrap_or(0.)),
+    };
+    json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":sky})
+}
 struct Host {
     rig: Rig,
     importer: Arc<Importers>,
@@ -257,8 +265,8 @@ impl Host {
             "整帧或分块预算无效；分块仅支持固定帧数、无附加信号"
         );
         ensure!(
-            r.uniform_sky.is_none() || !self.rig.as_ref().is_some_and(|rig| rig.has_sample_sky()),
-            "不能同时指定均匀天空与 RTXDI 程序天空"
+            r.uniform_sky.is_none() || self.rig.as_ref().and_then(|rig| rig.sky_kind()).is_none(),
+            "不能同时指定均匀天空与程序天空或全景天空"
         );
         ensure!(
             !r.guides || (r.sample_stats && r.tile.is_none()),
@@ -468,7 +476,7 @@ impl Host {
             }
             let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":cap,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||((min+max)*0.5).to_array()),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             if let Some(rig) = &self.rig {
-                record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":if rig.has_sample_sky(){json!("rtxdi-full-sample")}else{json!(r.uniform_sky.unwrap_or(0.))}});
+                record["light_rig"] = light_record(rig, r.uniform_sky);
             }
             record["transport"] = transport_settings(core, r.cache_pilot > 0);
             record["scene_diagnostics"] = json!(scene_details);
@@ -585,7 +593,7 @@ impl Host {
         });
         record["budget_overrun_ms"] = json!(r.budget_ms.map(|ms| (actual - f64::from(ms)).max(0.)));
         if let Some(rig) = &self.rig {
-            record["light_rig"] = json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":if rig.has_sample_sky(){json!("rtxdi-full-sample")}else{json!(r.uniform_sky.unwrap_or(0.))}});
+            record["light_rig"] = light_record(rig, r.uniform_sky);
         }
         record["guides"] = json!(r.guides);
         record["transport"] = transport_settings(core, false);

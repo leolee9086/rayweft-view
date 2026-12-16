@@ -122,6 +122,16 @@
 `cargo test --release --locked --test sky_window_gpu -- --ignored --nocapture` 在独立黑壁夹具上分别验证开孔和 IOR 1.5 光滑薄窗。白板与 2×2 米窗平行、间距 2 米。每个像素按中心位置独立对窗面作 64×64 中点积分，权重为 `T cos²θ / (π r²)`；不含微小接收板和玻璃之间的高阶互反射。
 固定 96×96、512 帧，比较普通采样和 80% 窗孔混合采样的原始线性亮度。要求均值相对偏差小于 1%，且窗孔采样降低 RMSE。这不是室内多次反射验证或等时性能结论。
 
+### 固定全景环境（开发版）
+
+在 `--render` 或 `--mcp --headless` 前指定 `--panorama <全景路径>`。只在启动时读取一次 RGBE HDR 或 OpenEXR 经纬图，沿用视口默认值（旋转 0°、环境 0 EV、背景可见、棚拍主灯关闭）。不与 `--light-rig`、`--uniform-sky` 叠加。结果中 `light_rig.sky` 为 `panorama`。
+
+~~~powershell
+./rayweft-view.exe --panorama ./room.hdr --render ./model.skp ./out compare --width 960 --height 832 --frames 64 --tile 448 --compare-tile 960 --halo 16 --cache-pilot 32 --no-fast-bounce --sample-interfaces
+~~~
+
+该例在同一份冻结缓存下输出六块 `linear.exr` 和单块 `alternate.exr`，仅比较原生路径均值，不经过增强插件或成片降噪。
+
 ### 静态灯组与 IES（开发版）
 
 在启动参数前指定 **--light-rig 灯组JSON 配光根目录**，可用于窗口、--render 和 --mcp --headless。灯组在启动时固定；使用新模型时仍沿用本次进程的灯组。没有显式环境时，灯组使用零辐亮度背景而不是 Studio 主光。仅解析图中的静态灯光，不自动加载其他模型、动画或环境。
