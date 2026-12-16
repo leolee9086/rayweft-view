@@ -80,6 +80,7 @@ fn photometric_node_motion() -> Result<()> {
         .query_filtered::<bevy_ecs::entity::Entity, bevy_ecs::prelude::With<RigLight>>()
         .single(&w)?;
     let bindings = crate::native::InstanceBindings {
+        revision: 0,
         world: w.id(),
         ancestors: Default::default(),
         objects: Default::default(),
@@ -511,12 +512,14 @@ impl Trace {
         let bindings = self
             .bindings
             .get_or_insert_with(|| crate::native::InstanceBindings {
+                revision: 0,
                 world: ecs.id(),
                 ancestors: Default::default(),
                 objects: Default::default(),
             });
         ensure!(bindings.world == ecs.id(), "灯组与文档不匹配");
         let restore = bind_lights(ecs, &self.world, &self.lights)?;
+        self.refresh_tree(ecs);
         if !restore.is_empty() {
             self.sync_transforms(ecs, &restore)?;
         }
@@ -572,6 +575,49 @@ impl Trace {
             },
         )
     }
+    pub fn reparent_entity(
+        &mut self,
+        api: &crate::transforms::Transforms,
+        w: &mut bevy_ecs::world::World,
+        handle: &str,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        let b = self.bindings.as_ref().context("场景缺少实体绑定")?;
+        ensure!(w.id() == b.world, "文档已切换");
+        let resolve = |s: &str| -> Result<_> {
+            let id = bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄")?;
+            ensure!(
+                b.transform_kind(id, w.get::<RigLight>(id).is_some())
+                    .is_some(),
+                "实体未绑定"
+            );
+            Ok(id)
+        };
+        let id = resolve(handle)?;
+        let parent = parent.map(resolve).transpose()?;
+        api.reparent(w, id, parent)?;
+        self.refresh_tree(w);
+        Ok(())
+    }
+    fn refresh_tree(&mut self, w: &bevy_ecs::world::World) {
+        let Some(b) = self.bindings.as_mut() else {
+            return;
+        };
+        let rev = w
+            .get_resource::<crate::transforms::HierarchyRevision>()
+            .map_or(0, |r| r.0);
+        if w.id() != b.world || rev == b.revision {
+            return;
+        }
+        let lights = w.try_query::<(bevy_ecs::entity::Entity, &RigLight)>();
+        let mut lights = lights;
+        let ids = lights.iter_mut().flat_map(|q| q.iter(w).map(|(id, _)| id));
+        b.ancestors = std::sync::Arc::new(crate::native::ancestors(
+            w,
+            b.objects.keys().copied().chain(ids),
+        ));
+        b.revision = rev;
+    }
     pub fn edit_entity(
         &mut self,
         api: &crate::transforms::Transforms,
@@ -611,6 +657,7 @@ impl Trace {
         source: &bevy_ecs::world::World,
         changed: &[bevy_ecs::entity::Entity],
     ) -> Result<(usize, bool)> {
+        self.refresh_tree(source);
         let bindings = self.bindings.as_ref().context("当前资产缺少原生实体映射")?;
         let count = bindings.stage(source, changed, &mut self.world)?;
         let rebuilt = count > 0 && self.core.commit(&mut self.world)?;

@@ -69,9 +69,12 @@ impl Plugin for TransformPlugin {
 struct Edit {
     id: Entity,
     parent: Option<Entity>,
+    next_parent: Option<Entity>,
     before: Mat4,
     after: Mat4,
 }
+#[derive(Default, Resource)]
+pub(crate) struct HierarchyRevision(pub u64);
 #[derive(Default, Resource)]
 struct History {
     drag: Option<Drag>,
@@ -154,6 +157,72 @@ impl Drag {
 }
 
 impl Transforms {
+    /// 改挂只改变局部基与父边，世界矩阵以及子树保持原值，避免无意义的 GPU 更新。
+    pub fn reparent(&self, w: &mut World, id: Entity, parent: Option<Entity>) -> Result<()> {
+        w.init_resource::<History>();
+        ensure!(w.resource::<History>().drag.is_none(), "请先结束拖动");
+        let n = w.get::<Node>(id).context("节点已删除")?;
+        if n.parent == parent {
+            return Ok(());
+        }
+        let basis = parent
+            .map(|p| w.get::<Node>(p).map(|n| n.global).context("父节点已删除"))
+            .transpose()?
+            .unwrap_or(Mat4::IDENTITY);
+        let local = Mat4::from(
+            glam::Affine3A::from_mat4(basis).inverse() * glam::Affine3A::from_mat4(n.global),
+        );
+        let edit = Edit {
+            id,
+            parent: n.parent,
+            next_parent: parent,
+            before: n.local,
+            after: local,
+        };
+        Self::link(w, edit, true)?;
+        let mut h = w.resource_mut::<History>();
+        h.undo.push(edit);
+        h.redo.clear();
+        Ok(())
+    }
+    fn link(w: &mut World, e: Edit, forward: bool) -> Result<()> {
+        let (from, parent, old, local) = if forward {
+            (e.parent, e.next_parent, e.before, e.after)
+        } else {
+            (e.next_parent, e.parent, e.after, e.before)
+        };
+        let n = w.get::<Node>(e.id).context("节点已删除")?;
+        ensure!(n.parent == from && n.local == old, "重挂时节点已被修改");
+        let mut seen = HashSet::from([e.id]);
+        let mut cursor = parent;
+        while let Some(p) = cursor {
+            ensure!(seen.insert(p), "不能挂到自身或后代");
+            cursor = w.get::<Node>(p).context("父节点已删除")?.parent;
+        }
+        let basis = parent
+            .map(|p| w.get::<Node>(p).unwrap().global)
+            .unwrap_or(Mat4::IDENTITY);
+        ensure!(
+            local.is_finite() && local.inverse().is_finite() && basis.inverse().is_finite(),
+            "重挂需要可逆变换"
+        );
+        let composed = basis * local;
+        ensure!(
+            composed
+                .to_cols_array()
+                .into_iter()
+                .zip(n.global.to_cols_array())
+                .all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs().max(1.)),
+            "父级已变化或重挂精度不足"
+        );
+        let mut node = w.get_mut::<Node>(e.id).unwrap();
+        node.parent = parent;
+        node.local = local;
+        w.init_resource::<HierarchyRevision>();
+        let mut revision = w.resource_mut::<HierarchyRevision>();
+        revision.0 = revision.0.wrapping_add(1);
+        Ok(())
+    }
     pub fn begin(&self, w: &mut World, id: Entity) -> Result<()> {
         w.init_resource::<History>();
         ensure!(w.resource::<History>().drag.is_none(), "当前文档正在编辑");
@@ -161,6 +230,7 @@ impl Transforms {
         let edit = Edit {
             id,
             parent: n.parent,
+            next_parent: n.parent,
             before: n.local,
             after: n.local,
         };
@@ -225,7 +295,12 @@ impl Transforms {
         } else {
             (e.after, e.before)
         };
-        let ids = Drag::new(w, Edit { after: from, ..e })?.apply(w, to)?;
+        let ids = if e.parent != e.next_parent {
+            Self::link(w, e, redo)?;
+            Vec::new()
+        } else {
+            Drag::new(w, Edit { after: from, ..e })?.apply(w, to)?
+        };
         let mut h = w.resource_mut::<History>();
         if redo {
             h.redo.pop();
@@ -247,6 +322,30 @@ impl Transforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reparent_world_and_history() -> Result<()> {
+        let mut w = World::new();
+        let mut m = Mat4::from_scale(Vec3::new(-2., 3., 4.));
+        m.y_axis.x = 0.5;
+        m.w_axis = Vec3::Y.extend(1.);
+        let a = w.spawn(node(None, m)).id();
+        let pose = Mat4::from_translation(Vec3::X);
+        let b = w.spawn(node(None, pose)).id();
+        let bad = w.spawn(node(None, Mat4::from_scale(Vec3::ZERO))).id();
+        assert!(Transforms.reparent(&mut w, b, Some(bad)).is_err());
+        Transforms.reparent(&mut w, b, Some(a))?;
+        let child = w.get::<Node>(b).unwrap();
+        assert_eq!(child.global, pose);
+        assert!((m * child.local).abs_diff_eq(pose, 1e-5));
+        assert!(Transforms.reparent(&mut w, a, Some(b)).is_err());
+        Transforms.undo(&mut w)?;
+        assert_eq!(w.get::<Node>(b).unwrap().local, pose);
+        Transforms.redo(&mut w)?;
+        assert_eq!(w.get::<Node>(b).unwrap().parent, Some(a));
+        Transforms.reparent(&mut w, b, None)?;
+        assert_eq!(w.get::<Node>(b).unwrap().local, pose);
+        Ok(())
+    }
     #[test]
     fn rotate_scale_affine_origin() -> Result<()> {
         let mut m = Mat4::from_scale(Vec3::new(-2., 3., 1.));

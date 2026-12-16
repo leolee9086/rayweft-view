@@ -118,6 +118,14 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
 struct Page {
     offset: Option<usize>,
 }
+use crate::transform_panel::Action;
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ParentNode {
+    document: u64,
+    entity: String,
+    parent: String,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PoseNode {
@@ -187,16 +195,14 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                         app,
                         p.document,
                         &edit,
-                        Some(PoseNode {
-                            document: p.document,
-                            entity: p.entity,
-                            edit: rayweft_view::transforms::PoseEdit {
+                        Action::Apply(
+                            p.entity,
+                            rayweft_view::transforms::PoseEdit {
                                 position: Some(p.position),
                                 rotate_deg: None,
                                 scale_by: None,
                             },
-                        }),
-                        false,
+                        ),
                     )
                 })
                 .await
@@ -214,8 +220,33 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             let h = bridge.clone();
             let editor = editor.clone();
             async move {
-                h.ask(move |app| execute_transform(app, p.document, &editor, Some(p), false))
-                    .await
+                h.ask(move |app| {
+                    execute_transform(app, p.document, &editor, Action::Apply(p.entity, p.edit))
+                })
+                .await
+            }
+        },
+    )?;
+    let bridge = host.clone();
+    let editor = api.clone();
+    bus.register(
+        ctx,
+        "transform_reparent",
+        "保持世界位姿重挂实体，parent 为父句柄或 root（移至根级）",
+        SHARED,
+        move |p: ParentNode| {
+            let h = bridge.clone();
+            let api = editor.clone();
+            async move {
+                h.ask(move |app| {
+                    execute_transform(
+                        app,
+                        p.document,
+                        &api,
+                        Action::Reparent(p.entity, (p.parent != "root").then_some(p.parent)),
+                    )
+                })
+                .await
             }
         },
     )?;
@@ -229,7 +260,7 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             let h = h.clone();
             let api = api.clone();
             async move {
-                h.ask(move |app| execute_transform(app, p.document, &api, None, p.redo))
+                h.ask(move |app| execute_transform(app, p.document, &api, Action::History(p.redo)))
                     .await
             }
         },
@@ -237,7 +268,6 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
 }
 
 pub(super) fn panel_tick(app: &mut App) {
-    use crate::transform_panel::Action;
     let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) else {
         return;
     };
@@ -248,19 +278,8 @@ pub(super) fn panel_tick(app: &mut App) {
         return;
     };
     if let Some(action) = panel.transform.pending.take() {
-        let (request, redo) = match action {
-            Action::Apply(entity, edit) => (
-                Some(PoseNode {
-                    document,
-                    entity,
-                    edit,
-                }),
-                false,
-            ),
-            Action::History(redo) => (None, redo),
-        };
         let api = app.transforms.clone();
-        let result = execute_transform(app, document, &api, request, redo);
+        let result = execute_transform(app, document, &api, action);
         if let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) {
             panel.transform.error = result.err().map(|err| err.to_string());
         }
@@ -287,8 +306,7 @@ fn execute_transform(
     app: &mut App,
     document: u64,
     api: &rayweft_view::transforms::Transforms,
-    request: Option<PoseNode>,
-    redo: bool,
+    action: Action,
 ) -> Result<Output> {
     ensure!(!app.loading && !app.tracing, "等待场景就绪");
     let model = app.active.as_mut().context("等待文档")?;
@@ -300,21 +318,28 @@ fn execute_transform(
     );
     let trace = view.trace.as_mut().context("等待光追")?;
     let w = &mut model._document.world;
-    let (updated, rebuilt) = if let Some(p) = request {
-        trace.edit_entity(api, w, &p.entity, p.edit)?
-    } else {
-        let ids = if redo { api.redo(w)? } else { api.undo(w)? };
-        match trace.sync_transforms(w, &ids) {
-            Ok(result) => result,
-            Err(e) => {
-                let restored = if redo { api.undo(w)? } else { api.redo(w)? };
-                trace.sync_transforms(w, &restored)?;
-                return Err(e);
+    let (updated, rebuilt) = match action {
+        Action::Apply(entity, edit) => trace.edit_entity(api, w, &entity, edit)?,
+        Action::Reparent(entity, parent) => {
+            trace.reparent_entity(api, w, &entity, parent.as_deref())?;
+            (0, false)
+        }
+        Action::History(redo) => {
+            let ids = if redo { api.redo(w)? } else { api.undo(w)? };
+            match trace.sync_transforms(w, &ids) {
+                Ok(result) => result,
+                Err(e) => {
+                    let restored = if redo { api.undo(w)? } else { api.redo(w)? };
+                    trace.sync_transforms(w, &restored)?;
+                    return Err(e);
+                }
             }
         }
     };
     // 光度节点的纯缩放可能只改变 ECS，仍需重置倍率草稿。
-    if let Some(panel) = &mut view.panel && panel.transform.open {
+    if let Some(panel) = &mut view.panel
+        && panel.transform.open
+    {
         panel.transform.refresh = true;
         view.window.request_redraw();
     }

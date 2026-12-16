@@ -166,6 +166,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Document> {
 /// 映射只属于构建时的文档和快照。共享几何的两个实体仍各有对象 ID。
 #[derive(Clone)]
 pub(crate) struct InstanceBindings {
+    pub(crate) revision: u64,
     pub(crate) world: bevy_ecs::world::WorldId,
     pub(crate) objects: Arc<HashMap<bevy_ecs::entity::Entity, usize>>,
     pub(crate) ancestors: Arc<std::collections::HashSet<bevy_ecs::entity::Entity>>,
@@ -195,6 +196,24 @@ impl Snapshot {
         Ok(())
     }
 }
+pub(crate) fn ancestors(
+    world: &bevy_ecs::world::World,
+    leaves: impl Iterator<Item = bevy_ecs::entity::Entity>,
+) -> std::collections::HashSet<bevy_ecs::entity::Entity> {
+    // 快照期间只沿有渲染实例的祖先链回溯。遇到已处理分支即停止，
+    // 分页与提交共用同一索引；空组不占 UI 页，仅在拓扑变化时更新。
+    let mut ancestors = std::collections::HashSet::new();
+    for leaf in leaves {
+        let mut cursor = leaf;
+        while let Some(parent) = world.get::<Node>(cursor).and_then(|n| n.parent) {
+            if !ancestors.insert(parent) {
+                break;
+            }
+            cursor = parent;
+        }
+    }
+    ancestors
+}
 impl Document {
     pub fn native_snapshot(&mut self) -> Option<Snapshot> {
         let materials = self.world.get_resource::<Palette>()?.0.clone();
@@ -209,20 +228,10 @@ impl Document {
                 (g.clone(), n.global, l.0.clone())
             })
             .collect();
-        // 快照期间只沿有渲染实例的祖先链回溯。遇到已处理分支即停止，
-        // 分页与提交共用同一索引；空组不占 UI 页，重建快照时更新拓扑。
-        let mut ancestors = std::collections::HashSet::new();
-        for &leaf in objects.keys() {
-            let mut cursor = leaf;
-            while let Some(parent) = self.world.get::<Node>(cursor).and_then(|n| n.parent) {
-                if !ancestors.insert(parent) {
-                    break;
-                }
-                cursor = parent;
-            }
-        }
+        let ancestors = ancestors(&self.world, objects.keys().copied());
         Some(Snapshot {
             bindings: InstanceBindings {
+                revision: 0,
                 ancestors: Arc::new(ancestors),
                 world: self.world.id(),
                 objects: Arc::new(objects),
@@ -302,7 +311,7 @@ mod tests {
         let id = w
             .query_filtered::<bevy_ecs::entity::Entity, bevy_ecs::prelude::With<RigLight>>()
             .single(w)?;
-        // 灯组导入当前为独立根；夹具在恒等父节点下显式组装，世界位姿保持不变。
+        // 与视口命令共用保持世界位姿的挂接事务。
         let rows = trace.transform_page(w, 0)?;
         assert!(!rows.iter().any(|n| n.name.as_deref() == Some("empty")));
         let group = rows
@@ -310,8 +319,12 @@ mod tests {
             .find(|n| n.name.as_deref() == Some("fixture"))
             .unwrap();
         assert_eq!(group.kind, "group");
-        let parent = bevy_ecs::entity::Entity::try_from_bits(group.entity.parse()?).unwrap();
-        w.get_mut::<Node>(id).unwrap().parent = Some(parent);
+        trace.reparent_entity(
+            &Transforms,
+            w,
+            &id.to_bits().to_string(),
+            Some(&group.entity),
+        )?;
         let children = |w: &mut bevy_ecs::world::World, trace: &Trace| -> Result<Vec<_>> {
             Ok(trace
                 .transform_page(w, 0)?
@@ -380,6 +393,34 @@ mod tests {
         assert_eq!(spin, (1, false));
         assert!(rotated[1] > a[1] + 8. && (rotated[1] - b[0]).abs() < 5.);
         assert!((rotated[0] - a[0]).abs() < 5.);
+        // 撤销子灯旋转和初始重挂，确认脱离后可重做。
+        for _ in 0..2 {
+            let ids = Transforms.undo(w)?;
+            trace.sync_transforms(w, &ids)?;
+        }
+        assert_eq!(children(w, &trace)?.len(), 2);
+        let ids = Transforms.redo(w)?;
+        assert_eq!(trace.sync_transforms(w, &ids)?, (0, false));
+        assert_eq!(children(w, &trace)?.len(), 3);
+        // 移走组合仅剩的两个网格，确保单独的灯具仍可支撑祖先索引。
+        for row in children(w, &trace)?
+            .into_iter()
+            .filter(|row| row.kind == "mesh")
+        {
+            trace.reparent_entity(&Transforms, w, &row.entity, None)?;
+        }
+        let visible = |trace: &Trace, w: &mut bevy_ecs::world::World| -> Result<bool> {
+            Ok(trace
+                .transform_page(w, 0)?
+                .iter()
+                .any(|row| row.entity == group.entity))
+        };
+        assert!(visible(&trace, w)?);
+        trace.reparent_entity(&Transforms, w, &id.to_bits().to_string(), None)?;
+        assert!(!visible(&trace, w)?);
+        let ids = Transforms.undo(w)?;
+        trace.sync_transforms(w, &ids)?;
+        assert!(visible(&trace, w)?);
         Ok(())
     }
     // 左侧斜灯板和右侧漫反射墙分区采样，避免只测到灯板本身。

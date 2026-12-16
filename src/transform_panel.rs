@@ -1,6 +1,7 @@
 //! UI 仅缓存可见页和输入草稿。提交在视口线程复用自动化命令，绝不在绘制中修改场景。
 use rayweft_view::trace::TransformRow;
 pub enum Action {
+    Reparent(String, Option<String>),
     Apply(String, rayweft_view::transforms::PoseEdit),
     History(bool),
 }
@@ -12,6 +13,7 @@ pub struct Editor {
     pub refresh: bool,
     pub offset: usize,
     pub pending: Option<Action>,
+    target: Option<(String, String)>,
     pub error: Option<String>,
     rows: Vec<TransformRow>,
     selected: usize,
@@ -110,6 +112,32 @@ impl Editor {
                         "世界位置  {:.3} / {:.3} / {:.3}",
                         row.world_position[0], row.world_position[1], row.world_position[2]
                     ));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("设为待用父级").clicked() {
+                            self.target = Some((
+                                row.entity.clone(),
+                                row.name.clone().unwrap_or_else(|| row.entity.clone()),
+                            ));
+                        }
+                        if let Some((id, label)) = &self.target {
+                            if ui
+                                .add_enabled(
+                                    id != &row.entity && row.parent.as_ref() != Some(id),
+                                    egui::Button::new(format!("挂到 {label}")),
+                                )
+                                .clicked()
+                            {
+                                self.pending =
+                                    Some(Action::Reparent(row.entity.clone(), Some(id.clone())));
+                            }
+                        }
+                        if ui
+                            .add_enabled(row.parent.is_some(), egui::Button::new("移至根级"))
+                            .clicked()
+                        {
+                            self.pending = Some(Action::Reparent(row.entity.clone(), None));
+                        }
+                    });
                     ui.horizontal(|ui| {
                         let apply = ui.add_enabled(
                             self.position != row.position
