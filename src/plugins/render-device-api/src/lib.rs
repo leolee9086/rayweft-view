@@ -18,6 +18,8 @@ pub struct Sources<'a> {
     pub motion: wgpu::BindingResource<'a>,
     pub auto_exposure: wgpu::BindingResource<'a>,
     pub trace_size: [u32; 2],
+    /// 输出纹理左上角在完整画幅内的像素坐标，包含分块邻域。
+    pub film_origin: [u32; 2],
     pub exposure: f32,
     pub automatic: bool,
 }

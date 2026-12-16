@@ -1,5 +1,5 @@
 // Windows x64 C ABI：句柄借自宿主，不跨 DLL 传递 STL 对象或异常。
-#include "nr_pass.h"
+#include "rw_nr_pass.h"
 #include "prefetch.h"
 #include "model_loader.h"
 #ifdef RW_PROFILE
@@ -78,8 +78,8 @@ API int rw_nr_prepare_v3(Session* s, const char* dir, uint32_t w,uint32_t h,rw_m
     });
 }
 // 三张固定纹理均从 shader-read 开始并返回同一布局；替换纹理前排空旧提交。
-API int rw_nr_frame_v2(Session* s,VkCommandBuffer cmd,VkImage color,VkImage velocity,VkImage output,
-                       const float* sky,float intensity,uint32_t reset,char* err,size_t cap) noexcept {
+API int rw_nr_frame_v3(Session* s,VkCommandBuffer cmd,VkImage color,VkImage velocity,VkImage output,
+                       const float* sky,float intensity,uint32_t reset,uint32_t origin,char* err,size_t cap) noexcept {
     return guarded(err,cap,[&]{
         if (!s || !s->pass || s->pending || !cmd || !color || !velocity || !output || !sky ||
             !(intensity>=0 && intensity<=1)) throw std::invalid_argument("invalid frame state");
@@ -89,7 +89,7 @@ API int rw_nr_frame_v2(Session* s,VkCommandBuffer cmd,VkImage color,VkImage velo
         controls.intensity=intensity;
         auto image=[&](VkImage handle,VkFormat format){return GpuImage{(uint64_t)handle,(uint32_t)format,
             NrPass::shaderReadOnlyLayout(),pass.width(),pass.height()};};
-        auto frame=pass.beginFrame(controls,sky);
+        auto frame=pass.beginFrame(controls,sky,origin);
         pass.recordStamp(cmd,frame,NrPass::kFrameStart);
         pass.record(cmd,frame,image(color,VK_FORMAT_R16G16B16A16_SFLOAT),image(velocity,VK_FORMAT_R32G32B32A32_UINT),image(output,VK_FORMAT_R8G8B8A8_UNORM));
         // 上游以 fragment 采样为终点；光纬在 compute 中将 RGBA 转为 BGRA。

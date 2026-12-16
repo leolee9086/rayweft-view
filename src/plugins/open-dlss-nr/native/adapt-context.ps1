@@ -41,4 +41,15 @@ $src=Replace-Span $src '  json::Value manifest = json::parse(' '  for (const jso
 # 每个历史段从同一噪声序列起点开始。全局 frames_ 仍决定在途帧奇偶和时间查询，不能重置。
 $pass=[IO.File]::ReadAllText("$Root/demo/nr_pass.cpp")
 $pass=Replace-Once $pass 'block.seed = frames_;' 'block.seed = framesSinceReset_;'
+# 上游保留的一个 uint 容纳两个 16 位画幅坐标，不改变参数块布局。
+$header=[IO.File]::ReadAllText("$Root/demo/nr_pass.h")
+$sig='beginFrame(const NrControls& controls, const float background[16])'
+$extended='beginFrame(const NrControls& controls, const float background[16], uint32_t origin)'
+[IO.File]::WriteAllText("$Root/build/rw_nr_pass.h",(Replace-Once $header $sig $extended))
+$pass=Replace-Once $pass '#include "nr_pass.h"' '#include "rw_nr_pass.h"'
+$pass=Replace-Once $pass $sig $extended
+$pass=Replace-Once $pass 'block.seed = framesSinceReset_;' 'block.seed = framesSinceReset_; block.pad0 = origin;'
 [IO.File]::WriteAllText("$Root/build/rw_nr_pass.cpp",$pass)
+$shader=[IO.File]::ReadAllText("$Root/demo/shaders/nr_preprocess.comp")
+$shader=Replace-Once $shader 'gaussian3(id.x, id.y, params.seed)' 'gaussian3(id.x + (params.pad0 & 65535u), id.y + (params.pad0 >> 16u), params.seed)'
+[IO.File]::WriteAllText("$Root/build/rw_nr_preprocess.comp",$shader)

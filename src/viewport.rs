@@ -590,6 +590,13 @@ impl Viewport {
                         job.settings.enhanced && preparing && self.enhancement.is_some(),
                     );
                 }
+                let film_origin = self
+                    .shot
+                    .as_ref()
+                    .and_then(|job| job.tiles.as_ref())
+                    .map(|tiles| tiles.origin())
+                    .transpose()?
+                    .unwrap_or([0; 2]);
                 trace.core.render_with_inputs(1, None, |encoder, frame| {
                     if let Some(job) = self.shot.as_ref()
                         && let Some(film) = job.film.as_ref()
@@ -614,6 +621,7 @@ impl Viewport {
                                     motion: frame.motion,
                                     auto_exposure: frame.auto_exposure,
                                     trace_size: frame.trace_size,
+                                    film_origin,
                                     exposure: frame.exposure,
                                     automatic: frame.automatic,
                                 },

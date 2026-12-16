@@ -85,6 +85,7 @@ struct Pass {
     flight: VecDeque<w::SubmissionIndex>,
     device: Option<w::Device>,
     reset: bool,
+    film_origin: [u32; 2],
     ready: bool,
 }
 use std::sync::{
@@ -374,6 +375,7 @@ impl FramePass for Pass {
                 .initialize_output(e);
         }
         self.reset |= reset;
+        self.film_origin = source.film_origin;
         self.targets
             .as_mut()
             .context("未准备帧资源")?
@@ -411,6 +413,7 @@ impl FramePass for Pass {
                 ],
                 intensity: 1.,
                 reset: self.reset,
+                film_origin: self.film_origin,
             };
             e.as_hal_mut::<Vulkan, _, _>(|cmd| {
                 session.record(cmd.context("缺少 Vulkan 命令缓冲")?.raw_handle(), &frame)

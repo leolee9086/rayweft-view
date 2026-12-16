@@ -47,6 +47,7 @@ type Record = unsafe extern "C" fn(
     *const f32,
     f32,
     u32,
+    u32,
     *mut c_char,
     usize,
 ) -> i32;
@@ -61,6 +62,7 @@ pub struct Frame {
     pub sky: [f32; 16],
     pub intensity: f32,
     pub reset: bool,
+    pub film_origin: [u32; 2],
 }
 pub struct Session {
     raw: NonNull<c_void>,
@@ -108,7 +110,7 @@ impl Session {
             let probe = *lib.get::<Probe>(b"rw_nr_probe_v2")?;
             let finish = *lib.get::<Finish>(b"rw_nr_finish_v2")?;
             let prepare = *lib.get::<Prepare>(b"rw_nr_prepare_v3")?;
-            let record = *lib.get::<Record>(b"rw_nr_frame_v2")?;
+            let record = *lib.get::<Record>(b"rw_nr_frame_v3")?;
             let close = *lib.get::<Close>(b"rw_nr_close_v2")?;
             let mut raw = std::ptr::null_mut();
             checked(|e, n| {
@@ -173,6 +175,8 @@ impl Session {
     /// RGBA8Unorm 可作复制目的地。两帧前的提交必须已完成；更换输入前排空旧提交。
     /// cmd 必须处于 render pass 外；提交结果交给 finish。失败须丢弃本次录制与会话。
     pub unsafe fn record(&mut self, cmd: vk::CommandBuffer, frame: &Frame) -> Result<()> {
+        let origin = u32::from(u16::try_from(frame.film_origin[0])?)
+            | (u32::from(u16::try_from(frame.film_origin[1])?) << 16);
         checked(|e, n| unsafe {
             (self.record)(
                 self.raw.as_ptr(),
@@ -183,6 +187,7 @@ impl Session {
                 frame.sky.as_ptr(),
                 frame.intensity,
                 frame.reset.into(),
+                origin,
                 e,
                 n,
             )

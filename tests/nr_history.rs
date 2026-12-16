@@ -38,6 +38,7 @@ fn reprojected_coverage() {
                 motion: motion.as_entire_binding(),
                 auto_exposure: rgb.as_entire_binding(),
                 trace_size: [4, 1],
+                film_origin: [0; 2],
                 exposure: 1.,
                 automatic: false,
             },

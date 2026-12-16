@@ -122,6 +122,7 @@ fn replay(d: &wgpu::Device, q: &wgpu::Queue, path: &std::path::Path) -> Result<(
                 motion: mv.as_entire_binding(),
                 auto_exposure: ae.as_entire_binding(),
                 trace_size: size,
+                film_origin: [if tiles { [0, 672, 0][frame / 4] } else { 0 }, 0],
                 exposure: 1.,
                 automatic: false,
             },
