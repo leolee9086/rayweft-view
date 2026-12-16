@@ -693,6 +693,10 @@ impl ApplicationHandler<Message> for App {
                             self.build_rt();
                             return;
                         }
+                        if let Err(e) = trace.attach_lights(&mut model._document.world) {
+                            self.model_error(el, e);
+                            return;
+                        }
                         if let Some(b) = &self.materials.bridge
                             && let Err(e) = b.start(id, &mut model._document.world, &mut trace)
                         {

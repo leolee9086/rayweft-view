@@ -287,6 +287,10 @@ impl Rig {
         self.fixtures.len()
     }
     pub fn install(&self, w: &mut World) -> Result<()> {
+        self.install_with_ids(w).map(drop)
+    }
+    pub(crate) fn install_with_ids(&self, w: &mut World) -> Result<Vec<u32>> {
+        let mut ids = Vec::with_capacity(self.count());
         if let Some(SkySource::Sample(map) | SkySource::Panorama(map)) = &self.sky {
             crate::environment::Lighting::new(map.clone()).apply(w)?;
         }
@@ -302,7 +306,8 @@ impl Rig {
                 false,
             )?;
             w.set_transform(id, f.position, f.rotation, Vec3::ONE)?;
+            ids.push(id);
         }
-        Ok(())
+        Ok(ids)
     }
 }

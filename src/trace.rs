@@ -12,7 +12,103 @@ use threert_render::{
 
 const CAMERA: u32 = 1;
 
+/// 灯具只保存渲染身份。位置和方向始终使用与几何相同的 Node。
+#[derive(bevy_ecs::component::Component)]
+pub struct RigLight {
+    object: u32,
+}
+
+fn bind_lights(
+    ecs: &mut bevy_ecs::world::World,
+    render: &World,
+    ids: &[u32],
+) -> Result<Vec<bevy_ecs::entity::Entity>> {
+    use crate::scene::Node;
+    let mut restore = Vec::new();
+    let mut existing = std::collections::HashMap::new();
+    for (e, light) in ecs
+        .query::<(bevy_ecs::entity::Entity, &RigLight)>()
+        .iter(ecs)
+    {
+        existing.insert(light.object, e);
+    }
+    for (index, &id) in ids.iter().enumerate() {
+        let o = render.objects.get(&id).context("灯具未安装")?;
+        let local = glam::Mat4::from_rotation_translation(o.rotation, o.position);
+        if let Some(&entity) = existing.get(&id) {
+            // 同文档重建光追世界时，编辑后的 ECS 位姿优先于灯组初值。
+            if ecs.get::<Node>(entity).context("灯具缺少变换")?.global != o.matrix.unwrap_or(local)
+            {
+                restore.push(entity);
+            }
+            continue;
+        }
+        ecs.spawn((
+            Node {
+                source_index: index,
+                parent: None,
+                local,
+                global: local,
+            },
+            RigLight { object: id },
+            crate::native::Label(o.name.as_str().into()),
+        ));
+    }
+    Ok(restore)
+}
+#[test]
+fn photometric_node_motion() -> Result<()> {
+    use crate::transforms::Transforms;
+    use glam::Mat4;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rig.json");
+    std::fs::write(
+        dir.path().join("wall.ies"),
+        "IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 3 3 1 2 0 0 0\n1 1 10\n0 90 180\n0 90 180\n100 25 0 100 50 0 100 75 0\n",
+    )?;
+    std::fs::write(
+        &path,
+        json!({"graph":[{"type":"PhotometricLight","profile":"wall.ies","translation":[1,2,3]}]})
+            .to_string(),
+    )?;
+    let rig = crate::light_rig::Rig::open(&path, dir.path())?;
+    let mut render = World::default();
+    let ids = rig.install_with_ids(&mut render)?;
+    let mut w = bevy_ecs::world::World::new();
+    bind_lights(&mut w, &render, &ids)?;
+    let e = w
+        .query_filtered::<bevy_ecs::entity::Entity, bevy_ecs::prelude::With<RigLight>>()
+        .single(&w)?;
+    let bindings = crate::native::InstanceBindings {
+        world: w.id(),
+        objects: Default::default(),
+    };
+    let t = Transforms;
+    t.begin(&mut w, e)?;
+    let m = Mat4::from_rotation_translation(Quat::from_rotation_y(1.), Vec3::X);
+    let changed = t.preview(&mut w, m)?;
+    t.commit(&mut w)?;
+    assert_eq!(bindings.stage(&w, &changed, &mut render)?, 1);
+    let obj = &render.objects[&ids[0]];
+    assert!(matches!(
+        &obj.kind,
+        Kind::Light(threert_render::desc::Light::Photometric { .. })
+    ));
+    assert_eq!(obj.matrix, Some(m));
+    let mut fresh = World::default();
+    let fresh_ids = rig.install_with_ids(&mut fresh)?;
+    let restore = bind_lights(&mut w, &fresh, &fresh_ids)?;
+    assert_eq!(restore, vec![e]);
+    bindings.stage(&w, &restore, &mut fresh)?;
+    assert_eq!(fresh.objects[&ids[0]].matrix, Some(m));
+    assert!(bind_lights(&mut w, &fresh, &fresh_ids)?.is_empty());
+    let changed = t.undo(&mut w)?;
+    bindings.stage(&w, &changed, &mut render)?;
+    assert_eq!(render.objects[&ids[0]].position, Vec3::new(1., 2., 3.));
+    Ok(())
+}
 pub struct Trace {
+    lights: Vec<u32>,
     bindings: Option<crate::native::InstanceBindings>,
     pub core: LiveCore,
     pub world: World,
@@ -72,7 +168,18 @@ impl crate::native::InstanceBindings {
             let node = source
                 .get::<crate::scene::Node>(*entity)
                 .context("失效的变换实体")?;
-            let Some(&index) = self.objects.get(entity) else {
+            let id = if let Some(light) = source.get::<RigLight>(*entity) {
+                ensure!(
+                    matches!(
+                        target.objects.get(&light.object).map(|o| &o.kind),
+                        Some(Kind::Light(_))
+                    ),
+                    "灯具绑定已失效"
+                );
+                light.object
+            } else if let Some(&index) = self.objects.get(entity) {
+                Self::object_id(index)?
+            } else {
                 // 纯层级节点由子实体的世界矩阵体现。
                 ensure!(
                     source.get::<crate::scene::Geometry>(*entity).is_none(),
@@ -80,7 +187,6 @@ impl crate::native::InstanceBindings {
                 );
                 continue;
             };
-            let id = Self::object_id(index)?;
             let object = target.objects.get(&id).context("渲染对象已移除")?;
             let m = node.global;
             if object.matrix != Some(m) {
@@ -181,8 +287,9 @@ fn studio(
     camera: Orbit,
     native: Option<&Snapshot>,
     light: Illumination,
-) -> Result<World> {
+) -> Result<(World, Vec<u32>)> {
     let mut world = World::default();
+    let mut lights = Vec::new();
     // 相机移动沿用同一套投影，近远面预留给缩放。
     let (_, far) = camera.planes();
     let lens = from_value(
@@ -231,7 +338,7 @@ fn studio(
                 true,
                 false,
             )?;
-            rig.install(&mut world)?;
+            lights = rig.install_with_ids(&mut world)?;
         }
         Illumination::UniformSky(l) => {
             ensure!(l.is_finite() && l >= 0., "天空辐亮度必须有限且非负");
@@ -258,7 +365,7 @@ fn studio(
         camera: Some(CAMERA),
         ..Default::default()
     });
-    Ok(world)
+    Ok((world, lights))
 }
 impl Trace {
     /// 调用前由 Document 验证自包含 GLB；上游从同一资产路径读取材质。
@@ -295,7 +402,7 @@ impl Trace {
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
         let assets = path.parent().context("GLB parent")?;
-        let mut world = studio(name.to_owned(), camera, native, light)?;
+        let (mut world, lights) = studio(name.to_owned(), camera, native, light)?;
         let core = LiveCore::new(
             gpu,
             &world,
@@ -306,6 +413,7 @@ impl Trace {
         )?;
         world.take_changes();
         Ok(Self {
+            lights,
             bindings: native.map(|s| s.bindings.clone()),
             core,
             world,
@@ -337,15 +445,34 @@ impl Trace {
             .file_name()
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
-        let mut world = studio(name.to_owned(), camera, native, light)?;
+        let (mut world, lights) = studio(name.to_owned(), camera, native, light)?;
         self.core.set_background_ev(0.);
         self.core
             .open(&world, path.parent().context("GLB parent")?)?;
         world.take_changes();
         self.world = world;
+        self.lights = lights;
         self.bindings = native.map(|s| s.bindings.clone());
         self.pose = (camera.eye(), camera.rotation());
         self.update(camera, size)
+    }
+    /// 导入线程返回后在文档所有者线程执行，后台光追保持无 ECS 锁。
+    pub fn attach_lights(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
+        if self.lights.is_empty() {
+            return Ok(());
+        }
+        let bindings = self
+            .bindings
+            .get_or_insert_with(|| crate::native::InstanceBindings {
+                world: ecs.id(),
+                objects: Default::default(),
+            });
+        ensure!(bindings.world == ecs.id(), "灯组与文档不匹配");
+        let restore = bind_lights(ecs, &self.world, &self.lights)?;
+        if !restore.is_empty() {
+            self.sync_transforms(ecs, &restore)?;
+        }
+        Ok(())
     }
     /// 批量提交一次；返回实际写入数量和 ThreeRT 是否发生结构重建。
     pub fn sync_transforms(
