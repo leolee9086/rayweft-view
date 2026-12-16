@@ -46,6 +46,30 @@ impl PoseEdit {
         Ok(m)
     }
 }
+/// 世界轴共用增量，先按轴缩放再绕共同枢轴旋转，最后位移。
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorldEdit {
+    pub translation: Option<[f32; 3]>,
+    pub pivot: Option<[f32; 3]>,
+    pub rotate_deg: Option<[f32; 3]>,
+    pub scale_by: Option<[f32; 3]>,
+}
+impl WorldEdit {
+    pub fn matrix(self) -> Result<Mat4> {
+        let p = Vec3::from(self.pivot.unwrap_or_default());
+        let d = Vec3::from(self.translation.unwrap_or_default());
+        let mut m = PoseEdit {
+            position: None,
+            rotate_deg: self.rotate_deg,
+            scale_by: self.scale_by,
+        }
+        .matrix(Mat4::IDENTITY)?;
+        m.w_axis = (d + (p - m.transform_vector3(p))).extend(1.);
+        ensure!(m.is_finite(), "世界枢轴或位移无效");
+        Ok(m)
+    }
+}
 pub struct TransformPlugin;
 pub struct Transforms;
 impl Service for Transforms {
@@ -78,8 +102,8 @@ pub(crate) struct HierarchyRevision(pub u64);
 #[derive(Default, Resource)]
 struct History {
     drag: Option<Drag>,
-    undo: Vec<Edit>,
-    redo: Vec<Edit>,
+    undo: Vec<Arc<[Edit]>>,
+    redo: Vec<Arc<[Edit]>>,
 }
 struct Drag {
     edit: Edit,
@@ -89,14 +113,20 @@ struct Drag {
 impl Drag {
     // 拖动开始时建立父先子后顺序，预览只走受影响的子树。层级编辑须先结束拖动。
     fn new(w: &mut World, edit: Edit) -> Result<Self> {
+        Ok(Self {
+            edit,
+            order: Self::forest(w, &[edit])?,
+        })
+    }
+    fn forest(w: &mut World, roots: &[Edit]) -> Result<Vec<(Entity, Option<Entity>)>> {
         let mut children = HashMap::<Entity, Vec<Entity>>::new();
         for (id, node) in w.query::<(Entity, &Node)>().iter(w) {
             if let Some(p) = node.parent {
                 children.entry(p).or_default().push(id);
             }
         }
-        let mut order = vec![(edit.id, edit.parent)];
-        let mut seen = HashSet::from([edit.id]);
+        let mut order: Vec<_> = roots.iter().map(|e| (e.id, e.parent)).collect();
+        let mut seen: HashSet<_> = roots.iter().map(|e| e.id).collect();
         let mut i = 0;
         while i < order.len() {
             let parent = order[i].0;
@@ -106,21 +136,41 @@ impl Drag {
             }
             i += 1;
         }
-        Ok(Self { edit, order })
+        Ok(order)
     }
-
-    // 先算完整子树再写入，避免失效实体或数值溢出导致部分提交。
     fn apply(&mut self, w: &mut World, local: Mat4) -> Result<Vec<Entity>> {
-        ensure!(
-            local.is_finite() && local.row(3) == glam::Vec4::W,
-            "需要有限的仿射变换"
-        );
-        let mut globals = HashMap::with_capacity(self.order.len());
-        for &(id, parent) in &self.order {
+        let edit = Edit {
+            before: self.edit.after,
+            after: local,
+            ..self.edit
+        };
+        let changed = Self::propagate(w, &self.order, &[edit], true)?;
+        self.edit.after = local;
+        Ok(changed)
+    }
+    // 所有根节点在队列头部，子树共享一次世界变换计算和原子写入。
+    fn propagate(
+        w: &mut World,
+        order: &[(Entity, Option<Entity>)],
+        roots: &[Edit],
+        forward: bool,
+    ) -> Result<Vec<Entity>> {
+        let mut globals = HashMap::with_capacity(order.len());
+        let mut writes = Vec::new();
+        for (index, &(id, parent)) in order.iter().enumerate() {
             let node = w.get::<Node>(id).context("节点已删除")?;
             ensure!(node.parent == parent, "层级已变化");
-            let m = if id == self.edit.id {
-                ensure!(node.local == self.edit.after, "变换被其他系统修改");
+            let m = if let Some(e) = roots.get(index) {
+                let (from, local) = if forward {
+                    (e.before, e.after)
+                } else {
+                    (e.after, e.before)
+                };
+                ensure!(node.local == from, "变换被其他系统修改");
+                ensure!(
+                    local.is_finite() && local.row(3) == glam::Vec4::W,
+                    "需要有限的仿射变换"
+                );
                 local
             } else {
                 node.local
@@ -138,25 +188,98 @@ impl Drag {
             };
             ensure!(global.is_finite(), "世界变换溢出");
             globals.insert(id, global);
-        }
-        let mut changed = Vec::new();
-        for &(id, _) in &self.order {
-            let mut n = w.get_mut::<Node>(id).unwrap();
-            let global = globals[&id];
-            if n.global != global || (id == self.edit.id && n.local != local) {
-                if id == self.edit.id {
-                    n.local = local;
-                }
-                n.global = global;
-                changed.push(id);
+            if node.local != m || node.global != global {
+                writes.push((id, m, global));
             }
         }
-        self.edit.after = local;
+        let mut changed = Vec::with_capacity(writes.len());
+        for (id, local, global) in writes {
+            let mut n = w.get_mut::<Node>(id).unwrap();
+            n.local = local;
+            n.global = global;
+            changed.push(id);
+        }
         Ok(changed)
     }
 }
 
 impl Transforms {
+    /// 世界增量统一左乘，选中的后代只经父节点传播。提交回调失败时保留原有重做栈。
+    pub fn world_batch<T>(
+        &self,
+        w: &mut World,
+        ids: &[Entity],
+        delta: Mat4,
+        mut sync: impl FnMut(&World, &[Entity]) -> Result<T>,
+    ) -> Result<T> {
+        w.init_resource::<History>();
+        ensure!(w.resource::<History>().drag.is_none(), "请先结束拖动");
+        ensure!(
+            !ids.is_empty()
+                && delta.is_finite()
+                && delta.row(3) == glam::Vec4::W
+                && delta.inverse().is_finite(),
+            "需要非空选择与可逆仿射增量"
+        );
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let mut seen = HashSet::new();
+        let mut edits = Vec::new();
+        for &id in &selected {
+            let n = w.get::<Node>(id).context("节点已删除")?;
+            let mut cursor = n.parent;
+            seen.clear();
+            seen.insert(id);
+            let mut covered = false;
+            while let Some(p) = cursor {
+                ensure!(seen.insert(p), "层级循环");
+                covered |= selected.contains(&p);
+                cursor = w.get::<Node>(p).context("父节点已删除")?.parent;
+            }
+            if covered || delta == Mat4::IDENTITY {
+                continue;
+            }
+            let after = if let Some(p) = n.parent {
+                let basis = w.get::<Node>(p).unwrap().global;
+                ensure!(basis.inverse().is_finite(), "父级不可逆");
+                Mat4::from(
+                    glam::Affine3A::from_mat4(basis).inverse()
+                        * glam::Affine3A::from_mat4(delta * n.global),
+                )
+            } else {
+                delta * n.local
+            };
+            ensure!(
+                after.is_finite() && after.inverse().is_finite(),
+                "世界变换不可逆"
+            );
+            if after != n.local {
+                edits.push(Edit {
+                    id,
+                    parent: n.parent,
+                    next_parent: n.parent,
+                    before: n.local,
+                    after,
+                });
+            }
+        }
+        if edits.is_empty() {
+            return sync(w, &[]);
+        }
+        let order = Drag::forest(w, &edits)?;
+        let changed = Drag::propagate(w, &order, &edits, true)?;
+        let status = match sync(w, &changed) {
+            Ok(v) => v,
+            Err(err) => {
+                Drag::propagate(w, &order, &edits, false)?;
+                sync(w, &changed)?;
+                return Err(err);
+            }
+        };
+        let mut h = w.resource_mut::<History>();
+        h.undo.push(edits.into());
+        h.redo.clear();
+        Ok(status)
+    }
     /// 改挂只改变局部基与父边，世界矩阵以及子树保持原值，避免无意义的 GPU 更新。
     pub fn reparent(&self, w: &mut World, id: Entity, parent: Option<Entity>) -> Result<()> {
         w.init_resource::<History>();
@@ -181,7 +304,7 @@ impl Transforms {
         };
         Self::link(w, edit, true)?;
         let mut h = w.resource_mut::<History>();
-        h.undo.push(edit);
+        h.undo.push(Arc::from([edit]));
         h.redo.clear();
         Ok(())
     }
@@ -266,7 +389,7 @@ impl Transforms {
         let mut h = w.resource_mut::<History>();
         h.drag = None;
         if e.before != e.after {
-            h.undo.push(e);
+            h.undo.push(Arc::from([e]));
             h.redo.clear();
         }
         Ok(())
@@ -289,25 +412,26 @@ impl Transforms {
     fn replay(&self, w: &mut World, redo: bool) -> Result<Vec<Entity>> {
         let h = w.get_resource::<History>().context("暂无历史")?;
         ensure!(h.drag.is_none(), "请先结束拖动");
-        let e = *(if redo { h.redo.last() } else { h.undo.last() }).context("暂无可用记录")?;
-        let (from, to) = if redo {
-            (e.before, e.after)
-        } else {
-            (e.after, e.before)
-        };
-        let ids = if e.parent != e.next_parent {
-            Self::link(w, e, redo)?;
-            Vec::new()
-        } else {
-            Drag::new(w, Edit { after: from, ..e })?.apply(w, to)?
+        let entry = (if redo { h.redo.last() } else { h.undo.last() })
+            .context("暂无可用记录")?
+            .clone();
+        let ids = match entry.as_ref() {
+            [e] if e.parent != e.next_parent => {
+                Self::link(w, *e, redo)?;
+                Vec::new()
+            }
+            edits => {
+                let order = Drag::forest(w, edits)?;
+                Drag::propagate(w, &order, edits, redo)?
+            }
         };
         let mut h = w.resource_mut::<History>();
         if redo {
             h.redo.pop();
-            h.undo.push(e);
+            h.undo.push(entry);
         } else {
             h.undo.pop();
-            h.redo.push(e);
+            h.redo.push(entry);
         }
         Ok(ids)
     }
@@ -322,6 +446,75 @@ impl Transforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn world_pivot_two_roots() -> Result<()> {
+        let mut w = World::new();
+        let roots = [1., 3.].map(|x| {
+            w.spawn(node(None, Mat4::from_translation(Vec3::X * x)))
+                .id()
+        });
+        let delta = WorldEdit {
+            pivot: Some([2., 0., 0.]),
+            translation: Some([0., 1., 0.]),
+            rotate_deg: Some([0., 0., 90.]),
+            scale_by: Some([2., 1., 1.]),
+        }
+        .matrix()?;
+        Transforms.world_batch(&mut w, &roots, delta, |_, changed| {
+            assert_eq!(changed.len(), 2);
+            Ok(())
+        })?;
+        for (id, y) in roots.into_iter().zip([-1., 3.]) {
+            assert!(
+                w.get::<Node>(id)
+                    .unwrap()
+                    .global
+                    .w_axis
+                    .truncate()
+                    .abs_diff_eq(Vec3::new(2., y, 0.), 1e-5)
+            );
+        }
+        assert_eq!(Transforms.undo(&mut w)?.len(), 2);
+        Ok(())
+    }
+    #[test]
+    fn world_batch_atomic() -> Result<()> {
+        let mut w = World::new();
+        let a = w.spawn(node(None, Mat4::IDENTITY)).id();
+        let b = w.spawn(node(Some(a), Mat4::from_translation(Vec3::X))).id();
+        let parent = Mat4::from_scale(Vec3::new(2., 3., 4.));
+        let p = w.spawn(node(None, parent)).id();
+        let mut other = node(Some(p), Mat4::IDENTITY);
+        other.global = parent;
+        let c = w.spawn(other).id();
+        let ids = [b, a, c, b];
+        let delta = Mat4::from_translation(Vec3::Y);
+        let count = Transforms.world_batch(&mut w, &ids, delta, |_, changed| Ok(changed.len()))?;
+        assert_eq!(count, 3);
+        assert_eq!(
+            w.get::<Node>(b).unwrap().global.w_axis.truncate(),
+            Vec3::X + Vec3::Y
+        );
+        assert_eq!(w.get::<Node>(c).unwrap().global, delta * parent);
+        assert_eq!(Transforms.undo(&mut w)?.len(), 3);
+        assert_eq!(w.get::<Node>(c).unwrap().global, parent);
+        let mut calls = 0;
+        assert!(
+            Transforms
+                .world_batch(&mut w, &ids, delta, |_, _| {
+                    calls += 1;
+                    ensure!(calls > 1, "模拟同步失败");
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(w.get::<Node>(a).unwrap().global, Mat4::IDENTITY);
+        assert_eq!(Transforms.redo(&mut w)?.len(), 3);
+        w.get_mut::<Node>(c).unwrap().local = Mat4::IDENTITY;
+        assert!(Transforms.undo(&mut w).is_err());
+        assert_eq!(w.get::<Node>(a).unwrap().global, delta);
+        Ok(())
+    }
     #[test]
     fn reparent_world_and_history() -> Result<()> {
         let mut w = World::new();

@@ -121,6 +121,13 @@ struct Page {
 use crate::transform_panel::Action;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct WorldNodes {
+    document: u64,
+    entities: Vec<String>,
+    edit: rayweft_view::transforms::WorldEdit,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ParentNode {
     document: u64,
     entity: String,
@@ -229,6 +236,12 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     )?;
     let bridge = host.clone();
     let editor = api.clone();
+    bus.register(ctx,"transform_world","多选世界增量：translation 位移米，pivot 公共枢轴米（默认世界原点），rotate_deg XYZ 度，scale_by 正倍率；父子同时选中仅作用一次",SHARED,move |p:WorldNodes|{
+        let h=bridge.clone();let api=editor.clone();
+        async move{h.ask(move |app|execute_transform(app,p.document,&api,Action::World(p.entities,p.edit))).await}
+    })?;
+    let bridge = host.clone();
+    let editor = api.clone();
     bus.register(
         ctx,
         "transform_reparent",
@@ -319,6 +332,7 @@ fn execute_transform(
     let trace = view.trace.as_mut().context("等待光追")?;
     let w = &mut model._document.world;
     let (updated, rebuilt) = match action {
+        Action::World(handles, edit) => trace.edit_world(api, w, &handles, edit)?,
         Action::Apply(entity, edit) => trace.edit_entity(api, w, &entity, edit)?,
         Action::Reparent(entity, parent) => {
             trace.reparent_entity(api, w, &entity, parent.as_deref())?;

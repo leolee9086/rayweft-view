@@ -1,12 +1,18 @@
 //! UI 仅缓存可见页和输入草稿。提交在视口线程复用自动化命令，绝不在绘制中修改场景。
 use rayweft_view::trace::TransformRow;
 pub enum Action {
+    World(Vec<String>, rayweft_view::transforms::WorldEdit),
     Reparent(String, Option<String>),
     Apply(String, rayweft_view::transforms::PoseEdit),
     History(bool),
 }
 #[derive(Default)]
 pub struct Editor {
+    marked: std::collections::BTreeSet<String>,
+    shift: [f32; 3],
+    pivot: [f32; 3],
+    turn: [f32; 3],
+    factors: Option<[f32; 3]>,
     #[cfg(test)]
     apply_rect: Option<egui::Rect>,
     pub open: bool,
@@ -77,7 +83,17 @@ impl Editor {
                             if ui
                                 .selectable_label(
                                     i == self.selected,
-                                    format!("{} · {}  {}", self.offset + i + 1, kind, name),
+                                    format!(
+                                        "{}{} · {}  {}",
+                                        if self.marked.contains(&row.entity) {
+                                            "✓ "
+                                        } else {
+                                            ""
+                                        },
+                                        self.offset + i + 1,
+                                        kind,
+                                        name
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -88,6 +104,59 @@ impl Editor {
                             }
                         }
                     });
+                ui.collapsing(format!("世界多选 · {} 项", self.marked.len()), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(row) = self.rows.get(self.selected) {
+                            if ui.button("加入 / 移出当前项").clicked()
+                                && !self.marked.remove(&row.entity)
+                            {
+                                self.marked.insert(row.entity.clone());
+                            }
+                            if ui.button("以当前项为枢轴").clicked() {
+                                self.pivot = row.world_position;
+                            }
+                        }
+                        if ui.button("清空选择").clicked() {
+                            self.marked.clear();
+                        }
+                    });
+                    egui::Grid::new("world_batch").show(ui, |ui| {
+                        for label in ["轴", "平移 m", "枢轴 m", "旋转 °", "缩放 ×"] {
+                            ui.label(label);
+                        }
+                        ui.end_row();
+                        let scale = self.factors.get_or_insert([1.; 3]);
+                        for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+                            ui.label(axis);
+                            for v in [
+                                &mut self.shift[i],
+                                &mut self.pivot[i],
+                                &mut self.turn[i],
+                                &mut scale[i],
+                            ] {
+                                ui.add(egui::DragValue::new(v).speed(0.01));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    if ui
+                        .add_enabled(!self.marked.is_empty(), egui::Button::new("应用世界增量"))
+                        .clicked()
+                    {
+                        self.pending = Some(Action::World(
+                            self.marked.iter().cloned().collect(),
+                            rayweft_view::transforms::WorldEdit {
+                                translation: Some(self.shift),
+                                pivot: Some(self.pivot),
+                                rotate_deg: Some(self.turn),
+                                scale_by: self.factors,
+                            },
+                        ));
+                        self.shift = [0.; 3];
+                        self.turn = [0.; 3];
+                        self.factors = None;
+                    }
+                });
                 ui.separator();
                 if let Some(row) = self.rows.get(self.selected) {
                     egui::Grid::new("pose_fields").show(ui, |ui| {

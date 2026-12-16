@@ -575,6 +575,32 @@ impl Trace {
             },
         )
     }
+    pub fn edit_world(
+        &mut self,
+        api: &crate::transforms::Transforms,
+        w: &mut bevy_ecs::world::World,
+        handles: &[String],
+        edit: crate::transforms::WorldEdit,
+    ) -> Result<(usize, bool)> {
+        let b = self.bindings.as_ref().context("场景缺少实体绑定")?;
+        ensure!(b.world == w.id(), "文档已切换");
+        let ids = handles
+            .iter()
+            .map(|s| {
+                let id =
+                    bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄")?;
+                ensure!(
+                    b.transform_kind(id, w.get::<RigLight>(id).is_some())
+                        .is_some(),
+                    "实体未绑定"
+                );
+                Ok(id)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        api.world_batch(w, &ids, edit.matrix()?, |source, changed| {
+            self.sync_transforms(source, changed)
+        })
+    }
     pub fn reparent_entity(
         &mut self,
         api: &crate::transforms::Transforms,

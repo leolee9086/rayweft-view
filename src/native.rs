@@ -351,7 +351,15 @@ mod tests {
             }))
         };
         let a = measure(&mut trace)?;
-        let forward = trace.translate_entity(&Transforms, w, &group.entity, [1., 0., 0.])?;
+        let forward = trace.edit_world(
+            &Transforms,
+            w,
+            &[group.entity.clone(), id.to_bits().to_string()],
+            crate::transforms::WorldEdit {
+                translation: Some([1., 0., 0.]),
+                ..Default::default()
+            },
+        )?;
         let moved = children(w, &trace)?;
         for old in &before {
             let new = moved.iter().find(|n| n.entity == old.entity).unwrap();
