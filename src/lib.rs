@@ -1,8 +1,9 @@
 //! Native rendering components for Rayweft View.
 #[macro_export]
 macro_rules! diagnostic { ($($t:tt)*)=>{{
+    // 灯组和全景参数可在 --mcp 之前；启动期也必须为 JSON-RPC 保留标准输出。
     static STDIO:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-    if *STDIO.get_or_init(||std::env::args_os().nth(1).is_some_and(|arg|arg=="--mcp")){eprintln!($($t)*);}else{std::println!($($t)*);}
+    if *STDIO.get_or_init(||std::env::args_os().skip(1).any(|arg|arg=="--mcp")){eprintln!($($t)*);}else{std::println!($($t)*);}
 }} }
 pub mod archive;
 pub mod cache;
