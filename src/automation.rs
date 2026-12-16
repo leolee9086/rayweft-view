@@ -113,6 +113,127 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         },
     )
 }
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    offset: Option<usize>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MoveNode {
+    document: u64,
+    entity: String,
+    position: [f32; 3],
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Replay {
+    document: u64,
+    redo: bool,
+}
+
+fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    use rayweft_view::transforms::Transforms;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "transform_list",
+        "当前光追可编辑实体，每页 128 条，位移为父空间米制坐标",
+        SHARED,
+        move |p: Page| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    ensure!(!app.loading && !app.tracing, "等待场景就绪");
+                    let model = app.active.as_mut().context("等待文档")?;
+                    let trace = app
+                        .view
+                        .as_ref()
+                        .and_then(|v| v.trace.as_ref())
+                        .context("等待光追")?;
+                    let offset = p.offset.unwrap_or(0);
+                    let mut nodes = trace.transform_page(&mut model._document.world, offset)?;
+                    let next = (nodes.len() > 128).then(|| offset + 128);
+                    nodes.truncate(128);
+                    Ok(Output::Json(
+                        json!({"document":model.id,"nodes":nodes,"next":next}),
+                    ))
+                })
+                .await
+            }
+        },
+    )?;
+    let h = host.clone();
+    let api = ctx.try_service::<Transforms>()?;
+    let edit = api.clone();
+    bus.register(
+        ctx,
+        "transform_translate",
+        "设置实体局部位置 [x,y,z] 米，保留旋转与缩放，一次撤销",
+        SHARED,
+        move |p: MoveNode| {
+            let h = h.clone();
+            let edit = edit.clone();
+            async move {
+                h.ask(move |app| execute_transform(app, p.document, &edit, Some(p), false))
+                    .await
+            }
+        },
+    )?;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "transform_history",
+        "撤销最近一次变换；redo=true 重做",
+        SHARED,
+        move |p: Replay| {
+            let h = h.clone();
+            let api = api.clone();
+            async move {
+                h.ask(move |app| execute_transform(app, p.document, &api, None, p.redo))
+                    .await
+            }
+        },
+    )
+}
+
+fn execute_transform(
+    app: &mut App,
+    document: u64,
+    api: &rayweft_view::transforms::Transforms,
+    request: Option<MoveNode>,
+    redo: bool,
+) -> Result<Output> {
+    ensure!(!app.loading && !app.tracing, "等待场景就绪");
+    let model = app.active.as_mut().context("等待文档")?;
+    ensure!(model.id == document, "文档已切换");
+    let view = app.view.as_mut().context("等待视口")?;
+    ensure!(
+        view.enabled && view.shot.is_none(),
+        "请启用光追并等待出图结束"
+    );
+    let trace = view.trace.as_mut().context("等待光追")?;
+    let w = &mut model._document.world;
+    let (updated, rebuilt) = if let Some(p) = request {
+        trace.translate_entity(api, w, &p.entity, p.position)?
+    } else {
+        let ids = if redo { api.redo(w)? } else { api.undo(w)? };
+        match trace.sync_transforms(w, &ids) {
+            Ok(result) => result,
+            Err(e) => {
+                let restored = if redo { api.undo(w)? } else { api.redo(w)? };
+                trace.sync_transforms(w, &restored)?;
+                return Err(e);
+            }
+        }
+    };
+    if updated > 0 {
+        view.invalidate();
+    }
+    Ok(Output::Json(
+        json!({"document":document,"updated":updated,"rebuilt":rebuilt}),
+    ))
+}
 fn camera(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     bus.register(
@@ -316,6 +437,7 @@ pub(super) async fn install(
     let bus = ctx.try_service::<Commands>()?;
     let mut providers = vec![
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
+        transforms,
         camera,
         capture,
     ];

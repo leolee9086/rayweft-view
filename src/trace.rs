@@ -474,6 +474,55 @@ impl Trace {
         }
         Ok(())
     }
+    /// 字符串句柄保留实体代次，不经过 JSON 浮点数。仅列出本次渲染实际绑定的节点。
+    pub fn transform_page(
+        &self,
+        w: &mut bevy_ecs::world::World,
+        offset: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        use crate::{native::Label, scene::Node};
+        use bevy_ecs::entity::Entity;
+        let Some(b) = &self.bindings else {
+            return Ok(Vec::new());
+        };
+        ensure!(w.id() == b.world, "文档已切换");
+        Ok(w.query::<(Entity,&Node,Option<&Label>,Option<&RigLight>)>().iter(w)
+            .filter(|(e,_,_,light)|light.is_some() || b.objects.contains_key(e))
+            .skip(offset).take(129).map(|(e,n,label,light)|json!({
+                "entity":e.to_bits().to_string(),"name":label.map(|l|l.0.as_ref()),
+                "kind":if light.is_some(){"light"}else{"mesh"},
+                "position":n.local.w_axis.truncate().to_array(),"world_position":n.global.w_axis.truncate().to_array()
+            })).collect())
+    }
+    pub fn translate_entity(
+        &mut self,
+        api: &crate::transforms::Transforms,
+        w: &mut bevy_ecs::world::World,
+        handle: &str,
+        position: [f32; 3],
+    ) -> Result<(usize, bool)> {
+        let b = self.bindings.as_ref().context("场景缺少实体绑定")?;
+        let e = bevy_ecs::entity::Entity::try_from_bits(handle.parse()?).context("无效实体句柄")?;
+        ensure!(
+            w.id() == b.world && (b.objects.contains_key(&e) || w.get::<RigLight>(e).is_some()),
+            "实体未绑定"
+        );
+        api.begin(w, e)?;
+        let result = api
+            .translate_to(w, position.into())
+            .and_then(|ids| self.sync_transforms(w, &ids));
+        match result {
+            Ok(status) => {
+                api.commit(w)?;
+                Ok(status)
+            }
+            Err(err) => {
+                let ids = api.cancel(w)?;
+                self.sync_transforms(w, &ids)?;
+                Err(err)
+            }
+        }
+    }
     /// 批量提交一次；返回实际写入数量和 ThreeRT 是否发生结构重建。
     pub fn sync_transforms(
         &mut self,
