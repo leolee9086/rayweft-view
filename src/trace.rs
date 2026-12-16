@@ -107,6 +107,14 @@ fn photometric_node_motion() -> Result<()> {
     assert_eq!(render.objects[&ids[0]].position, Vec3::new(1., 2., 3.));
     Ok(())
 }
+#[derive(serde::Serialize)]
+pub struct TransformRow {
+    pub entity: String,
+    pub name: Option<String>,
+    pub kind: &'static str,
+    pub position: [f32; 3],
+    pub world_position: [f32; 3],
+}
 pub struct Trace {
     lights: Vec<u32>,
     bindings: Option<crate::native::InstanceBindings>,
@@ -479,20 +487,28 @@ impl Trace {
         &self,
         w: &mut bevy_ecs::world::World,
         offset: usize,
-    ) -> Result<Vec<serde_json::Value>> {
+    ) -> Result<Vec<TransformRow>> {
         use crate::{native::Label, scene::Node};
         use bevy_ecs::entity::Entity;
         let Some(b) = &self.bindings else {
             return Ok(Vec::new());
         };
         ensure!(w.id() == b.world, "文档已切换");
-        Ok(w.query::<(Entity,&Node,Option<&Label>,Option<&RigLight>)>().iter(w)
-            .filter(|(e,_,_,light)|light.is_some() || b.objects.contains_key(e))
-            .skip(offset).take(129).map(|(e,n,label,light)|json!({
-                "entity":e.to_bits().to_string(),"name":label.map(|l|l.0.as_ref()),
-                "kind":if light.is_some(){"light"}else{"mesh"},
-                "position":n.local.w_axis.truncate().to_array(),"world_position":n.global.w_axis.truncate().to_array()
-            })).collect())
+        Ok(
+            w.query::<(Entity, &Node, Option<&Label>, Option<&RigLight>)>()
+                .iter(w)
+                .filter(|(e, _, _, light)| light.is_some() || b.objects.contains_key(e))
+                .skip(offset)
+                .take(129)
+                .map(|(e, n, label, light)| TransformRow {
+                    entity: e.to_bits().to_string(),
+                    name: label.map(|l| l.0.to_string()),
+                    kind: if light.is_some() { "light" } else { "mesh" },
+                    position: n.local.w_axis.truncate().to_array(),
+                    world_position: n.global.w_axis.truncate().to_array(),
+                })
+                .collect(),
+        )
     }
     pub fn translate_entity(
         &mut self,

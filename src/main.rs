@@ -30,6 +30,7 @@ struct MaterialServices {
     dropper: Option<Arc<ImageDrop>>,
 }
 mod panel;
+mod transform_panel;
 use rayweft_view::environment::{Lighting, Panorama};
 use rayweft_view::materials::{Bridge, MaterialPlugin};
 mod present;
@@ -125,6 +126,7 @@ struct Pointer {
     pan: bool,
 }
 struct App {
+    transforms: Arc<rayweft_view::transforms::Transforms>,
     status: Arc<status::Status>,
     start: Instant,
     proxy: EventLoopProxy<Message>,
@@ -496,6 +498,7 @@ impl App {
         if let Some(panel) = &mut view.panel {
             panel.material = Default::default();
             panel.photo = Default::default();
+            panel.transform = Default::default();
         }
         if let Some(b) = &self.materials.bridge {
             b.clear();
@@ -704,6 +707,9 @@ impl ApplicationHandler<Message> for App {
                             return;
                         }
                         view.trace = Some(trace);
+                        if let Some(panel)=&mut view.panel {
+                            panel.transform.refresh=panel.transform.open;
+                        }
                         view.invalidate();
                         if let Some(lighting) = self.lighting.clone() {
                             self.set_lighting(lighting);
@@ -997,6 +1003,7 @@ impl ApplicationHandler<Message> for App {
             }
             _ => {}
         }
+        if matches!(event,WindowEvent::RedrawRequested) {automation::panel_tick(self);}
         if matches!(event, WindowEvent::RedrawRequested)
             && let Some(view) = &mut self.view
         {
@@ -1964,6 +1971,7 @@ fn run(
         }));
     }
     let mut app = App {
+        transforms:ctx.try_service::<rayweft_view::transforms::Transforms>()?,
         status,
         start,
         proxy: events.create_proxy(),

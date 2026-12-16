@@ -197,6 +197,53 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     )
 }
 
+pub(super) fn panel_tick(app: &mut App) {
+    use crate::transform_panel::Action;
+    let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) else {
+        return;
+    };
+    if !panel.transform.open {
+        return;
+    }
+    let Some(document) = app.active.as_ref().map(|m| m.id) else {
+        return;
+    };
+    if let Some(action) = panel.transform.pending.take() {
+        let (request, redo) = match action {
+            Action::Apply(entity, position) => (
+                Some(MoveNode {
+                    document,
+                    entity,
+                    position,
+                }),
+                false,
+            ),
+            Action::History(redo) => (None, redo),
+        };
+        let api = app.transforms.clone();
+        let result = execute_transform(app, document, &api, request, redo);
+        if let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            panel.transform.error = result.err().map(|err| err.to_string());
+        }
+    }
+    let (Some(v), Some(model)) = (&mut app.view, &mut app.active) else {
+        return;
+    };
+    let (Some(trace), Some(panel)) = (&v.trace, &mut v.panel) else {
+        // 等待 Traced 事件唤醒，避免空文档持续重绘。
+        if let Some(panel) = &mut v.panel {
+            panel.transform.refresh = false;
+        }
+        return;
+    };
+    let editor = &mut panel.transform;
+    if std::mem::take(&mut editor.refresh) {
+        match trace.transform_page(&mut model._document.world, editor.offset) {
+            Ok(rows) => editor.load(rows),
+            Err(err) => editor.error = Some(err.to_string()),
+        }
+    }
+}
 fn execute_transform(
     app: &mut App,
     document: u64,
@@ -228,6 +275,9 @@ fn execute_transform(
         }
     };
     if updated > 0 {
+        if let Some(panel) = &mut view.panel {
+            panel.transform.refresh = panel.transform.open;
+        }
         view.invalidate();
     }
     Ok(Output::Json(

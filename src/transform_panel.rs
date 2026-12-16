@@ -1,0 +1,179 @@
+//! UI 仅缓存可见页和输入草稿。提交在视口线程复用自动化命令，绝不在绘制中修改场景。
+use rayweft_view::trace::TransformRow;
+pub enum Action {
+    Apply(String, [f32; 3]),
+    History(bool),
+}
+#[derive(Default)]
+pub struct Editor {
+    #[cfg(test)]
+    apply_rect: Option<egui::Rect>,
+    pub open: bool,
+    pub refresh: bool,
+    pub offset: usize,
+    pub pending: Option<Action>,
+    pub error: Option<String>,
+    rows: Vec<TransformRow>,
+    selected: usize,
+    position: [f32; 3],
+}
+impl Editor {
+    pub fn load(&mut self, rows: Vec<TransformRow>) {
+        self.rows = rows;
+        self.selected = self
+            .selected
+            .min(self.rows.len().min(128).saturating_sub(1));
+        if let Some(row) = self.rows.get(self.selected) {
+            self.position = row.position;
+        }
+    }
+    pub fn show(&mut self, ctx: &egui::Context) {
+        if !self.open {
+            return;
+        }
+        egui::Window::new("实体变换")
+            .open(&mut self.open)
+            .default_pos([16., 74.])
+            .default_width(306.)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.offset > 0, egui::Button::new("上一页"))
+                        .clicked()
+                    {
+                        self.offset = self.offset.saturating_sub(128);
+                        self.selected = 0;
+                        self.refresh = true;
+                    }
+                    ui.label(format!("第 {} 页", self.offset / 128 + 1));
+                    if ui
+                        .add_enabled(self.rows.len() > 128, egui::Button::new("下一页"))
+                        .clicked()
+                    {
+                        self.offset += 128;
+                        self.selected = 0;
+                        self.refresh = true;
+                    }
+                    if ui.button("刷新").clicked() {
+                        self.refresh = true;
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(180.)
+                    .show(ui, |ui| {
+                        for (i, row) in self.rows.iter().take(128).enumerate() {
+                            let kind = if row.kind == "light" {
+                                "灯光"
+                            } else {
+                                "网格"
+                            };
+                            let name = row.name.as_deref().unwrap_or("");
+                            if ui
+                                .selectable_label(
+                                    i == self.selected,
+                                    format!("{} · {}  {}", self.offset + i + 1, kind, name),
+                                )
+                                .clicked()
+                            {
+                                self.selected = i;
+                                self.position = row.position;
+                            }
+                        }
+                    });
+                ui.separator();
+                if let Some(row) = self.rows.get(self.selected) {
+                    ui.label("局部位置 · 米");
+                    for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut self.position) {
+                        ui.horizontal(|ui| {
+                            ui.label(axis);
+                            ui.add(egui::DragValue::new(value).speed(0.01).max_decimals(6));
+                        });
+                    }
+                    ui.weak(format!(
+                        "世界位置  {:.3} / {:.3} / {:.3}",
+                        row.world_position[0], row.world_position[1], row.world_position[2]
+                    ));
+                    ui.horizontal(|ui| {
+                        let apply = ui.add_enabled(
+                            self.position != row.position,
+                            egui::Button::new("应用位置"),
+                        );
+                        #[cfg(test)]
+                        {
+                            self.apply_rect = Some(apply.rect);
+                        }
+                        if apply.clicked() {
+                            self.pending = Some(Action::Apply(row.entity.clone(), self.position));
+                        }
+                        if ui.button("撤销").clicked() {
+                            self.pending = Some(Action::History(false));
+                        }
+                        if ui.button("重做").clicked() {
+                            self.pending = Some(Action::History(true));
+                        }
+                    });
+                } else {
+                    ui.label("等待光追就绪或载入带原生网格、灯具的场景");
+                }
+                if let Some(error) = &self.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
+            });
+        if self.refresh || self.pending.is_some() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn numeric_panel_emits_only_on_apply() {
+        let mut editor = Editor {
+            open: true,
+            ..Default::default()
+        };
+        editor.load(vec![TransformRow {
+            entity: "41".into(),
+            name: None,
+            kind: "light",
+            position: [0.; 3],
+            world_position: [0.; 3],
+        }]);
+        editor.position = [1., 2., 3.];
+        let ctx = egui::Context::default();
+        let frame = |editor: &mut Editor, events| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |root| editor.show(root.ctx()),
+            );
+        };
+        frame(&mut editor, vec![]);
+        frame(&mut editor, vec![]);
+        assert!(editor.pending.is_none());
+        let pos = editor.apply_rect.unwrap().center();
+        for pressed in [true, false] {
+            frame(
+                &mut editor,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        let Some(Action::Apply(entity, position)) = editor.pending.take() else {
+            panic!("未生成位置命令")
+        };
+        assert_eq!(entity, "41");
+        assert_eq!(position, [1., 2., 3.]);
+    }
+}

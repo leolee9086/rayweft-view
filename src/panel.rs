@@ -69,6 +69,7 @@ pub struct Panel {
     plugin_message: String,
     pub tools: ToolPanel,
     pub photo: crate::photography::Controls,
+    pub transform: crate::transform_panel::Editor,
     pub browser: crate::browser::Browser,
     state: egui_winit::State,
     renderer: Renderer,
@@ -124,6 +125,7 @@ impl Panel {
             plugin_message: String::new(),
             tools: ToolPanel::default(),
             photo: Default::default(),
+            transform: Default::default(),
             tasks: Vec::new(),
             loading_only: false,
             browser: Default::default(),
@@ -238,6 +240,10 @@ impl Panel {
                                     self.open = false;
                                 }
                             }
+                            if ui.selectable_label(self.transform.open,"实体变换").clicked(){
+                                self.transform.open = !self.transform.open;
+                                self.transform.refresh = self.transform.open;
+                            }
                             if ui
                                 .selectable_label(self.tools.visible, "查看工具")
                                 .clicked()
@@ -273,6 +279,7 @@ impl Panel {
                         });
                     });
                 });
+            self.transform.show(root.ctx());
             if let Some((layer, rt)) = materials {
                 self.material.show(root.ctx(), layer, rt);
             } else {
