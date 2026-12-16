@@ -106,9 +106,15 @@ struct History {
     undo: Vec<Arc<[Edit]>>,
     redo: Vec<Arc<[Edit]>>,
 }
+// 父先子后：只有各棵子树的根需要向外查询父节点，其余直接按下标读暂存矩阵。
+struct Step {
+    id: Entity,
+    parent: Option<Entity>,
+    parent_slot: Option<usize>,
+}
 struct Drag {
     edit: Edit,
-    order: Vec<(Entity, Option<Entity>)>,
+    order: Vec<Step>,
 }
 
 impl Drag {
@@ -119,21 +125,32 @@ impl Drag {
             order: Self::forest(w, &[edit])?,
         })
     }
-    fn forest(w: &mut World, roots: &[Edit]) -> Result<Vec<(Entity, Option<Entity>)>> {
+    fn forest(w: &mut World, roots: &[Edit]) -> Result<Vec<Step>> {
         let mut children = HashMap::<Entity, Vec<Entity>>::new();
         for (id, node) in w.query::<(Entity, &Node)>().iter(w) {
             if let Some(p) = node.parent {
                 children.entry(p).or_default().push(id);
             }
         }
-        let mut order: Vec<_> = roots.iter().map(|e| (e.id, e.parent)).collect();
+        let mut order: Vec<_> = roots
+            .iter()
+            .map(|e| Step {
+                id: e.id,
+                parent: e.parent,
+                parent_slot: None,
+            })
+            .collect();
         let mut seen: HashSet<_> = roots.iter().map(|e| e.id).collect();
         let mut i = 0;
         while i < order.len() {
-            let parent = order[i].0;
+            let parent = order[i].id;
             for &child in children.get(&parent).into_iter().flatten() {
                 ensure!(seen.insert(child), "变换层级存在循环");
-                order.push((child, Some(parent)));
+                order.push(Step {
+                    id: child,
+                    parent: Some(parent),
+                    parent_slot: Some(i),
+                });
             }
             i += 1;
         }
@@ -152,13 +169,14 @@ impl Drag {
     // 所有根节点在队列头部，子树共享一次世界变换计算和原子写入。
     fn propagate(
         w: &mut World,
-        order: &[(Entity, Option<Entity>)],
+        order: &[Step],
         roots: &[Edit],
         forward: bool,
     ) -> Result<Vec<Entity>> {
-        let mut globals = HashMap::with_capacity(order.len());
-        let mut writes = Vec::new();
-        for (index, &(id, parent)) in order.iter().enumerate() {
+        let mut globals = Vec::<Mat4>::with_capacity(order.len());
+        let mut writes = Vec::with_capacity(order.len());
+        for (index, step) in order.iter().enumerate() {
+            let (id, parent) = (step.id, step.parent);
             let node = w.get::<Node>(id).context("节点已删除")?;
             ensure!(node.parent == parent, "层级已变化");
             let m = if let Some(e) = roots.get(index) {
@@ -176,28 +194,26 @@ impl Drag {
             } else {
                 node.local
             };
-            let global = match parent {
-                None => m,
-                Some(p) => {
-                    globals
-                        .get(&p)
-                        .copied()
-                        .or_else(|| w.get::<Node>(p).map(|n| n.global))
-                        .context("父节点已删除")?
-                        * m
-                }
+            let global = match (step.parent_slot, parent) {
+                (Some(slot), _) => globals[slot] * m,
+                (None, Some(p)) => w.get::<Node>(p).context("父节点已删除")?.global * m,
+                (None, None) => m,
             };
             ensure!(global.is_finite(), "世界变换溢出");
-            globals.insert(id, global);
+            globals.push(global);
             if node.local != m || node.global != global {
-                writes.push((id, m, global));
+                writes.push(index);
             }
         }
+        // 数值与层级全部通过后才写回。后代只需要更新世界矩阵。
         let mut changed = Vec::with_capacity(writes.len());
-        for (id, local, global) in writes {
+        for i in writes {
+            let id = order[i].id;
             let mut n = w.get_mut::<Node>(id).unwrap();
-            n.local = local;
-            n.global = global;
+            if let Some(e) = roots.get(i) {
+                n.local = if forward { e.after } else { e.before };
+            }
+            n.global = globals[i];
             changed.push(id);
         }
         Ok(changed)
@@ -207,7 +223,7 @@ impl Drag {
 struct WorldDrag {
     roots: Vec<Edit>,
     bases: Vec<(Mat4, Mat4)>,
-    order: Vec<(Entity, Option<Entity>)>,
+    order: Vec<Step>,
 }
 impl History {
     fn idle(&self) -> bool {
@@ -536,6 +552,58 @@ impl Transforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "手动 Release 大场景拖动计时"]
+    fn motion_cost() -> Result<()> {
+        use std::time::Instant;
+        for (total, moving) in [
+            (1000, 100),
+            (100_000, 100),
+            (100_000, 10_000),
+            (100_000, 100_000),
+        ] {
+            let mut w = World::new();
+            let mut ids = Vec::with_capacity(total);
+            // 16 叉树；静态和运动分支各自独立。
+            for i in 0..total {
+                let base = if i < moving { 0 } else { moving };
+                let parent = (i > base).then(|| ids[base + (i - base - 1) / 16]);
+                ids.push(w.spawn(node(parent, Mat4::IDENTITY)).id());
+            }
+            let mut setup = Vec::new();
+            let mut frames = Vec::new();
+            for round in 0..7 {
+                let start = Instant::now();
+                Transforms.begin_world(&mut w, &ids[..1])?;
+                if round > 0 {
+                    setup.push(start.elapsed().as_micros());
+                }
+                for frame in 1..=20 {
+                    let m = Mat4::from_translation(Vec3::X * (frame as f32 * 0.01));
+                    let start = Instant::now();
+                    let count =
+                        Transforms.preview_world(&mut w, m, |_, changed| Ok(changed.len()))?;
+                    if round > 0 {
+                        frames.push(start.elapsed().as_micros());
+                    }
+                    assert_eq!(count, moving);
+                }
+                Transforms.preview_world(&mut w, Mat4::IDENTITY, |_, _| Ok(()))?;
+                Transforms.finish_world(&mut w, false)?;
+                assert_eq!(
+                    w.get::<Node>(ids[moving - 1]).unwrap().global,
+                    Mat4::IDENTITY
+                );
+            }
+            setup.sort_unstable();
+            frames.sort_unstable();
+            println!(
+                "motion total={total} moving={moving} setup_us={} frame_us={} p95_us={}",
+                setup[3], frames[60], frames[113]
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn drag_many_frames() -> Result<()> {
         let mut w = World::new();

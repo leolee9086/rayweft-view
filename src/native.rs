@@ -352,6 +352,34 @@ mod tests {
         };
         let a = measure(&mut trace)?;
         let selection = [group.entity.clone(), id.to_bits().to_string()];
+        if std::env::var_os("RAYWEFT_MOTION_COST").is_some() {
+            use std::time::Instant;
+            trace.start_world_drag(&Transforms, w, &selection)?;
+            let mut commit = Vec::new();
+            let mut render = Vec::new();
+            for i in 1..=132 {
+                let x = (i % 60) as f32 / 60.;
+                let start = Instant::now();
+                assert_eq!(
+                    trace.drag_world(&Transforms, w, [x, 0., 0.], None)?,
+                    (3, false)
+                );
+                let submitted = start.elapsed();
+                trace.core.render(1, |_, _| {});
+                let _ = trace.snapshot()?;
+                if i > 12 {
+                    commit.push(submitted.as_micros());
+                    render.push((start.elapsed() - submitted).as_micros());
+                }
+            }
+            commit.sort_unstable();
+            render.sort_unstable();
+            println!(
+                "motion commit_us={}/{} render_readback_us={}/{}",
+                commit[60], commit[113], render[60], render[113]
+            );
+            trace.drag_world(&Transforms, w, [0.; 3], Some(false))?;
+        }
         trace.start_world_drag(&Transforms, w, &selection)?;
         assert_eq!(
             trace.drag_world(&Transforms, w, [0.25, 0., 0.], None)?,
