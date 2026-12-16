@@ -422,40 +422,42 @@ impl Host {
                 d.poll(wgpu::PollType::wait_indefinitely())?;
                 pass.mark("resize_sync");
                 let temp = dir.join("partial.exr");
-                let mut writer = crate::tiled_exr::TiledExr::new(&temp, layout)?;
+                let writer = crate::tiled_exr::TiledExr::new(&temp, layout)?;
                 pass.mark("exr_open");
-                for j in 0..count {
-                    let i = if r.reverse_tiles ^ (second && r.verify_order) {
-                        count - 1 - j
-                    } else {
-                        j
-                    };
-                    let region = layout.region(i).context("分块越界")?;
-                    core.begin_film_window(region.origin(), [r.width, r.height])?;
-                    let film = crate::sample_film::SampleFilm::new(&d, [side; 2], false)?;
-                    d.poll(wgpu::PollType::wait_indefinitely())?;
-                    pass.mark("tile_prepare");
-                    for _ in 0..cap {
-                        ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
-                        let mut native = false;
-                        core.render_with_inputs(1, None, |e, frame| {
-                            if let Some((px, direct)) = frame.film {
-                                native = true;
-                                film.encode(&d, e, px, direct);
-                            }
-                        });
-                        ensure!(native, "不支持非原生瓦片");
+                writer.pipeline(|send| {
+                    for j in 0..count {
+                        let i = if r.reverse_tiles ^ (second && r.verify_order) {
+                            count - 1 - j
+                        } else {
+                            j
+                        };
+                        let region = layout.region(i).context("分块越界")?;
+                        core.begin_film_window(region.origin(), [r.width, r.height])?;
+                        let film = crate::sample_film::SampleFilm::new(&d, [side; 2], false)?;
+                        d.poll(wgpu::PollType::wait_indefinitely())?;
+                        pass.mark("tile_prepare");
+                        for _ in 0..cap {
+                            ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+                            let mut native = false;
+                            core.render_with_inputs(1, None, |e, frame| {
+                                if let Some((px, direct)) = frame.film {
+                                    native = true;
+                                    film.encode(&d, e, px, direct);
+                                }
+                            });
+                            ensure!(native, "不支持非原生瓦片");
+                        }
+                        wait.sync(&d)?;
+                        pass.mark("render");
+                        let mut layers = film.read(&d, &core.g.queue, cap)?;
+                        pass.mark("readback");
+                        send(region, std::mem::take(&mut layers[0].1))?;
+                        drop(layers);
+                        drop(film);
+                        pass.mark("exr_handoff_release");
                     }
-                    wait.sync(&d)?;
-                    pass.mark("render");
-                    let layers = film.read(&d, &core.g.queue, cap)?;
-                    pass.mark("readback");
-                    writer.push(region, &layers[0].1)?;
-                    drop(layers);
-                    drop(film);
-                    pass.mark("exr_write_release");
-                }
-                writer.finish()?;
+                    Ok(())
+                })?;
                 std::fs::rename(
                     &temp,
                     dir.join(if !second {

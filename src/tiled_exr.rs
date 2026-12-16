@@ -114,6 +114,35 @@ fn attr(out: &mut impl Write, name: &str, kind: &str, bytes: &[u8]) -> Result<()
     Ok(())
 }
 impl TiledExr {
+    /// 只交接已回读的 RGB，GPU 状态始终归生产线程。零容量通道让写线程最多
+    /// 持有上一块；磁盘变慢时生产者在下一次交接等待，不随画幅增大积压。
+    pub fn pipeline(
+        mut self,
+        produce: impl FnOnce(&mut dyn FnMut(TileRegion, Vec<f32>) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(TileRegion, Vec<f32>)>(0);
+            let worker = std::thread::Builder::new()
+                .name("exr-writer".into())
+                .spawn_scoped(scope, move || -> Result<Self> {
+                    for (region, rgb) in rx {
+                        self.push(region, &rgb)?;
+                    }
+                    Ok(self)
+                })?;
+            let result = produce(&mut |region, rgb| {
+                tx.send((region, rgb))
+                    .map_err(|_| anyhow::anyhow!("分块写入线程已停止"))
+            });
+            drop(tx);
+            // 交接失败时优先报告真实写盘错误。取消时同样收回线程，不发布半成品。
+            let writer = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("分块写入线程异常退出"))??;
+            result?;
+            writer.finish()
+        })
+    }
     pub fn new(path: &Path, layout: TileLayout) -> Result<Self> {
         let [w, h] = layout.full;
         let tile = layout.edge;
