@@ -2,4 +2,4 @@
 // 这里仅同步独立的上传队列，避免后台任务触碰另一个线程正在提交的 wgpu 队列。
 #include "nr_pass.h"
 #define vkDeviceWaitIdle(device) vkQueueWaitIdle(context_->queue())
-#include "nr_pass.cpp"
+#include "rw_nr_pass.cpp"

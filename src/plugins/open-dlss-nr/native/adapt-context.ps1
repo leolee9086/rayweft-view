@@ -37,3 +37,8 @@ $body=@'
 '@
 $src=Replace-Span $src '  json::Value manifest = json::parse(' '  for (const json::Value& entry : manifest["tensors"]' ($body+"`n")
 [IO.File]::WriteAllText("$Root/build/rw_model.cpp",$src)
+
+# 每个历史段从同一噪声序列起点开始。全局 frames_ 仍决定在途帧奇偶和时间查询，不能重置。
+$pass=[IO.File]::ReadAllText("$Root/demo/nr_pass.cpp")
+$pass=Replace-Once $pass 'block.seed = frames_;' 'block.seed = framesSinceReset_;'
+[IO.File]::WriteAllText("$Root/build/rw_nr_pass.cpp",$pass)

@@ -72,7 +72,10 @@ fn replay(d: &wgpu::Device, q: &wgpu::Queue, path: &std::path::Path) -> Result<(
     pass.set_waker(Arc::new(move || {
         let _ = send.send(());
     }));
-    let size = [768, 768];
+    // A/B/A：两个相邻成片窗口共享 288 列，再重放 A 验证重置后不继承 B。
+    let tiles = std::env::var_os("RAYWEFT_NR_TILE_REPLAY").is_some();
+    let side = if tiles { 960usize } else { 768 };
+    let size = [side as u32; 2];
     pass.prepare(d, size)?;
     recv.recv_timeout(std::time::Duration::from_secs(45))?;
     pass.prepare(d, size)?;
@@ -85,19 +88,25 @@ fn replay(d: &wgpu::Device, q: &wgpu::Queue, path: &std::path::Path) -> Result<(
         })
     };
     let ae = storage(&[[1., 0., 0., 0.]]);
-    let mv = storage(&vec![[1., 0., 4., 0.]; 768 * 768]);
+    let motion = if tiles { 0. } else { 1. };
+    let mv = storage(&vec![[motion, 0., 4., 0.]; side * side]);
     let read = d.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: 768 * 768 * 4,
+        size: (side * side * 4) as u64,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let mut file = std::fs::File::create_new(path)?;
-    for frame in 0..4 {
-        let mut rgb = Vec::with_capacity(768 * 768);
-        for y in 0..768 {
-            for x in 0..768 {
-                let u = (x + 768 - frame) % 768;
+    let mut first = Vec::new();
+    for frame in 0..if tiles { 12 } else { 4 } {
+        let mut rgb = Vec::with_capacity(side * side);
+        for y in 0..side {
+            for x in 0..side {
+                let u = if tiles {
+                    x + [0, 672, 0][frame / 4]
+                } else {
+                    (x + side - frame) % side
+                };
                 let value = if (u / 32 + y / 32) % 2 == 0 { 0.1 } else { 1.5 };
                 rgb.push([u as f32 / 512., value, y as f32 / 512., 1.]);
             }
@@ -116,7 +125,7 @@ fn replay(d: &wgpu::Device, q: &wgpu::Queue, path: &std::path::Path) -> Result<(
                 exposure: 1.,
                 automatic: false,
             },
-            frame == 0,
+            frame % 4 == 0,
         )?;
         q.submit([e.finish()]);
         let result = pass.submit(d, q)?.expect("missing neural image");
@@ -138,6 +147,12 @@ fn replay(d: &wgpu::Device, q: &wgpu::Queue, path: &std::path::Path) -> Result<(
                     .iter()
                     .any(|s| s[..3] != pixels[..3])
             );
+            if tiles && frame == 3 {
+                first.extend_from_slice(&pixels);
+            }
+            if tiles && frame == 11 {
+                anyhow::ensure!(first == pixels.as_ref(), "重置后相同窗口末帧不同");
+            }
             file.write_all(&pixels)?;
         }
         read.unmap();
