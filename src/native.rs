@@ -168,6 +168,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Document> {
 pub(crate) struct InstanceBindings {
     pub(crate) world: bevy_ecs::world::WorldId,
     pub(crate) objects: Arc<HashMap<bevy_ecs::entity::Entity, usize>>,
+    pub(crate) ancestors: Arc<std::collections::HashSet<bevy_ecs::entity::Entity>>,
 }
 // 仅在导入线程提取共享引用；后台 RT 不持有 ECS 锁，也不再打开源文件。
 #[derive(Clone)]
@@ -208,8 +209,21 @@ impl Document {
                 (g.clone(), n.global, l.0.clone())
             })
             .collect();
+        // 快照期间只沿有渲染实例的祖先链回溯。遇到已处理分支即停止，
+        // 分页与提交共用同一索引；空组不占 UI 页，重建快照时更新拓扑。
+        let mut ancestors = std::collections::HashSet::new();
+        for &leaf in objects.keys() {
+            let mut cursor = leaf;
+            while let Some(parent) = self.world.get::<Node>(cursor).and_then(|n| n.parent) {
+                if !ancestors.insert(parent) {
+                    break;
+                }
+                cursor = parent;
+            }
+        }
         Some(Snapshot {
             bindings: InstanceBindings {
+                ancestors: Arc::new(ancestors),
                 world: self.world.id(),
                 objects: Arc::new(objects),
             },
@@ -232,21 +246,38 @@ mod tests {
             transforms::Transforms,
         };
         use glam::Vec3;
-        let header = serde_json::to_vec(
-            &serde_json::json!({"nodes":[{"name":"wall","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0}],"materials":[{"name":"diffuse","double":true,"color":[0.5,0.5,0.5,1]}],"images":0,"meshes":1}),
-        )?;
+        let header = serde_json::to_vec(&serde_json::json!({"nodes":[
+                {"name":"scene","matrix":Mat4::IDENTITY.to_cols_array(),"children":[1,2,5]},
+                {"name":"wall","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0},
+                {"name":"fixture","matrix":Mat4::IDENTITY.to_cols_array(),"children":[3,4]},
+                {"name":"shade","matrix":Mat4::from_scale_rotation_translation(Vec3::splat(0.035),glam::Quat::IDENTITY,Vec3::new(-0.5,0.4,0.4)).to_cols_array(),"mesh":0},
+                {"name":"bulb","matrix":Mat4::from_scale_rotation_translation(Vec3::splat(0.02),glam::Quat::IDENTITY,Vec3::new(-0.5,0.4,0.45)).to_cols_array(),"mesh":1},
+                {"name":"empty","matrix":Mat4::IDENTITY.to_cols_array()}],
+                "materials":[{"name":"diffuse","double":true,"color":[0.5,0.5,0.5,1]},{"name":"bulb","double":true,"color":[1,1,1,1]}],"images":0,"meshes":2}))?;
         let mut buf = b"RWAS0001".to_vec();
         buf.extend((header.len() as u64).to_le_bytes());
         buf.extend(header);
-        buf.extend(bytemuck::cast_slice::<u32, u8>(&[1, 0, 4, 6]));
-        buf.extend(bytemuck::cast_slice::<f32, u8>(&[
-            -2., -2., 0., 2., -2., 0., 2., 2., 0., -2., 2., 0.,
-        ]));
-        buf.extend(bytemuck::cast_slice::<[f32; 3], u8>(&[[0., 0., 1.]; 4]));
-        buf.extend([0u8; 32]);
-        buf.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2, 0, 2, 3]));
+        for material in 0..2u32 {
+            buf.extend(bytemuck::cast_slice::<u32, u8>(&[1, material, 4, 6]));
+            buf.extend(bytemuck::cast_slice::<f32, u8>(&[
+                -2., -2., 0., 2., -2., 0., 2., 2., 0., -2., 2., 0.,
+            ]));
+            buf.extend(bytemuck::cast_slice::<[f32; 3], u8>(&[[0., 0., 1.]; 4]));
+            buf.extend([0u8; 32]);
+            buf.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2, 0, 2, 3]));
+        }
         let mut doc = decode(&buf)?;
-        let native = doc.native_snapshot().unwrap();
+        let mut native = doc.native_snapshot().unwrap();
+        native.set_surface(
+            1,
+            "bulb",
+            rayweft_material_api::Settings {
+                emission: [1., 0., 0.],
+                intensity: 2.,
+                double: true,
+                ..Default::default()
+            },
+        )?;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("rig.json");
         std::fs::write(
@@ -271,6 +302,25 @@ mod tests {
         let id = w
             .query_filtered::<bevy_ecs::entity::Entity, bevy_ecs::prelude::With<RigLight>>()
             .single(w)?;
+        // 灯组导入当前为独立根；夹具在恒等父节点下显式组装，世界位姿保持不变。
+        let rows = trace.transform_page(w, 0)?;
+        assert!(!rows.iter().any(|n| n.name.as_deref() == Some("empty")));
+        let group = rows
+            .iter()
+            .find(|n| n.name.as_deref() == Some("fixture"))
+            .unwrap();
+        assert_eq!(group.kind, "group");
+        let parent = bevy_ecs::entity::Entity::try_from_bits(group.entity.parse()?).unwrap();
+        w.get_mut::<Node>(id).unwrap().parent = Some(parent);
+        let children = |w: &mut bevy_ecs::world::World, trace: &Trace| -> Result<Vec<_>> {
+            Ok(trace
+                .transform_page(w, 0)?
+                .into_iter()
+                .filter(|n| n.parent.as_ref() == Some(&group.entity))
+                .collect())
+        };
+        let before = children(w, &trace)?;
+        assert_eq!(before.len(), 3);
         // 投影视野宽 2m，左右落点分别是第 32 和 96 列。
         let measure = |trace: &mut Trace| -> Result<[f32; 2]> {
             for _ in 0..24 {
@@ -288,10 +338,13 @@ mod tests {
             }))
         };
         let a = measure(&mut trace)?;
-        Transforms.begin(w, id)?;
-        let ids = Transforms.translate_to(w, Vec3::new(0.5, 0., 0.35))?;
-        Transforms.commit(w)?;
-        let forward = trace.sync_transforms(w, &ids)?;
+        let forward = trace.translate_entity(&Transforms, w, &group.entity, [1., 0., 0.])?;
+        let moved = children(w, &trace)?;
+        for old in &before {
+            let new = moved.iter().find(|n| n.entity == old.entity).unwrap();
+            assert_eq!(old.local_matrix, new.local_matrix);
+            assert_eq!(new.world_position[0], old.world_position[0] + 1.);
+        }
         let b = measure(&mut trace)?;
         let ids = Transforms.undo(w)?;
         let reverse = trace.sync_transforms(w, &ids)?;
@@ -299,7 +352,18 @@ mod tests {
         println!("IES receiver A={a:?} B={b:?} undo={restored:?} commits={forward:?}/{reverse:?}");
         assert!(a[0] > a[1] + 20. && b[1] > b[0] + 20.);
         assert!((0..2).all(|i| (a[i] - restored[i]).abs() < 5.));
-        assert_eq!([forward, reverse], [(1, false); 2]);
+        assert_eq!([forward, reverse], [(3, false); 2]);
+        let after = children(w, &trace)?;
+        for old in before {
+            assert_eq!(
+                after
+                    .iter()
+                    .find(|n| n.entity == old.entity)
+                    .unwrap()
+                    .world_position,
+                old.world_position
+            );
+        }
         // 光轴、位置保持原样；旋转半圈应交换 IES 两侧的远端响应。
         let spin = trace.edit_entity(
             &Transforms,

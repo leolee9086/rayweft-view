@@ -66,10 +66,10 @@ impl Editor {
                     .max_height(180.)
                     .show(ui, |ui| {
                         for (i, row) in self.rows.iter().take(128).enumerate() {
-                            let kind = if row.kind == "light" {
-                                "灯光"
-                            } else {
-                                "网格"
+                            let kind = match row.kind {
+                                "light" => "灯光",
+                                "group" => "组合",
+                                _ => "网格",
                             };
                             let name = row.name.as_deref().unwrap_or("");
                             if ui
@@ -162,6 +162,7 @@ mod tests {
             ..Default::default()
         };
         editor.load(vec![TransformRow {
+            parent: None,
             entity: "41".into(),
             name: None,
             kind: "light",

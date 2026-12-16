@@ -81,6 +81,7 @@ fn photometric_node_motion() -> Result<()> {
         .single(&w)?;
     let bindings = crate::native::InstanceBindings {
         world: w.id(),
+        ancestors: Default::default(),
         objects: Default::default(),
     };
     let t = Transforms;
@@ -109,6 +110,7 @@ fn photometric_node_motion() -> Result<()> {
 }
 #[derive(serde::Serialize)]
 pub struct TransformRow {
+    pub parent: Option<String>,
     pub local_matrix: [f32; 16],
     pub entity: String,
     pub name: Option<String>,
@@ -180,6 +182,17 @@ fn light_frame(m: glam::Mat4) -> Result<glam::Mat4> {
     ))
 }
 impl crate::native::InstanceBindings {
+    fn transform_kind(&self, id: bevy_ecs::entity::Entity, light: bool) -> Option<&'static str> {
+        if light {
+            Some("light")
+        } else if self.objects.contains_key(&id) {
+            Some("mesh")
+        } else if self.ancestors.contains(&id) {
+            Some("group")
+        } else {
+            None
+        }
+    }
     pub(crate) fn object_id(index: usize) -> anyhow::Result<u32> {
         Ok(u32::try_from(index)?
             .checked_add(4)
@@ -499,6 +512,7 @@ impl Trace {
             .bindings
             .get_or_insert_with(|| crate::native::InstanceBindings {
                 world: ecs.id(),
+                ancestors: Default::default(),
                 objects: Default::default(),
             });
         ensure!(bindings.world == ecs.id(), "灯组与文档不匹配");
@@ -523,13 +537,16 @@ impl Trace {
         Ok(
             w.query::<(Entity, &Node, Option<&Label>, Option<&RigLight>)>()
                 .iter(w)
-                .filter(|(e, _, _, light)| light.is_some() || b.objects.contains_key(e))
+                .filter_map(|(e, n, label, light)| {
+                    Some((e, n, label, b.transform_kind(e, light.is_some())?))
+                })
                 .skip(offset)
                 .take(129)
-                .map(|(e, n, label, light)| TransformRow {
+                .map(|(e, n, label, kind)| TransformRow {
+                    parent: n.parent.map(|p| p.to_bits().to_string()),
                     entity: e.to_bits().to_string(),
                     name: label.map(|l| l.0.to_string()),
-                    kind: if light.is_some() { "light" } else { "mesh" },
+                    kind,
                     position: n.local.w_axis.truncate().to_array(),
                     world_position: n.global.w_axis.truncate().to_array(),
                     local_matrix: n.local.to_cols_array(),
@@ -565,7 +582,9 @@ impl Trace {
         let b = self.bindings.as_ref().context("场景缺少实体绑定")?;
         let e = bevy_ecs::entity::Entity::try_from_bits(handle.parse()?).context("无效实体句柄")?;
         ensure!(
-            w.id() == b.world && (b.objects.contains_key(&e) || w.get::<RigLight>(e).is_some()),
+            w.id() == b.world
+                && b.transform_kind(e, w.get::<RigLight>(e).is_some())
+                    .is_some(),
             "实体未绑定"
         );
         let local = w.get::<crate::scene::Node>(e).context("节点已移除")?.local;
