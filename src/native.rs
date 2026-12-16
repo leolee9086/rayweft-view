@@ -325,17 +325,16 @@ mod tests {
         use crate::{camera::Orbit, materials::Bridge, trace::Trace};
         use rayweft_material_api::{Edit, MaterialService};
         let header = serde_json::to_vec(
-            &serde_json::json!({"nodes":[{"name":"corner","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0}],"materials":[{"name":"lamp","double":true,"color":[0.25,0.25,0.25,1]},{"name":"wall","double":true,"color":[0.45,0.45,0.45,1]}],"images":0,"meshes":1}),
+            &serde_json::json!({"nodes":[{"name":"room","matrix":Mat4::IDENTITY.to_cols_array(),"children":[1,2]},{"name":"panel","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0},{"name":"receiver","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":1}],"materials":[{"name":"lamp","double":true,"color":[0.25,0.25,0.25,1]},{"name":"wall","double":true,"color":[0.45,0.45,0.45,1]}],"images":0,"meshes":2}),
         )?;
         let mut buf = b"RWAS0001".to_vec();
         buf.extend((header.len() as u64).to_le_bytes());
         buf.extend(header);
-        buf.extend(2u32.to_le_bytes());
         for (id, x, z, end, n) in [
             (0, -1., 1., -0.4, [0.857, 0., 0.514]),
             (1, -0.4, 0., 1., [0., 0., 1.]),
         ] {
-            buf.extend(bytemuck::cast_slice::<u32, u8>(&[id, 4, 6]));
+            buf.extend(bytemuck::cast_slice::<u32, u8>(&[1, id, 4, 6]));
             buf.extend(bytemuck::cast_slice::<f32, u8>(&[
                 x, -1., z, end, -1., 0., end, 1., 0., x, 1., z,
             ]));
@@ -422,6 +421,69 @@ mod tests {
             assert!((samples[1][k] / reference - 0.5).abs() < 0.05);
             for value in [initial[k], reopened[k]] {
                 assert!((value / reference - 1.).abs() < 0.08);
+            }
+        }
+        // 单独移动灯板，墙与机位不动；沿 Y 压缩，发光面积减为四分之一。
+        use crate::transforms::{PoseEdit, Transforms};
+        let entity = t
+            .transform_page(&mut doc.world, 0)?
+            .into_iter()
+            .find(|v| v.name.as_deref() == Some("panel"))
+            .unwrap()
+            .entity;
+        let mut states = Vec::new();
+        let mut references = Vec::new();
+        for edit in [
+            Some(PoseEdit {
+                position: Some([-1., 0., 0.]),
+                rotate_deg: None,
+                scale_by: None,
+            }),
+            None,
+            Some(PoseEdit {
+                position: None,
+                rotate_deg: None,
+                scale_by: Some([1., 0.25, 1.]),
+            }),
+            None,
+        ] {
+            let status = if let Some(edit) = edit {
+                t.edit_entity(&Transforms, &mut doc.world, &entity, edit)?
+            } else {
+                let ids = Transforms.undo(&mut doc.world)?;
+                t.sync_transforms(&doc.world, &ids)?
+            };
+            let live = measure(&mut t)?;
+            if edit.is_some() {
+                // 保留现场的连贯编辑历史；动态序列结束后才重建参考场景。
+                let mut snapshot = doc.native_snapshot().unwrap();
+                snapshot.surfaces = native.surfaces.clone();
+                references.push(snapshot);
+            }
+            states.push((status, live));
+        }
+        println!("panel move,undo,quarter,undo: {states:?}");
+        for (reference, (_, live)) in references.iter().zip(states.iter().step_by(2)) {
+            t.reopen_lit(
+                path,
+                camera,
+                [160, 160],
+                Some(reference),
+                crate::trace::Illumination::UniformSky(0.),
+            )?;
+            let fresh = measure(&mut t)?;
+            println!(
+                "fresh={fresh:?} wall_delta={:.3}%",
+                100. * (live[1] / fresh[1] - 1.)
+            );
+            assert!((live[1] / fresh[1] - 1.).abs() < 0.08);
+        }
+        for (i, (status, live)) in states.iter().enumerate() {
+            assert_eq!(*status, (1, false));
+            if i % 2 == 0 {
+                assert!(live[1] < reopened[1] * 0.75 && live[1] > 0.);
+            } else {
+                assert!((live[1] / reopened[1] - 1.).abs() < 0.08);
             }
         }
         Ok(())
