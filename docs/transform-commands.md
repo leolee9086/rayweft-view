@@ -58,3 +58,18 @@ cargo test --release --locked --lib motion_cost -- --ignored --nocapture
 $env:RAYWEFT_MOTION_COST="1"
 cargo test --release --locked --lib photometric_receiver_motion -- --ignored --nocapture
 ```
+
+## Alpha 69：跨操作复用文档层级索引
+
+沿用上一节的 16 叉树和 Release 基准。首次列是独立新 World 的第一次操作；重复列是随后六轮建立拖动会话的中位数，均为微秒。
+
+|总节点 / 移动|Alpha 68 重复|Alpha 69 首次|Alpha 69 重复|
+|---|---:|---:|---:|
+|1000 / 100|72|223|10|
+|100000 / 100|8144|6172|9|
+|100000 / 10000|9391|9450|1759|
+|100000 / 100000|21820|19584|12238|
+
+文档 World 首次使用时构建父到子邻接表，额外常驻内存随父边数增长。插入、替换、移除 Node 或通过服务重挂（含历史回放）会让下次查询重建；局部位姿更新保持索引有效。运行时请通过 Transforms::reparent 改父级，避免原地直接修改 Node.parent；结构变化应放在两次拖动之间。
+
+每次仍遍历选中子树建立传播队列。十万节点全动时，本轮逐帧传播中位数 9.731 ms、P95 14.154 ms，高于上轮 8.848/10.840 ms；本次收益是重复开始拖动的延迟，不表示持续帧率提升。

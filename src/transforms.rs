@@ -99,6 +99,39 @@ struct Edit {
 }
 #[derive(Default, Resource)]
 pub(crate) struct HierarchyRevision(pub u64);
+// 每份文档按需构建一次邻接表；普通位姿写入不会触发组件插入或移除钩子。
+#[derive(Resource)]
+struct ChildrenIndex {
+    revision: u64,
+    children: HashMap<Entity, Vec<Entity>>,
+}
+pub(crate) fn topology_changed(
+    mut w: bevy_ecs::world::DeferredWorld,
+    _: bevy_ecs::lifecycle::HookContext,
+) {
+    // 首次查询前无需记录创建场景时的每次插入。
+    if let Some(mut revision) = w.get_resource_mut::<HierarchyRevision>() {
+        revision.0 = revision.0.wrapping_add(1);
+    }
+}
+impl ChildrenIndex {
+    fn get(w: &mut World) -> &Self {
+        w.init_resource::<HierarchyRevision>();
+        let revision = w.resource::<HierarchyRevision>().0;
+        if w.get_resource::<Self>()
+            .is_none_or(|cached| cached.revision != revision)
+        {
+            let mut children = HashMap::<Entity, Vec<Entity>>::new();
+            for (id, node) in w.query::<(Entity, &Node)>().iter(w) {
+                if let Some(p) = node.parent {
+                    children.entry(p).or_default().push(id);
+                }
+            }
+            w.insert_resource(Self { revision, children });
+        }
+        w.resource::<Self>()
+    }
+}
 #[derive(Default, Resource)]
 struct History {
     world_drag: Option<WorldDrag>,
@@ -126,12 +159,7 @@ impl Drag {
         })
     }
     fn forest(w: &mut World, roots: &[Edit]) -> Result<Vec<Step>> {
-        let mut children = HashMap::<Entity, Vec<Entity>>::new();
-        for (id, node) in w.query::<(Entity, &Node)>().iter(w) {
-            if let Some(p) = node.parent {
-                children.entry(p).or_default().push(id);
-            }
-        }
+        let children = &ChildrenIndex::get(w).children;
         let mut order: Vec<_> = roots
             .iter()
             .map(|e| Step {
@@ -553,6 +581,43 @@ impl Transforms {
 mod tests {
     use super::*;
     #[test]
+    fn cached_forest_follows_topology() -> Result<()> {
+        let mut w = World::new();
+        let a = w.spawn(node(None, Mat4::IDENTITY)).id();
+        let b = w.spawn(node(None, Mat4::IDENTITY)).id();
+        let count = |w: &mut World, id| -> Result<usize> {
+            let n = w.get::<Node>(id).unwrap();
+            let edit = Edit {
+                id,
+                parent: n.parent,
+                next_parent: n.parent,
+                before: n.local,
+                after: n.local,
+            };
+            Ok(Drag::forest(w, &[edit])?.len())
+        };
+        assert_eq!(count(&mut w, a)?, 1);
+        let child = w.spawn(node(Some(a), Mat4::IDENTITY)).id();
+        assert_eq!(count(&mut w, a)?, 2);
+        let rev = w.resource::<ChildrenIndex>().revision;
+        Transforms.begin(&mut w, a)?;
+        Transforms.translate_to(&mut w, Vec3::X)?;
+        Transforms.cancel(&mut w)?;
+        assert_eq!(rev, w.resource::<HierarchyRevision>().0);
+        Transforms.reparent(&mut w, child, Some(b))?;
+        assert_eq!(count(&mut w, a)?, 1);
+        assert_eq!(count(&mut w, b)?, 2);
+        Transforms.undo(&mut w)?;
+        assert_eq!(count(&mut w, a)?, 2);
+        Transforms.redo(&mut w)?;
+        assert_eq!(count(&mut w, b)?, 2);
+        w.entity_mut(child).insert(node(Some(a), Mat4::IDENTITY));
+        assert_eq!(count(&mut w, a)?, 2);
+        w.despawn(child);
+        assert_eq!(count(&mut w, a)?, 1);
+        Ok(())
+    }
+    #[test]
     #[ignore = "手动 Release 大场景拖动计时"]
     fn motion_cost() -> Result<()> {
         use std::time::Instant;
@@ -577,6 +642,11 @@ mod tests {
                 Transforms.begin_world(&mut w, &ids[..1])?;
                 if round > 0 {
                     setup.push(start.elapsed().as_micros());
+                } else {
+                    println!(
+                        "cold total={total} moving={moving} setup_us={}",
+                        start.elapsed().as_micros()
+                    );
                 }
                 for frame in 1..=20 {
                     let m = Mat4::from_translation(Vec3::X * (frame as f32 * 0.01));

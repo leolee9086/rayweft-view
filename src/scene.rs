@@ -16,8 +16,10 @@ const MAX_VERTICES: usize = 12_000_000;
 const MAX_INDICES: usize = 48_000_000;
 
 #[derive(Component)]
+#[component(on_insert=crate::transforms::topology_changed,on_remove=crate::transforms::topology_changed)]
 pub struct Node {
     pub source_index: usize,
+    /// 运行中改父级请调用 Transforms::reparent；直接写字段会绕过层级版本。
     pub parent: Option<Entity>,
     pub local: Mat4,
     pub global: Mat4,
