@@ -223,6 +223,97 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "需要硬件光追"]
+    fn photometric_receiver_motion() -> Result<()> {
+        use crate::{
+            camera::Orbit,
+            trace::{Illumination, RigLight, Trace},
+            transforms::Transforms,
+        };
+        use glam::Vec3;
+        let header = serde_json::to_vec(
+            &serde_json::json!({"nodes":[{"name":"wall","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0}],"materials":[{"name":"diffuse","double":true,"color":[0.5,0.5,0.5,1]}],"images":0,"meshes":1}),
+        )?;
+        let mut buf = b"RWAS0001".to_vec();
+        buf.extend((header.len() as u64).to_le_bytes());
+        buf.extend(header);
+        buf.extend(bytemuck::cast_slice::<u32, u8>(&[1, 0, 4, 6]));
+        buf.extend(bytemuck::cast_slice::<f32, u8>(&[
+            -2., -2., 0., 2., -2., 0., 2., 2., 0., -2., 2., 0.,
+        ]));
+        buf.extend(bytemuck::cast_slice::<[f32; 3], u8>(&[[0., 0., 1.]; 4]));
+        buf.extend([0u8; 32]);
+        buf.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2, 0, 2, 3]));
+        let mut doc = decode(&buf)?;
+        let native = doc.native_snapshot().unwrap();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rig.json");
+        std::fs::write(
+            dir.path().join("wall.ies"),
+            "IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 3 3 1 2 0 0 0\n1 1 10\n0 90 180\n0 90 180\n100 25 0 100 50 0 100 75 0\n",
+        )?;
+        std::fs::write(&path,serde_json::json!({"graph":[{"type":"PhotometricLight","profile":"wall.ies","translation":[-0.5,0,0.35],"intensity":0.01}]}).to_string())?;
+        let rig = crate::light_rig::Rig::open(&path, dir.path())?;
+        let cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.)
+            .look_at(Vec3::Z * 2., Vec3::ZERO)?
+            .with_vertical_fov(53.13)?;
+        let mut trace = Trace::open_lit(
+            threert_render::gpu::Gpu::new()?,
+            &dir.path().join("wall.skp"),
+            cam,
+            [128, 128],
+            Some(&native),
+            Illumination::Rig(Arc::new(rig), 0.),
+        )?;
+        trace.attach_lights(&mut doc.world)?;
+        let w = &mut doc.world;
+        let id = w
+            .query_filtered::<bevy_ecs::entity::Entity, bevy_ecs::prelude::With<RigLight>>()
+            .single(w)?;
+        // 投影视野宽 2m，左右落点分别是第 32 和 96 列。
+        let measure = |trace: &mut Trace| -> Result<[f32; 2]> {
+            for _ in 0..24 {
+                trace.core.render(1, |_, _| {});
+            }
+            let im = trace.snapshot()?;
+            Ok([32, 96].map(|cx| {
+                let mut sum = 0u32;
+                for y in 56..72 {
+                    for x in cx - 8..cx + 8 {
+                        sum += im.get_pixel(x, y)[1] as u32;
+                    }
+                }
+                sum as f32 / 256.
+            }))
+        };
+        let a = measure(&mut trace)?;
+        Transforms.begin(w, id)?;
+        let ids = Transforms.translate_to(w, Vec3::new(0.5, 0., 0.35))?;
+        Transforms.commit(w)?;
+        let forward = trace.sync_transforms(w, &ids)?;
+        let b = measure(&mut trace)?;
+        let ids = Transforms.undo(w)?;
+        let reverse = trace.sync_transforms(w, &ids)?;
+        let restored = measure(&mut trace)?;
+        println!("IES receiver A={a:?} B={b:?} undo={restored:?} commits={forward:?}/{reverse:?}");
+        assert!(a[0] > a[1] + 20. && b[1] > b[0] + 20.);
+        assert!((0..2).all(|i| (a[i] - restored[i]).abs() < 5.));
+        assert_eq!([forward, reverse], [(1, false); 2]);
+        // 光轴、位置保持原样；旋转半圈应交换 IES 两侧的远端响应。
+        Transforms.begin(w, id)?;
+        let roll = w.get::<crate::scene::Node>(id).unwrap().local
+            * Mat4::from_rotation_z(std::f32::consts::PI);
+        let ids = Transforms.preview(w, roll)?;
+        Transforms.commit(w)?;
+        let spin = trace.sync_transforms(w, &ids)?;
+        let rotated = measure(&mut trace)?;
+        println!("IES half-turn={rotated:?} commit={spin:?}");
+        assert_eq!(spin, (1, false));
+        assert!(rotated[1] > a[1] + 8. && (rotated[1] - b[0]).abs() < 5.);
+        assert!((rotated[0] - a[0]).abs() < 5.);
+        Ok(())
+    }
     // 左侧斜灯板和右侧漫反射墙分区采样，避免只测到灯板本身。
     #[test]
     #[ignore = "需要硬件光追"]
