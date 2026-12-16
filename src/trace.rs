@@ -11,6 +11,19 @@ use threert_render::{
 };
 
 const CAMERA: u32 = 1;
+#[derive(bevy_ecs::prelude::Resource)]
+struct ViewCamera {
+    entity: bevy_ecs::entity::Entity,
+    last: Orbit,
+    last_world: glam::Mat4,
+}
+fn active_camera(w: &bevy_ecs::world::World) -> Option<bevy_ecs::entity::Entity> {
+    w.get_resource::<ViewCamera>().map(|c| c.entity)
+}
+fn camera_frame(global: glam::Mat4) -> Result<(Vec3, Quat)> {
+    let frame = light_frame(global).context("镜头需要右手世界坐标架")?;
+    Ok((frame.w_axis.truncate(), Quat::from_mat4(&frame).normalize()))
+}
 
 /// 灯具只保存渲染身份。位置和方向始终使用与几何相同的 Node。
 #[derive(bevy_ecs::component::Component)]
@@ -183,8 +196,15 @@ fn light_frame(m: glam::Mat4) -> Result<glam::Mat4> {
     ))
 }
 impl crate::native::InstanceBindings {
-    fn transform_kind(&self, id: bevy_ecs::entity::Entity, light: bool) -> Option<&'static str> {
-        if light {
+    fn transform_kind(
+        &self,
+        id: bevy_ecs::entity::Entity,
+        light: bool,
+        cam: Option<bevy_ecs::entity::Entity>,
+    ) -> Option<&'static str> {
+        if cam == Some(id) {
+            Some("camera")
+        } else if light {
             Some("light")
         } else if self.objects.contains_key(&id) {
             Some("mesh")
@@ -211,6 +231,10 @@ impl crate::native::InstanceBindings {
             let node = source
                 .get::<crate::scene::Node>(*entity)
                 .context("失效的变换实体")?;
+            if active_camera(source) == Some(*entity) {
+                camera_frame(node.global)?;
+                continue;
+            }
             let id = if let Some(light) = source.get::<RigLight>(*entity) {
                 ensure!(
                     matches!(
@@ -505,6 +529,87 @@ impl Trace {
         self.update(camera, size)
     }
     /// 导入线程返回后在文档所有者线程执行，后台光追保持无 ECS 锁。
+    pub fn attach_camera(&mut self, w: &mut bevy_ecs::world::World, cam: Orbit) -> Result<()> {
+        let b = self
+            .bindings
+            .get_or_insert_with(|| crate::native::InstanceBindings {
+                revision: 0,
+                world: w.id(),
+                ancestors: Default::default(),
+                objects: Default::default(),
+            });
+        ensure!(b.world == w.id(), "相机文档不匹配");
+        if active_camera(w).is_none() {
+            let global = cam.world_matrix();
+            let entity = w
+                .spawn((
+                    crate::scene::Node {
+                        source_index: usize::MAX,
+                        parent: None,
+                        local: global,
+                        global,
+                    },
+                    crate::native::Label("活动相机".into()),
+                ))
+                .id();
+            w.insert_resource(ViewCamera {
+                entity,
+                last: cam,
+                last_world: global,
+            });
+        }
+        self.refresh_tree(w);
+        Ok(())
+    }
+    pub fn navigation(
+        &self,
+        api: &crate::transforms::Transforms,
+        w: &mut bevy_ecs::world::World,
+        cam: Orbit,
+    ) -> Result<bool> {
+        let Some(c) = w.get_resource::<ViewCamera>() else {
+            return Ok(false);
+        };
+        if c.last == cam {
+            return Ok(false);
+        }
+        let changed = c.last.world_matrix() != cam.world_matrix();
+        // 只把导航旋转增量施加到线性基，保留实体的缩放及继承的剪切。
+        let mut pose = c.last_world;
+        if changed {
+            if c.last.rotation() != cam.rotation() {
+                let delta = cam.rotation() * c.last.rotation().conjugate();
+                pose = glam::Mat4::from_quat(delta.normalize()) * pose;
+            }
+            pose.w_axis = cam.eye().extend(1.);
+            api.navigate_leaf(w, c.entity, pose)?;
+        }
+        let mut state = w.resource_mut::<ViewCamera>();
+        state.last = cam;
+        if changed {
+            state.last_world = pose;
+        }
+        Ok(changed)
+    }
+    /// 实体编辑后把世界刚性基交回导航器，焦距和轨道距离由镜头保留。
+    pub fn pull_camera(&self, w: &mut bevy_ecs::world::World, cam: &mut Orbit) -> Result<bool> {
+        let Some(id) = active_camera(w) else {
+            return Ok(false);
+        };
+        let global = w
+            .get::<crate::scene::Node>(id)
+            .context("相机已删除")?
+            .global;
+        let mut state = w.resource_mut::<ViewCamera>();
+        if state.last_world == global {
+            return Ok(false);
+        }
+        let (eye, q) = camera_frame(global)?;
+        *cam = cam.with_pose(eye, q, cam.distance())?;
+        state.last = *cam;
+        state.last_world = global;
+        Ok(true)
+    }
     pub fn attach_lights(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
         if self.lights.is_empty() {
             return Ok(());
@@ -537,11 +642,12 @@ impl Trace {
             return Ok(Vec::new());
         };
         ensure!(w.id() == b.world, "文档已切换");
+        let cam = active_camera(w);
         Ok(
             w.query::<(Entity, &Node, Option<&Label>, Option<&RigLight>)>()
                 .iter(w)
                 .filter_map(|(e, n, label, light)| {
-                    Some((e, n, label, b.transform_kind(e, light.is_some())?))
+                    Some((e, n, label, b.transform_kind(e, light.is_some(), cam)?))
                 })
                 .skip(offset)
                 .take(129)
@@ -588,7 +694,7 @@ impl Trace {
                 let id =
                     bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄")?;
                 ensure!(
-                    b.transform_kind(id, w.get::<RigLight>(id).is_some())
+                    b.transform_kind(id, w.get::<RigLight>(id).is_some(), active_camera(w))
                         .is_some(),
                     "实体未绑定"
                 );
@@ -649,7 +755,7 @@ impl Trace {
         let resolve = |s: &str| -> Result<_> {
             let id = bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄")?;
             ensure!(
-                b.transform_kind(id, w.get::<RigLight>(id).is_some())
+                b.transform_kind(id, w.get::<RigLight>(id).is_some(), active_camera(w))
                     .is_some(),
                 "实体未绑定"
             );
@@ -657,6 +763,10 @@ impl Trace {
         };
         let id = resolve(handle)?;
         let parent = parent.map(resolve).transpose()?;
+        ensure!(
+            parent.is_none() || parent != active_camera(w),
+            "活动相机是导航叶节点"
+        );
         api.reparent(w, id, parent)?;
         self.refresh_tree(w);
         Ok(())
@@ -676,7 +786,7 @@ impl Trace {
         let ids = lights.iter_mut().flat_map(|q| q.iter(w).map(|(id, _)| id));
         b.ancestors = std::sync::Arc::new(crate::native::ancestors(
             w,
-            b.objects.keys().copied().chain(ids),
+            b.objects.keys().copied().chain(ids).chain(active_camera(w)),
         ));
         b.revision = rev;
     }
@@ -691,7 +801,7 @@ impl Trace {
         let e = bevy_ecs::entity::Entity::try_from_bits(handle.parse()?).context("无效实体句柄")?;
         ensure!(
             w.id() == b.world
-                && b.transform_kind(e, w.get::<RigLight>(e).is_some())
+                && b.transform_kind(e, w.get::<RigLight>(e).is_some(), active_camera(w))
                     .is_some(),
             "实体未绑定"
         );

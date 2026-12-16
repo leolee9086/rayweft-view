@@ -134,6 +134,7 @@ impl ChildrenIndex {
 }
 #[derive(Default, Resource)]
 struct History {
+    navigation: Option<Entity>,
     world_drag: Option<WorldDrag>,
     drag: Option<Drag>,
     undo: Vec<Arc<[Edit]>>,
@@ -359,12 +360,56 @@ impl WorldDrag {
     fn commit(mut self, h: &mut History) {
         self.roots.retain(|e| e.before != e.after);
         if !self.roots.is_empty() {
+            h.navigation = None;
             h.undo.push(self.roots.into());
             h.redo.clear();
         }
     }
 }
 impl Transforms {
+    /// 连续的外部导航合并为一条叶节点位姿记录，避免每个鼠标事件重建层级。
+    pub(crate) fn navigate_leaf(&self, w: &mut World, id: Entity, global: Mat4) -> Result<()> {
+        w.init_resource::<History>();
+        ensure!(w.resource::<History>().idle(), "请先结束拖动");
+        let node = w.get::<Node>(id).context("导航节点已删除")?;
+        let parent = node.parent;
+        let before = node.local;
+        let after = if let Some(p) = parent {
+            let basis = w.get::<Node>(p).context("父节点已删除")?.global;
+            ensure!(basis.inverse().is_finite(), "父级不可逆");
+            Mat4::from(
+                glam::Affine3A::from_mat4(basis).inverse() * glam::Affine3A::from_mat4(global),
+            )
+        } else {
+            global
+        };
+        ensure!(
+            after.is_finite() && after.inverse().is_finite(),
+            "导航位姿不可逆"
+        );
+        let mut n = w.get_mut::<Node>(id).unwrap();
+        n.local = after;
+        n.global = global;
+        let mut h = w.resource_mut::<History>();
+        if h.navigation == Some(id)
+            && let Some(last) = h.undo.last_mut()
+            && last[0].after == before
+            && last[0].parent == parent
+        {
+            Arc::make_mut(last)[0].after = after;
+        } else {
+            h.undo.push(Arc::from([Edit {
+                id,
+                parent,
+                next_parent: parent,
+                before,
+                after,
+            }]));
+        }
+        h.navigation = Some(id);
+        h.redo.clear();
+        Ok(())
+    }
     /// 世界增量统一左乘，选中的后代只经父节点传播。提交回调失败时保留原有重做栈。
     pub fn world_batch<T>(
         &self,
@@ -438,6 +483,7 @@ impl Transforms {
         };
         Self::link(w, edit, true)?;
         let mut h = w.resource_mut::<History>();
+        h.navigation = None;
         h.undo.push(Arc::from([edit]));
         h.redo.clear();
         Ok(())
@@ -523,6 +569,7 @@ impl Transforms {
         let mut h = w.resource_mut::<History>();
         h.drag = None;
         if e.before != e.after {
+            h.navigation = None;
             h.undo.push(Arc::from([e]));
             h.redo.clear();
         }
@@ -560,6 +607,7 @@ impl Transforms {
             }
         };
         let mut h = w.resource_mut::<History>();
+        h.navigation = None;
         if redo {
             h.redo.pop();
             h.undo.push(entry);

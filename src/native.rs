@@ -362,6 +362,50 @@ mod tests {
         println!("camera roll before={a:?} after={upside:?}");
         assert!(upside[1] > upside[0] * 4. && (a[0] - upside[1]).abs() < 5.);
         trace.update(cam, [128, 128])?;
+        trace.attach_camera(w, cam)?;
+        let camera = trace
+            .transform_page(w, 0)?
+            .into_iter()
+            .find(|r| r.kind == "camera")
+            .unwrap();
+        let mut live = cam;
+        trace.edit_entity(
+            &Transforms,
+            w,
+            &camera.entity,
+            crate::transforms::PoseEdit {
+                position: None,
+                rotate_deg: Some([0., 0., 180.]),
+                scale_by: None,
+            },
+        )?;
+        assert!(trace.pull_camera(w, &mut live)?);
+        trace.update(live, [128, 128])?;
+        let image = measure(&mut trace)?;
+        assert!(image[1] > 4. * image[0]);
+        let ids = Transforms.undo(w)?;
+        trace.sync_transforms(w, &ids)?;
+        trace.pull_camera(w, &mut live)?;
+        trace.reparent_entity(&Transforms, w, &camera.entity, Some(&group.entity))?;
+        trace.translate_entity(&Transforms, w, &group.entity, [0.4, 0., 0.])?;
+        trace.pull_camera(w, &mut live)?;
+        assert!((live.eye().x - 0.4).abs() < 1e-5);
+        for _ in 0..5 {
+            live.pan(4., 0., 128.);
+            trace.navigation(&Transforms, w, live)?;
+        }
+        let ids = Transforms.undo(w)?;
+        trace.sync_transforms(w, &ids)?;
+        trace.pull_camera(w, &mut live)?;
+        assert!((live.eye().x - 0.4).abs() < 1e-5);
+        for _ in 0..2 {
+            let ids = Transforms.undo(w)?;
+            trace.sync_transforms(w, &ids)?;
+            trace.pull_camera(w, &mut live)?;
+        }
+        assert!(live.eye().abs_diff_eq(cam.eye(), 1e-5));
+        trace.update(live, [128, 128])?;
+        println!("ECS camera roll={image:?} follow + navigation undo ok");
         let selection = [group.entity.clone(), id.to_bits().to_string()];
         if std::env::var_os("RAYWEFT_MOTION_COST").is_some() {
             use std::time::Instant;

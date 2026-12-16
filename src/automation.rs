@@ -174,6 +174,7 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                         .and_then(|v| v.trace.as_ref())
                         .context("等待光追")?;
                     let offset = p.offset.unwrap_or(0);
+                    trace.navigation(&app.transforms, &mut model._document.world, model.camera)?;
                     let mut nodes = trace.transform_page(&mut model._document.world, offset)?;
                     let next = (nodes.len() > 128).then(|| offset + 128);
                     nodes.truncate(128);
@@ -281,6 +282,16 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
 }
 
 pub(super) fn panel_tick(app: &mut App) {
+    if let (Some(model), Some(v)) = (&mut app.active, &mut app.view)
+        && let Some(trace) = &v.trace
+        && let Some(panel) = &mut v.panel
+    {
+        match trace.navigation(&app.transforms, &mut model._document.world, model.camera) {
+            Ok(true) if panel.transform.open => panel.transform.refresh = true,
+            Err(err) => panel.transform.error = Some(err.to_string()),
+            _ => {}
+        }
+    }
     let ready = !app.loading
         && !app.tracing
         && app
@@ -357,6 +368,9 @@ fn execute_transform(
     );
     let trace = view.trace.as_mut().context("等待光追")?;
     let w = &mut model._document.world;
+    if !matches!(action, Action::Drag(..)) {
+        trace.navigation(api, w, model.camera)?;
+    }
     let preview = matches!(action, Action::StartDrag(_) | Action::Drag(_, None));
     let (updated, rebuilt) = match action {
         Action::StartDrag(ids) => {
@@ -382,6 +396,8 @@ fn execute_transform(
             }
         }
     };
+    let camera_changed = trace.pull_camera(w, &mut model.camera)?;
+    let updated = updated + usize::from(camera_changed);
     // 光度节点的纯缩放可能只改变 ECS，仍需重置倍率草稿。
     if let Some(panel) = &mut view.panel
         && panel.transform.open

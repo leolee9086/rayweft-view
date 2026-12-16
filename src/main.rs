@@ -696,7 +696,10 @@ impl ApplicationHandler<Message> for App {
                             self.build_rt();
                             return;
                         }
-                        if let Err(e) = trace.attach_lights(&mut model._document.world) {
+                        if let Err(e) = trace
+                            .attach_lights(&mut model._document.world)
+                            .and_then(|_| trace.attach_camera(&mut model._document.world, model.camera))
+                        {
                             self.model_error(el, e);
                             return;
                         }

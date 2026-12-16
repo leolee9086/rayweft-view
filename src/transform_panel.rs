@@ -96,6 +96,7 @@ impl Editor {
                         for (i, row) in self.rows.iter().take(128).enumerate() {
                             let kind = match row.kind {
                                 "light" => "灯光",
+                                "camera" => "相机",
                                 "group" => "组合",
                                 _ => "网格",
                             };
