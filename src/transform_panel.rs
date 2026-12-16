@@ -1,7 +1,7 @@
 //! UI 仅缓存可见页和输入草稿。提交在视口线程复用自动化命令，绝不在绘制中修改场景。
 use rayweft_view::trace::TransformRow;
 pub enum Action {
-    Apply(String, [f32; 3]),
+    Apply(String, rayweft_view::transforms::PoseEdit),
     History(bool),
 }
 #[derive(Default)]
@@ -16,6 +16,8 @@ pub struct Editor {
     rows: Vec<TransformRow>,
     selected: usize,
     position: [f32; 3],
+    rotation: [f32; 3],
+    scale: [f32; 3],
 }
 impl Editor {
     pub fn load(&mut self, rows: Vec<TransformRow>) {
@@ -25,6 +27,8 @@ impl Editor {
             .min(self.rows.len().min(128).saturating_sub(1));
         if let Some(row) = self.rows.get(self.selected) {
             self.position = row.position;
+            self.rotation = [0.; 3];
+            self.scale = [1.; 3];
         }
     }
     pub fn show(&mut self, ctx: &egui::Context) {
@@ -77,33 +81,56 @@ impl Editor {
                             {
                                 self.selected = i;
                                 self.position = row.position;
+                                self.rotation = [0.; 3];
+                                self.scale = [1.; 3];
                             }
                         }
                     });
                 ui.separator();
                 if let Some(row) = self.rows.get(self.selected) {
-                    ui.label("局部位置 · 米");
-                    for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut self.position) {
-                        ui.horizontal(|ui| {
+                    egui::Grid::new("pose_fields").show(ui, |ui| {
+                        for label in ["轴", "位置 m", "旋转 +°", "缩放 ×"] {
+                            ui.label(label);
+                        }
+                        ui.end_row();
+                        for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
                             ui.label(axis);
-                            ui.add(egui::DragValue::new(value).speed(0.01).max_decimals(6));
-                        });
-                    }
+                            ui.add(
+                                egui::DragValue::new(&mut self.position[i])
+                                    .speed(0.01)
+                                    .max_decimals(6),
+                            );
+                            ui.add(egui::DragValue::new(&mut self.rotation[i]).speed(0.5));
+                            ui.add(egui::DragValue::new(&mut self.scale[i]).speed(0.01));
+                            ui.end_row();
+                        }
+                    });
+                    ui.weak("位置为局部坐标；绕父轴 XYZ 依次旋转，沿本地轴缩放。");
                     ui.weak(format!(
                         "世界位置  {:.3} / {:.3} / {:.3}",
                         row.world_position[0], row.world_position[1], row.world_position[2]
                     ));
                     ui.horizontal(|ui| {
                         let apply = ui.add_enabled(
-                            self.position != row.position,
-                            egui::Button::new("应用位置"),
+                            self.position != row.position
+                                || self.rotation != [0.; 3]
+                                || self.scale != [1.; 3],
+                            egui::Button::new("应用变换"),
                         );
                         #[cfg(test)]
                         {
                             self.apply_rect = Some(apply.rect);
                         }
                         if apply.clicked() {
-                            self.pending = Some(Action::Apply(row.entity.clone(), self.position));
+                            self.pending = Some(Action::Apply(
+                                row.entity.clone(),
+                                rayweft_view::transforms::PoseEdit {
+                                    position: (self.position != row.position)
+                                        .then_some(self.position),
+                                    rotate_deg: (self.rotation != [0.; 3]).then_some(self.rotation),
+                                    scale_by: (self.scale != [1.; 3]).then_some(self.scale),
+                                },
+                            ));
                         }
                         if ui.button("撤销").clicked() {
                             self.pending = Some(Action::History(false));
@@ -140,6 +167,7 @@ mod tests {
             kind: "light",
             position: [0.; 3],
             world_position: [0.; 3],
+            local_matrix: glam::Mat4::IDENTITY.to_cols_array(),
         }]);
         editor.position = [1., 2., 3.];
         let ctx = egui::Context::default();
@@ -174,6 +202,6 @@ mod tests {
             panic!("未生成位置命令")
         };
         assert_eq!(entity, "41");
-        assert_eq!(position, [1., 2., 3.]);
+        assert_eq!(position.position, Some([1., 2., 3.]));
     }
 }

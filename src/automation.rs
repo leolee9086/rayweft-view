@@ -120,6 +120,13 @@ struct Page {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct PoseNode {
+    document: u64,
+    entity: String,
+    edit: rayweft_view::transforms::PoseEdit,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct MoveNode {
     document: u64,
     entity: String,
@@ -175,7 +182,39 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             let h = h.clone();
             let edit = edit.clone();
             async move {
-                h.ask(move |app| execute_transform(app, p.document, &edit, Some(p), false))
+                h.ask(move |app| {
+                    execute_transform(
+                        app,
+                        p.document,
+                        &edit,
+                        Some(PoseNode {
+                            document: p.document,
+                            entity: p.entity,
+                            edit: rayweft_view::transforms::PoseEdit {
+                                position: Some(p.position),
+                                rotate_deg: None,
+                                scale_by: None,
+                            },
+                        }),
+                        false,
+                    )
+                })
+                .await
+            }
+        },
+    )?;
+    let editor = api.clone();
+    let bridge = host.clone();
+    bus.register(
+        ctx,
+        "transform_pose",
+        "单次提交：position 局部绝对米，rotate_deg 父轴 XYZ 依次增量度，scale_by 本地正倍率",
+        SHARED,
+        move |p: PoseNode| {
+            let h = bridge.clone();
+            let editor = editor.clone();
+            async move {
+                h.ask(move |app| execute_transform(app, p.document, &editor, Some(p), false))
                     .await
             }
         },
@@ -210,11 +249,11 @@ pub(super) fn panel_tick(app: &mut App) {
     };
     if let Some(action) = panel.transform.pending.take() {
         let (request, redo) = match action {
-            Action::Apply(entity, position) => (
-                Some(MoveNode {
+            Action::Apply(entity, edit) => (
+                Some(PoseNode {
                     document,
                     entity,
-                    position,
+                    edit,
                 }),
                 false,
             ),
@@ -248,7 +287,7 @@ fn execute_transform(
     app: &mut App,
     document: u64,
     api: &rayweft_view::transforms::Transforms,
-    request: Option<MoveNode>,
+    request: Option<PoseNode>,
     redo: bool,
 ) -> Result<Output> {
     ensure!(!app.loading && !app.tracing, "等待场景就绪");
@@ -262,7 +301,7 @@ fn execute_transform(
     let trace = view.trace.as_mut().context("等待光追")?;
     let w = &mut model._document.world;
     let (updated, rebuilt) = if let Some(p) = request {
-        trace.translate_entity(api, w, &p.entity, p.position)?
+        trace.edit_entity(api, w, &p.entity, p.edit)?
     } else {
         let ids = if redo { api.redo(w)? } else { api.undo(w)? };
         match trace.sync_transforms(w, &ids) {
@@ -274,10 +313,12 @@ fn execute_transform(
             }
         }
     };
+    // 光度节点的纯缩放可能只改变 ECS，仍需重置倍率草稿。
+    if let Some(panel) = &mut view.panel && panel.transform.open {
+        panel.transform.refresh = true;
+        view.window.request_redraw();
+    }
     if updated > 0 {
-        if let Some(panel) = &mut view.panel {
-            panel.transform.refresh = panel.transform.open;
-        }
         view.invalidate();
     }
     Ok(Output::Json(

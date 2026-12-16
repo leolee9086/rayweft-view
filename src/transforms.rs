@@ -11,6 +11,41 @@ use std::{
     sync::Arc,
 };
 
+/// 保留原始仿射基（包括剪切、镜像），不经过有损 TRS 分解。
+/// 父空间绕自身原点按 X、Y、Z 依次旋转；缩放沿节点本地各轴。
+#[derive(Clone, Copy, Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PoseEdit {
+    pub position: Option<[f32; 3]>,
+    pub rotate_deg: Option<[f32; 3]>,
+    pub scale_by: Option<[f32; 3]>,
+}
+impl PoseEdit {
+    pub fn matrix(self, mut m: Mat4) -> Result<Mat4> {
+        let position = self.position.map(Vec3::from).unwrap_or(m.w_axis.truncate());
+        if let Some(angles) = self.rotate_deg {
+            let [x, y, z] = angles.map(f32::to_radians);
+            ensure!(
+                x.is_finite() && y.is_finite() && z.is_finite(),
+                "旋转角必须有限"
+            );
+            let r = glam::Quat::from_euler(glam::EulerRot::ZYX, z, y, x);
+            m = Mat4::from_quat(r) * m;
+        }
+        if let Some([x, y, z]) = self.scale_by {
+            ensure!(x > 0. && y > 0. && z > 0., "缩放倍率须为正");
+            m.x_axis *= x;
+            m.y_axis *= y;
+            m.z_axis *= z;
+        }
+        m.w_axis = position.extend(1.);
+        ensure!(
+            m.is_finite() && m.inverse().is_finite(),
+            "位姿必须有限且可逆"
+        );
+        Ok(m)
+    }
+}
 pub struct TransformPlugin;
 pub struct Transforms;
 impl Service for Transforms {
@@ -212,6 +247,28 @@ impl Transforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotate_scale_affine_origin() -> Result<()> {
+        let mut m = Mat4::from_scale(Vec3::new(-2., 3., 1.));
+        m.y_axis.x = 1.;
+        m.w_axis = Vec3::Z.extend(1.);
+        let mut edit = PoseEdit {
+            position: None,
+            rotate_deg: Some([0., 0., 90.]),
+            scale_by: Some([2., 3., 1.]),
+        };
+        let next = edit.matrix(m)?;
+        assert!(next.x_axis.truncate().abs_diff_eq(-Vec3::Y * 4., 1e-5));
+        assert!(
+            next.y_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(-9., 3., 0.), 1e-5)
+        );
+        assert_eq!(next.w_axis, m.w_axis);
+        edit.scale_by = Some([1., 0., 1.]);
+        assert!(edit.matrix(m).is_err());
+        Ok(())
+    }
     fn node(parent: Option<Entity>, local: Mat4) -> Node {
         Node {
             parent,

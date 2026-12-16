@@ -301,12 +301,7 @@ mod tests {
         assert!((0..2).all(|i| (a[i] - restored[i]).abs() < 5.));
         assert_eq!([forward, reverse], [(1, false); 2]);
         // 光轴、位置保持原样；旋转半圈应交换 IES 两侧的远端响应。
-        Transforms.begin(w, id)?;
-        let roll = w.get::<crate::scene::Node>(id).unwrap().local
-            * Mat4::from_rotation_z(std::f32::consts::PI);
-        let ids = Transforms.preview(w, roll)?;
-        Transforms.commit(w)?;
-        let spin = trace.sync_transforms(w, &ids)?;
+        let spin=trace.edit_entity(&Transforms,w,&id.to_bits().to_string(),crate::transforms::PoseEdit{position:None,rotate_deg:Some([0.,0.,180.]),scale_by:Some([2.,3.,4.])})?;
         let rotated = measure(&mut trace)?;
         println!("IES half-turn={rotated:?} commit={spin:?}");
         assert_eq!(spin, (1, false));

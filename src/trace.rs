@@ -109,6 +109,7 @@ fn photometric_node_motion() -> Result<()> {
 }
 #[derive(serde::Serialize)]
 pub struct TransformRow {
+    pub local_matrix: [f32; 16],
     pub entity: String,
     pub name: Option<String>,
     pub kind: &'static str,
@@ -158,6 +159,26 @@ fn embedded_preview_reuses_rt_pixels() -> Result<()> {
     assert!(decode_embedded(Arc::new(vec![1, 2, 3])).is_err());
     Ok(())
 }
+/// 配光使用刚性坐标架。保持发光轴 Z 和横向 X 的投影，缩放不改变角度表。
+fn light_frame(m: glam::Mat4) -> Result<glam::Mat4> {
+    let z = m
+        .z_axis
+        .truncate()
+        .try_normalize()
+        .context("无效灯具光轴")?;
+    let y = z
+        .cross(m.x_axis.truncate())
+        .try_normalize()
+        .context("无效灯具横轴")?;
+    ensure!(y.dot(m.y_axis.truncate()) > 0., "镜像配光需要显式定义手性");
+    let x = y.cross(z);
+    Ok(glam::Mat4::from_cols(
+        x.extend(0.),
+        y.extend(0.),
+        z.extend(0.),
+        m.w_axis,
+    ))
+}
 impl crate::native::InstanceBindings {
     pub(crate) fn object_id(index: usize) -> anyhow::Result<u32> {
         Ok(u32::try_from(index)?
@@ -196,7 +217,11 @@ impl crate::native::InstanceBindings {
                 continue;
             };
             let object = target.objects.get(&id).context("渲染对象已移除")?;
-            let m = node.global;
+            let m = if matches!(object.kind, Kind::Light(_)) {
+                light_frame(node.global)?
+            } else {
+                node.global
+            };
             if object.matrix != Some(m) {
                 ensure!(m.is_finite() && m.inverse().is_finite(), "实例变换不可逆");
                 pending.insert(id, m);
@@ -506,6 +531,7 @@ impl Trace {
                     kind: if light.is_some() { "light" } else { "mesh" },
                     position: n.local.w_axis.truncate().to_array(),
                     world_position: n.global.w_axis.truncate().to_array(),
+                    local_matrix: n.local.to_cols_array(),
                 })
                 .collect(),
         )
@@ -517,15 +543,35 @@ impl Trace {
         handle: &str,
         position: [f32; 3],
     ) -> Result<(usize, bool)> {
+        self.edit_entity(
+            api,
+            w,
+            handle,
+            crate::transforms::PoseEdit {
+                position: Some(position),
+                rotate_deg: None,
+                scale_by: None,
+            },
+        )
+    }
+    pub fn edit_entity(
+        &mut self,
+        api: &crate::transforms::Transforms,
+        w: &mut bevy_ecs::world::World,
+        handle: &str,
+        edit: crate::transforms::PoseEdit,
+    ) -> Result<(usize, bool)> {
         let b = self.bindings.as_ref().context("场景缺少实体绑定")?;
         let e = bevy_ecs::entity::Entity::try_from_bits(handle.parse()?).context("无效实体句柄")?;
         ensure!(
             w.id() == b.world && (b.objects.contains_key(&e) || w.get::<RigLight>(e).is_some()),
             "实体未绑定"
         );
+        let local = w.get::<crate::scene::Node>(e).context("节点已移除")?.local;
+        let next = edit.matrix(local)?;
         api.begin(w, e)?;
         let result = api
-            .translate_to(w, position.into())
+            .preview(w, next)
             .and_then(|ids| self.sync_transforms(w, &ids));
         match result {
             Ok(status) => {
