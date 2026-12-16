@@ -31,6 +31,8 @@ pub(crate) fn apply_surfaces(
                 ior: s.ior,
                 thin: s.thin,
                 double: s.double,
+                emission: s.emission,
+                intensity: s.intensity,
                 ..Default::default()
             },
         )?;
@@ -51,6 +53,12 @@ pub(crate) struct SurfaceBinding {
     ior: f32,
     thin: bool,
     double: bool,
+    /// 线性发射色，缺省为黑色以兼容已有标定输入。
+    #[serde(default)]
+    emission: [f32; 3],
+    /// 发射强度乘数；默认关闭。
+    #[serde(default)]
+    intensity: f32,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

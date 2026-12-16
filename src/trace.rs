@@ -250,7 +250,8 @@ pub(crate) fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
         };
         let s = src.surfaces.get(&id).unwrap_or(&original);
         let [r, g, b, a] = s.base;
-        let mut desc = json!({"name":m.name,"color":[r,g,b],"opacity":a,"metalness":s.metal,"roughness":s.rough,"emissive":[0.,0.,0.],"emissiveIntensity":0.,"map":m.image,"doubleSided":s.double,"alphaTest":m.cutoff,"transparent":a<1.});
+        // 与实时 Coating 一致；ThreeRT 在打包 GPU 材质时将发射色乘以强度。
+        let mut desc = json!({"name":m.name,"color":[r,g,b],"opacity":a,"metalness":s.metal,"roughness":s.rough,"emissive":s.emission,"emissiveIntensity":s.intensity,"map":m.image,"doubleSided":s.double,"alphaTest":m.cutoff,"transparent":a<1.});
         if src.surfaces.contains_key(&id) {
             desc["transmission"] = json!(s.transmission);
             desc["ior"] = json!(s.ior);

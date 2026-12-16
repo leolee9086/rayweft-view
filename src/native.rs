@@ -301,7 +301,16 @@ mod tests {
         assert!((0..2).all(|i| (a[i] - restored[i]).abs() < 5.));
         assert_eq!([forward, reverse], [(1, false); 2]);
         // 光轴、位置保持原样；旋转半圈应交换 IES 两侧的远端响应。
-        let spin=trace.edit_entity(&Transforms,w,&id.to_bits().to_string(),crate::transforms::PoseEdit{position:None,rotate_deg:Some([0.,0.,180.]),scale_by:Some([2.,3.,4.])})?;
+        let spin = trace.edit_entity(
+            &Transforms,
+            w,
+            &id.to_bits().to_string(),
+            crate::transforms::PoseEdit {
+                position: None,
+                rotate_deg: Some([0., 0., 180.]),
+                scale_by: Some([2., 3., 4.]),
+            },
+        )?;
         let rotated = measure(&mut trace)?;
         println!("IES half-turn={rotated:?} commit={spin:?}");
         assert_eq!(spin, (1, false));
@@ -337,22 +346,52 @@ mod tests {
             buf.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2, 0, 2, 3]));
         }
         let mut doc = decode(&buf)?;
-        let native = doc.native_snapshot().unwrap();
+        let mut native = doc.native_snapshot().unwrap();
+        native.set_surface(
+            0,
+            "lamp",
+            rayweft_material_api::Settings {
+                base: [0.25, 0.25, 0.25, 1.],
+                double: true,
+                rough: 0.8,
+                emission: [1., 0., 0.],
+                intensity: 12.,
+                ..Default::default()
+            },
+        )?;
         let mut camera = Orbit::fit(glam::Vec3::splat(-1.), glam::Vec3::ONE, 1.);
         camera.orient(0., 0.);
-        let mut t = Trace::open_asset(
+        let mut t = Trace::open_lit(
             threert_render::gpu::Gpu::new()?,
             std::path::Path::new("./corner.skp"),
             camera,
             [160, 160],
             Some(&native),
+            crate::trace::Illumination::UniformSky(0.),
         )?;
+        // 仅有几何灯板。读曝光前线性 HDR，避开灯板与接收墙的接缝。
+        let measure = |t: &mut Trace| -> Result<[f32; 2]> {
+            for _ in 0..48 {
+                t.core.render(1, |_, _| {});
+            }
+            let rgb = t.core.read_hdr()?;
+            Ok([44usize, 79].map(|start| {
+                let mut sum = 0.;
+                for y in 60..100 {
+                    for x in start..start + 10 {
+                        sum += rgb[3 * (y * 160 + x)];
+                    }
+                }
+                sum / 400.
+            }))
+        };
+        let initial = measure(&mut t)?;
         let b = Bridge::default();
         b.start(1, &mut doc.world, &mut t)?;
         let mut r = b.snapshot().unwrap().entries[0].recipe.clone();
         r.settings.emission = [1., 0., 0.];
         let mut samples = vec![];
-        for power in [0., 12., 0., 12.] {
+        for power in [0., 6., 12., 0.] {
             r.settings.intensity = power;
             b.execute(
                 1,
@@ -360,26 +399,30 @@ mod tests {
                 &mut t,
                 Edit::Replace(0, Box::new(r.clone())),
             )?;
-            for _ in 0..24 {
-                t.core.render(1, |_, _| {});
-            }
-            let im = t.snapshot()?;
-            let red = |start| {
-                let mut sum = 0;
-                for y in 60..100 {
-                    for x in start..start + 10 {
-                        let p = im.get_pixel(x, y);
-                        sum += i32::from(p[0]) - i32::from(p[2]);
-                    }
-                }
-                sum / 400
-            };
-            samples.push([red(44), red(79)]);
+            samples.push(measure(&mut t)?);
         }
-        println!("lamp,wall red-blue: {samples:?}");
-        for pair in samples.as_chunks::<2>().0 {
-            assert!(pair[1][0] > pair[0][0] + 30);
-            assert!(pair[1][1] > pair[0][1] + 10);
+        let path = std::path::Path::new("./corner.skp");
+        t.reopen_lit(
+            path,
+            camera,
+            [160, 160],
+            Some(&native),
+            crate::trace::Illumination::UniformSky(0.),
+        )?;
+        let reopened = measure(&mut t)?;
+        println!(
+            "linear red [lamp,wall] initial={initial:?} dynamic 0/6/12/0={samples:?} reopened={reopened:?}"
+        );
+        for k in 0..2 {
+            let reference = samples[2][k];
+            assert!(reference > 1e-4);
+            assert!(
+                samples[0][k].abs() < reference * 0.01 && samples[3][k].abs() < reference * 0.01
+            );
+            assert!((samples[1][k] / reference - 0.5).abs() < 0.05);
+            for value in [initial[k], reopened[k]] {
+                assert!((value / reference - 1.).abs() < 0.08);
+            }
         }
         Ok(())
     }
