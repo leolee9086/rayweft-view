@@ -13,6 +13,7 @@ use threert_render::{
 const CAMERA: u32 = 1;
 
 pub struct Trace {
+    bindings: Option<crate::native::InstanceBindings>,
     pub core: LiveCore,
     pub world: World,
     size: [u32; 2],
@@ -53,7 +54,48 @@ fn embedded_preview_reuses_rt_pixels() -> Result<()> {
     assert!(decode_embedded(Arc::new(vec![1, 2, 3])).is_err());
     Ok(())
 }
-fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
+impl crate::native::InstanceBindings {
+    pub(crate) fn object_id(index: usize) -> anyhow::Result<u32> {
+        Ok(u32::try_from(index)?
+            .checked_add(4)
+            .context("渲染对象编号已满")?)
+    }
+    pub(crate) fn stage(
+        &self,
+        source: &bevy_ecs::world::World,
+        changed: &[bevy_ecs::entity::Entity],
+        target: &mut threert_render::world::World,
+    ) -> Result<usize> {
+        ensure!(source.id() == self.world, "变换来自另一份文档");
+        let mut pending = std::collections::HashMap::with_capacity(changed.len());
+        for entity in changed {
+            let node = source
+                .get::<crate::scene::Node>(*entity)
+                .context("失效的变换实体")?;
+            let Some(&index) = self.objects.get(entity) else {
+                // 纯层级节点由子实体的世界矩阵体现。
+                ensure!(
+                    source.get::<crate::scene::Geometry>(*entity).is_none(),
+                    "新增几何尚未同步"
+                );
+                continue;
+            };
+            let id = Self::object_id(index)?;
+            let object = target.objects.get(&id).context("渲染对象已移除")?;
+            let m = node.global;
+            if object.matrix != Some(m) {
+                ensure!(m.is_finite() && m.inverse().is_finite(), "实例变换不可逆");
+                pending.insert(id, m);
+            }
+        }
+        // 同帧反复拖动只读取最终状态，所有实体校验通过后再通知 ThreeRT。
+        for (&id, &m) in &pending {
+            target.set_matrix(id, m)?;
+        }
+        Ok(pending.len())
+    }
+}
+pub(crate) fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
     use std::{collections::HashMap, sync::Arc};
     use threert_render::world::Geometry;
     for (&id, data) in &src.images {
@@ -103,7 +145,7 @@ fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
             slot.insert((next, materials));
         }
         let (geometry, materials) = &meshes[&key];
-        let id = u32::try_from(index + 4)?;
+        let id = crate::native::InstanceBindings::object_id(index)?;
         w.set_object(
             id,
             name.to_string(),
@@ -264,6 +306,7 @@ impl Trace {
         )?;
         world.take_changes();
         Ok(Self {
+            bindings: native.map(|s| s.bindings.clone()),
             core,
             world,
             size,
@@ -300,8 +343,20 @@ impl Trace {
             .open(&world, path.parent().context("GLB parent")?)?;
         world.take_changes();
         self.world = world;
+        self.bindings = native.map(|s| s.bindings.clone());
         self.pose = (camera.eye(), camera.rotation());
         self.update(camera, size)
+    }
+    /// 批量提交一次；返回实际写入数量和 ThreeRT 是否发生结构重建。
+    pub fn sync_transforms(
+        &mut self,
+        source: &bevy_ecs::world::World,
+        changed: &[bevy_ecs::entity::Entity],
+    ) -> Result<(usize, bool)> {
+        let bindings = self.bindings.as_ref().context("当前资产缺少原生实体映射")?;
+        let count = bindings.stage(source, changed, &mut self.world)?;
+        let rebuilt = count > 0 && self.core.commit(&mut self.world)?;
+        Ok((count, rebuilt))
     }
     pub fn update(&mut self, camera: Orbit, size: [u32; 2]) -> Result<()> {
         if self.size != size {

@@ -163,9 +163,16 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Document> {
         render_asset: None,
     })
 }
+/// 映射只属于构建时的文档和快照。共享几何的两个实体仍各有对象 ID。
+#[derive(Clone)]
+pub(crate) struct InstanceBindings {
+    pub(crate) world: bevy_ecs::world::WorldId,
+    pub(crate) objects: Arc<HashMap<bevy_ecs::entity::Entity, usize>>,
+}
 // 仅在导入线程提取共享引用；后台 RT 不持有 ECS 锁，也不再打开源文件。
 #[derive(Clone)]
 pub struct Snapshot {
+    pub(crate) bindings: InstanceBindings,
     pub(crate) materials: Arc<[Material]>,
     pub(crate) surfaces: HashMap<usize, rayweft_material_api::Settings>,
     pub(crate) images: HashMap<usize, Arc<Vec<u8>>>,
@@ -190,13 +197,22 @@ impl Snapshot {
 impl Document {
     pub fn native_snapshot(&mut self) -> Option<Snapshot> {
         let materials = self.world.get_resource::<Palette>()?.0.clone();
+        let mut objects = HashMap::new();
         let instances = self
             .world
-            .query::<(&Geometry, &Node, &Label)>()
+            .query::<(bevy_ecs::entity::Entity, &Geometry, &Node, &Label)>()
             .iter(&self.world)
-            .map(|(g, n, l)| (g.clone(), n.global, l.0.clone()))
+            .enumerate()
+            .map(|(index, (id, g, n, l))| {
+                objects.insert(id, index);
+                (g.clone(), n.global, l.0.clone())
+            })
             .collect();
         Some(Snapshot {
+            bindings: InstanceBindings {
+                world: self.world.id(),
+                objects: Arc::new(objects),
+            },
             materials,
             images: self.images.clone(),
             surfaces: HashMap::new(),
@@ -339,6 +355,41 @@ mod tests {
         if let Some(dst) = std::env::var_os("RAYWEFT_TEST_EXPORT_DIR") {
             std::fs::rename(dir.path(), dst)?;
         }
+        Ok(())
+    }
+    #[test]
+    fn shared_instances_move_independently() -> Result<()> {
+        let mut doc = decode(&fixture())?;
+        let snap = doc.native_snapshot().unwrap();
+        let mut target = threert_render::world::World::default();
+        crate::trace::populate(&mut target, &snap)?;
+        target.take_changes();
+        let id = *snap
+            .bindings
+            .objects
+            .iter()
+            .find(|(_, i)| **i == 1)
+            .unwrap()
+            .0;
+        let other = target.objects[&4].matrix;
+        let initial = target.objects[&5].matrix;
+        let api = crate::transforms::Transforms;
+        api.begin(&mut doc.world, id)?;
+        let mut changed = api.translate_to(&mut doc.world, glam::Vec3::new(3., 2., 1.))?;
+        api.commit(&mut doc.world)?;
+        changed.push(id);
+        assert_eq!(snap.bindings.stage(&doc.world, &changed, &mut target)?, 1);
+        assert_ne!(target.objects[&5].matrix, initial);
+        assert_eq!(target.objects[&4].matrix, other);
+        assert_eq!(snap.bindings.stage(&doc.world, &changed, &mut target)?, 0);
+        assert!(
+            snap.bindings
+                .stage(&decode(&fixture())?.world, &changed, &mut target)
+                .is_err()
+        );
+        let ids = api.undo(&mut doc.world)?;
+        snap.bindings.stage(&doc.world, &ids, &mut target)?;
+        assert_eq!(target.objects[&5].matrix, initial);
         Ok(())
     }
     #[test]
