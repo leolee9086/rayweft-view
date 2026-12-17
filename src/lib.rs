@@ -13,6 +13,7 @@ pub mod environment;
 pub mod extract;
 mod fbx;
 mod formats;
+pub mod gizmos;
 pub mod ies;
 pub mod import;
 pub mod light_rig;

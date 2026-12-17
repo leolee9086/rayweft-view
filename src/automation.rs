@@ -154,6 +154,105 @@ struct Replay {
     redo: bool,
 }
 
+use crate::gizmos::{Gesture, Gizmos};
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BeginDrag {
+    document: u64,
+    entities: Vec<String>,
+    constraint: Option<String>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SampleDrag {
+    document: u64,
+    session: String,
+    offset: [f32; 3],
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EndDrag {
+    document: u64,
+    session: String,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DragStatus {
+    document: u64,
+}
+fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let api = ctx.try_service::<Gizmos>()?;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "transform_drag_begin",
+        "开始拖动，约束名见 transform_drag_status，默认 free",
+        SHARED,
+        move |p: BeginDrag| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    let api = app.transforms.clone();
+                    execute_transform(
+                        app,
+                        p.document,
+                        &api,
+                        Action::RemoteStart(
+                            p.entities,
+                            p.constraint.unwrap_or_else(|| "free".into()),
+                        ),
+                    )
+                })
+                .await
+            }
+        },
+    )?;
+    let h = host.clone();
+    bus.register(ctx,"transform_drag_status","列出已装载约束、当前拖动、会话与偏移",SHARED,move|p:DragStatus|{let h=h.clone();let api=api.clone();async move{h.ask(move|app|{let m=app.active.as_ref().context("等待文档")?;ensure!(m.id==p.document,"文档已切换");Ok(Output::Json(json!({"document":m.id,"constraints":api.names(),"drag":m._document.world.get_resource::<Gesture>()}))) }).await}})?;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "transform_drag_preview",
+        "预览从开始时算起的世界总位移 offset [x,y,z] 米，按约束投影",
+        SHARED,
+        move |p: SampleDrag| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| remote_sample(app, p.document, p.session, Some(p.offset), None))
+                    .await
+            }
+        },
+    )?;
+    for (name, desc, commit) in [
+        ("transform_drag_commit", "提交当前预览，合并一次撤销", true),
+        ("transform_drag_cancel", "取消预览并恢复原位", false),
+    ] {
+        let h = host.clone();
+        bus.register(ctx, name, desc, SHARED, move |p: EndDrag| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| remote_sample(app, p.document, p.session, None, Some(commit)))
+                    .await
+            }
+        })?;
+    }
+    Ok(())
+}
+fn remote_sample(
+    app: &mut App,
+    doc: u64,
+    session: String,
+    offset: Option<[f32; 3]>,
+    finish: Option<bool>,
+) -> Result<Output> {
+    let api = app.transforms.clone();
+    execute_transform(
+        app,
+        doc,
+        &api,
+        Action::RemoteSample(session, offset, finish),
+    )
+}
 fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     use rayweft_view::transforms::Transforms;
     let h = host.clone();
@@ -320,7 +419,7 @@ pub(super) fn panel_tick(app: &mut App) {
     if let Some(action) = panel.transform.pending.take() {
         let dragging = matches!(action, Action::Drag(..));
         let cancelling = matches!(action, Action::Drag(_, Some(false)));
-        let starting = matches!(action, Action::StartDrag(_));
+        let starting = matches!(action, Action::StartDrag(..));
         let api = app.transforms.clone();
         let result = execute_transform(app, document, &api, action);
         if let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) {
@@ -368,16 +467,29 @@ fn execute_transform(
     );
     let trace = view.trace.as_mut().context("等待光追")?;
     let w = &mut model._document.world;
-    if !matches!(action, Action::Drag(..)) {
+    if !matches!(action, Action::Drag(..) | Action::RemoteSample(..)) {
         trace.navigation(api, w, model.camera)?;
     }
-    let preview = matches!(action, Action::StartDrag(_) | Action::Drag(_, None));
+    let preview = matches!(
+        action,
+        Action::StartDrag(..) | Action::Drag(_, None) | Action::RemoteSample(_, _, None)
+    );
     let (updated, rebuilt) = match action {
-        Action::StartDrag(ids) => {
-            trace.start_world_drag(api, w, &ids)?;
+        Action::RemoteStart(ids, rule) => {
+            app.gizmos.begin(trace, w, ids, rule, true)?;
+            let s = w.resource::<Gesture>();
+            return Ok(Output::Json(
+                json!({"document":document,"session":s.session,"constraint":s.constraint}),
+            ));
+        }
+        Action::StartDrag(ids, rule) => {
+            app.gizmos.begin(trace, w, ids, rule, false)?;
             (0, false)
         }
-        Action::Drag(offset, finish) => trace.drag_world(api, w, offset, finish)?,
+        Action::Drag(d, end) => app.gizmos.sample(trace, w, None, Some(d), end)?,
+        Action::RemoteSample(session, d, end) => {
+            app.gizmos.sample(trace, w, Some(&session), d, end)?
+        }
         Action::World(handles, edit) => trace.edit_world(api, w, &handles, edit)?,
         Action::Apply(entity, edit) => trace.edit_entity(api, w, &entity, edit)?,
         Action::Reparent(entity, parent) => {
@@ -614,9 +726,21 @@ pub(super) async fn install(
             .await?,
     ];
     let bus = ctx.try_service::<Commands>()?;
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(crate::gizmos::GizmoPlugin, ()))
+            .await?,
+    );
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(
+            crate::gizmos::TranslationHandles,
+            (),
+        ))
+        .await?,
+    );
     let mut providers = vec![
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
         transforms,
+        gizmos,
         camera,
         capture,
     ];

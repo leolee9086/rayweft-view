@@ -135,6 +135,14 @@ impl Panel {
         self.browser.reply(self.state.egui_ctx(), r);
     }
     pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        if self.transform.handle_event(
+            self.state.egui_ctx(),
+            event,
+            self.tools.hdr_ready && !self.material.picking && self.photo.progress.is_none(),
+        ) {
+            window.request_redraw();
+            return true;
+        }
         let response = self.state.on_window_event(window, event);
         if self.material.picking
             && (matches!(event,WindowEvent::KeyboardInput{event,..} if event.state.is_pressed() && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
@@ -240,7 +248,10 @@ impl Panel {
                                     self.open = false;
                                 }
                             }
-                            if ui.selectable_label(self.transform.open,"实体变换").clicked(){
+                            if ui
+                                .selectable_label(self.transform.open, "实体变换")
+                                .clicked()
+                            {
                                 self.transform.open = !self.transform.open;
                                 self.transform.refresh = self.transform.open;
                             }
@@ -280,6 +291,12 @@ impl Panel {
                     });
                 });
             self.transform.show(root.ctx());
+            self.transform.overlay(
+                root.ctx(),
+                self.tools.frame_args.filter(|_| {
+                    self.tools.hdr_ready && !self.material.picking && self.photo.progress.is_none()
+                }),
+            );
             if let Some((layer, rt)) = materials {
                 self.material.show(root.ctx(), layer, rt);
             } else {

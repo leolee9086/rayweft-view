@@ -1,7 +1,10 @@
 //! UI 仅缓存可见页和输入草稿。提交在视口线程复用自动化命令，绝不在绘制中修改场景。
+mod gizmo;
 use rayweft_view::trace::TransformRow;
 pub enum Action {
-    StartDrag(Vec<String>),
+    StartDrag(Vec<String>, String),
+    RemoteStart(Vec<String>, String),
+    RemoteSample(String, Option<[f32; 3]>, Option<bool>),
     Drag([f32; 3], Option<bool>),
     World(Vec<String>, rayweft_view::transforms::WorldEdit),
     Reparent(String, Option<String>),
@@ -10,6 +13,7 @@ pub enum Action {
 }
 #[derive(Default)]
 pub struct Editor {
+    gizmo: gizmo::Gizmo,
     pub deferred_cancel: bool,
     drag: Option<(usize, f32)>,
     last_offset: Option<[f32; 3]>,
@@ -36,12 +40,14 @@ pub struct Editor {
 }
 impl Editor {
     pub fn abort_input(&mut self) {
+        self.gizmo.stop();
         self.drag = None;
         self.last_offset = None;
     }
     pub fn cancel_drag(&mut self) {
-        if self.drag.take().is_some() {
-            self.pending = if matches!(self.pending, Some(Action::StartDrag(_))) {
+        if self.gizmo.stop() || self.drag.take().is_some() {
+            self.last_offset = None;
+            self.pending = if matches!(self.pending, Some(Action::StartDrag(..))) {
                 None
             } else {
                 Some(Action::Drag([0.; 3], Some(false)))
@@ -68,6 +74,7 @@ impl Editor {
             .default_pos([16., 74.])
             .default_width(306.)
             .show(ctx, |ui| {
+                ui.small("场景拖动：箭头沿轴 · 色块沿面 · 白心自由移 · Esc 取消");
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(self.offset > 0, egui::Button::new("上一页"))
@@ -153,7 +160,8 @@ impl Editor {
                                 };
                                 self.last_offset = None;
                                 self.drag = Some((axis, origin.x));
-                                self.pending = Some(Action::StartDrag(ids));
+                                self.pending =
+                                    Some(Action::StartDrag(ids, ["x", "y", "z"][axis].into()));
                             }
                         }
                     });
@@ -307,7 +315,7 @@ impl Editor {
             });
             if cancel || !self.open || pos.is_none() {
                 self.cancel_drag();
-            } else if !matches!(self.pending, Some(Action::StartDrag(_))) {
+            } else if !matches!(self.pending, Some(Action::StartDrag(..))) {
                 let mut offset = [0.; 3];
                 offset[axis] = (pos.unwrap().x - start) * 0.01;
                 if released || !ctx.input(|i| i.pointer.primary_down()) {
@@ -392,7 +400,7 @@ mod tests {
             &mut editor,
             vec![egui::Event::PointerMoved(start + egui::vec2(20., 0.))],
         );
-        assert!(matches!(editor.pending.take(),Some(Action::StartDrag(ids)) if ids==["41"]));
+        assert!(matches!(editor.pending.take(),Some(Action::StartDrag(ids,_)) if ids==["41"]));
         let end = start + egui::vec2(50., 0.);
         frame(&mut editor, vec![egui::Event::PointerMoved(end)]);
         assert!(matches!(

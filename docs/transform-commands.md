@@ -89,3 +89,31 @@ cargo test --release --locked --lib photometric_receiver_motion -- --ignored --n
 导航变换回写当前父空间，相邻导航更新合并为一条位姿历史，其他编辑或历史回放会结束合并。撤销恢复空间位姿，焦距与当前轨道距离独立。视口下一次绘制时提交镜头；命令返回的 updated 包含发生世界矩阵变化的活动相机，不是 GPU 完成信号。编辑仍限当前会话，暂不提供多相机切换。
 
 硬件夹具：相机实体绕 Z 旋转 180° 后左右测区绿通道为 17.11 / 222.67；挂到组合后跟随右移 0.4 m，连续五次平移一次撤销，撤销组合移动和重挂后恢复眼点。真实窗口 MCP 位置、旋转、分轴缩放及撤销→重做→撤销返回 updated=1，rebuilt=false。
+
+## Alpha 72：场景内直接拖动
+
+光追就绪后打开「实体变换」，在列表选中网格、组合或灯具。操纵器位于当前行的世界原点。勾选世界多选时拖动作用于勾选集合，否则作用于当前行。
+
+左键抓红 X、绿 Y、蓝 Z 箭头沿轴移动；黄 XY、品红 XZ、青 YZ 色块在对应平面移动；白心在穿过原点且平行于画面的平面移动。松开提交一次；Esc、右键、失焦、离开窗口或窗口尺寸改变取消。
+
+按下时冻结相机和约束，使用透视射线解算世界位移。近乎正对的轴或侧视的平面会隐藏。当前是世界平移手柄，暂需列表选择；活动相机自身、原点在镜头后方的实体没有可见手柄。旋转与缩放仍使用面板。
+
+### Cordis 扩展与窗口 MCP
+
+宿主挂载 GizmoPlugin，提供 `rayweft/editor/gizmos`，标准 TranslationHandles 插件贡献七个平移约束。每个 ECS World 持有独立的 Gesture 和变换历史。插件通过自己的 Context 注册世界位移规则，例如：
+
+```rust
+ctx.try_service::<rayweft_view::gizmos::Gizmos>()?.register(&ctx, "grid", |d| Ok(d.map(f32::round)))?;
+```
+
+注销后新拖动无法选择这条规则；在途手势保留开始时的规则到提交或取消。约束在每次采样时执行一次，提交复用最后一次投影。自定义名可以从 MCP 发现并调用；自定义手柄绘制和命中区域目前仍需前端适配。
+
+窗口 MCP 示例（document、entity 和 session 都用实际返回值）：
+
+1. `transform_drag_status {"document":1}` 返回 constraints 和当前 drag，本地拖动的 session 为 null。
+2. `transform_drag_begin {"document":1,"entities":["4294967286"],"constraint":"xz"}` 返回 session。
+3. `transform_drag_preview {"document":1,"session":"1","offset":[0.5,4,-0.5]}` 得到世界总位移 `[0.5,0,-0.5]` 米，可重复预览。`free` 直接使用三维偏移；视口白心由鼠标射线先求屏幕平行面位移。
+4. `transform_drag_commit {"document":1,"session":"1"}` 或 `transform_drag_cancel {"document":1,"session":"1"}`。中断后可用 status 找到未结束的会话并取消。
+5. 提交后 `transform_history {"document":1,"redo":false}` 一次撤销整次拖动。
+
+验证：独立网格取整插件装卸测试，合成 winit 输入、透视拾取与失焦回滚测试，真实窗口 MCP 两轮约束拖动、错误会话拒绝、取消及提交后撤销。

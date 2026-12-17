@@ -30,6 +30,7 @@ struct MaterialServices {
     dropper: Option<Arc<ImageDrop>>,
 }
 mod panel;
+use rayweft_view::gizmos;
 mod transform_panel;
 use rayweft_view::environment::{Lighting, Panorama};
 use rayweft_view::materials::{Bridge, MaterialPlugin};
@@ -126,6 +127,7 @@ struct Pointer {
     pan: bool,
 }
 struct App {
+    gizmos: Arc<gizmos::Gizmos>,
     transforms: Arc<rayweft_view::transforms::Transforms>,
     status: Arc<status::Status>,
     start: Instant,
@@ -1974,6 +1976,7 @@ fn run(
         }));
     }
     let mut app = App {
+        gizmos:ctx.try_service::<gizmos::Gizmos>()?,
         transforms:ctx.try_service::<rayweft_view::transforms::Transforms>()?,
         status,
         start,

@@ -1,0 +1,435 @@
+//! 三维世界轴和双轴平面。按下后固定投影与约束，鼠标采样始终相对按下点。
+use super::{Action, Editor};
+use egui::{Color32 as C, Pos2, Shape, Stroke, Vec2};
+use glam::Vec3;
+use rayweft_view::camera::Orbit;
+use winit::event::{ElementState, MouseButton, WindowEvent as E};
+const AX: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
+const RGB: [C; 3] = [
+    C::from_rgb(239, 56, 53),
+    C::from_rgb(121, 218, 32),
+    C::from_rgb(28, 143, 255),
+];
+const FACE: [C; 3] = [
+    C::from_rgb(0, 221, 230),
+    C::from_rgb(230, 24, 165),
+    C::from_rgb(255, 208, 18),
+];
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Handle {
+    Axis(usize),
+    Plane(usize),
+    Free,
+}
+#[derive(Clone, Copy)]
+struct Frame {
+    cam: Orbit,
+    center: Pos2,
+    f: f32,
+    origin: Vec3,
+}
+impl Frame {
+    fn project(self, p: Vec3) -> Option<Pos2> {
+        let v = self.cam.rotation().conjugate() * (p - self.cam.eye());
+        if v.z >= -1e-6 {
+            return None;
+        }
+        let s = self.center + Vec2::new(v.x, -v.y) * (self.f / -v.z);
+        s.is_finite().then_some(s)
+    }
+    fn ray(self, p: Pos2) -> Vec3 {
+        let d = (p - self.center) / self.f;
+        self.cam.rotation() * Vec3::new(d.x, -d.y, -1.).normalize()
+    }
+    // 轴取视线与轴的最近点；面取射线交点；中心使用经过原点的屏幕平行面。
+    fn point(self, h: Handle, p: Pos2) -> Option<Vec3> {
+        let r = self.ray(p);
+        let o = self.origin - self.cam.eye();
+        let n = match h {
+            Handle::Axis(i) => {
+                let a = AX[i];
+                let c = a.dot(r);
+                let d = 1. - c * c;
+                if d < 0.0025 {
+                    return None;
+                }
+                let t = (r.dot(o) - c * a.dot(o)) / d;
+                return (t > 0.).then_some(a * (t * c - a.dot(o)));
+            }
+            Handle::Plane(i) => AX[i],
+            Handle::Free => self.cam.rotation() * Vec3::Z,
+        };
+        let den = n.dot(r);
+        if den.abs() < 0.03 {
+            return None;
+        }
+        let t = n.dot(o) / den;
+        (t > 0.).then_some(t * r - o)
+    }
+    // 同一套投影顶点用于绘制和拾取；近乎侧视的控制面省略。
+    fn layout(
+        self,
+        painter: Option<&egui::Painter>,
+        pointer: Option<Pos2>,
+        hot: Option<Handle>,
+    ) -> Option<Handle> {
+        let c = self.project(self.origin)?;
+        let depth = (self.origin - self.cam.eye()).dot(self.cam.rotation() * Vec3::NEG_Z);
+        let unit = depth * 92. / self.f;
+        let mut best = 7.;
+        let mut hit = None;
+        let color = |h, base| if hot == Some(h) { C::WHITE } else { base };
+        for i in 0..3 {
+            let a = AX[(i + 1) % 3];
+            let b = AX[(i + 2) % 3];
+            let h = Handle::Plane(i);
+            let [Some(u), Some(v), Some(w), Some(z)] =
+                [(0.22, 0.22), (0.49, 0.22), (0.49, 0.49), (0.22, 0.49)]
+                    .map(|(x, y)| self.project(self.origin + (x * a + y * b) * unit))
+            else {
+                continue;
+            };
+            let pts = [u, v, w, z];
+            let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+            let area = cross(v - u, z - u);
+            if area.abs() < 95. {
+                continue;
+            }
+            if let Some(p) = pointer
+                && (0..4).all(|j| cross(pts[(j + 1) % 4] - pts[j], p - pts[j]) * area >= 0.)
+            {
+                hit = Some(h);
+            }
+            if let Some(g) = painter {
+                g.add(Shape::convex_polygon(
+                    pts.to_vec(),
+                    color(h, FACE[i]).gamma_multiply(0.88),
+                    Stroke::new(1., color(h, FACE[i])),
+                ));
+            }
+        }
+        for i in 0..3 {
+            let Some(tip) = self.project(self.origin + AX[i] * unit) else {
+                continue;
+            };
+            let l = tip.distance(c);
+            if l < 24. {
+                continue;
+            }
+            let d = (tip - c) / l;
+            let h = Handle::Axis(i);
+            if let Some(p) = pointer {
+                let q = c + d * (p - c).dot(d).clamp(0., l);
+                let dist = p.distance(q);
+                if dist < best {
+                    hit = Some(h);
+                    best = dist;
+                }
+            }
+            if let Some(g) = painter {
+                let base = tip - d * 14.;
+                let side = Vec2::new(-d.y, d.x) * 6.;
+                let col = color(h, RGB[i]);
+                g.line_segment([c, base], Stroke::new(6., C::BLACK.gamma_multiply(0.45)));
+                g.line_segment([c, base], Stroke::new(4., col));
+                g.add(Shape::convex_polygon(
+                    vec![tip, base + side, base - side],
+                    col,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        if let Some(g) = painter {
+            g.circle(
+                c,
+                7.,
+                color(Handle::Free, C::from_gray(235)),
+                Stroke::new(1.5, C::BLACK),
+            );
+        }
+        if pointer.is_some_and(|p| p.distance(c) <= 9.) {
+            return Some(Handle::Free);
+        }
+        hit
+    }
+}
+struct Grab {
+    frame: Frame,
+    h: Handle,
+    start: Vec3,
+    offset: Vec3,
+    released: bool,
+}
+#[derive(Default)]
+pub(super) struct Gizmo {
+    cursor: Option<Pos2>,
+    frame: Option<Frame>,
+    grab: Option<Grab>,
+}
+impl Gizmo {
+    pub(super) fn stop(&mut self) -> bool {
+        self.grab.take().is_some()
+    }
+}
+impl Editor {
+    fn begin_handle(&mut self, p: Pos2) -> bool {
+        let Some(frame) = self.gizmo.frame else {
+            return false;
+        };
+        let Some(h) = frame.layout(None, Some(p), None) else {
+            return false;
+        };
+        let Some(start) = frame.point(h, p) else {
+            return false;
+        };
+        let Some(row) = self.rows.get(self.selected) else {
+            return false;
+        };
+        let ids = if self.marked.is_empty() {
+            vec![row.entity.clone()]
+        } else {
+            self.marked.iter().cloned().collect()
+        };
+        self.pending = Some(Action::StartDrag(
+            ids,
+            match h {
+                Handle::Axis(i) => ["x", "y", "z"][i],
+                Handle::Plane(i) => ["yz", "xz", "xy"][i],
+                Handle::Free => "free",
+            }
+            .into(),
+        ));
+        self.gizmo.grab = Some(Grab {
+            frame,
+            h,
+            start,
+            offset: Vec3::ZERO,
+            released: false,
+        });
+        true
+    }
+    pub fn handle_event(&mut self, ctx: &egui::Context, e: &E, enabled: bool) -> bool {
+        if let E::CursorMoved { position, .. } = e {
+            let s = ctx.pixels_per_point();
+            self.gizmo.cursor = Some(egui::pos2(position.x as f32 / s, position.y as f32 / s));
+        }
+        if matches!(e, E::CursorLeft { .. }) {
+            self.gizmo.cursor = None;
+        }
+        if self.gizmo.grab.is_some() {
+            if matches!(
+                e,
+                E::Focused(false)
+                    | E::CursorLeft { .. }
+                    | E::Resized(_)
+                    | E::ScaleFactorChanged { .. }
+                    | E::MouseInput {
+                        button: MouseButton::Right,
+                        state: ElementState::Pressed,
+                        ..
+                    }
+            ) || matches!(e,E::KeyboardInput{event,..} if event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
+            {
+                self.cancel_drag();
+                return true;
+            }
+            if let E::MouseInput {
+                button: MouseButton::Left,
+                state: ElementState::Released,
+                ..
+            } = e
+            {
+                self.gizmo.grab.as_mut().unwrap().released = true;
+            }
+            return matches!(
+                e,
+                E::CursorMoved { .. }
+                    | E::MouseInput { .. }
+                    | E::MouseWheel { .. }
+                    | E::KeyboardInput { .. }
+            );
+        }
+        if enabled
+            && self.open
+            && self.pending.is_none()
+            && self.drag.is_none()
+            && matches!(
+                e,
+                E::MouseInput {
+                    button: MouseButton::Left,
+                    state: ElementState::Pressed,
+                    ..
+                }
+            )
+            && let Some(p) = self.gizmo.cursor
+            && ctx
+                .layer_id_at(p)
+                .is_none_or(|l| l.order == egui::Order::Background)
+        {
+            return self.begin_handle(p);
+        }
+        false
+    }
+    pub fn overlay(&mut self, ctx: &egui::Context, view: Option<(Orbit, [u32; 2])>) {
+        self.gizmo.frame = None;
+        let Some((cam, [w, h])) = view.filter(|_| self.open) else {
+            if self.gizmo.grab.is_some() {
+                self.cancel_drag();
+            }
+            return;
+        };
+        let pointer = self.gizmo.cursor;
+        let g = ctx.layer_painter(egui::LayerId::background());
+        if let Some(a) = &mut self.gizmo.grab {
+            if let Some(p) = pointer
+                && let Some(q) = a.frame.point(a.h, p)
+            {
+                let delta = q - a.start;
+                if delta.is_finite() {
+                    a.offset = delta;
+                }
+            }
+            let mut draw = a.frame;
+            draw.origin += a.offset;
+            draw.layout(Some(&g), None, Some(a.h));
+            if !matches!(self.pending, Some(Action::StartDrag(..))) {
+                let delta = a.offset.to_array();
+                if a.released {
+                    self.pending = Some(Action::Drag(delta, Some(true)));
+                    self.gizmo.grab = None;
+                    self.last_offset = None;
+                } else if self.last_offset != Some(delta) {
+                    self.last_offset = Some(delta);
+                    self.pending = Some(Action::Drag(delta, None));
+                }
+            }
+            if self.pending.is_some() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        let Some(row) = self.rows.get(self.selected) else {
+            return;
+        };
+        if row.kind == "camera" || self.drag.is_some() || self.refresh || h == 0 {
+            return;
+        }
+        let scale = ctx.pixels_per_point();
+        let center = egui::pos2(w as f32 / (2. * scale), h as f32 / (2. * scale));
+        let f = center.y / (cam.vertical_fov().to_radians() * 0.5).tan();
+        let frame = Frame {
+            cam,
+            center,
+            f,
+            origin: row.world_position.into(),
+        };
+        let hot = frame.layout(None, pointer, None);
+        frame.layout(Some(&g), None, hot);
+        self.gizmo.frame = Some(frame);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn frame() -> Frame {
+        let cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.)
+            .look_at(Vec3::splat(3.), Vec3::ZERO)
+            .unwrap();
+        Frame {
+            cam,
+            center: egui::pos2(500., 500.),
+            f: 500. / (cam.vertical_fov().to_radians() * 0.5).tan(),
+            origin: Vec3::ZERO,
+        }
+    }
+    #[test]
+    fn perspective_hit_and_constraint() {
+        let f = frame();
+        let length = f.cam.distance() * 92. / f.f;
+        for i in 0..3 {
+            let a = AX[i];
+            let b = AX[(i + 1) % 3];
+            let c = AX[(i + 2) % 3];
+            for (h, pos, delta) in [
+                (Handle::Axis(i), a * 0.78, a * 0.4),
+                (Handle::Plane(i), (b + c) * 0.35, b * 0.13 - c * 0.07),
+            ] {
+                let p = f.project(pos * length).unwrap();
+                let q = f.project(pos * length + delta).unwrap();
+                assert_eq!(f.layout(None, Some(p), None), Some(h));
+                let d = f.point(h, q).unwrap() - f.point(h, p).unwrap();
+                assert!(d.abs_diff_eq(delta, 1e-4), "{h:?} {d:?}");
+            }
+        }
+        assert_eq!(f.layout(None, Some(f.center), None), Some(Handle::Free));
+        assert_eq!(f.layout(None, Some(Pos2::ZERO), None), None);
+        let mut back = f;
+        back.origin = 2. * f.cam.eye();
+        assert!(back.layout(None, Some(f.center), None).is_none());
+    }
+    #[test]
+    fn viewport_gesture() {
+        let f = frame();
+        let mut e = Editor {
+            open: true,
+            ..Default::default()
+        };
+        e.load(vec![super::super::TransformRow {
+            entity: "5".into(),
+            kind: "mesh",
+            name: None,
+            parent: None,
+            local_matrix: glam::Mat4::IDENTITY.to_cols_array(),
+            position: [0.; 3],
+            world_position: [0.; 3],
+        }]);
+        let ctx = egui::Context::default();
+        let paint = |e: &mut Editor| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::splat(1000.))),
+                    ..Default::default()
+                },
+                |ui| e.overlay(ui.ctx(), Some((f.cam, [1000, 1000]))),
+            );
+        };
+        paint(&mut e);
+        let device_id = winit::event::DeviceId::dummy();
+        let button = |state| E::MouseInput {
+            device_id,
+            state,
+            button: MouseButton::Left,
+        };
+        let cursor = |p: Pos2| E::CursorMoved {
+            device_id,
+            position: winit::dpi::PhysicalPosition::new(p.x as f64, p.y as f64),
+        };
+        assert!(!e.handle_event(&ctx, &cursor(Pos2::ZERO), true));
+        assert!(!e.handle_event(&ctx, &button(ElementState::Pressed), true));
+        e.handle_event(&ctx, &cursor(f.center), true);
+        assert!(e.handle_event(&ctx, &button(ElementState::Pressed), true));
+        assert!(matches!(e.pending.take(), Some(Action::StartDrag(..))));
+        let delta = f.cam.rotation() * Vec3::X * 0.3;
+        assert!(e.handle_event(&ctx, &cursor(f.project(delta).unwrap()), true));
+        paint(&mut e);
+        assert!(
+            matches!(e.pending.take(),Some(Action::Drag(d,None)) if Vec3::from(d).abs_diff_eq(delta,1e-4))
+        );
+        assert!(e.handle_event(&ctx, &E::Focused(false), true));
+        assert!(matches!(
+            e.pending.take(),
+            Some(Action::Drag(_, Some(false)))
+        ));
+        paint(&mut e);
+        e.handle_event(&ctx, &cursor(f.center), true);
+        assert!(e.handle_event(&ctx, &button(ElementState::Pressed), true));
+        e.pending.take();
+        assert!(e.handle_event(&ctx, &button(ElementState::Released), true));
+        paint(&mut e);
+        assert!(matches!(
+            e.pending.take(),
+            Some(Action::Drag(_, Some(true)))
+        ));
+        assert!(e.gizmo.grab.is_none());
+    }
+}
