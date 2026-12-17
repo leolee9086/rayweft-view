@@ -116,6 +116,33 @@ struct WindowCommand {
     key: Option<String>,
     open: Option<bool>,
 }
+#[derive(Deserialize,JsonSchema)]
+#[serde(rename_all="snake_case")]
+enum ModelAction { Drop,Open,Choose }
+#[derive(Deserialize,JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ModelImport {
+    action:ModelAction,
+    path:Option<std::path::PathBuf>,
+    ticket:Option<u64>,
+    choice:Option<crate::model_queue::Choice>,
+}
+fn import_model(ctx:&Context,bus:&Arc<Commands>,host:&Main)->Result<()>{
+    let h=host.clone();
+    bus.register(ctx,"model_import","模型导入队列。drop 模拟拖入，open 明确打开新文档，choose 按提示票号选择。用 viewer_snapshot.imports 查完成状态",SHARED,move |p:ModelImport| {
+        let h=h.clone();async move{h.ask(move |app|{
+            match (p.action,p.path,p.ticket,p.choice) {
+                (ModelAction::Choose,None,Some(ticket),Some(choice))=>app.decide(ticket,choice)?,
+                (action @ (ModelAction::Drop|ModelAction::Open),Some(path),None,None)=>{
+                    ensure!(path.is_absolute(),"请使用模型绝对路径");
+                    app.enqueue(path,matches!(action,ModelAction::Open));
+                }
+                _=>anyhow::bail!("drop/open 需要 path，choose 需要 ticket 和 choice"),
+            }
+            Ok(Output::Json(app.import_state()))
+        }).await}
+    })
+}
 fn windows(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     bus.register(
@@ -210,6 +237,7 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         }));
         Ok(Output::Json(json!({
             "instance":crate::window_group::instance(),"title_rgb":crate::window_group::rgb(),
+                "imports":app.import_state(),
             "loading":app.loading,"document":app.active.as_ref().map(|m|m.id),
             "rt":view.is_some_and(|v|v.enabled&&v.trace.is_some()),
 "raster_only":view.is_some_and(|v|v.raster_only()),
@@ -890,6 +918,7 @@ pub(super) async fn install(
     let mut providers = vec![
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
         hierarchy,
+        import_model,
         windows,
         ies,
         pick_node,

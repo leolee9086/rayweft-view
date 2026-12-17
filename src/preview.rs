@@ -46,6 +46,13 @@ impl Mesh {
             .collect();
         Ok(mesh)
     }
+    /// 新批次仍使用本地贴图表，只把实例槽关联到目标文档。
+    pub fn rekey(
+        &mut self,
+        ids: &std::collections::HashMap<bevy_ecs::entity::Entity, bevy_ecs::entity::Entity>,
+    ) {
+        self.slots = self.slots.drain().map(|(e, s)| (ids[&e], s)).collect();
+    }
     /// 只上传变更实例。按原始批次槽位排序，连续区间合并为一次写入。
     pub fn update_instances(
         &self,
@@ -332,6 +339,16 @@ impl Preview {
         depth: &w::TextureView,
         mesh: &Mesh,
     ) {
+        self.draw_all(encoder, color, depth, std::slice::from_ref(mesh));
+    }
+    /// 在一个深度通道内连续绘制各次导入，不重新上传旧模型。
+    pub fn draw_all(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        color: &w::TextureView,
+        depth: &w::TextureView,
+        meshes: &[Mesh],
+    ) {
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("raster preview"),
             color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -360,16 +377,18 @@ impl Preview {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
-        pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-        pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
-        pass.set_vertex_buffer(1, mesh.instances.slice(..));
-        for batch in &mesh.batches {
-            let group = batch
-                .image
-                .and_then(|key| mesh.textures.get(&key))
-                .unwrap_or(&self.white);
-            pass.set_bind_group(1, group, &[]);
-            pass.draw_indexed(batch.indices.clone(), 0, batch.instances.clone());
+        for mesh in meshes {
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
+            pass.set_vertex_buffer(1, mesh.instances.slice(..));
+            for batch in &mesh.batches {
+                let group = batch
+                    .image
+                    .and_then(|key| mesh.textures.get(&key))
+                    .unwrap_or(&self.white);
+                pass.set_bind_group(1, group, &[]);
+                pass.draw_indexed(batch.indices.clone(), 0, batch.instances.clone());
+            }
         }
     }
 }

@@ -213,21 +213,44 @@ impl Bridge {
         }));
     }
     pub fn start(&self, document: u64, world: &mut World, trace: &mut Trace) -> Result<()> {
-        Editor.attach(world, trace.core.surface_factors());
-        let layer = world.resource::<Layer>();
+        let mut layer = Editor.layer(world, trace.core.surface_factors())?;
+        let old = world.get_resource::<Book>();
+        if let Some(previous) = world.get_resource::<Layer>() {
+            // 材质书中的历史和面板选项都按行索引。追加只能在尾部增加行。
+            ensure!(
+                layer
+                    .entries
+                    .iter()
+                    .map(Entry::index)
+                    .take(previous.entries.len())
+                    .eq(previous.entries.iter().map(Entry::index)),
+                "重建导致原有材质顺序变化"
+            );
+            layer.enabled = previous.enabled;
+        } else if let Some(c) = world.get_resource::<Contents>() {
+            layer.enabled = c.enabled;
+        }
         let mut book = Book::default();
-        for e in &layer.entries {
-            let state = trace.core.surface_state(&e.id)?;
-            let original = recipe(&state.source);
+        for (i, e) in layer.entries.iter().enumerate() {
+            let mut state = trace.core.surface_state(&e.id)?;
+            let (original, current) = if let Some(r) = old.and_then(|b| b.rows.get(i)) {
+                if layer.enabled && !same(&r.original, &r.current) {
+                    trace
+                        .core
+                        .set_coating(&trace.world, &mut state, &coating(&r.current))?;
+                }
+                (r.original.clone(), r.current.clone())
+            } else {
+                let r = recipe(&state.source);
+                (r.clone(), r)
+            };
             book.rows.push(Row {
                 state,
-                current: original.clone(),
                 original,
+                current,
             });
         }
-        let mut enabled = true;
         if let Some(contents) = world.get_resource::<Contents>() {
-            enabled = contents.enabled;
             let mut changes = vec![];
             for (index, _, r) in &contents.items {
                 let i = layer
@@ -236,9 +259,13 @@ impl Bridge {
                     .map_err(|_| anyhow::anyhow!("模型材质编号不匹配"))?;
                 changes.push((i, r.clone()));
             }
-            book.swap(trace, &changes, enabled)?;
+            book.swap(trace, &changes, layer.enabled)?;
         }
-        world.resource_mut::<Layer>().enabled = enabled;
+        if let Some(previous) = world.remove_resource::<Book>() {
+            book.undo = previous.undo;
+            book.redo = previous.redo;
+        }
+        world.insert_resource(layer);
         world.insert_resource(book);
         world.remove_resource::<Contents>();
         self.publish(document, world);
@@ -451,13 +478,11 @@ pub struct Entry {
     pub original: SurfaceFactors,
     pub value: SurfaceFactors,
     id: SurfaceId,
+    document_index: usize,
 }
 impl Entry {
     fn index(&self) -> usize {
-        match &self.id {
-            SurfaceId::Model(_, i) => *i,
-            SurfaceId::World(i) => *i as usize,
-        }
+        self.document_index
     }
 }
 #[derive(Resource, Clone)]
@@ -473,34 +498,60 @@ pub enum Edit {
 }
 impl Editor {
     pub fn attach(&self, world: &mut World, factors: Vec<(SurfaceId, SurfaceFactors)>) {
+        world.insert_resource(self.layer(world, factors).expect("材质映射无效"));
+    }
+    fn layer(&self, world: &World, factors: Vec<(SurfaceId, SurfaceFactors)>) -> Result<Layer> {
         let names = world.get_resource::<Names>();
-        let mut entries: Vec<_> = factors
-            .into_iter()
-            .map(|(id, original)| {
-                let mut item = Entry {
-                    id,
-                    original,
-                    value: original,
-                    name: String::new(),
-                };
-                let i = item.index();
-                let label = names
-                    .and_then(|n| n.0.get(&i))
-                    .filter(|n| !n.trim().is_empty())
-                    .map_or("未命名", String::as_str);
-                item.name = if i == usize::MAX {
-                    "默认材质".into()
-                } else {
-                    format!("{} · {}", i + 1, label)
-                };
-                item
-            })
-            .collect();
+        let mut sources = std::collections::HashMap::new();
+        if let Some(libs) = world.get_resource::<crate::mesh_library::Libraries>() {
+            for lib in &libs.0 {
+                sources.insert(lib.uri()?, (lib.material_base, lib.default));
+            }
+        }
+        let mut entries = Vec::with_capacity(factors.len());
+        for (id, original) in factors {
+            let i = match &id {
+                SurfaceId::World(i) => *i as usize,
+                SurfaceId::Model(key, slot) => {
+                    if let Some(&(base, default)) = sources.get(key.as_str()) {
+                        base + if *slot == usize::MAX { default } else { *slot }
+                    } else if *slot == usize::MAX
+                        && let Some(count) = world.get_resource::<crate::append::MaterialCount>()
+                    {
+                        count.0 - 1
+                    } else {
+                        *slot
+                    }
+                }
+            };
+            let mut item = Entry {
+                id,
+                document_index: i,
+                original,
+                value: original,
+                name: String::new(),
+            };
+            let i = item.index();
+            let label = names
+                .and_then(|n| n.0.get(&i))
+                .filter(|n| !n.trim().is_empty())
+                .map_or("未命名", String::as_str);
+            item.name = if i == usize::MAX {
+                "默认材质".into()
+            } else {
+                format!("{} · {}", i + 1, label)
+            };
+            entries.push(item);
+        }
         entries.sort_by_key(Entry::index);
-        world.insert_resource(Layer {
+        ensure!(
+            entries.windows(2).all(|p| p[0].index() != p[1].index()),
+            "材质映射冲突"
+        );
+        Ok(Layer {
             enabled: true,
             entries,
-        });
+        })
     }
 }
 impl Layer {
@@ -567,7 +618,10 @@ impl Layer {
 }
 // 只在点击时查询 ECS。将射线变换到局部空间，不归一化方向，保证不同缩放实例的距离可比较。
 pub fn pick(world: &mut World, origin: Vec3, dir: Vec3) -> Option<usize> {
-    let i=crate::picking::Picking.ray(world,origin,dir)?.material.unwrap_or(usize::MAX);
+    let i = crate::picking::Picking
+        .ray(world, origin, dir)?
+        .material
+        .unwrap_or(usize::MAX);
     world
         .get_resource::<Layer>()?
         .entries

@@ -29,6 +29,7 @@ fn camera_frame(global: glam::Mat4) -> Result<(Vec3, Quat)> {
 #[derive(bevy_ecs::component::Component)]
 pub struct RigLight {
     object: u32,
+    slot: Option<usize>,
 }
 
 fn bind_lights(
@@ -43,12 +44,15 @@ fn bind_lights(
         .query::<(bevy_ecs::entity::Entity, &RigLight)>()
         .iter(ecs)
     {
-        existing.insert(light.object, e);
+        if let Some(slot) = light.slot {
+            existing.insert(slot, e);
+        }
     }
     for (index, &id) in ids.iter().enumerate() {
         let o = render.objects.get(&id).context("灯具未安装")?;
         let local = glam::Mat4::from_rotation_translation(o.rotation, o.position);
-        if let Some(&entity) = existing.get(&id) {
+        if let Some(&entity) = existing.get(&index) {
+            ecs.get_mut::<RigLight>(entity).unwrap().object = id;
             // 同文档重建光追世界时，编辑后的 ECS 位姿优先于灯组初值。
             if ecs.get::<Node>(entity).context("灯具缺少变换")?.global != o.matrix.unwrap_or(local)
             {
@@ -63,7 +67,10 @@ fn bind_lights(
                 local,
                 global: local,
             },
-            RigLight { object: id },
+            RigLight {
+                object: id,
+                slot: Some(index),
+            },
             crate::native::Label(o.name.as_str().into()),
         ));
     }
@@ -422,7 +429,7 @@ pub(crate) fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
     for (&id, data) in &src.images {
         w.set_texture(id.try_into()?, shared_texture(data))?;
     }
-    for (id, m) in src.materials.iter().enumerate() {
+    for (&id, m) in src.materials.iter() {
         let original = rayweft_material_api::Settings {
             base: m.color,
             metal: 0.,
@@ -769,12 +776,24 @@ impl Trace {
         self.world = next;
         self.core.reset_history();
         for (entity, object) in added {
-            ecs.entity_mut(entity).insert(RigLight { object });
+            ecs.entity_mut(entity)
+                .insert(RigLight { object, slot: None });
         }
         self.refresh_tree(ecs);
         Ok(rebuilt)
     }
     pub fn attach_lights(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
+        // 新场景对象编号会随几何增长而变化。动态 IES 在 attach_photometry 中按实体重新分配。
+        let dynamic: Vec<_> = ecs
+            .query_filtered::<bevy_ecs::entity::Entity, (
+                bevy_ecs::prelude::With<crate::light_rig::Photometry>,
+                bevy_ecs::prelude::With<RigLight>,
+            )>()
+            .iter(ecs)
+            .collect();
+        for e in dynamic {
+            ecs.entity_mut(e).remove::<RigLight>();
+        }
         if self.lights.is_empty() {
             return Ok(());
         }

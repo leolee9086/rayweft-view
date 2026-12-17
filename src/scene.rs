@@ -25,6 +25,7 @@ pub struct Node {
 #[derive(Component, Clone)]
 pub struct Geometry(pub Arc<[Primitive]>);
 
+#[derive(Clone)]
 pub struct Primitive {
     pub normals: Vec<[f32; 3]>,
     pub uv: Vec<[f32; 2]>,
@@ -139,11 +140,15 @@ impl Document {
             .context("no scene")?;
         let mut stack: Vec<_> = scene.nodes().map(|n| (n, None, Mat4::IDENTITY)).collect();
         let mut world = World::new();
-        world.insert_resource(crate::materials::Names(
-            gltf.materials()
-                .filter_map(|m| Some((m.index()?, m.name()?.to_owned())))
-                .collect(),
-        ));
+        // 每个刚性库保留自己的默认材质槽，哪怕当前只有一个文件。
+        let default = gltf.materials().len();
+        let mut names = gltf
+            .materials()
+            .filter_map(|m| Some((m.index()?, m.name()?.to_owned())))
+            .collect::<HashMap<_, _>>();
+        names.insert(default, "默认材质".into());
+        world.insert_resource(crate::materials::Names(names));
+        world.insert_resource(crate::append::MaterialCount(default + 1));
         let mut seen = HashSet::new();
         let mut images = HashMap::new();
         let mut resources = HashMap::<usize, Geometry>::new();
@@ -254,7 +259,7 @@ impl Document {
                                 color: sg.map(|s| s.diffuse_factor()).unwrap_or_else(|| {
                                     material.pbr_metallic_roughness().base_color_factor()
                                 }),
-                                material: material.index(),
+                                material: Some(material.index().unwrap_or(default)),
                             });
                         }
                         (vertex_count, index_count) = (nv, ni);

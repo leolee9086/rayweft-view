@@ -58,6 +58,8 @@ impl ToolPanel {
 pub struct Panel {
     pub tasks: Vec<crate::status::Row>,
     pub material: rayweft_material_panel::MaterialPanel,
+    pub prompt:Option<crate::model_queue::Prompt>,
+    pub decision:Option<(u64,crate::model_queue::Choice)>,
     pub loading_only: bool,
     pub texture_plugins: Option<std::sync::Arc<rayweft_view::texture_plugins::Catalog>>,
     pub plugins_visible: bool,
@@ -214,11 +216,17 @@ impl Panel {
             photo: Default::default(),
             transform: Default::default(),
             tasks: Vec::new(),
+            prompt:None,decision:None,
             loading_only: false,
             browser: Default::default(),
         }
     }
     pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        if self.prompt.is_some(){
+            let r=self.state.on_window_event(window,event);
+            if r.repaint && !matches!(event,WindowEvent::RedrawRequested){window.request_redraw();}
+            return true;
+        }
         if self.transform.handle_event(
             self.state.egui_ctx(),
             event,
@@ -299,6 +307,10 @@ impl Panel {
                             }
                         });
                     });
+            }
+            if let Some(prompt)=&self.prompt {
+                if let Some(choice)=prompt.show(root.ctx()) {self.decision=Some((prompt.ticket,choice));}
+                return;
             }
             if self.loading_only {
                 return;

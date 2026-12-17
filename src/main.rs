@@ -1,5 +1,6 @@
 // stdio 会话独占 stdout，普通启动保留基准脚本依赖的输出。
 macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
+mod model_queue;
 mod automation;
 mod benchmark;
 mod final_denoise;
@@ -93,6 +94,9 @@ enum Message {
 }
 struct ActiveModel {
     id: u64,
+    render:u64,
+    files:usize,
+    triangles:u64,
     path: PathBuf,
     title: String,
     _document: Document,
@@ -184,7 +188,7 @@ photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
     lighting: Option<Lighting>,
     rig: Option<Arc<rayweft_view::light_rig::Rig>>,
     loading: bool,
-    queued: Option<PathBuf>,
+    imports:model_queue::Queue,
     stress: Vec<PathBuf>,
     audit_output: Option<PathBuf>,
     audit_fixed_frames: Option<std::num::NonZeroU32>,
@@ -278,6 +282,9 @@ self.windows.refresh("environment");
             });
             return;
         }
+        self.enqueue(path,true);
+    }
+    fn start_import(&mut self,path:PathBuf){
         self.generation += 1;
         self.load_started = Instant::now();
         self.import_task = Some(self.status.begin("读取模型与材质"));
@@ -292,16 +299,9 @@ self.windows.refresh("environment");
         self.remaining = 0;
         self.texture_count = 0;
         self.pending = None;
-        // 最多一个进行中的导入与一个最新请求，快速拖放不会无限创建解码线程。
-        if self.loading {
-            self.queued = Some(path);
-            return;
-        }
-        self.start_import(path);
-    }
-    fn start_import(&mut self, path: PathBuf) {
         self.loading = true;
         let generation = self.generation;
+        let append=self.imports.append;
         let proxy = self.proxy.clone();
         let importer = self.importer.clone();
         let latest = self.latest.clone();
@@ -326,7 +326,7 @@ self.windows.refresh("environment");
                 );
                 Ok(Loaded {
                     image_count: document.images.len(),
-                    native: document.native_snapshot(),
+                    native: if append {None}else{document.native_snapshot()},
                     path,
                     document,
                     raster,
@@ -386,7 +386,7 @@ self.windows.refresh("environment");
         let rig = self.rig.clone();
         let prior = self.parked.take();
         let gpu = view.gpu.take();
-        let (id, path, camera) = (model.id, model.path.clone(), model.camera);
+        let (id, path, camera) = (model.render, model.path.clone(), model.camera);
         let mut native = model.native.clone();
         let calibration = self
             .rt_smoke
@@ -492,10 +492,20 @@ self.windows.refresh("environment");
             return Ok(());
         };
         self.import_task = None;
-        view.upload(&raster)?;
-        for (key, img) in self.textures.drain(..) {
-            view.texture(key, &img)?;
-        }
+        let mut mesh=view.prepare_mesh(&raster)?;
+        let append=self.imports.append;
+        if append {
+            let m=self.active.as_mut().context("追加需要已有文档")?;
+            let ids=m._document.append(document)?;
+            mesh.rekey(&ids);
+            m.native=m._document.native_snapshot();
+            m.render=self.generation;
+            m.files+=1;
+            m.triangles+=raster.triangles;
+            m.min=m.min.min(raster.min);
+            m.max=m.max.max(raster.max);
+            m.title=format!("{} · {} 个模型 · {} triangles — Rayweft View",m.path.file_name().unwrap_or_default().to_string_lossy(),m.files,m.triangles);
+        } else {
         let size = view.window.inner_size();
         let (min, max) = (raster.min, raster.max);
         let camera = Orbit::fit(
@@ -518,6 +528,7 @@ self.windows.refresh("environment");
         }
 self.transforms.attach_camera(&mut document.world,camera);
         self.active = Some(ActiveModel {
+            render:self.generation, files:1, triangles:raster.triangles,
             id: self.generation,
             path: path.clone(),
             title,
@@ -527,17 +538,16 @@ self.transforms.attach_camera(&mut document.world,camera);
             min,
             max,
         });
-        self.first = true;
-        self.rt_frames = 0;
-        view.cancel_shot("模型已切换");
-        if let Some(old) = view.trace.take().or_else(||view.detached.take()) {
-            self.parked = Some(old);
+            self.imports.remembered=false;
         }
-        view.window.set_instance_title(&format!(
-            "{} · {} triangles · Preview — Rayweft View",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            raster.triangles
-        ));
+        view.install_mesh(mesh,append);
+        for (key,img) in self.textures.drain(..){view.texture(key,&img)?;}
+        self.first=true;
+        self.rt_frames=0;
+        view.cancel_shot("模型已切换");
+        if let Some(old) = view.trace.take().or_else(||view.detached.take()) {self.parked=Some(old);}
+        view.invalidate();
+        if let Some(m)=self.active.as_ref(){view.window.set_instance_title(&format!("{} · Preview",m.title));}
         Ok(())
     }
 }
@@ -553,6 +563,7 @@ self.windows.clear();
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.advance_imports();
 self.sync_tree();self.sync_windows(el);
         // 不让等待驱动的阶段停在一张静态预览，也不在就绪后持续轮询。
         let busy = self.status.busy();
@@ -706,7 +717,7 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                 };
                 match result {
                     Ok(mut trace) => {
-                        if model.id != id {
+                        if model.render != id {
                             self.parked = Some(trace);
                             self.build_rt();
                             return;
@@ -720,7 +731,7 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                             return;
                         }
                         if let Some(b) = &self.materials.bridge
-                            && let Err(e) = b.start(id, &mut model._document.world, &mut trace)
+                            && let Err(e) = b.start(model.id, &mut model._document.world, &mut trace)
                         {
                             self.model_error(el, e);
                             return;
@@ -741,7 +752,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                         view.window.request_redraw();
                     }
                     Err(e) => {
-                        if model.id != id {
+                        if model.render != id {
                             self.build_rt();
                             return;
                         }
@@ -789,7 +800,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 println!("device+surface={:?}", self.start.elapsed());
             }
             Message::Texture(id, key, img) => {
-                if id != self.generation {
+                if id != self.generation || self.remaining==0 {
                     return;
                 }
                 self.remaining -= 1;
@@ -797,7 +808,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                     task.count(self.texture_count - self.remaining, self.texture_count);
                 }
                 if let Some(view) = &mut self.view
-                    && self.active.as_ref().is_some_and(|m| m.id == id)
+                    && self.active.as_ref().is_some_and(|m| m.render == id)
                 {
                     if let Err(e) = view.texture(key, &img) {
                         return self.fail(el, e);
@@ -823,14 +834,8 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 }
             }
             Message::Loaded(id, result) => {
-                self.loading = false;
-                if let Some(path) = self.queued.take() {
-                    self.start_import(path);
-                    return;
-                }
-                if id != self.generation {
-                    return;
-                }
+                if id != self.generation {return;}
+                self.loading=false;
                 match *result {
                     Ok(model) => {
                         self.remaining = model.image_count;
@@ -843,6 +848,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                         self.pending = Some(model);
                     }
                     Err(e) => {
+                        self.imports.failed=Some(format!("{e:#}"));
                         self.import_task = None;
                         return self.model_error(el, e);
                     }
@@ -851,6 +857,8 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
             }
         }
         if let Err(e) = self.activate() {
+            self.remaining=0;self.texture_task=None;self.textures.clear();
+            self.imports.failed=Some(format!("{e:#}"));
             self.model_error(el, e);
         }
     }
@@ -999,7 +1007,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                     }
                     return;
                 }
-                self.open(path);
+                self.enqueue(path,false);
                 return;
             }
             WindowEvent::ModifiersChanged(m) => {
@@ -1200,7 +1208,7 @@ self.windows.refresh("material");
                         if !self.texture_logged
                             && self.texture_count > 0
                             && self.remaining == 0
-                            && model.id == self.generation
+                            && model.render == self.generation
                             && view.trace.is_none()
                         {
                             if !self.stress.is_empty() {
@@ -2014,7 +2022,7 @@ photometry:ctx.try_service()?,
         lighting: None,
         rig,
         loading: false,
-        queued: None,
+        imports:Default::default(),
         stress: models,
         audit_output,
         audit_fixed_frames,

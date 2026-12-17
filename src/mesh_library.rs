@@ -14,6 +14,8 @@ pub(crate) struct MeshRef {
 pub(crate) struct Libraries(pub Vec<Arc<Library>>);
 
 pub(crate) struct Library {
+    pub(crate) material_base: usize,
+    pub(crate) default: usize,
     source: Mutex<Option<threert_render::skin::ModelData>>,
     model: OnceLock<Result<HostModel, String>>,
 }
@@ -21,6 +23,8 @@ pub(crate) struct Library {
 impl Libraries {
     pub fn new(data: threert_render::skin::ModelData) -> Self {
         Self(vec![Arc::new(Library {
+            material_base: 0,
+            default: data.0.materials().len(),
             source: Mutex::new(Some(data)),
             model: OnceLock::new(),
         })])

@@ -5,6 +5,7 @@ macro_rules! diagnostic { ($($t:tt)*)=>{{
     static STDIO:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     if *STDIO.get_or_init(||std::env::args_os().skip(1).any(|arg|arg=="--mcp")){eprintln!($($t)*);}else{std::println!($($t)*);}
 }} }
+mod append;
 pub mod archive;
 pub mod cache;
 pub mod camera;

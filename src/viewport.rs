@@ -60,7 +60,7 @@ pub struct Viewport {
     config: w::SurfaceConfiguration,
     preview: Preview,
     depth: w::TextureView,
-    mesh: Option<Mesh>,
+    meshes: Vec<Mesh>,
 }
 fn extent(config: &w::SurfaceConfiguration) -> w::Extent3d {
     w::Extent3d {
@@ -128,7 +128,7 @@ impl Viewport {
             config,
             preview,
             depth,
-            mesh: None,
+            meshes: vec![],
         })
     }
     pub fn sync_enhancement(&mut self, world: &mut bevy_ecs::world::World, id: u64) {
@@ -326,7 +326,7 @@ impl Viewport {
             self.presenter.take(),
             self.preview,
             self.depth,
-            self.mesh.take(),
+            self.meshes,
             self.gpu.take(),
         ));
         if log {
@@ -376,7 +376,7 @@ impl Viewport {
     }
     pub fn texture(&mut self, id: usize, img: &rayweft_view::preview::Albedo) -> Result<()> {
         let (w, h) = img.dimensions();
-        if let Some(mesh) = &mut self.mesh
+        if let Some(mesh) = self.meshes.last_mut()
             && w.max(h) <= self.device.limits().max_texture_dimension_2d
         {
             mesh.textures
@@ -392,7 +392,7 @@ impl Viewport {
         ids: &[bevy_ecs::entity::Entity],
         native: bool,
     ) -> Result<(usize, bool)> {
-        let mesh = self.mesh.as_ref().context("文档没有光栅快照")?;
+        anyhow::ensure!(!self.meshes.is_empty(), "文档没有光栅快照");
         let mut lights = Vec::new();
         let mut unbound = 0;
         for &id in ids {
@@ -417,15 +417,18 @@ impl Viewport {
             _ => (0, false),
         };
         let pending = native && self.trace.is_none();
-        let count = mesh.update_instances(&self.queue, w, ids, |id, moved| {
-            if pending || !native {
-                if moved {
-                    self.dirty.insert(id);
-                } else {
-                    self.dirty.remove(&id);
+        let mut count = 0;
+        for mesh in &self.meshes {
+            count += mesh.update_instances(&self.queue, w, ids, |id, moved| {
+                if pending || !native {
+                    if moved {
+                        self.dirty.insert(id);
+                    } else {
+                        self.dirty.remove(&id);
+                    }
                 }
-            }
-        });
+            });
+        }
         // 单体模型没有逐实例绑定。隔离旧管线（包括出图入口），撤销回原姿态时恢复。
         if !native {
             self.reconcile_model();
@@ -465,12 +468,16 @@ impl Viewport {
         self.reconcile_model();
         Ok(())
     }
-    pub fn upload(&mut self, data: &RasterData) -> Result<()> {
-        let mesh = Mesh::from_snapshot(&self.device, data)?;
-        self.mesh = Some(mesh);
+    pub fn prepare_mesh(&self, data: &RasterData) -> Result<Mesh> {
+        Mesh::from_snapshot(&self.device, data)
+    }
+    pub fn install_mesh(&mut self, mesh: Mesh, append: bool) {
+        if !append {
+            self.meshes.clear();
+        }
+        self.meshes.push(mesh);
         self.dirty.clear();
         self.window.request_redraw();
-        Ok(())
     }
     /// 仅用户请求截图时，使用与窗口相同的渲染通道重画至可读纹理。
     pub fn capture(&mut self, camera: &Orbit) -> Result<image::RgbaImage> {
@@ -516,12 +523,8 @@ impl Viewport {
                 &self.queue,
                 camera.matrix(size.width as f32 / size.height as f32),
             );
-            self.preview.draw(
-                &mut encoder,
-                &color,
-                &self.depth,
-                self.mesh.as_ref().context("no model")?,
-            );
+            self.preview
+                .draw_all(&mut encoder, &color, &self.depth, &self.meshes);
         }
         if let Some((sky, materials)) = ui
             && let Some(panel) = &mut self.panel
@@ -621,9 +624,9 @@ impl Viewport {
         let Some(frame) = self.acquire()? else {
             return Ok(false);
         };
-        let Some(mesh) = &self.mesh else {
+        if self.meshes.is_empty() {
             return Ok(false);
-        };
+        }
         let color = frame.texture.create_view(&Default::default());
         if self.last_camera != Some(*camera) {
             self.samples = 0;
@@ -809,7 +812,8 @@ impl Viewport {
                 &self.queue,
                 camera.matrix(self.config.width as f32 / self.config.height as f32),
             );
-            self.preview.draw(&mut encoder, &color, &self.depth, mesh);
+            self.preview
+                .draw_all(&mut encoder, &color, &self.depth, &self.meshes);
             self.queue.submit([encoder.finish()]);
         }
         if let Some(panel) = &mut self.panel {

@@ -20,7 +20,7 @@ struct Record {
     #[serde(default)]
     children: Vec<usize>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub(crate) struct Material {
     pub name: String,
     pub color: [f32; 4],
@@ -28,8 +28,8 @@ pub(crate) struct Material {
     pub image: Option<usize>,
     pub cutoff: Option<f32>,
 }
-#[derive(Resource)]
-struct Palette(Arc<[Material]>);
+#[derive(Resource, Default)]
+pub(crate) struct Palette(pub(crate) Arc<std::collections::BTreeMap<usize, Material>>);
 #[derive(Component)]
 pub(crate) struct Label(pub Arc<str>);
 struct Input<'a>(&'a [u8]);
@@ -151,7 +151,10 @@ fn decode_with(
             .map(|(i, m)| (i, m.name.clone()))
             .collect(),
     ));
-    world.insert_resource(Palette(h.materials.into()));
+    world.insert_resource(crate::append::MaterialCount(h.materials.len()));
+    world.insert_resource(Palette(Arc::new(
+        h.materials.into_iter().enumerate().collect(),
+    )));
     // 写入端按父节点优先排列。前向引用与唯一父节点约束同时排除环和重复挂载。
     let mut parents = vec![None; h.nodes.len()];
     for (source_index, r) in h.nodes.into_iter().enumerate() {
@@ -202,7 +205,7 @@ pub(crate) struct InstanceBindings {
 #[derive(Clone)]
 pub struct Snapshot {
     pub(crate) bindings: InstanceBindings,
-    pub(crate) materials: Arc<[Material]>,
+    pub(crate) materials: Arc<std::collections::BTreeMap<usize, Material>>,
     pub(crate) surfaces: HashMap<usize, rayweft_material_api::Settings>,
     pub(crate) images: HashMap<usize, crate::texture::Texture>,
     pub(crate) libraries: crate::mesh_library::Libraries,
@@ -223,7 +226,7 @@ impl Snapshot {
         expected: &str,
         s: rayweft_material_api::Settings,
     ) -> anyhow::Result<()> {
-        let m = self.materials.get(id).context("材质 ID 越界")?;
+        let m = self.materials.get(&id).context("材质 ID 越界")?;
         ensure!(m.name == expected, "材质标识与当前场景不匹配");
         ensure!(!self.surfaces.contains_key(&id), "重复材质绑定");
         crate::materials::validate(&s)?;
@@ -259,7 +262,7 @@ impl Document {
             .unwrap_or_default();
         let materials = match self.world.get_resource::<Palette>() {
             Some(palette) => palette.0.clone(),
-            None if !libraries.0.is_empty() => Arc::from([]),
+            None if !libraries.0.is_empty() => Default::default(),
             None => return None,
         };
         let mut objects = HashMap::new();
@@ -287,11 +290,12 @@ impl Document {
                 world: self.world.id(),
                 objects: Arc::new(objects),
             },
-            images: if materials.is_empty() {
-                HashMap::new()
-            } else {
-                self.images.clone()
-            },
+            // 网格库自行带入完整 PBR 图。仅原生材质引用的贴图要交给 World。
+            images: materials
+                .values()
+                .filter_map(|m| m.image)
+                .filter_map(|i| self.images.get(&i).map(|t| (i, t.clone())))
+                .collect(),
             materials,
             libraries,
             surfaces: HashMap::new(),
