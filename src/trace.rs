@@ -207,7 +207,9 @@ impl crate::transforms::Transforms {
         let label = w.get::<crate::native::Label>(e);
         let kind = if active_camera(w) == Some(e) {
             "camera"
-        } else if w.get::<RigLight>(e).is_some() {
+        } else if w.get::<RigLight>(e).is_some()
+            || w.get::<crate::light_rig::Photometry>(e).is_some()
+        {
             "light"
         } else if w.get::<crate::scene::Geometry>(e).is_some() {
             "mesh"
@@ -325,6 +327,12 @@ fn embedded_preview_reuses_rt_pixels() -> Result<()> {
     Ok(())
 }
 /// 配光使用刚性坐标架。保持发光轴 Z 和横向 X 的投影，缩放不改变角度表。
+impl crate::light_rig::Photometry {
+    /// 在没有渲染器时也执行同一坐标架校验，避免拖动后才在异步挂接时发现错误。
+    pub fn validate_pose(&self, m: glam::Mat4) -> Result<()> {
+        light_frame(m).map(drop)
+    }
+}
 fn light_frame(m: glam::Mat4) -> Result<glam::Mat4> {
     let z = m
         .z_axis
@@ -702,6 +710,51 @@ impl Trace {
     }
     pub fn pull_camera(&self, w: &mut bevy_ecs::world::World, cam: &mut Orbit) -> Result<bool> {
         crate::transforms::Transforms.pull_camera(w, cam)
+    }
+    /// 只为尚未绑定的文档灯具分配 ThreeRT 编号。一次批量构建，完成后才发布绑定。
+    pub fn attach_photometry(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<bool> {
+        use crate::{light_rig::Photometry, native::Label, scene::Node};
+        use bevy_ecs::prelude::{Entity, Without};
+        ensure!(
+            self.bindings.as_ref().is_some_and(|b| b.world == ecs.id()),
+            "灯具文档不匹配"
+        );
+        let mut pending =
+            ecs.query_filtered::<(Entity, &Node, &Label, &Photometry), Without<RigLight>>();
+        let mut lights = pending.iter(ecs).peekable();
+        if lights.peek().is_none() {
+            return Ok(false);
+        }
+        let mut next = self.world.clone();
+        let mut added = Vec::new();
+        let mut id = next.objects.keys().next_back().copied().unwrap_or(0).max(3);
+        for (entity, node, label, profile) in lights {
+            id = id.checked_add(1).context("灯具编号耗尽")?;
+            let pose = light_frame(node.global)?;
+            next.set_object(
+                id,
+                label.0.to_string(),
+                None,
+                Kind::Light(profile.light.clone()),
+                true,
+                false,
+            )?;
+            next.set_transform(
+                id,
+                pose.w_axis.truncate(),
+                Quat::from_mat4(&pose).normalize(),
+                Vec3::ONE,
+            )?;
+            added.push((entity, id));
+        }
+        let rebuilt = self.core.commit(&mut next)?;
+        self.world = next;
+        self.core.reset_history();
+        for (entity, object) in added {
+            ecs.entity_mut(entity).insert(RigLight { object });
+        }
+        self.refresh_tree(ecs);
+        Ok(rebuilt)
     }
     pub fn attach_lights(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
         if self.lights.is_empty() {

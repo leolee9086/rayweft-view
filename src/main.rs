@@ -18,6 +18,7 @@ fn fullscreen(window: &Window) {
     window.set_fullscreen(next);
 }
 mod browser;
+mod ies_drop;
 mod export;
 use rayweft_albedo_drop::{DropPlugin, ImageDrop};
 use rayweft_material_api::{Edit as MaterialEdit, Materials};
@@ -155,6 +156,7 @@ struct App {
     trees:Arc<rayweft_view::hierarchy::Trees>,outliner:outliner::Outliner,
 windows:panel_host::Host,
     gizmos: Arc<gizmos::Gizmos>,
+photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
     transforms: Arc<rayweft_view::transforms::Transforms>,
     status: Arc<status::Status>,
     start: Instant,
@@ -729,6 +731,7 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                         if let Err(e) = trace
                             .attach_lights(&mut model._document.world)
                             .and_then(|_| trace.attach_camera(&mut model._document.world, model.camera))
+                            .and_then(|_|trace.attach_photometry(&mut model._document.world).map(drop))
                         {
                             self.model_error(el, e);
                             return;
@@ -976,6 +979,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 }
             }
             WindowEvent::DroppedFile(path) => {
+if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=self.drop_ies(path) && let Some(win)=&self.window{win.set_instance_title(&format!("IES：{e:#}"));}return;}
                 if let Some(plugin) = self.materials.dropper.clone()
                     && plugin.accepts(&path)
                 {
@@ -2006,6 +2010,7 @@ fn run(
         picking:ctx.try_service()?,
         trees:ctx.try_service()?,outliner:Default::default(),
 windows:panel_host::Host::new(ctx.try_service()?),
+photometry:ctx.try_service()?,
         gizmos:ctx.try_service::<gizmos::Gizmos>()?,
         transforms:ctx.try_service::<rayweft_view::transforms::Transforms>()?,
         status,

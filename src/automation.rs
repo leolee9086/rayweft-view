@@ -156,6 +156,20 @@ struct RenderMode {
     document: u64,
     rt: bool,
 }
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InsertIes {
+    document: u64,
+    path: std::path::PathBuf,
+    position: [f32; 3],
+}
+fn ies(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    let api = ctx.try_service::<rayweft_view::light_rig::PhotometricLights>()?;
+    bus.register(ctx,"ies_add","在当前文档添加独立 IES 灯，path 为绝对路径，position 为世界坐标米；默认向下，bound 表示渲染绑定",SHARED,move|p:InsertIes|{let h=h.clone();let api=api.clone();async move{
+ensure!(p.path.is_absolute(),"请使用绝对路径");let path=p.path.clone();let profile=tokio::task::spawn_blocking(move||api.load(&path)).await??;
+h.ask(move|app|Ok(Output::Json(app.insert_ies(p.document,p.path,profile,p.position.into())?))).await}})
+}
 fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     bus.register(
@@ -832,6 +846,13 @@ pub(super) async fn install(
     let bus = ctx.try_service::<Commands>()?;
     handles.push(
         ctx.spawn(PreparedPlugin::from_input(
+            rayweft_view::light_rig::PhotometryPlugin,
+            (),
+        ))
+        .await?,
+    );
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(
             crate::panel_host::HostPlugin,
             (),
         ))
@@ -870,6 +891,7 @@ pub(super) async fn install(
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
         hierarchy,
         windows,
+        ies,
         pick_node,
         transforms,
         gizmos,

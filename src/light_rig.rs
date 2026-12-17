@@ -226,6 +226,77 @@ impl Builder {
         Ok(())
     }
 }
+/// 光度表属于文档；渲染对象编号由每次挂接分配，不充当实体身份。
+#[derive(bevy_ecs::component::Component)]
+pub struct Photometry {
+    pub(crate) light: Light,
+}
+pub struct PhotometricLights;
+impl cordis::Service for PhotometricLights {
+    const NAME: &'static str = "rayweft/scene/photometry";
+}
+pub struct PhotometryPlugin;
+impl cordis::Plugin for PhotometryPlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+    fn prepare(&self, (): ()) -> Result<(), Self::PrepareError> {
+        Ok(())
+    }
+    async fn apply(&self, ctx: cordis::Context, _: &()) -> Result<(), Self::ApplyError> {
+        let _publication = ctx
+            .provide(std::sync::Arc::new(PhotometricLights))
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+impl PhotometricLights {
+    pub fn load(&self, path: &Path) -> Result<Photometry> {
+        ensure!(
+            path.extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ies")),
+            "需要 IES 配光文件"
+        );
+        let p = Profile::open(path, 0.)?;
+        let web = Web::new(p.kind, &p.vertical, &p.horizontal, &p.cd)?;
+        Ok(Photometry {
+            light: Light::Photometric {
+                color: [1.; 3],
+                intensity: 1.,
+                radius: 0.,
+                range: 0.,
+                cast_shadow: true,
+                web,
+            },
+        })
+    }
+    /// 局部 -Z 出光，默认朝向世界 -Y。解析和光度校验先于任何文档写入。
+    pub fn spawn(
+        &self,
+        w: &mut bevy_ecs::world::World,
+        profile: Photometry,
+        name: String,
+        position: Vec3,
+    ) -> Result<bevy_ecs::entity::Entity> {
+        ensure!(position.is_finite(), "无效灯位");
+        let local = glam::Mat4::from_rotation_translation(
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            position,
+        );
+        Ok(w.spawn((
+            crate::scene::Node {
+                source_index: usize::MAX,
+                parent: None,
+                local,
+                global: local,
+            },
+            crate::native::Label(name.into()),
+            profile,
+        ))
+        .id())
+    }
+}
 impl Rig {
     /// 启动时只解码一次，后续镜头共享同一幅线性全景。
     pub fn panorama(path: &Path) -> Result<Self> {

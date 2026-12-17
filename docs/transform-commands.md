@@ -4,6 +4,8 @@
 
 窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境。主窗口仍负责视口操纵器和材质吸管。
 
+拖入 `.ies` 到主视口：在鼠标射线命中位置上方 1 米创建灯具，未命中时用相机观察目标上方 1 米。局部 -Z 朝世界 -Y，使用文件坎德拉表，倍率 1。窗口 MCP `ies_add` 接受 `document`、绝对路径 `path`、世界位置 `position`（米，不加高度偏移）。返回新实体字符串 `entity` 和光追绑定状态 `bound`。未绑定时可以先编辑，后续挂接读取最新世界矩阵；光栅预览不计算 IES 光照。变换支持撤销；新增灯具本身暂不进入撤销栈。
+
 `transform_pose` 示例：`{"document":1,"entity":"4294967286","edit":{"position":[1,2,3],"rotate_deg":[0,0,90],"scale_by":[2,3,4]}}`。edit 中各字段均可省略。以节点原点为枢轴，局部线性部分变为 `Rz Ry Rx A S`，旋转沿父坐标轴，正倍率沿本地轴；保留已有剪切。`transform_list` 的 `local_matrix` 是列主序。灯具配光只取刚性坐标架，保留 Z 轴和 X 在垂直平面的投影，缩放不会拉伸角度表；暂拒绝镜像配光。
 
 启动方式：`rayweft-view --light-rig <灯组.json> <配光目录> --mcp <模型>`。无额外灯组时可省略灯组参数。使用窗口版 MCP；无窗口出图服务是另一套命令。

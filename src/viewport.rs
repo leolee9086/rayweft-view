@@ -394,9 +394,18 @@ impl Viewport {
     ) -> Result<(usize, bool)> {
         let mesh = self.mesh.as_ref().context("文档没有光栅快照")?;
         let mut lights = Vec::new();
+        let mut unbound = 0;
         for &id in ids {
-            w.get::<rayweft_view::scene::Node>(id)
+            let node = w
+                .get::<rayweft_view::scene::Node>(id)
                 .context("失效的变换实体")?;
+            if self.trace.is_none()
+                && self.detached.is_none()
+                && let Some(light) = w.get::<rayweft_view::light_rig::Photometry>(id)
+            {
+                light.validate_pose(node.global)?;
+                unbound += 1;
+            }
             if !native && w.get::<rayweft_view::trace::RigLight>(id).is_some() {
                 lights.push(id);
             }
@@ -426,7 +435,7 @@ impl Viewport {
                 status.0.max(count)
             } else {
                 status.0 + count
-            },
+            } + unbound,
             status.1,
         ))
     }
