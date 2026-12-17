@@ -104,6 +104,7 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             "picking":p.material.picking,"error":p.material.error
         }));
         Ok(Output::Json(json!({
+            "instance":crate::window_group::instance(),"title_rgb":crate::window_group::rgb(),
             "loading":app.loading,"document":app.active.as_ref().map(|m|m.id),
             "rt":view.is_some_and(|v|v.enabled&&v.trace.is_some()),
             "samples":view.map(|v|v.samples),"size":size.map(|s|[s.width,s.height]),"panel":state

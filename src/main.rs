@@ -30,6 +30,8 @@ struct MaterialServices {
     dropper: Option<Arc<ImageDrop>>,
 }
 mod panel;
+mod window_group;
+use window_group::InstanceTitle;
 use rayweft_view::gizmos;
 mod transform_panel;
 use rayweft_view::environment::{Lighting, Panorama};
@@ -216,7 +218,7 @@ impl App {
                 if let Some(previous) = &self.lighting {
                     let _ = trace.environment(previous);
                 }
-                view.window.set_title(&format!("Rayweft View · HDR: {e}"));
+                view.window.set_instance_title(&format!("Rayweft View · HDR: {e}"));
                 return;
             }
             if matches!(changed, Ok(true))
@@ -228,7 +230,7 @@ impl App {
             view.invalidate();
         }
         if let Some(w) = &self.window {
-            w.set_title(&format!(
+            w.set_instance_title(&format!(
                 "Rayweft View · {} · {:.0}° · {:+.1} EV · Sun {:.1}",
                 next.map.name, next.yaw, next.ev, next.key
             ));
@@ -276,7 +278,7 @@ impl App {
         let importer = self.importer.clone();
         let latest = self.latest.clone();
         if let Some(window) = &self.window {
-            window.set_title("Rayweft View · Loading…");
+            window.set_instance_title("Rayweft View · Loading…");
         }
         std::thread::spawn(move || {
             let load = || -> Result<Loaded> {
@@ -353,7 +355,7 @@ impl App {
         }
         eprintln!("{e:#}");
         if let Some(w) = &self.window {
-            w.set_title(&format!("Rayweft View · {e} · Drop another model"));
+            w.set_instance_title(&format!("Rayweft View · {e} · Drop another model"));
             w.request_redraw();
         }
     }
@@ -388,7 +390,7 @@ impl App {
         self.tracing = true;
         let work = self.status.begin("准备场景与光追管线");
         view.window
-            .set_title(&format!("{} · Preview → RT…", model.title));
+            .set_instance_title(&format!("{} · Preview → RT…", model.title));
         std::thread::spawn(move || {
             let path = render_asset
                 .as_deref()
@@ -521,7 +523,7 @@ impl App {
         if let Some(old) = view.trace.take() {
             self.parked = Some(old);
         }
-        view.window.set_title(&format!(
+        view.window.set_instance_title(&format!(
             "{} · {} triangles · Preview — Rayweft View",
             path.file_name().unwrap_or_default().to_string_lossy(),
             raster.triangles
@@ -560,9 +562,8 @@ impl ApplicationHandler<Message> for App {
             return;
         }
         match el.create_window(
-            Window::default_attributes()
+            window_group::attributes("Rayweft View · Drop a model or press Ctrl+O")
                 .with_active(!self.smoke)
-                .with_title("Rayweft View · Drop a model or press Ctrl+O")
                 .with_inner_size(if self.benchmark.is_some() {
                     winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
                 } else {
@@ -592,7 +593,7 @@ impl ApplicationHandler<Message> for App {
                 if self.active.as_ref().is_some_and(|m| m.id == id)
                     && let Some(v) = &mut self.view
                 {
-                    v.window.set_title(&msg);
+                    v.window.set_instance_title(&msg);
                     if let Some(p) = &mut v.panel {
                         p.material.status = Some(msg);
                         p.material.error = None;
@@ -605,7 +606,7 @@ impl ApplicationHandler<Message> for App {
                 if let Some(view) = &mut self.view
                     && self.active.as_ref().is_some_and(|m| m.id == id)
                 {
-                    view.window.set_title(&msg);
+                    view.window.set_instance_title(&msg);
                     if let Some(p) = &mut view.panel {
                         p.material.error = Some(msg);
                     }
@@ -632,7 +633,7 @@ impl ApplicationHandler<Message> for App {
                         if let Err(e) =
                             material_file(model, b, cmd, &view.window, self.proxy.clone())
                         {
-                            view.window.set_title(&e.to_string());
+                            view.window.set_instance_title(&e.to_string());
                             if let Some(p) = &mut view.panel {
                                 p.material.error = Some(e.to_string());
                             }
@@ -648,10 +649,10 @@ impl ApplicationHandler<Message> for App {
                         .err()
                         .map(|e| e.to_string());
                     if let Some(msg) = &err {
-                        view.window.set_title(msg);
+                        view.window.set_instance_title(msg);
                     } else if target.is_some() {
                         view.enabled = true;
-                        view.window.set_title("已替换固有色贴图");
+                        view.window.set_instance_title("已替换固有色贴图");
                     }
                     if let Some(p) = &mut view.panel {
                         if target.is_some() {
@@ -721,7 +722,7 @@ impl ApplicationHandler<Message> for App {
                             return;
                         }
                         if view.enabled {
-                            view.window.set_title(&format!("{} · RT", model.title));
+                            view.window.set_instance_title(&format!("{} · RT", model.title));
                         }
                         view.window.request_redraw();
                     }
@@ -850,7 +851,9 @@ impl ApplicationHandler<Message> for App {
             self.model_error(el, e);
         }
     }
-    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // 工具窗事件必须先按窗口分流，尤其是关闭、焦点及缩放。
+        if self.window.as_ref().is_none_or(|main|main.id()!=id){return;}
         if let Some(view) = &mut self.view
             && let Some(panel) = &mut view.panel
             && panel.event(&view.window, &event)
@@ -950,14 +953,14 @@ impl ApplicationHandler<Message> for App {
                 {
                     if let (Some(view), Some(model)) = (&self.view, &mut self.active) {
                         if view.trace.is_none() || self.loading {
-                            view.window.set_title("请等待光追材质就绪再拖放图片");
+                            view.window.set_instance_title("请等待光追材质就绪再拖放图片");
                             return;
                         }
                         let size = view.window.inner_size();
                         let width = size.width.max(1) as f32;
                         let height = size.height.max(1) as f32;
                         let Some((x, y)) = drop_position(&view.window, self.pointer.last) else {
-                            view.window.set_title("无法获取拖放位置");
+                            view.window.set_instance_title("无法获取拖放位置");
                             return;
                         };
                         let point = model
@@ -975,12 +978,12 @@ impl ApplicationHandler<Message> for App {
                             origin,
                             (point - origin).normalize(),
                         ) else {
-                            view.window.set_title("请将图片拖到模型表面");
+                            view.window.set_instance_title("请将图片拖到模型表面");
                             return;
                         };
                         let id = model.id;
                         let proxy = self.proxy.clone();
-                        view.window.set_title("正在解码固有色贴图…");
+                        view.window.set_instance_title("正在解码固有色贴图…");
                         rayon::spawn(move || {
                             if let Err(e) = plugin.load(id, index, &path) {
                                 let _ = proxy.send_event(Message::DropError(id, e.to_string()));
@@ -1048,7 +1051,7 @@ impl ApplicationHandler<Message> for App {
                     view.enabled = !view.enabled;
                     view.invalidate();
                     let mode = if view.enabled { "RT" } else { "Preview" };
-                    view.window.set_title(&format!("{} · {mode}", model.title));
+                    view.window.set_instance_title(&format!("{} · {mode}", model.title));
                     view.window.request_redraw();
                 }
             }
@@ -1066,7 +1069,7 @@ impl ApplicationHandler<Message> for App {
                             .proxy
                             .send_event(Message::Material(model.id, MaterialEdit::SaveModel));
                     } else {
-                        view.window.set_title("保存需要材质服务和已就绪的光追场景");
+                        view.window.set_instance_title("保存需要材质服务和已就绪的光追场景");
                     }
                     return;
                 }
@@ -1083,7 +1086,7 @@ impl ApplicationHandler<Message> for App {
                 } else {
                     "Preview"
                 };
-                view.window.set_title(&format!(
+                view.window.set_instance_title(&format!(
                     "{} · {}×{} · {} · {} RT frames",
                     model.title, size.width, size.height, mode, self.rt_frames
                 ));
