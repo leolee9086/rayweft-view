@@ -36,6 +36,16 @@
 
 单幅拍摄可用 `--budget-ms` 限定采样时间（不含预热、回读与显影），也可保存 `--guides` 后用 `--develop --guides` 单独显影。
 
+### Alpha 82 · 暗处的暖色亮斑
+
+相机停下后，墙面和布料上偶尔会留下很亮的暖色斑点。新版在实时漫反射重建时检查附近表面和采样方差。噪声仍高的区域会继续使用中等范围的滤波，砖缝等缺少相近朝向表面的位置会限制孤立亮峰。光源本身、镜面分量和原始路径积分保持原有流程。
+
+设计参考 [SVGF 的分层方差滤波](https://research.nvidia.com/publication/2017-07_spatiotemporal-variance-guided-filtering-real-time-reconstruction-path-traced) 和 [RELAX 的邻域秩判断](https://github.com/NVIDIA-RTX/NRD/blob/master/Shaders/RELAX_AntiFirefly.cs.hlsl)。光纬使用重投影后的深度、法线和历史估计误差判断支持程度，只改当前重建输入。受限采样下的罕见真实亮部仍可能被低估，参见 [Zirr 等对亮斑重加权的分析](https://cg.ivd.kit.edu/rwmc.php)。
+
+在 RTX 4070 的 Bistro 暖灯街景窗口中，静置至 128 帧，固定暗墙区域的暖峰由 Alpha 79 的 158 个降到 40 至 44 个（候选程序 40 个，发行程序 44 个）。前十几帧的变化小。此处用 7 × 7 邻域中位数作背景，统计比背景亮至少 12 灰阶且红蓝差至少 6 灰阶的局部峰值。阈值用于对照画面，渲染器不区分颜色或场景。
+
+可在源码仓库根目录运行 `python tools/check_diffuse_fireflies.py --baseline 旧版程序路径 --reference 8192`。脚本生成玻璃后小灯照射曲面的场景，同时检查亮峰、灯芯、暗部均值和相对另一随机种子高采样参考的误差。
+
 ### Alpha 81 · 拖到哪里就放到哪里
 
 第一个模型沿用文件坐标。再次拖入时，先在想放的位置松开鼠标，再选择操作。
