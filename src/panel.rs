@@ -59,6 +59,7 @@ pub struct Panel {
     pub tasks: Vec<crate::status::Row>,
     pub material: rayweft_material_panel::MaterialPanel,
     pub prompt:Option<crate::model_queue::Prompt>,
+    pub placement: Option<crate::placement::Preview>,
     pub decision:Option<(u64,crate::model_queue::Choice)>,
     pub loading_only: bool,
     pub texture_plugins: Option<std::sync::Arc<rayweft_view::texture_plugins::Catalog>>,
@@ -216,6 +217,7 @@ impl Panel {
             photo: Default::default(),
             transform: Default::default(),
             tasks: Vec::new(),
+            placement:None,
             prompt:None,decision:None,
             loading_only: false,
             browser: Default::default(),
@@ -383,6 +385,9 @@ impl Panel {
                         });
                     });
                 });
+            if let (Some(p),Some((camera,size))) = (self.placement,self.tools.frame_args) {
+                p.paint(root.ctx(),camera,size);
+            }
             self.transform.overlay(
                 root.ctx(),
                 self.tools

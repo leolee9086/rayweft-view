@@ -16,12 +16,16 @@ struct Request {
     ticket: u64,
     path: PathBuf,
     choice: Option<Choice>,
+    anchor: Option<crate::placement::Anchor>,
 }
 #[derive(Default)]
 pub struct Queue {
     next: u64,
     items: VecDeque<Request>,
     pub append: bool,
+    pub preview: Option<crate::placement::Preview>,
+    pub cursor: Option<winit::dpi::PhysicalPosition<f64>>,
+    pub ready_at: Option<std::time::Instant>,
     pub failed: Option<String>,
     pub remembered: bool,
 }
@@ -53,11 +57,17 @@ if ui.button("取消").clicked(){result=Some(Choice::Cancel);}
     }
 }
 impl Queue {
-    fn push(&mut self, path: PathBuf, explicit_open: bool) {
+    fn push(
+        &mut self,
+        path: PathBuf,
+        explicit_open: bool,
+        anchor: Option<crate::placement::Anchor>,
+    ) {
         self.next += 1;
         self.items.push_back(Request {
             ticket: self.next,
             path,
+            anchor,
             choice: explicit_open.then_some(Choice::Open),
         });
     }
@@ -85,7 +95,8 @@ impl Queue {
         }
         Ok(())
     }
-    fn take(&mut self, active: bool) -> Option<PathBuf> {
+    fn take(&mut self, document: Option<u64>) -> Option<PathBuf> {
+        let active = document.is_some();
         let r = self.items.front()?;
         let choice = r.choice.or_else(|| {
             if !active {
@@ -98,12 +109,28 @@ impl Queue {
         if self.append {
             self.remembered = true;
         }
-        self.items.pop_front().map(|r| r.path)
+        let request = self.items.pop_front()?;
+        // 打开新文档使旧世界的落点失效。未提供落点的自动导入沿用文件原坐标。
+        self.preview = request
+            .anchor
+            .filter(|a| self.append && Some(a.document) == document)
+            .map(|a| crate::placement::Preview::new(request.ticket, a));
+        self.ready_at = None;
+        self.cursor = None;
+        Some(request.path)
     }
 }
 impl App {
     pub fn enqueue(&mut self, path: PathBuf, explicit_open: bool) {
-        self.imports.push(path, explicit_open);
+        self.enqueue_at(path, explicit_open, None);
+    }
+    pub fn enqueue_at(
+        &mut self,
+        path: PathBuf,
+        explicit_open: bool,
+        anchor: Option<crate::placement::Anchor>,
+    ) {
+        self.imports.push(path, explicit_open, anchor);
         self.advance_imports();
     }
     pub fn decide(&mut self, ticket: u64, choice: Choice) -> Result<()> {
@@ -123,7 +150,7 @@ impl App {
     }
     pub fn import_state(&self) -> serde_json::Value {
         let m = self.active.as_ref();
-        json!({"queued":self.imports.items.len(),"prompt":self.prompt().map(|p|json!({"ticket":p.ticket,"name":p.name})),"remembered":self.imports.remembered,"failure":self.imports.failed,"generation":m.map(|m|m.render),"files":m.map_or(0,|m|m.files),"triangles":m.map_or(0,|m|m.triangles),"textures_pending":self.remaining})
+        json!({"placement":self.imports.preview.map(|p|p.state()),"queued":self.imports.items.len(),"prompt":self.prompt().map(|p|json!({"ticket":p.ticket,"name":p.name})),"remembered":self.imports.remembered,"failure":self.imports.failed,"generation":m.map(|m|m.render),"files":m.map_or(0,|m|m.files),"triangles":m.map_or(0,|m|m.triangles),"textures_pending":self.remaining})
     }
     pub fn advance_imports(&mut self) {
         if self.loading || self.remaining != 0 || self.pending.is_some() {
@@ -143,6 +170,15 @@ impl App {
                     .contains_resource::<rayweft_view::gizmos::Gesture>()
             });
         let prompt = if busy { None } else { self.prompt() };
+        // 快速连拖时首个模型可能刚被安装，主窗口尚未来得及构建交互层。
+        if !self.imports.items.is_empty() && self.active.is_some()
+            && let Some(view) = &mut self.view && view.panel.is_none()
+        {
+            view.toggle_panel(true);
+            if let Some(panel) = &mut view.panel {
+                panel.open = false;
+            }
+        }
         if let Some(v) = self.view.as_mut()
             && let Some(panel) = v.panel.as_mut()
             && panel.prompt.as_ref().map(|p| p.ticket) != prompt.as_ref().map(|p| p.ticket)
@@ -151,7 +187,7 @@ impl App {
             self.pointer = Default::default();
             v.window.request_redraw();
         }
-        if !busy && let Some(path) = self.imports.take(self.active.is_some()) {
+        if !busy && let Some(path) = self.imports.take(self.active.as_ref().map(|m| m.id)) {
             self.start_import(path);
         }
     }

@@ -13,6 +13,16 @@ pub trait ModelFormat: Send + Sync + 'static {
         textures: &Snapshot<'_>,
         notify: &(dyn Fn(&'static str) + Sync),
     ) -> Result<Document>;
+    /// 支持早期边界的格式可在同一次导入中推送估计尺寸。其他格式仍有即时定位框。
+    fn progressive(
+        &self,
+        path: &Path,
+        textures: &Snapshot<'_>,
+        notify: &(dyn Fn(&'static str) + Sync),
+        _bounds: Option<&(dyn Fn(glam::Vec3) + Sync)>,
+    ) -> Result<Document> {
+        self.import(path, textures, notify)
+    }
     fn open(&self, path: &Path) -> Result<Document> {
         self.open_reporting(path, &|_| {})
     }
@@ -47,8 +57,36 @@ macro_rules! format_plugin {
         }
     };
 }
-format_plugin!(Glb, "glb", crate::formats::open_scene);
-format_plugin!(Gltf, "gltf", crate::formats::open_scene);
+macro_rules! scene_plugin {
+    ($name:ident, $ext:literal) => {
+        #[derive(Default)]
+        pub struct $name;
+        impl ModelFormat for $name {
+            fn extensions(&self) -> &'static [&'static str] {
+                &[$ext]
+            }
+            fn import(
+                &self,
+                path: &Path,
+                textures: &Snapshot<'_>,
+                _: &(dyn Fn(&'static str) + Sync),
+            ) -> Result<Document> {
+                crate::formats::open_scene(path, textures)
+            }
+            fn progressive(
+                &self,
+                path: &Path,
+                textures: &Snapshot<'_>,
+                _: &(dyn Fn(&'static str) + Sync),
+                bounds: Option<&(dyn Fn(glam::Vec3) + Sync)>,
+            ) -> Result<Document> {
+                crate::formats::open_progressive(path, textures, bounds)
+            }
+        }
+    };
+}
+scene_plugin!(Glb, "glb");
+scene_plugin!(Gltf, "gltf");
 format_plugin!(Fbx, "fbx", crate::fbx::open);
 format_plugin!(Obj, "obj", crate::formats::obj);
 format_plugin!(Stl, "stl", crate::formats::stl);
@@ -95,6 +133,14 @@ impl Importers {
         path: &Path,
         notify: &(dyn Fn(&'static str) + Sync),
     ) -> Result<Document> {
+        self.open_progressive(path, notify, None)
+    }
+    pub fn open_progressive(
+        &self,
+        path: &Path,
+        notify: &(dyn Fn(&'static str) + Sync),
+        bounds: Option<&(dyn Fn(glam::Vec3) + Sync)>,
+    ) -> Result<Document> {
         let ext = path
             .extension()
             .and_then(|x| x.to_str())
@@ -104,7 +150,7 @@ impl Importers {
             .iter()
             .find(|p| p.extensions().iter().any(|x| x.eq_ignore_ascii_case(ext)))
             .with_context(|| format!("不支持的模型格式：{ext}"))?;
-        plugin.import(path, &self.textures.snapshot()?, notify)
+        plugin.progressive(path, &self.textures.snapshot()?, notify, bounds)
     }
 }
 // Cordis 持有完整的插件集合；加载失败不会发布半初始化的注册表。

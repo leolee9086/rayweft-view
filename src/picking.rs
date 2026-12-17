@@ -33,6 +33,8 @@ pub struct Hit {
     pub entity: Entity,
     pub material: Option<usize>,
     pub position: Vec3,
+    /// 几何面法线朝向射线起点，供拖放时选择贴合面。
+    pub normal: Vec3,
     pub distance: f32,
 }
 #[derive(Default, Resource)]
@@ -78,14 +80,21 @@ impl Picking {
         [width, height]: [u32; 2],
         [x, y]: [f32; 2],
     ) -> anyhow::Result<Option<Hit>> {
+        let dir = Self::direction(cam, [width, height], [x, y])?;
+        Ok(self.ray(w, cam.eye(), dir))
+    }
+    pub fn direction(
+        cam: Orbit,
+        [width, height]: [u32; 2],
+        [x, y]: [f32; 2],
+    ) -> anyhow::Result<Vec3> {
         let (a, b) = (width as f32, height as f32);
         anyhow::ensure!(
             (0.0..a).contains(&x) && (0.0..b).contains(&y),
             "拾取点超出视口"
         );
         let k = (cam.vertical_fov().to_radians() * 0.5).tan() / b;
-        let dir = cam.rotation() * Vec3::new((2. * x - a) * k, (b - 2. * y) * k, -1.).normalize();
-        Ok(self.ray(w, cam.eye(), dir))
+        Ok(cam.rotation() * Vec3::new((2. * x - a) * k, (b - 2. * y) * k, -1.).normalize())
     }
     pub fn ray(&self, world: &mut World, origin: Vec3, dir: Vec3) -> Option<Hit> {
         let dir = dir.try_normalize()?;
@@ -128,10 +137,19 @@ impl Picking {
                         let t = ac.dot(q) / det;
                         if t > 0. && t < best {
                             best = t;
+                            // 用逆转置处理非均匀缩放，双面网格统一朝向观察者。
+                            let mut normal = glam::Mat3::from_mat4(inv)
+                                .transpose()
+                                .mul_vec3(ab.cross(ac))
+                                .normalize_or_zero();
+                            if normal.dot(dir) > 0. {
+                                normal = -normal;
+                            }
                             hit = Some(Hit {
                                 entity,
                                 material: p.material,
                                 distance: t,
+                                normal,
                                 position: origin + dir * t,
                             });
                         }
@@ -191,6 +209,10 @@ mod tests {
         assert_eq!(hit.entity, near);
         assert_eq!(hit.material, Some(3));
         assert!(hit.position.abs_diff_eq(Vec3::NEG_Z * 2., 1e-5));
+        assert!(hit.normal.abs_diff_eq(Vec3::Z, 1e-5));
+        let back = Picking.ray(&mut w, Vec3::NEG_Z * 3., Vec3::Z).unwrap();
+        assert_eq!(back.entity, near);
+        assert!(back.normal.abs_diff_eq(Vec3::NEG_Z, 1e-5));
         w.get_mut::<Node>(near).unwrap().global.w_axis.x = 5.;
         assert_eq!(center(&mut w).entity, far);
         assert_eq!(w.resource::<Bounds>().0.len(), 1);

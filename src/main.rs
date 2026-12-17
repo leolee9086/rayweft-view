@@ -1,6 +1,7 @@
 // stdio 会话独占 stdout，普通启动保留基准脚本依赖的输出。
 macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
 mod model_queue;
+mod placement;
 mod automation;
 mod benchmark;
 mod final_denoise;
@@ -84,6 +85,7 @@ enum Message {
     DropError(u64, String),
     Saved(u64, String),
     ImportStage(u64, &'static str),
+    ImportBounds(u64, glam::Vec3),
     Texture(u64, usize, rayweft_view::preview::Albedo),
     Browser(Result<browser::Reply>),
     Sky(u64, Result<Panorama>),
@@ -302,6 +304,7 @@ self.windows.refresh("environment");
         self.loading = true;
         let generation = self.generation;
         let append=self.imports.append;
+        let placement = self.imports.preview.is_some();
         let proxy = self.proxy.clone();
         let importer = self.importer.clone();
         let latest = self.latest.clone();
@@ -310,9 +313,10 @@ self.windows.refresh("environment");
         }
         std::thread::spawn(move || {
             let load = || -> Result<Loaded> {
-                let mut document = importer.open_reporting(&path, &|label| {
+                let bounds = |size| {let _=proxy.send_event(Message::ImportBounds(generation,size));};
+                let mut document = importer.open_progressive(&path, &|label| {
                     let _ = proxy.send_event(Message::ImportStage(generation, label));
-                })?;
+                }, placement.then_some(&bounds))?;
                 let extraction = Instant::now();
                 let raster = document.extract()?;
                 println!(
@@ -476,6 +480,31 @@ self.windows.refresh("environment");
             let _ = proxy.send_event(Message::Traced(id, result));
         });
     }
+    // 模型可能在首次重绘之前已解码。正常窗口先提交一次定位框，
+    // 隐藏、最小化或交换链暂不可用时仍允许加载结束。拖动期间等待松手。
+    fn commit_import(&mut self, el: &ActiveEventLoop) {
+        if self.pending.is_none() || self.view.is_none() {
+            return;
+        }
+        if let Some(p) = self.imports.preview
+            && !p.can_commit(self.imports.ready_at.map(|t| t.elapsed()).unwrap_or_default())
+        {
+            return;
+        }
+        self.loading = false;
+        if let Err(e) = self.activate() {
+            self.remaining = 0;
+            self.texture_task = None;
+            self.textures.clear();
+            self.imports.failed = Some(format!("{e:#}"));
+            self.model_error(el, e);
+        }
+        self.imports.preview = None;
+        self.imports.ready_at = None;
+        if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            panel.placement = None;
+        }
+    }
     fn activate(&mut self) -> Result<()> {
         // GPU 与文件解析并行完成。新网格成功上传后再替换当前文档。
         let Some(view) = &mut self.view else {
@@ -484,7 +513,7 @@ self.windows.refresh("environment");
         let Some(Loaded {
             native,
             mut document,
-            raster,
+            mut raster,
             path,
             image_count: _,
         }) = self.pending.take()
@@ -492,6 +521,13 @@ self.windows.refresh("environment");
             return Ok(());
         };
         self.import_task = None;
+        if let Some(p) = self.imports.preview {
+            anyhow::ensure!(
+                self.active.as_ref().is_some_and(|m| m.id == p.anchor.document),
+                "放置目标场景已切换"
+            );
+            p.anchor.place(&mut document, &mut raster)?;
+        }
         let mut mesh=view.prepare_mesh(&raster)?;
         let append=self.imports.append;
         if append {
@@ -563,6 +599,7 @@ self.windows.clear();
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.commit_import(el);
         self.advance_imports();
 self.sync_tree();self.sync_windows(el);
         // 不让等待驱动的阶段停在一张静态预览，也不在就绪后持续轮询。
@@ -826,6 +863,15 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 }
                 return;
             }
+            Message::ImportBounds(id, size) => {
+                if id == self.generation && self.loading && let Some(p) = &mut self.imports.preview {
+                    p.dimensions(size, false);
+                    if let Some(v) = &self.view {
+                        v.window.request_redraw();
+                    }
+                }
+                return;
+            }
             Message::ImportStage(id, label) => {
                 if id == self.generation && self.loading {
                     if let Some(task) = &self.import_task {
@@ -835,9 +881,15 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
             }
             Message::Loaded(id, result) => {
                 if id != self.generation {return;}
-                self.loading=false;
                 match *result {
                     Ok(model) => {
+                        if let Some(p) = &mut self.imports.preview {
+                            p.dimensions(model.raster.max - model.raster.min, true);
+                            self.imports.ready_at = Some(Instant::now());
+                            if let Some(v) = &self.view {
+                                v.window.request_redraw();
+                            }
+                        }
                         self.remaining = model.image_count;
                         self.texture_count = model.image_count;
                         if let Some(task) = &self.import_task {
@@ -848,6 +900,8 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                         self.pending = Some(model);
                     }
                     Err(e) => {
+                        self.loading=false; self.imports.preview=None;
+                        if let Some(panel)=self.view.as_mut().and_then(|v|v.panel.as_mut()){panel.placement=None;}
                         self.imports.failed=Some(format!("{e:#}"));
                         self.import_task = None;
                         return self.model_error(el, e);
@@ -856,15 +910,12 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 println!("geometry={:?}", self.start.elapsed());
             }
         }
-        if let Err(e) = self.activate() {
-            self.remaining=0;self.texture_task=None;self.textures.clear();
-            self.imports.failed=Some(format!("{e:#}"));
-            self.model_error(el, e);
-        }
+        self.commit_import(el);
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         // 工具窗事件必须先按窗口分流，尤其是关闭、焦点及缩放。
         if self.window.as_ref().is_none_or(|main|main.id()!=id){if let Err(e)=self.tool_event(id,event){eprintln!("工具窗: {e}");}return;}
+        if self.placement_event(&event) {return;}
         if let Some(view) = &mut self.view
             && let Some(panel) = &mut view.panel
             && panel.event(&view.window, &event)
@@ -1007,7 +1058,15 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                     }
                     return;
                 }
-                self.enqueue(path,false);
+                let pixel = self.view.as_ref().and_then(|v| drop_position(&v.window, self.pointer.last));
+                let anchor = match (self.active.is_some(), pixel) {
+                    (true, Some((x, y))) => match self.anchor([x, y]) {
+                        Ok(a) => Some(a),
+                        Err(e) => return self.model_error(el, e),
+                    },
+                    _ => None,
+                };
+                self.enqueue_at(path, false, anchor);
                 return;
             }
             WindowEvent::ModifiersChanged(m) => {
@@ -1039,6 +1098,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                 }
             }
             if let Some(panel) = &mut view.panel {
+                panel.placement = self.imports.preview;
                 panel
                     .texture_plugins
                     .get_or_insert_with(|| self.importer.textures.clone());
@@ -1167,6 +1227,9 @@ self.windows.refresh("material");
                     Err(e) => self.fail(el, e),
                     Ok(false) => {}
                     Ok(true) => {
+                        if let Some(p) = &mut self.imports.preview && view.panel.is_some() {
+                            p.presented = true;
+                        }
                         view.collect_enhancement(&mut model._document.world);
                         if self.measure_open && self.tracing {
                             println!("preview_end={:?}", self.start.elapsed());

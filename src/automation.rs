@@ -118,26 +118,31 @@ struct WindowCommand {
 }
 #[derive(Deserialize,JsonSchema)]
 #[serde(rename_all="snake_case")]
-enum ModelAction { Drop,Open,Choose }
+enum ModelAction { Drop,Open,Choose,Reposition }
 #[derive(Deserialize,JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ModelImport {
     action:ModelAction,
     path:Option<std::path::PathBuf>,
+    pixel: Option<[f32;2]>,
     ticket:Option<u64>,
     choice:Option<crate::model_queue::Choice>,
 }
 fn import_model(ctx:&Context,bus:&Arc<Commands>,host:&Main)->Result<()>{
     let h=host.clone();
-    bus.register(ctx,"model_import","模型导入队列。drop 模拟拖入，open 明确打开新文档，choose 按提示票号选择。用 viewer_snapshot.imports 查完成状态",SHARED,move |p:ModelImport| {
+    bus.register(ctx,"model_import","模型队列。drop 可传视口物理像素 pixel 指定落点。open 用原坐标打开。choose 按提示选择。reposition 用 ticket 与 pixel 调整加载中定位框。",SHARED,move |p:ModelImport| {
         let h=h.clone();async move{h.ask(move |app|{
-            match (p.action,p.path,p.ticket,p.choice) {
-                (ModelAction::Choose,None,Some(ticket),Some(choice))=>app.decide(ticket,choice)?,
-                (action @ (ModelAction::Drop|ModelAction::Open),Some(path),None,None)=>{
-                    ensure!(path.is_absolute(),"请使用模型绝对路径");
-                    app.enqueue(path,matches!(action,ModelAction::Open));
-                }
-                _=>anyhow::bail!("drop/open 需要 path，choose 需要 ticket 和 choice"),
+        match (p.action,p.path,p.ticket,p.choice,p.pixel) {
+            (ModelAction::Choose,None,Some(ticket),Some(choice),None)=>app.decide(ticket,choice)?,
+            (ModelAction::Reposition,None,Some(ticket),None,Some(pixel))=>app.adjust_placement(ticket,pixel)?,
+            (action @ (ModelAction::Drop|ModelAction::Open),Some(path),None,None,pixel)=>{
+                ensure!(path.is_absolute(),"请使用模型绝对路径");
+                let open = matches!(action,ModelAction::Open);
+                ensure!(!open || pixel.is_none(),"打开新文档不接受落点");
+                let anchor = if app.active.is_some(){pixel.map(|p|app.anchor(p)).transpose()?}else{None};
+                app.enqueue_at(path,open,anchor);
+            }
+            _=>anyhow::bail!("drop/open 需要 path，choose 需要 ticket 和 choice，reposition 需要 ticket 和 pixel"),
             }
             Ok(Output::Json(app.import_state()))
         }).await}

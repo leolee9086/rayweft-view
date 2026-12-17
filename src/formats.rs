@@ -54,9 +54,16 @@ pub(crate) fn open_scene(
     path: &Path,
     textures: &crate::texture_plugins::Snapshot<'_>,
 ) -> Result<Document> {
+    open_progressive(path, textures, None)
+}
+pub(crate) fn open_progressive(
+    path: &Path,
+    textures: &crate::texture_plugins::Snapshot<'_>,
+    bounds: Option<&(dyn Fn(glam::Vec3) + Sync)>,
+) -> Result<Document> {
     let dir = path.parent().context("glTF 目录")?;
     let bytes = read(path, LIMIT)?;
-    parse_scene(&bytes, Some(dir), textures)
+    parse_progressive(&bytes, Some(dir), textures, bounds)
 }
 
 /// 无路径入口也走完整的纹理选择和规范化，只允许容器或 data URI 自带的数据。
@@ -64,6 +71,49 @@ pub(crate) fn parse_scene(
     bytes: &[u8],
     dir: Option<&Path>,
     plugins: &crate::texture_plugins::Snapshot<'_>,
+) -> Result<Document> {
+    parse_progressive(bytes, dir, plugins, None)
+}
+
+/// 复用已经解析和校验的 glTF 元数据。在读取外部纹理和解码图片之前报告尺寸，
+/// 不重读文件，不遍历顶点。局部盒旋转后可能偏大，最终放置只信精确快照。
+fn declared_size(gltf: &gltf::Gltf) -> Option<glam::Vec3> {
+    use glam::{Mat4, Vec3};
+    let scene = gltf.default_scene().or_else(|| gltf.scenes().next())?;
+    let mut stack: Vec<_> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = -lo;
+    while let Some((node, parent)) = stack.pop() {
+        if !seen.insert(node.index()) || seen.len() > 500_000 {
+            return None;
+        }
+        let m = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        if let Some(mesh) = node.mesh() {
+            for prim in mesh.primitives() {
+                let b = prim.bounding_box();
+                let min = Vec3::from(b.min);
+                let max = Vec3::from(b.max);
+                let centre = m.transform_point3((min + max) * 0.5);
+                let r = (max - min) * 0.5;
+                let extent = m.x_axis.truncate().abs() * r.x
+                    + m.y_axis.truncate().abs() * r.y
+                    + m.z_axis.truncate().abs() * r.z;
+                lo = lo.min(centre - extent);
+                hi = hi.max(centre + extent);
+            }
+        }
+        stack.extend(node.children().map(|n| (n, m)));
+    }
+    let size = hi - lo;
+    (size.is_finite() && size.min_element() >= 0. && size.max_element() > 0.).then_some(size)
+}
+
+fn parse_progressive(
+    bytes: &[u8],
+    dir: Option<&Path>,
+    plugins: &crate::texture_plugins::Snapshot<'_>,
+    bounds: Option<&(dyn Fn(glam::Vec3) + Sync)>,
 ) -> Result<Document> {
     use rayon::prelude::*;
     use std::{borrow::Cow, collections::HashMap};
@@ -199,6 +249,11 @@ pub(crate) fn parse_scene(
     doc["buffers"] = json!([{"byteLength":bin.len()}]);
     doc["bufferViews"] = Value::Array(views);
     let mut scene = gltf::Gltf::from_slice(&serde_json::to_vec(&doc)?)?;
+    if let Some(report) = bounds
+        && let Some(size) = declared_size(&scene)
+    {
+        report(size);
+    }
     let textures = selected
         .par_iter()
         .enumerate()
