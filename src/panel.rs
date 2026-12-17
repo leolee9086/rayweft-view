@@ -71,6 +71,7 @@ pub struct Panel {
     pub photo: crate::photography::Controls,
     pub transform: crate::transform_panel::Editor,
     pub browser: crate::browser::Browser,
+    pub tree_request: bool,
     state: egui_winit::State,
     renderer: Renderer,
     pub open: bool,
@@ -81,36 +82,9 @@ pub struct Panel {
 }
 impl Panel {
     pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let ctx = egui::Context::default();
-        // 只在本机读取系统字体，安装包不分发商业字体。
-        let root = std::env::var_os("WINDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| "C:/Windows".into())
-            .join("Fonts");
-        if let Some(bytes) = ["msyh.ttc", "simhei.ttf", "simsun.ttc"]
-            .iter()
-            .find_map(|name| std::fs::read(root.join(name)).ok())
-        {
-            let mut fonts = FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("zh".into(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push("zh".into());
-            ctx.set_fonts(fonts);
-        }
-        let state = egui_winit::State::new(
-            ctx,
-            egui::ViewportId::ROOT,
-            window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
-            None,
-        );
+        let state = egui_state(window);
         Self {
+            tree_request: false,
             state,
             renderer: Renderer::new(device, format, Default::default()),
             open: true,
@@ -227,6 +201,9 @@ impl Panel {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().button_padding = egui::vec2(9., 5.);
+                            if ui.button("实体树").clicked() {
+                                self.tree_request = true;
+                            }
                             if ui
                                 .button(egui::RichText::new("＋ 添加 HDR").strong())
                                 .on_hover_text("打开本地 HDR 或 EXR，也可以将文件拖进窗口")
@@ -425,48 +402,100 @@ impl Panel {
                     }
                 });
         });
+        let mut output = output;
         self.state
-            .handle_platform_output(window, output.platform_output);
+            .handle_platform_output(window, std::mem::take(&mut output.platform_output));
         // egui 首次测量浮层后需要再绘一帧；静止时没有连续光追帧兜底。
         if self.tasks.is_empty() && ctx.has_requested_repaint() {
             window.request_redraw();
         }
-        let size = window.inner_size();
-        let screen = ScreenDescriptor {
-            size_in_pixels: [size.width, size.height],
-            pixels_per_point: output.pixels_per_point,
-        };
-        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
-        for (id, delta) in &output.textures_delta.set {
-            for part in delta {
-                self.renderer.update_texture(device, queue, *id, part);
-            }
+        submit(
+            &mut self.renderer,
+            window,
+            &ctx,
+            output,
+            device,
+            queue,
+            color,
+            wgpu::LoadOp::Load,
+        );
+    }
+}
+pub fn egui_state(window: &Window) -> egui_winit::State {
+    let ctx = egui::Context::default();
+    // 只在本机读取系统字体，安装包不分发商业字体。
+    let root = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "C:/Windows".into())
+        .join("Fonts");
+    if let Some(bytes) = ["msyh.ttc", "simhei.ttf", "simsun.ttc"]
+        .iter()
+        .find_map(|name| std::fs::read(root.join(name)).ok())
+    {
+        let mut fonts = FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("zh".into(), FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push("zh".into());
+        ctx.set_fonts(fonts);
+    }
+    let state = egui_winit::State::new(
+        ctx,
+        egui::ViewportId::ROOT,
+        window,
+        Some(window.scale_factor() as f32),
+        window.theme(),
+        None,
+    );
+    state
+}
+pub fn submit(
+    renderer: &mut Renderer,
+    window: &Window,
+    ctx: &egui::Context,
+    output: egui::FullOutput,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    color: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) {
+    let size = window.inner_size();
+    let screen = ScreenDescriptor {
+        size_in_pixels: [size.width, size.height],
+        pixels_per_point: output.pixels_per_point,
+    };
+    let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+    for (id, delta) in &output.textures_delta.set {
+        for part in delta {
+            renderer.update_texture(device, queue, *id, part);
         }
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let callbacks = self
-            .renderer
-            .update_buffers(device, queue, &mut encoder, &jobs, &screen);
-        {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("environment controls"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: color,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                })
-                .forget_lifetime();
-            self.renderer.render(&mut pass, &jobs, &screen);
-        }
-        queue.submit(callbacks.into_iter().chain([encoder.finish()]));
-        for id in &output.textures_delta.free {
-            self.renderer.free_texture(id);
-        }
+    }
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let callbacks = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+    {
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("environment controls"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        renderer.render(&mut pass, &jobs, &screen);
+    }
+    queue.submit(callbacks.into_iter().chain([encoder.finish()]));
+    for id in &output.textures_delta.free {
+        renderer.free_texture(id);
     }
 }

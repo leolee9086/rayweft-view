@@ -1,0 +1,99 @@
+use crate::viewport::Viewport;
+use anyhow::{Context, Result};
+use std::sync::Arc;
+use winit::{event::WindowEvent, event_loop::ActiveEventLoop, window::Window};
+pub struct ToolWindow {
+    pub window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    state: egui_winit::State,
+    renderer: egui_wgpu::Renderer,
+}
+impl ToolWindow {
+    pub fn new(el: &ActiveEventLoop, v: &Viewport, title: &str) -> Result<Self> {
+        let window = Arc::new(
+            el.create_window(
+                crate::window_group::attributes(title)
+                    .with_inner_size(winit::dpi::LogicalSize::new(365., 660.)),
+            )?,
+        );
+        let surface = v.instance.create_surface(window.clone())?;
+        let s = window.inner_size();
+        let mut config = surface
+            .get_default_config(&v.adapter, s.width.max(1), s.height.max(1))
+            .context("工具窗适配器不可用")?;
+        config.format = surface
+            .get_capabilities(&v.adapter)
+            .formats
+            .into_iter()
+            .find(|f| f.is_srgb())
+            .unwrap_or(config.format);
+        surface.configure(&v.device, &config);
+        let renderer = egui_wgpu::Renderer::new(&v.device, config.format, Default::default());
+        let state = crate::panel::egui_state(&window);
+        window.request_redraw();
+        Ok(Self {
+            window,
+            surface,
+            config,
+            renderer,
+            state,
+        })
+    }
+    pub fn event(&mut self, event: &WindowEvent) {
+        let r = self.state.on_window_event(&self.window, event);
+        if r.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+            self.window.request_redraw();
+        }
+    }
+    pub fn draw(&mut self, v: &Viewport, show: impl FnMut(&mut egui::Ui)) -> Result<bool> {
+        use wgpu::CurrentSurfaceTexture as Frame;
+        let window = &self.window;
+        let s = window.inner_size();
+        if s.width == 0 || s.height == 0 {
+            return Ok(false);
+        }
+        if (s.width, s.height) != (self.config.width, self.config.height) {
+            self.config.width = s.width;
+            self.config.height = s.height;
+            self.surface.configure(&v.device, &self.config);
+        }
+        let t = match self.surface.get_current_texture() {
+            Frame::Success(t) | Frame::Suboptimal(t) => t,
+            Frame::Occluded => return Ok(false),
+            Frame::Lost | Frame::Outdated => {
+                self.surface = v.instance.create_surface(window.clone())?;
+                self.surface.configure(&v.device, &self.config);
+                window.request_redraw();
+                return Ok(false);
+            }
+            Frame::Timeout => {
+                window.request_redraw();
+                return Ok(false);
+            }
+            Frame::Validation => anyhow::bail!("工具窗呈现失败"),
+        };
+        let raw = self.state.take_egui_input(window);
+        let ctx = self.state.egui_ctx().clone();
+        let mut output = ctx.run_ui(raw, show);
+        self.state
+            .handle_platform_output(window, std::mem::take(&mut output.platform_output));
+        if ctx.has_requested_repaint() {
+            window.request_redraw();
+        }
+        let color = t.texture.create_view(&Default::default());
+        crate::panel::submit(
+            &mut self.renderer,
+            window,
+            &ctx,
+            output,
+            &v.device,
+            &v.queue,
+            &color,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        );
+        window.pre_present_notify();
+        v.queue.present(t);
+        Ok(true)
+    }
+}

@@ -85,6 +85,49 @@ impl<T: Send + Sync + 'static> Plugin for Provider<T> {
         (self.0)(&ctx, commands, host).map_err(std::io::Error::other)
     }
 }
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TreeQuery {
+    document: u64,
+    open: Option<bool>,
+    parent: Option<String>,
+    select: Option<String>,
+    offset: Option<usize>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PickNode {
+    document: u64,
+    pixel: [f32; 2],
+    select: Option<bool>,
+}
+fn pick_node(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    bus.register(ctx,"transform_pick","左上原点物理像素 pixel [x,y] 查询最近几何，select=true 联动实体树",SHARED,move|p:PickNode|{
+let h=h.clone();async move{h.ask(move|app|{
+let hit=app.pick_node(p.document,p.pixel,p.select.unwrap_or(false))?.map(|(hit,editable)|json!({"entity":hit.entity.to_bits().to_string(),"position":hit.position.to_array(),"distance":hit.distance,"editable":editable}));
+Ok(Output::Json(json!({"document":p.document,"hit":hit})))
+}).await}
+})
+}
+fn hierarchy(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let api = ctx.try_service::<rayweft_view::hierarchy::Trees>()?;
+    let h = host.clone();
+    bus.register(ctx,"entity_tree","独立树窗：open 申请开关，parent 查询直接子节点，select 定位实体，offset 分页",SHARED,move|p:TreeQuery|{let h=h.clone();
+let api=api.clone();async move{h.ask(move|app|{let m=app.active.as_mut().context("等待场景")?;ensure!(m.id==p.document,"文档已切换");
+let t=api.get(&mut m._document.world);
+let parse=|s:String|->Result<bevy_ecs::entity::Entity>{let id=bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体")?;ensure!(t.nodes.contains_key(&id),"实体已失效");
+Ok(id)};
+let parent=p.parent.map(parse).transpose()?;
+let select=p.select.map(parse).transpose()?;
+let rows=parent.map_or(&t.roots,|id|&t.nodes[&id].children);
+let offset=p.offset.unwrap_or(0);
+let nodes=rows.iter().skip(offset).take(128).map(|id|{let n=&t.nodes[id];json!({"entity":id.to_bits().to_string(),"name":n.name.as_ref(),"children":n.children.len(),"mesh":n.mesh})}).collect::<Vec<_>>();
+let total=rows.len();
+let rev=t.revision;
+let editable=select.map(|id|app.select_node(id)).transpose()?;
+let o=&mut app.outliner;if let Some(open)=p.open{o.request=Some(open);}Ok(Output::Json(json!({"document":p.document,"open":o.window.is_some(),"frames":o.frames,"revision":rev,"nodes":nodes,"total":total,"editable":editable,"selected":o.model.selected.map(|e|e.to_bits().to_string())}))) }).await}})
+}
 fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     bus.register(
@@ -741,8 +784,24 @@ pub(super) async fn install(
         ))
         .await?,
     );
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(
+            rayweft_view::hierarchy::TreePlugin,
+            (),
+        ))
+        .await?,
+    );
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(
+            rayweft_view::picking::PickingPlugin,
+            (),
+        ))
+        .await?,
+    );
     let mut providers = vec![
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
+        hierarchy,
+        pick_node,
         transforms,
         gizmos,
         camera,

@@ -1,5 +1,4 @@
 //! 文档级非破坏性材质覆盖。插件只提供命令和状态，不拥有窗口、设备或渲染循环。
-use crate::scene::{Geometry, Node};
 use bevy_ecs::prelude::{Resource, World};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
 use glam::Vec3;
@@ -568,45 +567,7 @@ impl Layer {
 }
 // 只在点击时查询 ECS。将射线变换到局部空间，不归一化方向，保证不同缩放实例的距离可比较。
 pub fn pick(world: &mut World, origin: Vec3, dir: Vec3) -> Option<usize> {
-    let mut best = f32::INFINITY;
-    let mut hit = None;
-    for (n, g) in world.query::<(&Node, &Geometry)>().iter(world) {
-        if n.global.determinant() == 0. {
-            continue;
-        }
-        let inv = n.global.inverse();
-        let o = inv.transform_point3(origin);
-        let d = inv.transform_vector3(dir);
-        for p in g.0.iter() {
-            let point = |i: u32| Vec3::from(p.positions[i as usize]);
-            for &[a, b, c] in p.indices.as_chunks::<3>().0 {
-                let a = point(a);
-                let ab = point(b) - a;
-                let ac = point(c) - a;
-                let h = d.cross(ac);
-                let det = ab.dot(h);
-                if det == 0. {
-                    continue;
-                }
-                let s = o - a;
-                let u = s.dot(h) / det;
-                if !(0.0..=1.).contains(&u) {
-                    continue;
-                }
-                let q = s.cross(ab);
-                let v = d.dot(q) / det;
-                if v < 0. || u + v > 1. {
-                    continue;
-                }
-                let t = ac.dot(q) / det;
-                if t > 0. && t < best {
-                    best = t;
-                    hit = Some(p.material.unwrap_or(usize::MAX));
-                }
-            }
-        }
-    }
-    let i = hit?;
+    let i=crate::picking::Picking.ray(world,origin,dir)?.material.unwrap_or(usize::MAX);
     world
         .get_resource::<Layer>()?
         .entries

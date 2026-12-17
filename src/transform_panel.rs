@@ -54,6 +54,15 @@ impl Editor {
             };
         }
     }
+    pub fn focus_entity(&mut self, index: usize, rows: Vec<TransformRow>) {
+        self.open = true;
+        self.refresh = false;
+        self.offset = index / 128 * 128;
+        self.selected = index % 128;
+        self.marked.clear();
+        self.error = None;
+        self.load(rows);
+    }
     pub fn load(&mut self, rows: Vec<TransformRow>) {
         self.rows = rows;
         self.selected = self

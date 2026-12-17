@@ -631,6 +631,12 @@ impl Trace {
         Ok(())
     }
     /// 字符串句柄保留实体代次，不经过 JSON 浮点数。仅列出本次渲染实际绑定的节点。
+    /// 只在命中时扫描可编辑行，直接跳到目标页，不构造前面所有页的字符串。
+    pub fn transform_index(&self,w:&mut bevy_ecs::world::World,id:bevy_ecs::entity::Entity)->Option<usize>{
+        use crate::{native::Label,scene::Node};use bevy_ecs::entity::Entity;
+        let b=self.bindings.as_ref()?;if b.world!=w.id(){return None;}let cam=active_camera(w);
+        w.query::<(Entity,&Node,Option<&Label>,Option<&RigLight>)>().iter(w).filter(|(e,_,_,l)|b.transform_kind(*e,l.is_some(),cam).is_some()).position(|(e,_,_,_)|e==id)
+    }
     pub fn transform_page(
         &self,
         w: &mut bevy_ecs::world::World,

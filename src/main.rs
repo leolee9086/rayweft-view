@@ -30,6 +30,8 @@ struct MaterialServices {
     dropper: Option<Arc<ImageDrop>>,
 }
 mod panel;
+mod outliner;
+mod tool_window;
 mod window_group;
 use window_group::InstanceTitle;
 use rayweft_view::gizmos;
@@ -124,11 +126,24 @@ impl ActiveModel {
 }
 #[derive(Default)]
 struct Pointer {
+    click:Option<PhysicalPosition<f64>>,
     last: Option<PhysicalPosition<f64>>,
     rotate: bool,
     pan: bool,
 }
+impl App{fn sync_tree(&mut self,el:&ActiveEventLoop){let Some(v)=self.view.as_mut()else{return};let o=&mut self.outliner;if v.panel.as_mut().is_some_and(|p|std::mem::take(&mut p.tree_request)){o.request=Some(o.window.is_none());}
+if let Some(open)=o.request.take(){if !open{o.window=None;}else if o.window.is_none(){match tool_window::ToolWindow::new(el,v,"实体树"){Ok(win)=>o.window=Some(win),Err(e)=>{eprintln!("实体树: {e}");return;}}}}
+let stamp=self.active.as_ref().map(|m|(m.id,self.trees.revision(&m._document.world)));if o.stamp!=stamp{if o.stamp.map(|s|s.0)!=stamp.map(|s|s.0){o.model=Default::default();}o.model.invalidate();o.stamp=stamp;if let Some(win)=&o.window{win.window.request_redraw();}}}
+fn tree_event(&mut self,id:WindowId,event:WindowEvent)->anyhow::Result<()>{let o=&mut self.outliner;let Some(win)=o.window.as_mut().filter(|w|w.window.id()==id)else{return Ok(())};if matches!(event,WindowEvent::CloseRequested){o.window=None;return Ok(());}win.event(&event);if !matches!(event,WindowEvent::RedrawRequested){return Ok(());}let Some(v)=self.view.as_mut()else{return Ok(())};let mut selected=None;let tree=self.active.as_mut().map(|m|self.trees.get(&mut m._document.world));
+if win.draw(v,|ui|{if let Some(t)=tree{if let Some(id)=o.model.show(ui,t){selected=Some(id);}}else{ui.label("等待场景");}})?{o.frames+=1;}if let Some(id)=selected{self.select_node(id)?;}Ok(())}
+fn select_node(&mut self,id:bevy_ecs::entity::Entity)->anyhow::Result<bool>{
+let (Some(v),Some(m))=(&mut self.view,&mut self.active)else{return Ok(false)};let w=&mut m._document.world;anyhow::ensure!(!w.contains_resource::<gizmos::Gesture>(),"请先结束拖动");
+let tree=self.trees.get(w);anyhow::ensure!(tree.nodes.contains_key(&id),"实体已移除");let o=&mut self.outliner;if o.stamp!=Some((m.id,tree.revision)){o.model.invalidate();o.stamp=Some((m.id,tree.revision));}o.model.reveal(tree,id);if let Some(win)=&o.window{win.window.request_redraw();}
+let Some(t)=&v.trace else{return Ok(false)};let index=t.transform_index(w,id);if let Some(p)=&mut v.panel{if let Some(i)=index{p.transform.focus_entity(i,t.transform_page(w,i/128*128)?);}else{p.transform.open=false;}v.window.request_redraw();}Ok(index.is_some())}
+fn pick_node(&mut self,document:u64,pixel:[f32;2],select:bool)->anyhow::Result<Option<(rayweft_view::picking::Hit,bool)>>{let m=self.active.as_mut().ok_or_else(||anyhow::anyhow!("等待场景"))?;anyhow::ensure!(m.id==document&&!self.loading,"文档已切换");let v=self.view.as_ref().ok_or_else(||anyhow::anyhow!("等待视口"))?;let s=v.window.inner_size();let w=&mut m._document.world;let Some(hit)=self.picking.pixel(w,m.camera,[s.width,s.height],pixel)?else{return Ok(None)};let editable=if select{self.select_node(hit.entity)?}else{v.trace.as_ref().is_some_and(|t|t.transform_index(w,hit.entity).is_some())};Ok(Some((hit,editable)))}}
 struct App {
+    picking:Arc<rayweft_view::picking::Picking>,
+    trees:Arc<rayweft_view::hierarchy::Trees>,outliner:outliner::Outliner,
     gizmos: Arc<gizmos::Gizmos>,
     transforms: Arc<rayweft_view::transforms::Transforms>,
     status: Arc<status::Status>,
@@ -542,6 +557,7 @@ impl ApplicationHandler<Message> for App {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.sync_tree(el);
         // 不让等待驱动的阶段停在一张静态预览，也不在就绪后持续轮询。
         let busy = self.status.busy();
         if busy && let Some(view) = &self.view {
@@ -853,7 +869,7 @@ impl ApplicationHandler<Message> for App {
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         // 工具窗事件必须先按窗口分流，尤其是关闭、焦点及缩放。
-        if self.window.as_ref().is_none_or(|main|main.id()!=id){return;}
+        if self.window.as_ref().is_none_or(|main|main.id()!=id){if let Err(e)=self.tree_event(id,event){eprintln!("实体树: {e}");}return;}
         if let Some(view) = &mut self.view
             && let Some(panel) = &mut view.panel
             && panel.event(&view.window, &event)
@@ -1105,7 +1121,7 @@ impl ApplicationHandler<Message> for App {
                     return;
                 }
                 match button {
-                    MouseButton::Left => self.pointer.rotate = pressed,
+                    MouseButton::Left=>{self.pointer.rotate=pressed;if pressed{if self.outliner.window.is_some()||view.panel.as_ref().is_some_and(|p|p.transform.open){self.pointer.click=self.pointer.last;}}else if let Some(p)=self.pointer.click.take(){let doc=model.id;if let Err(e)=self.pick_node(doc,[p.x as f32,p.y as f32],true){eprintln!("场景选物：{e}");}return;}}
                     MouseButton::Right => self.pointer.pan = pressed,
                     _ => {}
                 }
@@ -1114,7 +1130,7 @@ impl ApplicationHandler<Message> for App {
                 if let Some(last) = self.pointer.last.replace(position) {
                     let (dx, dy) = ((position.x - last.x) as f32, (position.y - last.y) as f32);
                     if self.pointer.rotate {
-                        model.camera.rotate(dx, dy);
+                        if let Some(p)=self.pointer.click{if (position.x-p.x).hypot(position.y-p.y)<4.*view.window.scale_factor(){return;}self.pointer.click=None;model.camera.rotate((position.x-p.x)as f32,(position.y-p.y)as f32);}else{model.camera.rotate(dx,dy);}
                     } else if self.pointer.pan {
                         model.camera.pan(dx, dy, size.height as f32);
                     } else {
@@ -1979,6 +1995,8 @@ fn run(
         }));
     }
     let mut app = App {
+        picking:ctx.try_service()?,
+        trees:ctx.try_service()?,outliner:Default::default(),
         gizmos:ctx.try_service::<gizmos::Gizmos>()?,
         transforms:ctx.try_service::<rayweft_view::transforms::Transforms>()?,
         status,
