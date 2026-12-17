@@ -132,6 +132,155 @@ pub struct TransformRow {
     pub position: [f32; 3],
     pub world_position: [f32; 3],
 }
+impl crate::transforms::Transforms {
+    pub fn attach_camera(&self, w: &mut bevy_ecs::world::World, cam: Orbit) {
+        if active_camera(w).is_none() {
+            let global = cam.world_matrix();
+            let entity = w
+                .spawn((
+                    crate::scene::Node {
+                        source_index: usize::MAX,
+                        parent: None,
+                        local: global,
+                        global,
+                    },
+                    crate::native::Label("活动相机".into()),
+                ))
+                .id();
+            w.insert_resource(ViewCamera {
+                entity,
+                last: cam,
+                last_world: global,
+            });
+        }
+    }
+    pub fn navigation(&self, w: &mut bevy_ecs::world::World, cam: Orbit) -> Result<bool> {
+        let Some(c) = w.get_resource::<ViewCamera>() else {
+            return Ok(false);
+        };
+        if c.last == cam {
+            return Ok(false);
+        }
+        let changed = c.last.world_matrix() != cam.world_matrix();
+        // 只把导航旋转增量施加到线性基，保留实体的缩放及继承的剪切。
+        let mut pose = c.last_world;
+        if changed {
+            if c.last.rotation() != cam.rotation() {
+                let delta = cam.rotation() * c.last.rotation().conjugate();
+                pose = glam::Mat4::from_quat(delta.normalize()) * pose;
+            }
+            pose.w_axis = cam.eye().extend(1.);
+            self.navigate_leaf(w, c.entity, pose)?;
+        }
+        let mut state = w.resource_mut::<ViewCamera>();
+        state.last = cam;
+        if changed {
+            state.last_world = pose;
+        }
+        Ok(changed)
+    }
+    /// 实体编辑后把世界刚性基交回导航器，焦距和轨道距离由镜头保留。
+    pub fn pull_camera(&self, w: &mut bevy_ecs::world::World, cam: &mut Orbit) -> Result<bool> {
+        let Some(id) = active_camera(w) else {
+            return Ok(false);
+        };
+        let global = w
+            .get::<crate::scene::Node>(id)
+            .context("相机已删除")?
+            .global;
+        let mut state = w.resource_mut::<ViewCamera>();
+        if state.last_world == global {
+            return Ok(false);
+        }
+        let (eye, q) = camera_frame(global)?;
+        *cam = cam.with_pose(eye, q, cam.distance())?;
+        state.last = *cam;
+        state.last_world = global;
+        Ok(true)
+    }
+    pub fn transform_row(
+        &self,
+        w: &bevy_ecs::world::World,
+        e: bevy_ecs::entity::Entity,
+    ) -> Option<TransformRow> {
+        let n = w.get::<crate::scene::Node>(e)?;
+        let label = w.get::<crate::native::Label>(e);
+        let kind = if active_camera(w) == Some(e) {
+            "camera"
+        } else if w.get::<RigLight>(e).is_some() {
+            "light"
+        } else if w.get::<crate::scene::Geometry>(e).is_some() {
+            "mesh"
+        } else {
+            "group"
+        };
+        Some(TransformRow {
+            parent: n.parent.map(|p| p.to_bits().to_string()),
+            entity: e.to_bits().to_string(),
+            name: label.map(|l| l.0.to_string()),
+            kind,
+            position: n.local.w_axis.truncate().to_array(),
+            world_position: n.global.w_axis.truncate().to_array(),
+            local_matrix: n.local.to_cols_array(),
+        })
+    }
+    pub fn transform_page(
+        &self,
+        w: &mut bevy_ecs::world::World,
+        offset: usize,
+    ) -> Vec<TransformRow> {
+        w.query_filtered::<bevy_ecs::entity::Entity, bevy_ecs::prelude::With<crate::scene::Node>>()
+            .iter(w)
+            .skip(offset)
+            .take(129)
+            .filter_map(|id| self.transform_row(w, id))
+            .collect()
+    }
+    pub fn resolve(&self, w: &bevy_ecs::world::World, s: &str) -> Result<bevy_ecs::entity::Entity> {
+        let e = bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄")?;
+        w.get::<crate::scene::Node>(e).context("节点已移除")?;
+        Ok(e)
+    }
+    pub fn reparent_handles(
+        &self,
+        w: &mut bevy_ecs::world::World,
+        handle: &str,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        let id = self.resolve(w, handle)?;
+        let parent = parent.map(|p| self.resolve(w, p)).transpose()?;
+        ensure!(
+            parent.is_none() || parent != active_camera(w),
+            "活动相机是导航叶节点"
+        );
+        self.reparent(w, id, parent)?;
+        Ok(())
+    }
+    pub fn edit_pose<T>(
+        &self,
+        w: &mut bevy_ecs::world::World,
+        handle: &str,
+        edit: crate::transforms::PoseEdit,
+        mut sync: impl FnMut(&bevy_ecs::world::World, &[bevy_ecs::entity::Entity]) -> Result<T>,
+    ) -> Result<T> {
+        let e = self.resolve(w, handle)?;
+        let local = w.get::<crate::scene::Node>(e).context("节点已移除")?.local;
+        let next = edit.matrix(local)?;
+        self.begin(w, e)?;
+        let result = self.preview(w, next).and_then(|ids| sync(w, &ids));
+        match result {
+            Ok(status) => {
+                self.commit(w)?;
+                Ok(status)
+            }
+            Err(err) => {
+                let ids = self.cancel(w)?;
+                sync(w, &ids)?;
+                Err(err)
+            }
+        }
+    }
+}
 pub struct Trace {
     lights: Vec<u32>,
     bindings: Option<crate::native::InstanceBindings>,
@@ -539,25 +688,7 @@ impl Trace {
                 objects: Default::default(),
             });
         ensure!(b.world == w.id(), "相机文档不匹配");
-        if active_camera(w).is_none() {
-            let global = cam.world_matrix();
-            let entity = w
-                .spawn((
-                    crate::scene::Node {
-                        source_index: usize::MAX,
-                        parent: None,
-                        local: global,
-                        global,
-                    },
-                    crate::native::Label("活动相机".into()),
-                ))
-                .id();
-            w.insert_resource(ViewCamera {
-                entity,
-                last: cam,
-                last_world: global,
-            });
-        }
+        crate::transforms::Transforms.attach_camera(w, cam);
         self.refresh_tree(w);
         Ok(())
     }
@@ -567,48 +698,10 @@ impl Trace {
         w: &mut bevy_ecs::world::World,
         cam: Orbit,
     ) -> Result<bool> {
-        let Some(c) = w.get_resource::<ViewCamera>() else {
-            return Ok(false);
-        };
-        if c.last == cam {
-            return Ok(false);
-        }
-        let changed = c.last.world_matrix() != cam.world_matrix();
-        // 只把导航旋转增量施加到线性基，保留实体的缩放及继承的剪切。
-        let mut pose = c.last_world;
-        if changed {
-            if c.last.rotation() != cam.rotation() {
-                let delta = cam.rotation() * c.last.rotation().conjugate();
-                pose = glam::Mat4::from_quat(delta.normalize()) * pose;
-            }
-            pose.w_axis = cam.eye().extend(1.);
-            api.navigate_leaf(w, c.entity, pose)?;
-        }
-        let mut state = w.resource_mut::<ViewCamera>();
-        state.last = cam;
-        if changed {
-            state.last_world = pose;
-        }
-        Ok(changed)
+        api.navigation(w, cam)
     }
-    /// 实体编辑后把世界刚性基交回导航器，焦距和轨道距离由镜头保留。
     pub fn pull_camera(&self, w: &mut bevy_ecs::world::World, cam: &mut Orbit) -> Result<bool> {
-        let Some(id) = active_camera(w) else {
-            return Ok(false);
-        };
-        let global = w
-            .get::<crate::scene::Node>(id)
-            .context("相机已删除")?
-            .global;
-        let mut state = w.resource_mut::<ViewCamera>();
-        if state.last_world == global {
-            return Ok(false);
-        }
-        let (eye, q) = camera_frame(global)?;
-        *cam = cam.with_pose(eye, q, cam.distance())?;
-        state.last = *cam;
-        state.last_world = global;
-        Ok(true)
+        crate::transforms::Transforms.pull_camera(w, cam)
     }
     pub fn attach_lights(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
         if self.lights.is_empty() {
@@ -631,19 +724,27 @@ impl Trace {
         Ok(())
     }
     /// 单选、属性刷新直接读组件；分页仅用于外部枚举。
-    pub fn transform_row(&self,w:&bevy_ecs::world::World,e:bevy_ecs::entity::Entity)->Option<TransformRow>{
-        let b=self.bindings.as_ref()?;if b.world!=w.id(){return None;}
-        let n=w.get::<crate::scene::Node>(e)?;let label=w.get::<crate::native::Label>(e);
-        let kind=b.transform_kind(e,w.get::<RigLight>(e).is_some(),active_camera(w))?;
-        Some(TransformRow{
-                    parent: n.parent.map(|p| p.to_bits().to_string()),
-                    entity: e.to_bits().to_string(),
-                    name: label.map(|l| l.0.to_string()),
-                    kind,
-                    position: n.local.w_axis.truncate().to_array(),
-                    world_position: n.global.w_axis.truncate().to_array(),
-                    local_matrix: n.local.to_cols_array(),
-                })
+    pub fn transform_row(
+        &self,
+        w: &bevy_ecs::world::World,
+        e: bevy_ecs::entity::Entity,
+    ) -> Option<TransformRow> {
+        let b = self.bindings.as_ref()?;
+        if b.world != w.id() {
+            return None;
+        }
+        let n = w.get::<crate::scene::Node>(e)?;
+        let label = w.get::<crate::native::Label>(e);
+        let kind = b.transform_kind(e, w.get::<RigLight>(e).is_some(), active_camera(w))?;
+        Some(TransformRow {
+            parent: n.parent.map(|p| p.to_bits().to_string()),
+            entity: e.to_bits().to_string(),
+            name: label.map(|l| l.0.to_string()),
+            kind,
+            position: n.local.w_axis.truncate().to_array(),
+            world_position: n.global.w_axis.truncate().to_array(),
+            local_matrix: n.local.to_cols_array(),
+        })
     }
     /// 字符串句柄保留实体代次，不经过 JSON 浮点数。仅列出本次渲染实际绑定的节点。
     pub fn transform_page(
@@ -820,23 +921,9 @@ impl Trace {
                     .is_some(),
             "实体未绑定"
         );
-        let local = w.get::<crate::scene::Node>(e).context("节点已移除")?.local;
-        let next = edit.matrix(local)?;
-        api.begin(w, e)?;
-        let result = api
-            .preview(w, next)
-            .and_then(|ids| self.sync_transforms(w, &ids));
-        match result {
-            Ok(status) => {
-                api.commit(w)?;
-                Ok(status)
-            }
-            Err(err) => {
-                let ids = api.cancel(w)?;
-                self.sync_transforms(w, &ids)?;
-                Err(err)
-            }
-        }
+        api.edit_pose(w, handle, edit, |source, ids| {
+            self.sync_transforms(source, ids)
+        })
     }
     /// 批量提交一次；返回实际写入数量和 ThreeRT 是否发生结构重建。
     pub fn sync_transforms(

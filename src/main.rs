@@ -150,8 +150,8 @@ if win.draw(v,|ui|{if let Some(t)=tree{if let Some(id)=o.model.show(ui,t){select
 fn select_node(&mut self,id:bevy_ecs::entity::Entity)->anyhow::Result<bool>{
 let (Some(v),Some(m))=(&mut self.view,&mut self.active)else{return Ok(false)};let w=&mut m._document.world;anyhow::ensure!(!w.contains_resource::<gizmos::Gesture>(),"请先结束拖动");
 self.trees.select(w,id)?;let tree=self.trees.get(w);let o=&mut self.outliner;if o.stamp!=Some((m.id,tree.revision)){o.model.invalidate();o.stamp=Some((m.id,tree.revision));}o.model.reveal(tree,id);if let Some(win)=&o.window{win.window.request_redraw();}
-let row=v.trace.as_ref().and_then(|t|t.transform_row(w,id));let editable=row.is_some();if let Some(p)=&mut v.panel{p.transform.focus_entity(row);v.window.request_redraw();}Ok(editable)}
-fn pick_node(&mut self,document:u64,pixel:[f32;2],select:bool)->anyhow::Result<Option<(rayweft_view::picking::Hit,bool)>>{let m=self.active.as_mut().ok_or_else(||anyhow::anyhow!("等待场景"))?;anyhow::ensure!(m.id==document&&!self.loading,"文档已切换");let v=self.view.as_ref().ok_or_else(||anyhow::anyhow!("等待视口"))?;let s=v.window.inner_size();let w=&mut m._document.world;let Some(hit)=self.picking.pixel(w,m.camera,[s.width,s.height],pixel)?else{return Ok(None)};let editable=if select{self.select_node(hit.entity)?}else{v.trace.as_ref().is_some_and(|t|t.transform_row(w,hit.entity).is_some())};Ok(Some((hit,editable)))}}
+let row=self.transforms.transform_row(w,id);let editable=row.is_some();if let Some(p)=&mut v.panel{p.transform.focus_entity(row);v.window.request_redraw();}Ok(editable)}
+fn pick_node(&mut self,document:u64,pixel:[f32;2],select:bool)->anyhow::Result<Option<(rayweft_view::picking::Hit,bool)>>{let m=self.active.as_mut().ok_or_else(||anyhow::anyhow!("等待场景"))?;anyhow::ensure!(m.id==document&&!self.loading,"文档已切换");let v=self.view.as_ref().ok_or_else(||anyhow::anyhow!("等待视口"))?;let s=v.window.inner_size();let w=&mut m._document.world;let Some(hit)=self.picking.pixel(w,m.camera,[s.width,s.height],pixel)?else{return Ok(None)};let editable=if select{self.select_node(hit.entity)?}else{self.transforms.transform_row(w,hit.entity).is_some()};Ok(Some((hit,editable)))}}
 struct App {
     picking:Arc<rayweft_view::picking::Picking>,
     trees:Arc<rayweft_view::hierarchy::Trees>,outliner:outliner::Outliner,
@@ -390,10 +390,8 @@ impl App {
         let (Some(view), Some(model)) = (&mut self.view, &self.active) else {
             return;
         };
-        if self.tracing
-            || (self.smoke && !self.rt_smoke)
-            || (self.parked.is_none() && !view.enabled)
-        {
+        // 显示模式不拥有设备生命周期；首帧后准备管线，允许稍后切换。
+        if self.tracing || (self.smoke && !self.rt_smoke) {
             return;
         }
         if self.parked.is_none() && view.gpu.is_none() {
@@ -500,7 +498,7 @@ impl App {
         };
         let Some(Loaded {
             native,
-            document,
+            mut document,
             raster,
             path,
             image_count: _,
@@ -533,6 +531,7 @@ impl App {
         if let Some(b) = &self.materials.bridge {
             b.clear();
         }
+self.transforms.attach_camera(&mut document.world,camera);
         self.active = Some(ActiveModel {
             id: self.generation,
             path: path.clone(),
@@ -546,7 +545,7 @@ impl App {
         self.first = true;
         self.rt_frames = 0;
         view.cancel_shot("模型已切换");
-        if let Some(old) = view.trace.take() {
+        if let Some(old) = view.trace.take().or_else(||view.detached.take()) {
             self.parked = Some(old);
         }
         view.window.set_instance_title(&format!(
@@ -678,7 +677,6 @@ impl ApplicationHandler<Message> for App {
                     if let Some(msg) = &err {
                         view.window.set_instance_title(msg);
                     } else if target.is_some() {
-                        view.enabled = true;
                         view.window.set_instance_title("已替换固有色贴图");
                     }
                     if let Some(p) = &mut view.panel {
@@ -739,7 +737,8 @@ impl ApplicationHandler<Message> for App {
                             self.model_error(el, e);
                             return;
                         }
-                        view.trace = Some(trace);
+if let Err(e)=view.attach_scene(trace,&model._document.world,model.native.is_some()){self.model_error(el,e);return;}
+if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模型未绑定节点，光追出图已停用");view.invalidate();return;}
                         if let Some(panel)=&mut view.panel {
                             panel.transform.refresh=panel.transform.open;
                         }
@@ -1074,13 +1073,7 @@ impl ApplicationHandler<Message> for App {
                     && !event.repeat
                     && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("r")) =>
             {
-                if view.trace.is_some() {
-                    view.enabled = !view.enabled;
-                    view.invalidate();
-                    let mode = if view.enabled { "RT" } else { "Preview" };
-                    view.window.set_instance_title(&format!("{} · {mode}", model.title));
-                    view.window.request_redraw();
-                }
+if let Err(e)=view.set_display(!view.enabled,&model.title){view.window.set_instance_title(&e.to_string());}
             }
             WindowEvent::KeyboardInput { event, .. }
                 if self.ctrl
@@ -1132,7 +1125,7 @@ impl ApplicationHandler<Message> for App {
                     return;
                 }
                 match button {
-                    MouseButton::Left=>{self.pointer.rotate=pressed;if pressed{if self.outliner.window.is_some()||view.panel.as_ref().is_some_and(|p|p.transform.open){self.pointer.click=self.pointer.last;}}else if let Some(p)=self.pointer.click.take(){let doc=model.id;if let Err(e)=self.pick_node(doc,[p.x as f32,p.y as f32],true){eprintln!("场景选物：{e}");}return;}}
+                    MouseButton::Left=>{self.pointer.rotate=pressed;if pressed{{self.pointer.click=self.pointer.last;}}else if let Some(p)=self.pointer.click.take(){let doc=model.id;if let Err(e)=self.pick_node(doc,[p.x as f32,p.y as f32],true){eprintln!("场景选物：{e}");}return;}}
                     MouseButton::Right => self.pointer.pan = pressed,
                     _ => {}
                 }

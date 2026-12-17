@@ -39,13 +39,15 @@ pub struct Viewport {
     enhancement_failure: Option<Arc<str>>,
     pub panel: Option<crate::panel::Panel>,
     pub window: Arc<Window>,
-    pub(crate) adapter:w::Adapter,
+    pub(crate) adapter: w::Adapter,
     pub(crate) instance: w::Instance,
     pub(crate) device: w::Device,
     pub(crate) queue: w::Queue,
     pub gpu: Option<Gpu>,
     pub transfer_gate: Option<Arc<std::sync::Mutex<()>>>,
     pub trace: Option<Box<Trace>>,
+    pub detached: Option<Box<Trace>>,
+    dirty: std::collections::HashSet<bevy_ecs::entity::Entity>,
     pub enabled: bool,
     last_camera: Option<Orbit>,
     pub samples: u32,
@@ -103,7 +105,7 @@ impl Viewport {
             panel: None,
             shot: None,
             window,
-            adapter:gpu.adapter.clone(),
+            adapter: gpu.adapter.clone(),
             device: gpu.device.clone(),
             queue: gpu.queue.clone(),
             instance: gpu.instance.clone(),
@@ -119,6 +121,8 @@ impl Viewport {
             enhancement_document: None,
             enhancement_failure: None,
             trace: None,
+            detached: None,
+            dirty: Default::default(),
             presenter: None,
             surface,
             config,
@@ -277,6 +281,17 @@ impl Viewport {
         self.samples = 0;
         self.window.request_redraw();
     }
+    pub fn set_display(&mut self, rt: bool, title: &str) -> Result<()> {
+        use crate::window_group::InstanceTitle;
+        anyhow::ensure!(self.shot.is_none(), "正在出图");
+        anyhow::ensure!(!rt || !self.raster_only(), "单体模型没有逐节点光追绑定");
+        anyhow::ensure!(!rt || self.trace.is_some(), "光追尚不可用");
+        self.enabled = rt;
+        self.invalidate();
+        let mode = if rt { "RT" } else { "Preview" };
+        self.window.set_instance_title(&format!("{title} · {mode}"));
+        Ok(())
+    }
     pub fn invalidate(&mut self) {
         self.cancel_shot("场景或画幅改变，已取消出图");
         self.samples = 0;
@@ -302,6 +317,7 @@ impl Viewport {
         drop(self.enhancement.take());
         drop(self.parked.take());
         drop(self.trace.take());
+        drop(self.detached.take());
         if log {
             println!("scene_dropped={:?}", start.elapsed());
         }
@@ -369,9 +385,81 @@ impl Viewport {
         }
         Ok(())
     }
+    /// 未就绪时只记变更句柄，异步管线完成后始终读取最新世界矩阵。
+    pub fn sync_nodes(
+        &mut self,
+        w: &bevy_ecs::world::World,
+        ids: &[bevy_ecs::entity::Entity],
+        native: bool,
+    ) -> Result<(usize, bool)> {
+        let mesh = self.mesh.as_ref().context("文档没有光栅快照")?;
+        let mut lights = Vec::new();
+        for &id in ids {
+            w.get::<rayweft_view::scene::Node>(id)
+                .context("失效的变换实体")?;
+            if !native && w.get::<rayweft_view::trace::RigLight>(id).is_some() {
+                lights.push(id);
+            }
+        }
+        let trace = self.trace.as_mut().or(self.detached.as_mut());
+        let status = match trace {
+            Some(t) if native => t.sync_transforms(w, ids)?,
+            Some(t) if !lights.is_empty() => t.sync_transforms(w, &lights)?,
+            _ => (0, false),
+        };
+        let pending = native && self.trace.is_none();
+        let count = mesh.update_instances(&self.queue, w, ids, |id, moved| {
+            if pending || !native {
+                if moved {
+                    self.dirty.insert(id);
+                } else {
+                    self.dirty.remove(&id);
+                }
+            }
+        });
+        // 单体模型没有逐实例绑定。隔离旧管线（包括出图入口），撤销回原姿态时恢复。
+        if !native {
+            self.reconcile_model();
+        }
+        Ok((
+            if native {
+                status.0.max(count)
+            } else {
+                status.0 + count
+            },
+            status.1,
+        ))
+    }
+    pub fn reconcile_model(&mut self) {
+        if !self.dirty.is_empty() {
+            if self.trace.is_some() {
+                self.detached = self.trace.take();
+            }
+        } else if self.detached.is_some() {
+            self.trace = self.detached.take();
+        }
+    }
+    pub fn raster_only(&self) -> bool {
+        self.detached.is_some()
+    }
+    pub fn attach_scene(
+        &mut self,
+        mut t: Box<Trace>,
+        w: &bevy_ecs::world::World,
+        native: bool,
+    ) -> Result<()> {
+        if native && !self.dirty.is_empty() {
+            t.sync_transforms(w, &self.dirty.iter().copied().collect::<Vec<_>>())?;
+            self.dirty.clear();
+        }
+        self.trace = Some(t);
+        self.reconcile_model();
+        Ok(())
+    }
     pub fn upload(&mut self, data: &RasterData) -> Result<()> {
         let mesh = Mesh::from_snapshot(&self.device, data)?;
         self.mesh = Some(mesh);
+        self.dirty.clear();
         self.window.request_redraw();
         Ok(())
     }

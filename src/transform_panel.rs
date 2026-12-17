@@ -254,8 +254,6 @@ impl Editor {
                             self.pending = Some(Action::History(true));
                         }
                     });
-                } else {
-                    ui.label("等待光追就绪或载入带原生网格、灯具的场景");
                 }
                 if let Some(error) = &self.error {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);

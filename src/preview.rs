@@ -8,6 +8,7 @@ pub struct Mesh {
     vertices: w::Buffer,
     indices: w::Buffer,
     instances: w::Buffer,
+    slots: std::collections::HashMap<bevy_ecs::entity::Entity, (usize, [[f32; 4]; 4])>,
     batches: Vec<Batch>,
     pub textures: std::collections::HashMap<usize, w::BindGroup>,
 }
@@ -26,13 +27,57 @@ impl Mesh {
         )
     }
     pub fn from_snapshot(device: &w::Device, data: &RasterData) -> Result<Self> {
-        Self::upload_parts(
+        ensure!(
+            data.entities.len() == data.transforms.len(),
+            "实例映射与矩阵数量不符"
+        );
+        let mut mesh = Self::upload_parts(
             device,
             &data.vertices,
             &data.indices,
             &data.transforms,
             data.batches.clone(),
-        )
+        )?;
+        mesh.slots = data
+            .entities
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, (i, data.transforms[i])))
+            .collect();
+        Ok(mesh)
+    }
+    /// 只上传变更实例。按原始批次槽位排序，连续区间合并为一次写入。
+    pub fn update_instances(
+        &self,
+        queue: &w::Queue,
+        source: &bevy_ecs::world::World,
+        ids: &[bevy_ecs::entity::Entity],
+        mut changed: impl FnMut(bevy_ecs::entity::Entity, bool),
+    ) -> usize {
+        let mut writes = Vec::new();
+        for &id in ids {
+            if let Some(&(slot, initial)) = self.slots.get(&id) {
+                let global = source
+                    .get::<crate::scene::Node>(id)
+                    .expect("已校验变换节点")
+                    .global
+                    .to_cols_array_2d();
+                changed(id, initial != global);
+                writes.push((slot, global));
+            }
+        }
+        writes.sort_unstable_by_key(|p| p.0);
+        let mut data = Vec::new();
+        for run in writes.chunk_by(|a, b| a.0 + 1 == b.0) {
+            data.clear();
+            data.extend(run.iter().map(|p| p.1));
+            queue.write_buffer(
+                &self.instances,
+                (run[0].0 * std::mem::size_of::<glam::Mat4>()) as u64,
+                bytemuck::cast_slice(&data),
+            );
+        }
+        writes.len()
     }
     fn upload_parts(
         device: &w::Device,
@@ -78,6 +123,7 @@ impl Mesh {
                 bytemuck::cast_slice(instances),
                 w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
             )?,
+            slots: Default::default(),
             textures: Default::default(),
         })
     }

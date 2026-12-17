@@ -128,7 +128,33 @@ let rev=t.revision;
 let editable=select.map(|id|app.select_node(id)).transpose()?;
 let o=&mut app.outliner;if let Some(open)=p.open{o.request=Some(open);}Ok(Output::Json(json!({"document":p.document,"open":o.window.is_some(),"frames":o.frames,"revision":rev,"nodes":nodes,"total":total,"editable":editable,"selected":api.selected(&app.active.as_ref().unwrap()._document.world).map(|e|e.to_bits().to_string())}))) }).await}})
 }
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RenderMode {
+    document: u64,
+    rt: bool,
+}
 fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "viewer_render_mode",
+        "切换当前文档的光栅或光追显示，不改变实体编辑权限",
+        SHARED,
+        move |p: RenderMode| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    let model = app.active.as_ref().context("等待文档")?;
+                    ensure!(p.document == model.id, "文档已切换");
+                    let v = app.view.as_mut().context("等待窗口")?;
+                    v.set_display(p.rt, &model.title)?;
+                    Ok(Output::Json(json!({"rt":v.enabled})))
+                })
+                .await
+            }
+        },
+    )?;
     let h = host.clone();
     bus.register(
         ctx,
@@ -150,6 +176,7 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             "instance":crate::window_group::instance(),"title_rgb":crate::window_group::rgb(),
             "loading":app.loading,"document":app.active.as_ref().map(|m|m.id),
             "rt":view.is_some_and(|v|v.enabled&&v.trace.is_some()),
+"raster_only":view.is_some_and(|v|v.raster_only()),
             "samples":view.map(|v|v.samples),"size":size.map(|s|[s.width,s.height]),"panel":state
         })))
     }).await
@@ -303,22 +330,19 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     bus.register(
         ctx,
         "transform_list",
-        "当前光追可编辑实体，每页 128 条，位移为父空间米制坐标",
+        "当前文档可编辑实体，每页 128 条，位移为父空间米制坐标",
         SHARED,
         move |p: Page| {
             let h = h.clone();
             async move {
                 h.ask(move |app| {
-                    ensure!(!app.loading && !app.tracing, "等待场景就绪");
                     let model = app.active.as_mut().context("等待文档")?;
-                    let trace = app
-                        .view
-                        .as_ref()
-                        .and_then(|v| v.trace.as_ref())
-                        .context("等待光追")?;
                     let offset = p.offset.unwrap_or(0);
-                    trace.navigation(&app.transforms, &mut model._document.world, model.camera)?;
-                    let mut nodes = trace.transform_page(&mut model._document.world, offset)?;
+                    app.transforms
+                        .navigation(&mut model._document.world, model.camera)?;
+                    let mut nodes = app
+                        .transforms
+                        .transform_page(&mut model._document.world, offset);
                     let next = (nodes.len() > 128).then(|| offset + 128);
                     nodes.truncate(128);
                     Ok(Output::Json(
@@ -425,25 +449,22 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
 }
 
 pub(super) fn panel_tick(app: &mut App) {
-    if let (Some(model), Some(v)) = (&mut app.active, &mut app.view)
-        && let Some(trace) = &v.trace
-        && let Some(panel) = &mut v.panel
-    {
-        if panel.transform.open {
-            panel.transform.set_handles(app.gizmos.handles());
-        }
-        match trace.navigation(&app.transforms, &mut model._document.world, model.camera) {
-            Ok(true) if panel.transform.open => panel.transform.refresh = true,
-            Err(err) => panel.transform.error = Some(err.to_string()),
-            _ => {}
+    if let Some(model) = &mut app.active {
+        let nav = app
+            .transforms
+            .navigation(&mut model._document.world, model.camera);
+        if let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            if panel.transform.open {
+                panel.transform.set_handles(app.gizmos.handles());
+            }
+            match nav {
+                Ok(true) if panel.transform.open => panel.transform.refresh = true,
+                Err(err) => panel.transform.error = Some(err.to_string()),
+                _ => {}
+            }
         }
     }
-    let ready = !app.loading
-        && !app.tracing
-        && app
-            .view
-            .as_ref()
-            .is_some_and(|v| v.enabled && v.trace.is_some() && v.shot.is_none());
+    let ready = !app.loading && app.view.as_ref().is_some_and(|v| v.shot.is_none());
     let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) else {
         return;
     };
@@ -483,11 +504,7 @@ pub(super) fn panel_tick(app: &mut App) {
     let (Some(v), Some(model)) = (&mut app.view, &mut app.active) else {
         return;
     };
-    let (Some(trace), Some(panel)) = (&v.trace, &mut v.panel) else {
-        // 等待 Traced 事件唤醒，避免空文档持续重绘。
-        if let Some(panel) = &mut v.panel {
-            panel.transform.refresh = false;
-        }
+    let Some(panel) = &mut v.panel else {
         return;
     };
     let editor = &mut panel.transform;
@@ -496,7 +513,7 @@ pub(super) fn panel_tick(app: &mut App) {
         editor.load(
             app.trees
                 .selected(w)
-                .and_then(|id| trace.transform_row(w, id)),
+                .and_then(|id| app.transforms.transform_row(w, id)),
         );
     }
 }
@@ -506,18 +523,18 @@ fn execute_transform(
     api: &rayweft_view::transforms::Transforms,
     action: Action,
 ) -> Result<Output> {
-    ensure!(!app.loading && !app.tracing, "等待场景就绪");
+    ensure!(!app.loading, "等待场景就绪");
     let model = app.active.as_mut().context("等待文档")?;
     ensure!(model.id == document, "文档已切换");
     let view = app.view.as_mut().context("等待视口")?;
-    ensure!(
-        view.enabled && view.shot.is_none(),
-        "请启用光追并等待出图结束"
-    );
-    let trace = view.trace.as_mut().context("等待光追")?;
+    ensure!(view.shot.is_none(), "请等待出图结束");
+    let native = model.native.is_some();
+    let mut sync = |source: &bevy_ecs::world::World, ids: &[bevy_ecs::entity::Entity]| {
+        view.sync_nodes(source, ids, native)
+    };
     let w = &mut model._document.world;
     if !matches!(action, Action::Drag(..) | Action::RemoteSample(..)) {
-        trace.navigation(api, w, model.camera)?;
+        api.navigation(w, model.camera)?;
     }
     let preview = matches!(
         action,
@@ -525,39 +542,57 @@ fn execute_transform(
     );
     let (updated, rebuilt) = match action {
         Action::RemoteStart(ids, rule) => {
-            app.gizmos.begin(trace, w, ids, rule, true)?;
+            app.gizmos.begin(w, ids, rule, true)?;
             let s = w.resource::<Gesture>();
             return Ok(Output::Json(
                 json!({"document":document,"session":s.session,"constraint":s.constraint}),
             ));
         }
         Action::StartDrag(ids, rule) => {
-            app.gizmos.begin(trace, w, ids, rule, false)?;
+            app.gizmos.begin(w, ids, rule, false)?;
             (0, false)
         }
-        Action::Drag(d, end) => app.gizmos.sample(trace, w, None, Some(d), end)?,
+        Action::Drag(d, end) => app.gizmos.sample(w, None, Some(d), end, &mut sync)?,
         Action::RemoteSample(session, d, end) => {
-            app.gizmos.sample(trace, w, Some(&session), d, end)?
+            app.gizmos.sample(w, Some(&session), d, end, &mut sync)?
         }
-        Action::World(handles, edit) => trace.edit_world(api, w, &handles, edit)?,
-        Action::Apply(entity, edit) => trace.edit_entity(api, w, &entity, edit)?,
+        Action::World(handles, edit) => {
+            let ids = handles
+                .iter()
+                .map(|s| api.resolve(w, s))
+                .collect::<Result<Vec<_>>>()?;
+            api.world_batch(w, &ids, edit.matrix()?, &mut sync)?
+        }
+        Action::Apply(entity, edit) => api.edit_pose(w, &entity, edit, &mut sync)?,
         Action::Reparent(entity, parent) => {
-            trace.reparent_entity(api, w, &entity, parent.as_deref())?;
+            api.reparent_handles(w, &entity, parent.as_deref())?;
             (0, false)
         }
         Action::History(redo) => {
             let ids = if redo { api.redo(w)? } else { api.undo(w)? };
-            match trace.sync_transforms(w, &ids) {
+            match sync(w, &ids) {
                 Ok(result) => result,
                 Err(e) => {
                     let restored = if redo { api.undo(w)? } else { api.redo(w)? };
-                    trace.sync_transforms(w, &restored)?;
+                    sync(w, &restored)?;
                     return Err(e);
                 }
             }
         }
     };
-    let camera_changed = trace.pull_camera(w, &mut model.camera)?;
+    let camera_changed = api.pull_camera(w, &mut model.camera)?;
+    if !native && updated > 0 {
+        use crate::window_group::InstanceTitle;
+        let mode = if view.raster_only() {
+            "光栅预览 · 单体模型未绑定节点，光追出图已停用"
+        } else if view.enabled && view.trace.is_some() {
+            "RT"
+        } else {
+            "Preview"
+        };
+        view.window
+            .set_instance_title(&format!("{} · {mode}", model.title));
+    }
     let updated = updated + usize::from(camera_changed);
     // 光度节点的纯缩放可能只改变 ECS，仍需重置倍率草稿。
     if let Some(panel) = &mut view.panel
@@ -659,11 +694,7 @@ fn inspector(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             async move {
                 h.ask(move |app| {
                     let view = app.view.as_mut().context("等待窗口")?;
-                    ensure!(view.trace.is_some(), "等待光追");
                     let ui = view.panel.as_mut().context("等待面板")?;
-                    if p.open {
-                        ui.open = false;
-                    }
                     ui.material.open = p.open;
                     ui.material.cancel();
                     ui.material.picking = p.open && p.picking;

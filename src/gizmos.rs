@@ -1,5 +1,5 @@
 //! 可插拔的世界平移约束。插件贡献算法，文档保存当前会话，输入源仅提交总位移。
-use crate::{trace::Trace, transforms::Transforms};
+use crate::transforms::Transforms;
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::prelude::{Resource, World};
 use cordis::{Context, Plugin, Service};
@@ -210,7 +210,6 @@ impl Gizmos {
     }
     pub fn begin(
         &self,
-        t: &mut Trace,
         w: &mut World,
         entities: Vec<String>,
         constraint: String,
@@ -219,7 +218,7 @@ impl Gizmos {
         ensure!(!entities.is_empty(), "请至少选择一个实体");
         ensure!(!w.contains_resource::<Gesture>(), "已有拖动会话");
         let rule = self.resolve(&constraint)?;
-        t.start_world_drag(&self.api, w, &entities)?;
+        let ids=entities.iter().map(|s|bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄")).collect::<Result<Vec<_>>>()?;self.api.begin_world(w,&ids)?;
         let session = remote.then(|| self.next.fetch_add(1, Ordering::Relaxed).to_string());
         w.insert_resource(Gesture {
             session,
@@ -231,14 +230,13 @@ impl Gizmos {
         Ok(())
     }
     // 会话持有按下时的规则快照：卸载只影响新手势。提交已投影的结果，不重复执行非幂等插件。
-    pub fn sample(
+    pub fn sample<T>(
         &self,
-        t: &mut Trace,
         w: &mut World,
         owner: Option<&str>,
         d: Option<[f32; 3]>,
         finish: Option<bool>,
-    ) -> Result<(usize, bool)> {
+        sync:impl FnMut(&World,&[bevy_ecs::entity::Entity])->Result<T>,)->Result<T>{
         let s = w.get_resource::<Gesture>().context("拖动已结束")?;
         ensure!(s.session.as_deref() == owner, "拖动会话不匹配");
         let offset = match (finish, d) {
@@ -247,7 +245,7 @@ impl Gizmos {
             _ => s.offset,
         };
         ensure!(offset.iter().all(|x| x.is_finite()), "位移必须有限");
-        let out = t.drag_world(&self.api, w, offset, finish)?;
+        let out=self.api.preview_world(w,glam::Mat4::from_translation(offset.into()),sync)?;if let Some(commit)=finish{self.api.finish_world(w,commit)?;}
         if finish.is_some() {
             w.remove_resource::<Gesture>();
         } else {
@@ -295,6 +293,16 @@ mod tests {
         let _g = mount!(GizmoPlugin);
         let standard = mount!(TranslationHandles);
         let api = ctx.try_service::<Gizmos>()?;
+        // 仅挂载编辑服务；没有窗口、GPU、Trace 或材质插件。
+        let mut w=World::new();let id=w.spawn(crate::scene::Node{source_index:0,parent:None,local:glam::Mat4::IDENTITY,global:glam::Mat4::IDENTITY}).id();
+        let ids=vec![id.to_bits().to_string()];let read=|w:&World|w.get::<crate::scene::Node>(id).unwrap().global.w_axis.truncate();
+        for commit in [false,true]{
+            api.begin(&mut w,ids.clone(),"xz".into(),false)?;
+            let changes=api.sample(&mut w,None,Some([1.,4.,-2.]),None,|_,changes|Ok(changes.to_vec()))?;
+            assert_eq!(changes,[id]);assert_eq!(read(&w),glam::Vec3::new(1.,0.,-2.));
+            api.sample(&mut w,None,None,Some(commit),|_,_|Ok(()))?;assert!(!w.contains_resource::<Gesture>());
+            if commit{api.api.undo(&mut w)?;}assert_eq!(read(&w),glam::Vec3::ZERO);
+        }
         let grid = mount!(Grid);
         let before = api.handles();
         assert!(before.iter().any(|h| h.name == "grid"));

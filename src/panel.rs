@@ -112,7 +112,7 @@ impl Panel {
         if self.transform.handle_event(
             self.state.egui_ctx(),
             event,
-            self.tools.hdr_ready && !self.material.picking && self.photo.progress.is_none(),
+            !self.material.picking && self.photo.progress.is_none(),
         ) {
             window.request_redraw();
             return true;
@@ -221,9 +221,6 @@ impl Panel {
                                     .clicked()
                             {
                                 self.material.open = !self.material.open;
-                                if self.material.open {
-                                    self.open = false;
-                                }
                             }
                             if ui
                                 .selectable_label(self.transform.open, "实体变换")
@@ -260,9 +257,6 @@ impl Panel {
                             }
                             if ui.selectable_label(self.open, "环境参数  H").clicked() {
                                 self.open = !self.open;
-                                if self.open {
-                                    self.material.open = false;
-                                }
                             }
                         });
                     });
@@ -270,9 +264,9 @@ impl Panel {
             self.transform.show(root.ctx());
             self.transform.overlay(
                 root.ctx(),
-                self.tools.frame_args.filter(|_| {
-                    self.tools.hdr_ready && !self.material.picking && self.photo.progress.is_none()
-                }),
+                self.tools
+                    .frame_args
+                    .filter(|_| !self.material.picking && self.photo.progress.is_none()),
             );
             if let Some((layer, rt)) = materials {
                 self.material.show(root.ctx(), layer, rt);
