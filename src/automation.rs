@@ -208,7 +208,7 @@ fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         },
     )?;
     let h = host.clone();
-    bus.register(ctx,"transform_drag_status","列出已装载约束、当前拖动、会话与偏移",SHARED,move|p:DragStatus|{let h=h.clone();let api=api.clone();async move{h.ask(move|app|{let m=app.active.as_ref().context("等待文档")?;ensure!(m.id==p.document,"文档已切换");Ok(Output::Json(json!({"document":m.id,"constraints":api.names(),"drag":m._document.world.get_resource::<Gesture>()}))) }).await}})?;
+    bus.register(ctx,"transform_drag_status","列出已装载约束、当前拖动、会话与偏移",SHARED,move|p:DragStatus|{let h=h.clone();let api=api.clone();async move{h.ask(move|app|{let m=app.active.as_ref().context("等待文档")?;ensure!(m.id==p.document,"文档已切换");Ok(Output::Json(json!({"document":m.id,"constraints":api.names(),"handles":api.handles().as_ref(),"drag":m._document.world.get_resource::<Gesture>()}))) }).await}})?;
     let h = host.clone();
     bus.register(
         ctx,
@@ -385,6 +385,9 @@ pub(super) fn panel_tick(app: &mut App) {
         && let Some(trace) = &v.trace
         && let Some(panel) = &mut v.panel
     {
+        if panel.transform.open {
+            panel.transform.set_handles(app.gizmos.handles());
+        }
         match trace.navigation(&app.transforms, &mut model._document.world, model.camera) {
             Ok(true) if panel.transform.open => panel.transform.refresh = true,
             Err(err) => panel.transform.error = Some(err.to_string()),

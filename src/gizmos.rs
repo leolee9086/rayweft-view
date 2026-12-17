@@ -13,7 +13,7 @@ use std::{
 type Rule = Arc<dyn Fn([f32; 3]) -> Result<[f32; 3]> + Send + Sync>;
 pub struct Gizmos {
     api: Arc<Transforms>,
-    rules: RwLock<BTreeMap<String, Rule>>,
+    rules: RwLock<Registry>,
     next: AtomicU64,
 }
 impl Service for Gizmos {
@@ -54,16 +54,8 @@ impl Plugin for TranslationHandles {
     }
     async fn apply(&self, ctx: Context, _: &()) -> Result<(), Self::ApplyError> {
         let api = ctx.try_service::<Gizmos>().map_err(std::io::Error::other)?;
-        for (name, mask) in [
-            ("x", 1),
-            ("y", 2),
-            ("z", 4),
-            ("xy", 3),
-            ("xz", 5),
-            ("yz", 6),
-            ("free", 7),
-        ] {
-            api.register(&ctx, name, move |d| {
+        for (spec, mask) in Self::specs() {
+            api.register_handle(&ctx, spec, move |d| {
                 Ok(std::array::from_fn(|i| {
                     if mask & (1 << i) != 0 { d[i] } else { 0. }
                 }))
@@ -82,36 +74,138 @@ pub struct Gesture {
     #[serde(skip)]
     rule: Rule,
 }
+/// 插件以世界向量声明约束几何；视口投影、拾取和拖动共用同一份描述。
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shape3 {
+    Arrow([f32; 3]),
+    Plane { u: [f32; 3], v: [f32; 3] },
+    Center,
+}
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct HandleSpec {
+    pub name: String,
+    pub shape: Shape3,
+    pub rgb: [u8; 3],
+    pub size: f32,
+}
+impl HandleSpec {
+    pub fn new(name: &str, shape: Shape3, rgb: [u8; 3], size: f32) -> Self {
+        Self {
+            name: name.into(),
+            shape,
+            rgb,
+            size,
+        }
+    }
+    fn validate(&self) -> Result<()> {
+        let unit = |a: [f32; 3]| glam::Vec3::from(a).is_normalized();
+        ensure!(self.size.is_finite() && self.size > 0., "手柄大小无效");
+        ensure!(
+            match self.shape {
+                Shape3::Arrow(a) => unit(a),
+                Shape3::Plane { u, v } =>
+                    unit(u) && unit(v) && glam::Vec3::from(u).dot(v.into()).abs() < 1e-5,
+                Shape3::Center => true,
+            },
+            "手柄需要正交单位向量"
+        );
+        Ok(())
+    }
+}
+#[derive(Default)]
+struct Registry {
+    entries: BTreeMap<String, (Rule, Option<HandleSpec>)>,
+    handles: Arc<[HandleSpec]>,
+}
+impl Registry {
+    fn rebuild(&mut self) {
+        self.handles = self
+            .entries
+            .values()
+            .filter_map(|(_, h)| h.clone())
+            .collect();
+    }
+}
+impl TranslationHandles {
+    pub fn specs() -> [(HandleSpec, u8); 7] {
+        let [x, y, z] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        use Shape3::*;
+        [
+            (HandleSpec::new("x", Arrow(x), [239, 56, 53], 92.), 1),
+            (HandleSpec::new("y", Arrow(y), [121, 218, 32], 92.), 2),
+            (HandleSpec::new("z", Arrow(z), [28, 143, 255], 92.), 4),
+            (
+                HandleSpec::new("xy", Plane { u: x, v: y }, [255, 208, 18], 92.),
+                3,
+            ),
+            (
+                HandleSpec::new("xz", Plane { u: z, v: x }, [230, 24, 165], 92.),
+                5,
+            ),
+            (
+                HandleSpec::new("yz", Plane { u: y, v: z }, [0, 221, 230], 92.),
+                6,
+            ),
+            (HandleSpec::new("free", Center, [235; 3], 7.), 7),
+        ]
+    }
+}
 impl Gizmos {
+    pub fn handles(&self) -> Arc<[HandleSpec]> {
+        self.rules.read().unwrap().handles.clone()
+    }
+    pub fn register_handle(
+        self: &Arc<Self>,
+        ctx: &Context,
+        spec: HandleSpec,
+        rule: impl Fn([f32; 3]) -> Result<[f32; 3]> + Send + Sync + 'static,
+    ) -> Result<()> {
+        spec.validate()?;
+        self.add(ctx, &spec.name.clone(), Some(spec), Arc::new(rule))
+    }
     pub fn register(
         self: &Arc<Self>,
         ctx: &Context,
         name: &str,
         rule: impl Fn([f32; 3]) -> Result<[f32; 3]> + Send + Sync + 'static,
     ) -> Result<()> {
+        self.add(ctx, name, None, Arc::new(rule))
+    }
+    fn add(
+        self: &Arc<Self>,
+        ctx: &Context,
+        name: &str,
+        handle: Option<HandleSpec>,
+        rule: Rule,
+    ) -> Result<()> {
         ensure!(!name.trim().is_empty(), "约束名为空");
         let name = name.to_owned();
         let weak = Arc::downgrade(self);
         let mut rules = self.rules.write().unwrap();
-        ensure!(!rules.contains_key(&name), "约束已注册：{name}");
+        ensure!(!rules.entries.contains_key(&name), "约束已注册：{name}");
         let key = name.clone();
         ctx.effect_sync(move || {
             if let Some(api) = weak.upgrade() {
-                api.rules.write().unwrap().remove(&key);
+                let mut reg = api.rules.write().unwrap();
+                reg.entries.remove(&key);
+                reg.rebuild();
             }
         })?;
-        rules.insert(name, Arc::new(rule));
+        rules.entries.insert(name, (rule, handle));
+        rules.rebuild();
         Ok(())
     }
     pub fn names(&self) -> Vec<String> {
-        self.rules.read().unwrap().keys().cloned().collect()
+        self.rules.read().unwrap().entries.keys().cloned().collect()
     }
     fn resolve(&self, name: &str) -> Result<Rule> {
         self.rules
             .read()
             .unwrap()
+            .entries
             .get(name)
-            .cloned()
+            .map(|(rule, _)| rule.clone())
             .context("约束未注册或已卸载")
     }
     pub fn begin(
@@ -177,7 +271,11 @@ mod tests {
         async fn apply(&self, c: Context, _: &()) -> Result<(), Self::ApplyError> {
             c.try_service::<Gizmos>()
                 .map_err(std::io::Error::other)?
-                .register(&c, "grid", |d| Ok(d.map(f32::round)))
+                .register_handle(
+                    &c,
+                    HandleSpec::new("grid", Shape3::Arrow([-1., 0., 0.]), [255, 123, 3], 105.),
+                    |d| Ok(d.map(f32::round)),
+                )
                 .map_err(std::io::Error::other)
         }
     }
@@ -198,12 +296,17 @@ mod tests {
         let standard = mount!(TranslationHandles);
         let api = ctx.try_service::<Gizmos>()?;
         let grid = mount!(Grid);
+        let before = api.handles();
+        assert!(before.iter().any(|h| h.name == "grid"));
         let pinned = api.resolve("grid")?;
         assert_eq!(pinned([1.2, 2.7, 0.])?, [1., 3., 0.]);
         rt.block_on(grid.dispose())?;
+        assert!(!api.handles().iter().any(|h| h.name == "grid"));
+        assert_eq!(before.len(), 8);
         assert!(api.resolve("grid").is_err());
         assert_eq!(api.resolve("xz")?([1., 2., 3.])?, [1., 0., 3.]);
         rt.block_on(standard.dispose())?;
+        assert!(api.handles().is_empty());
         assert!(api.names().is_empty());
         Ok(())
     }

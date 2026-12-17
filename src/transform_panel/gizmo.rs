@@ -3,24 +3,11 @@ use super::{Action, Editor};
 use egui::{Color32 as C, Pos2, Shape, Stroke, Vec2};
 use glam::Vec3;
 use rayweft_view::camera::Orbit;
+use rayweft_view::gizmos::{HandleSpec, Shape3 as Handle};
+use std::sync::Arc;
 use winit::event::{ElementState, MouseButton, WindowEvent as E};
+#[cfg(test)]
 const AX: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
-const RGB: [C; 3] = [
-    C::from_rgb(239, 56, 53),
-    C::from_rgb(121, 218, 32),
-    C::from_rgb(28, 143, 255),
-];
-const FACE: [C; 3] = [
-    C::from_rgb(0, 221, 230),
-    C::from_rgb(230, 24, 165),
-    C::from_rgb(255, 208, 18),
-];
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Handle {
-    Axis(usize),
-    Plane(usize),
-    Free,
-}
 #[derive(Clone, Copy)]
 struct Frame {
     cam: Orbit,
@@ -46,8 +33,8 @@ impl Frame {
         let r = self.ray(p);
         let o = self.origin - self.cam.eye();
         let n = match h {
-            Handle::Axis(i) => {
-                let a = AX[i];
+            Handle::Arrow(axis) => {
+                let a = Vec3::from(axis);
                 let c = a.dot(r);
                 let d = 1. - c * c;
                 if d < 0.0025 {
@@ -56,8 +43,8 @@ impl Frame {
                 let t = (r.dot(o) - c * a.dot(o)) / d;
                 return (t > 0.).then_some(a * (t * c - a.dot(o)));
             }
-            Handle::Plane(i) => AX[i],
-            Handle::Free => self.cam.rotation() * Vec3::Z,
+            Handle::Plane { u, v } => Vec3::from(u).cross(v.into()),
+            Handle::Center => self.cam.rotation() * Vec3::Z,
         };
         let den = n.dot(r);
         if den.abs() < 0.03 {
@@ -69,23 +56,29 @@ impl Frame {
     // 同一套投影顶点用于绘制和拾取；近乎侧视的控制面省略。
     fn layout(
         self,
+        specs: &[HandleSpec],
         painter: Option<&egui::Painter>,
         pointer: Option<Pos2>,
-        hot: Option<Handle>,
-    ) -> Option<Handle> {
+        hot: Option<usize>,
+    ) -> Option<usize> {
         let c = self.project(self.origin)?;
         let depth = (self.origin - self.cam.eye()).dot(self.cam.rotation() * Vec3::NEG_Z);
-        let unit = depth * 92. / self.f;
+        let scale = depth / self.f;
         let mut best = 7.;
         let mut hit = None;
         let color = |h, base| if hot == Some(h) { C::WHITE } else { base };
-        for i in 0..3 {
-            let a = AX[(i + 1) % 3];
-            let b = AX[(i + 2) % 3];
-            let h = Handle::Plane(i);
+        for (h, spec) in specs.iter().enumerate() {
+            let Handle::Plane { u, v } = spec.shape else {
+                continue;
+            };
+            let a = Vec3::from(u);
+            let tangent_v = Vec3::from(v);
+            let unit = scale * spec.size;
+            let [r, g, b] = spec.rgb;
+            let tint = C::from_rgb(r, g, b);
             let [Some(u), Some(v), Some(w), Some(z)] =
                 [(0.22, 0.22), (0.49, 0.22), (0.49, 0.49), (0.22, 0.49)]
-                    .map(|(x, y)| self.project(self.origin + (x * a + y * b) * unit))
+                    .map(|(x, y)| self.project(self.origin + (x * a + y * tangent_v) * unit))
             else {
                 continue;
             };
@@ -103,13 +96,18 @@ impl Frame {
             if let Some(g) = painter {
                 g.add(Shape::convex_polygon(
                     pts.to_vec(),
-                    color(h, FACE[i]).gamma_multiply(0.88),
-                    Stroke::new(1., color(h, FACE[i])),
+                    color(h, tint).gamma_multiply(0.88),
+                    Stroke::new(1., color(h, tint)),
                 ));
             }
         }
-        for i in 0..3 {
-            let Some(tip) = self.project(self.origin + AX[i] * unit) else {
+        for (h, spec) in specs.iter().enumerate() {
+            let Handle::Arrow(a) = spec.shape else {
+                continue;
+            };
+            let [r, g, b] = spec.rgb;
+            let tint = C::from_rgb(r, g, b);
+            let Some(tip) = self.project(self.origin + Vec3::from(a) * scale * spec.size) else {
                 continue;
             };
             let l = tip.distance(c);
@@ -117,7 +115,6 @@ impl Frame {
                 continue;
             }
             let d = (tip - c) / l;
-            let h = Handle::Axis(i);
             if let Some(p) = pointer {
                 let q = c + d * (p - c).dot(d).clamp(0., l);
                 let dist = p.distance(q);
@@ -129,7 +126,7 @@ impl Frame {
             if let Some(g) = painter {
                 let base = tip - d * 14.;
                 let side = Vec2::new(-d.y, d.x) * 6.;
-                let col = color(h, RGB[i]);
+                let col = color(h, tint);
                 g.line_segment([c, base], Stroke::new(6., C::BLACK.gamma_multiply(0.45)));
                 g.line_segment([c, base], Stroke::new(4., col));
                 g.add(Shape::convex_polygon(
@@ -139,29 +136,33 @@ impl Frame {
                 ));
             }
         }
-        if let Some(g) = painter {
-            g.circle(
-                c,
-                7.,
-                color(Handle::Free, C::from_gray(235)),
-                Stroke::new(1.5, C::BLACK),
-            );
-        }
-        if pointer.is_some_and(|p| p.distance(c) <= 9.) {
-            return Some(Handle::Free);
+        for (h, spec) in specs.iter().enumerate() {
+            if spec.shape != Handle::Center {
+                continue;
+            }
+            let [r, g, b] = spec.rgb;
+            let tint = C::from_rgb(r, g, b);
+            if let Some(g) = painter {
+                g.circle(c, spec.size, color(h, tint), Stroke::new(1.5, C::BLACK));
+            }
+            if pointer.is_some_and(|p| p.distance(c) <= spec.size + 2.) {
+                hit = Some(h);
+            }
         }
         hit
     }
 }
 struct Grab {
     frame: Frame,
-    h: Handle,
+    h: usize,
+    specs: Arc<[HandleSpec]>,
     start: Vec3,
     offset: Vec3,
     released: bool,
 }
 #[derive(Default)]
 pub(super) struct Gizmo {
+    specs: Arc<[HandleSpec]>,
     cursor: Option<Pos2>,
     frame: Option<Frame>,
     grab: Option<Grab>,
@@ -172,14 +173,20 @@ impl Gizmo {
     }
 }
 impl Editor {
+    pub fn set_handles(&mut self, specs: Arc<[HandleSpec]>) {
+        if !Arc::ptr_eq(&specs, &self.gizmo.specs) {
+            self.gizmo.frame = None;
+            self.gizmo.specs = specs;
+        }
+    }
     fn begin_handle(&mut self, p: Pos2) -> bool {
         let Some(frame) = self.gizmo.frame else {
             return false;
         };
-        let Some(h) = frame.layout(None, Some(p), None) else {
+        let Some(h) = frame.layout(&self.gizmo.specs, None, Some(p), None) else {
             return false;
         };
-        let Some(start) = frame.point(h, p) else {
+        let Some(start) = frame.point(self.gizmo.specs[h].shape, p) else {
             return false;
         };
         let Some(row) = self.rows.get(self.selected) else {
@@ -190,16 +197,9 @@ impl Editor {
         } else {
             self.marked.iter().cloned().collect()
         };
-        self.pending = Some(Action::StartDrag(
-            ids,
-            match h {
-                Handle::Axis(i) => ["x", "y", "z"][i],
-                Handle::Plane(i) => ["yz", "xz", "xy"][i],
-                Handle::Free => "free",
-            }
-            .into(),
-        ));
+        self.pending = Some(Action::StartDrag(ids, self.gizmo.specs[h].name.clone()));
         self.gizmo.grab = Some(Grab {
+            specs: self.gizmo.specs.clone(),
             frame,
             h,
             start,
@@ -282,7 +282,7 @@ impl Editor {
         let g = ctx.layer_painter(egui::LayerId::background());
         if let Some(a) = &mut self.gizmo.grab {
             if let Some(p) = pointer
-                && let Some(q) = a.frame.point(a.h, p)
+                && let Some(q) = a.frame.point(a.specs[a.h].shape, p)
             {
                 let delta = q - a.start;
                 if delta.is_finite() {
@@ -291,7 +291,7 @@ impl Editor {
             }
             let mut draw = a.frame;
             draw.origin += a.offset;
-            draw.layout(Some(&g), None, Some(a.h));
+            draw.layout(&a.specs, Some(&g), None, Some(a.h));
             if !matches!(self.pending, Some(Action::StartDrag(..))) {
                 let delta = a.offset.to_array();
                 if a.released {
@@ -323,8 +323,8 @@ impl Editor {
             f,
             origin: row.world_position.into(),
         };
-        let hot = frame.layout(None, pointer, None);
-        frame.layout(Some(&g), None, hot);
+        let hot = frame.layout(&self.gizmo.specs, None, pointer, None);
+        frame.layout(&self.gizmo.specs, Some(&g), None, hot);
         self.gizmo.frame = Some(frame);
     }
 }
@@ -345,27 +345,49 @@ mod tests {
     #[test]
     fn perspective_hit_and_constraint() {
         let f = frame();
+        let specs = rayweft_view::gizmos::TranslationHandles::specs().map(|p| p.0);
         let length = f.cam.distance() * 92. / f.f;
         for i in 0..3 {
             let a = AX[i];
             let b = AX[(i + 1) % 3];
             let c = AX[(i + 2) % 3];
             for (h, pos, delta) in [
-                (Handle::Axis(i), a * 0.78, a * 0.4),
-                (Handle::Plane(i), (b + c) * 0.35, b * 0.13 - c * 0.07),
+                (Handle::Arrow(a.into()), a * 0.78, a * 0.4),
+                (
+                    Handle::Plane {
+                        u: b.into(),
+                        v: c.into(),
+                    },
+                    (b + c) * 0.35,
+                    b * 0.13 - c * 0.07,
+                ),
             ] {
                 let p = f.project(pos * length).unwrap();
                 let q = f.project(pos * length + delta).unwrap();
-                assert_eq!(f.layout(None, Some(p), None), Some(h));
+                assert_eq!(
+                    f.layout(&specs, None, Some(p), None)
+                        .map(|i| specs[i].shape),
+                    Some(h)
+                );
                 let d = f.point(h, q).unwrap() - f.point(h, p).unwrap();
                 assert!(d.abs_diff_eq(delta, 1e-4), "{h:?} {d:?}");
             }
         }
-        assert_eq!(f.layout(None, Some(f.center), None), Some(Handle::Free));
-        assert_eq!(f.layout(None, Some(Pos2::ZERO), None), None);
+        assert_eq!(f.layout(&specs, None, Some(f.center), None), Some(6));
+        assert_eq!(f.layout(&specs, None, Some(Pos2::ZERO), None), None);
         let mut back = f;
         back.origin = 2. * f.cam.eye();
-        assert!(back.layout(None, Some(f.center), None).is_none());
+        assert!(back.layout(&specs, None, Some(f.center), None).is_none());
+        let diag = Vec3::new(1., -1., 0.).normalize();
+        let extra = [HandleSpec::new(
+            "diag",
+            Handle::Arrow(diag.into()),
+            [180, 90, 20],
+            110.,
+        )];
+        let p = f.project(diag * length).unwrap();
+        assert_eq!(f.layout(&extra, None, Some(p), None), Some(0));
+        assert_eq!(f.layout(&[], None, Some(p), None), None);
     }
     #[test]
     fn viewport_gesture() {
@@ -374,6 +396,11 @@ mod tests {
             open: true,
             ..Default::default()
         };
+        e.set_handles(
+            rayweft_view::gizmos::TranslationHandles::specs()
+                .map(|p| p.0)
+                .into(),
+        );
         e.load(vec![super::super::TransformRow {
             entity: "5".into(),
             kind: "mesh",

@@ -106,7 +106,7 @@ cargo test --release --locked --lib photometric_receiver_motion -- --ignored --n
 ctx.try_service::<rayweft_view::gizmos::Gizmos>()?.register(&ctx, "grid", |d| Ok(d.map(f32::round)))?;
 ```
 
-注销后新拖动无法选择这条规则；在途手势保留开始时的规则到提交或取消。约束在每次采样时执行一次，提交复用最后一次投影。自定义名可以从 MCP 发现并调用；自定义手柄绘制和命中区域目前仍需前端适配。
+注销后新拖动无法选择这条规则；在途手势保留开始时的规则到提交或取消。约束在每次采样时执行一次，提交复用最后一次投影。自定义名可以从 MCP 发现并调用；Alpha 73 起，插件还可声明带拾取几何的手柄。
 
 窗口 MCP 示例（document、entity 和 session 都用实际返回值）：
 
@@ -117,3 +117,18 @@ ctx.try_service::<rayweft_view::gizmos::Gizmos>()?.register(&ctx, "grid", |d| Ok
 5. 提交后 `transform_history {"document":1,"redo":false}` 一次撤销整次拖动。
 
 验证：独立网格取整插件装卸测试，合成 winit 输入、透视拾取与失焦回滚测试，真实窗口 MCP 两轮约束拖动、错误会话拒绝、取消及提交后撤销。
+
+### Alpha 73：插件贡献可见手柄
+
+使用 `register_handle` 代替只贡献约束的 `register`。描述中的世界空间单位方向同时决定箭头投影、命中和最近点解算；平面使用两个正交单位向量。尺寸为逻辑点（箭头和平面的投影基准长度，中心为半径）。
+
+```rust
+use rayweft_view::gizmos::{Gizmos, HandleSpec, Shape3};
+let axis = glam::Vec3::new(1., -1., 0.).normalize();
+let spec = HandleSpec::new("diagonal", Shape3::Arrow(axis.into()), [246, 141, 28], 110.);
+ctx.try_service::<Gizmos>()?.register_handle(&ctx, spec, move |raw| {
+    Ok((axis * axis.dot(raw.into())).into())
+})?;
+```
+
+上例是供 Rust 插件使用的示例，并非默认第八个手柄。MCP `transform_drag_status` 返回 `handles`，与 `constraints` 按名称关联。只有约束的规则仍可通过 MCP 调用。插件装卸时更新描述快照；视口在下一次绘制读取，已开始的手势继续使用原快照。支持箭头、平面和中心三种几何，尚未开放任意自绘，实体仍从列表选取。
