@@ -14,7 +14,7 @@ impl ToolWindow {
         let window = Arc::new(
             el.create_window(
                 crate::window_group::attributes(title)
-                    .with_inner_size(winit::dpi::LogicalSize::new(365., 660.)),
+                    .with_inner_size(winit::dpi::LogicalSize::new(410., 660.)),
             )?,
         );
         let surface = v.instance.create_surface(window.clone())?;
@@ -40,13 +40,20 @@ impl ToolWindow {
             state,
         })
     }
+    pub fn context(&self) -> &egui::Context {
+        self.state.egui_ctx()
+    }
     pub fn event(&mut self, event: &WindowEvent) {
         let r = self.state.on_window_event(&self.window, event);
         if r.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             self.window.request_redraw();
         }
     }
-    pub fn draw(&mut self, v: &Viewport, show: impl FnMut(&mut egui::Ui)) -> Result<bool> {
+    pub fn draw(
+        &mut self,
+        gpu: &(wgpu::Instance, wgpu::Device, wgpu::Queue),
+        show: impl FnMut(&mut egui::Ui),
+    ) -> Result<bool> {
         use wgpu::CurrentSurfaceTexture as Frame;
         let window = &self.window;
         let s = window.inner_size();
@@ -56,14 +63,14 @@ impl ToolWindow {
         if (s.width, s.height) != (self.config.width, self.config.height) {
             self.config.width = s.width;
             self.config.height = s.height;
-            self.surface.configure(&v.device, &self.config);
+            self.surface.configure(&gpu.1, &self.config);
         }
         let t = match self.surface.get_current_texture() {
             Frame::Success(t) | Frame::Suboptimal(t) => t,
             Frame::Occluded => return Ok(false),
             Frame::Lost | Frame::Outdated => {
-                self.surface = v.instance.create_surface(window.clone())?;
-                self.surface.configure(&v.device, &self.config);
+                self.surface = gpu.0.create_surface(window.clone())?;
+                self.surface.configure(&gpu.1, &self.config);
                 window.request_redraw();
                 return Ok(false);
             }
@@ -87,13 +94,13 @@ impl ToolWindow {
             window,
             &ctx,
             output,
-            &v.device,
-            &v.queue,
+            &gpu.1,
+            &gpu.2,
             &color,
             wgpu::LoadOp::Clear(wgpu::Color::BLACK),
         );
         window.pre_present_notify();
-        v.queue.present(t);
+        gpu.2.present(t);
         Ok(true)
     }
 }

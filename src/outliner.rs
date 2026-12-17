@@ -3,10 +3,8 @@ use rayweft_view::hierarchy::Forest;
 use std::collections::HashSet;
 #[derive(Default)]
 pub struct Outliner {
-    pub window: Option<crate::tool_window::ToolWindow>,
-    pub request: Option<bool>,
+    pub open: bool,
     pub stamp: Option<(u64, u64)>,
-    pub frames: u64,
     pub model: Outline,
 }
 #[derive(Default)]

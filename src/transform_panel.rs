@@ -66,15 +66,12 @@ impl Editor {
             self.scale = [1.; 3];
         }
     }
-    pub fn show(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            return;
-        }
-        egui::Window::new("实体变换")
-            .open(&mut self.open)
-            .default_pos([16., 74.])
-            .default_width(306.)
-            .show(ctx, |ui| {
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.heading("变换");
                 ui.small("场景拖动：箭头沿轴 · 色块沿面 · 白心自由移 · Esc 取消");
                 if let Some(row) = &self.row {
                     let kind = match row.kind {
@@ -86,7 +83,7 @@ impl Editor {
                     let name = row.name.as_deref().unwrap_or("");
                     ui.strong(format!("{kind} · {name}  #{}", row.entity));
                 } else {
-                    ui.weak("请从实体树或视口选取可编辑的对象。未绑定的节点仅供查看。");
+                    ui.weak("请从实体树或视口选取可编辑的对象。");
                 }
                 if let Some(row) = &self.row {
                     ui.horizontal(|ui| {
@@ -281,9 +278,7 @@ impl Editor {
                 }
             }
         }
-        if self.refresh || self.pending.is_some() {
-            ctx.request_repaint();
-        }
+        // 主视口消费事务后显式通知属性窗，不能在等待期间自旋。
     }
 }
 
@@ -313,7 +308,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |root| editor.show(root.ctx()),
+                |root| editor.show(root),
             );
         };
         frame(&mut editor, vec![]);

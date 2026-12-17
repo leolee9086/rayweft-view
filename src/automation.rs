@@ -110,6 +110,28 @@ Ok(Output::Json(json!({"document":p.document,"hit":hit})))
 }).await}
 })
 }
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WindowCommand {
+    key: Option<String>,
+    open: Option<bool>,
+}
+fn windows(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "viewer_panels",
+        "查询独立面板及绘制次数；key 与 open 设置窗口开关，requested 为请求，open 为实际状态",
+        SHARED,
+        move |p: WindowCommand| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| Ok(Output::Json(app.panel_command(p.key.as_deref(), p.open)?)))
+                    .await
+            }
+        },
+    )
+}
 fn hierarchy(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let api = ctx.try_service::<rayweft_view::hierarchy::Trees>()?;
     let h = host.clone();
@@ -126,7 +148,7 @@ let nodes=rows.iter().skip(offset).take(128).map(|id|{let n=&t.nodes[id];json!({
 let total=rows.len();
 let rev=t.revision;
 let editable=select.map(|id|app.select_node(id)).transpose()?;
-let o=&mut app.outliner;if let Some(open)=p.open{o.request=Some(open);}Ok(Output::Json(json!({"document":p.document,"open":o.window.is_some(),"frames":o.frames,"revision":rev,"nodes":nodes,"total":total,"editable":editable,"selected":api.selected(&app.active.as_ref().unwrap()._document.world).map(|e|e.to_bits().to_string())}))) }).await}})
+let o=&mut app.outliner;if let Some(open)=p.open{o.open=open;}Ok(Output::Json(json!({"document":p.document,"open":app.windows.open("tree"),"frames":app.windows.frames("tree"),"revision":rev,"nodes":nodes,"total":total,"editable":editable,"selected":api.selected(&app.active.as_ref().unwrap()._document.world).map(|e|e.to_bits().to_string())}))) }).await}})
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -499,6 +521,7 @@ pub(super) fn panel_tick(app: &mut App) {
                 }
             }
             panel.transform.error = result.err().map(|err| err.to_string());
+            app.windows.refresh("properties");
         }
     }
     let (Some(v), Some(model)) = (&mut app.view, &mut app.active) else {
@@ -515,6 +538,7 @@ pub(super) fn panel_tick(app: &mut App) {
                 .selected(w)
                 .and_then(|id| app.transforms.transform_row(w, id)),
         );
+        app.windows.refresh("properties");
     }
 }
 fn execute_transform(
@@ -807,6 +831,17 @@ pub(super) async fn install(
     ];
     let bus = ctx.try_service::<Commands>()?;
     handles.push(
+        ctx.spawn(PreparedPlugin::from_input(
+            crate::panel_host::HostPlugin,
+            (),
+        ))
+        .await?,
+    );
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(crate::panel_host::Builtins, ()))
+            .await?,
+    );
+    handles.push(
         ctx.spawn(PreparedPlugin::from_input(crate::gizmos::GizmoPlugin, ()))
             .await?,
     );
@@ -834,6 +869,7 @@ pub(super) async fn install(
     let mut providers = vec![
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
         hierarchy,
+        windows,
         pick_node,
         transforms,
         gizmos,

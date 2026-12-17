@@ -13,7 +13,7 @@ pub enum Reply {
 }
 #[derive(Default)]
 pub struct Browser {
-    open: bool,
+    pub open: bool,
     entries: Vec<Entry>,
     query: String,
     page: usize,
@@ -29,7 +29,8 @@ impl Browser {
         self.busy = true;
         self.request = Some(r);
     }
-    pub fn reply(&mut self, ctx: &egui::Context, r: anyhow::Result<Reply>) {
+pub fn release_textures(&mut self){self.images.clear();self.failed.clear();}
+pub fn reply(&mut self,ctx:Option<&egui::Context>,r:anyhow::Result<Reply>){
         self.busy = false;
         match r {
             Ok(Reply::List(v)) => {
@@ -39,6 +40,7 @@ impl Browser {
                 self.failed.clear();
             }
             Ok(Reply::Thumb(id, image)) => {
+let Some(ctx)=ctx else{self.failed.remove(&id);return;};
                 if self.images.len() >= 32 {
                     self.images.clear();
                     self.failed.clear();
@@ -60,17 +62,8 @@ impl Browser {
             }
         }
     }
-    pub fn show(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            return;
-        }
-        let mut open = self.open;
-        egui::Window::new("Poly Haven · 免费 HDR 天球")
-            .open(&mut open)
-            .default_pos([12., 66.])
-            .default_width(338.)
-            .resizable(false)
-            .show(ctx, |ui| {
+pub fn show(&mut self,ui:&mut egui::Ui){
+egui::ScrollArea::vertical().show(ui,|ui|{
                 ui.horizontal(|ui| {
                     ui.label("CC0 · Poly Haven");
                     if ui
@@ -155,6 +148,5 @@ impl Browser {
                 });
                 ui.weak(&self.status);
             });
-        self.open = open;
     }
 }

@@ -138,8 +138,12 @@ impl MaterialPanel {
             self.miss = true;
         }
     }
-    pub fn show(&mut self, ctx: &egui::Context, client: &PanelClient, rt: bool) {
+pub fn release_textures(&mut self){self.thumbs=Default::default();self.cancel();}
+pub fn overlay(&self,ctx:&egui::Context){if self.picking && self.open{cursor(ctx,self.miss);}}
+pub fn show(&mut self,ui:&mut egui::Ui,client:&PanelClient,rt:bool){
+let ctx=ui.ctx().clone();
         let Some(layer) = client.0.snapshot() else {
+ui.label("当前文档尚无可用的材质层");
             self.cancel();
             return;
         };
@@ -156,13 +160,8 @@ impl MaterialPanel {
         if ctx.input(|i| i.pointer.any_pressed()) {
             self.gesture = self.gesture.wrapping_add(1);
         }
-        let height = (ctx.content_rect().height() - 54.).max(150.);
-        egui::Area::new("material-inspector".into())
-            .anchor(egui::Align2::RIGHT_TOP, [-12., 12.])
-            .default_size(vec2(366., height + 26.))
-            .fade_in(false)
-            .movable(false)
-            .show(ctx, |ui| {
+let height=(ui.available_height()-54.).max(150.);
+egui::ScrollArea::horizontal().show(ui,|ui|{
                 theme(ui);
                 Frame::new()
                     .fill(INK)
@@ -576,9 +575,6 @@ impl MaterialPanel {
                             });
                     });
             });
-        if self.picking {
-            cursor(ctx, self.miss);
-        }
         if let Some(edit) = self.pending.take() {
             self.error = client
                 .0

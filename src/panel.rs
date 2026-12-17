@@ -13,15 +13,11 @@ pub struct ToolPanel {
     pub export_hdr: bool,
     pub hdr_ready: bool,
     pub message: Option<String>,
-    visible: bool,
+    pub visible: bool,
 }
 impl ToolPanel {
-    fn show(&mut self, ctx: &egui::Context) {
-        egui::Window::new("查看工具")
-            .open(&mut self.visible)
-            .default_pos([12., 68.])
-            .resizable(false)
-            .show(ctx, |ui| {
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::both().show(ui,|ui|{
                 ui.strong("光纬 · 标准视角");
                 ui.horizontal(|ui| {
                     for (name, view) in Direction::ALL {
@@ -64,7 +60,7 @@ pub struct Panel {
     pub material: rayweft_material_panel::MaterialPanel,
     pub loading_only: bool,
     pub texture_plugins: Option<std::sync::Arc<rayweft_view::texture_plugins::Catalog>>,
-    plugins_visible: bool,
+    pub plugins_visible: bool,
     plugin_filter: String,
     plugin_message: String,
     pub tools: ToolPanel,
@@ -81,6 +77,123 @@ pub struct Panel {
     pub pick: bool,
 }
 impl Panel {
+    pub fn plugins_ui(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some(catalog) = &self.texture_plugins {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.plugin_filter)
+                        .hint_text("搜索名称、扩展或格式"),
+                );
+                let query = self.plugin_filter.trim().to_lowercase();
+                let mut found = false;
+                for plugin in &catalog.plugins {
+                    if ![plugin.title, plugin.id, plugin.description]
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&query))
+                    {
+                        continue;
+                    }
+                    found = true;
+                    ui.separator();
+                    let mut on = catalog.enabled(plugin.id);
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut on, plugin.title).changed() {
+                            self.plugin_message = match catalog.set_enabled(plugin.id, on) {
+                                Ok(()) => "下次打开模型生效；当前文档保持不变。".into(),
+                                Err(e) => format!("无法保存：{e:#}"),
+                            };
+                        }
+                        ui.small(if !on {
+                            "已禁用"
+                        } else if catalog.active(plugin.id) {
+                            "本会话已使用"
+                        } else {
+                            "按需加载"
+                        });
+                    });
+                    ui.monospace(plugin.id);
+                    ui.label(plugin.description);
+                }
+                if !found {
+                    ui.label("没有匹配的插件");
+                }
+                if let Some(e) = catalog.error() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, e);
+                }
+                ui.small(&self.plugin_message);
+            } else {
+                ui.label("尚无插件目录");
+            }
+        });
+    }
+    pub fn environment_ui(&mut self, ui: &mut egui::Ui, sky: Option<&Lighting>) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if ui.button("打开 HDR / EXR…").clicked() {
+                self.pick = true;
+            }
+            let Some(mut l) = sky.cloned() else {
+                ui.label("拖入全景图，为模型照明");
+                return;
+            };
+            ui.label(&l.map.name);
+            ui.separator();
+            let mut dirty = ui
+                .add(Slider::new(&mut l.yaw, 0.0..=360.).text("旋转").suffix("°"))
+                .changed();
+            dirty |= ui
+                .add(
+                    Slider::new(&mut l.ev, -12.0..=12.)
+                        .text("曝光")
+                        .suffix(" EV"),
+                )
+                .changed();
+            dirty |= ui.checkbox(&mut l.visible, "显示环境背景").changed();
+            dirty |= ui
+                .add_enabled(
+                    l.visible,
+                    Slider::new(&mut l.background_ev, -8.0..=8.0)
+                        .text("背景补偿")
+                        .suffix(" EV"),
+                )
+                .on_hover_text("只改变相机看到的天球亮度，保留模型受光与反射")
+                .changed();
+            ui.separator();
+            ui.strong("太阳与阴影");
+            dirty |= ui
+                .add(Slider::new(&mut l.key, 0.0..=8.).text("主光倍率"))
+                .changed();
+            dirty |= ui.checkbox(&mut l.linked, "方位跟随天球旋转").changed();
+            dirty |= ui
+                .add(
+                    Slider::new(&mut l.azimuth, 0.0..=360.)
+                        .text("方位角")
+                        .suffix("°"),
+                )
+                .changed();
+            dirty |= ui
+                .add(
+                    Slider::new(&mut l.elevation, 0.0..=90.)
+                        .text("高度角")
+                        .suffix("°"),
+                )
+                .changed();
+            dirty |= ui
+                .add(
+                    Slider::new(&mut l.diameter, 0.1..=30.)
+                        .text("太阳角直径")
+                        .suffix("°"),
+                )
+                .changed();
+            ui.weak("角直径越大，阴影边缘越柔和");
+            if ui.button("重置光照").clicked() {
+                l = Lighting::new(l.map);
+                dirty = true;
+            }
+            if dirty {
+                self.pending = Some(l);
+            }
+        });
+    }
     pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let state = egui_state(window);
         Self {
@@ -104,9 +217,6 @@ impl Panel {
             loading_only: false,
             browser: Default::default(),
         }
-    }
-    pub fn reply(&mut self, r: anyhow::Result<crate::browser::Reply>) {
-        self.browser.reply(self.state.egui_ctx(), r);
     }
     pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
         if self.transform.handle_event(
@@ -154,7 +264,7 @@ impl Panel {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         color: &wgpu::TextureView,
-        sky: Option<&Lighting>,
+        _sky: Option<&Lighting>,
         materials: Option<(&rayweft_material_panel::PanelClient, bool)>,
     ) {
         let raw = self.state.take_egui_input(window);
@@ -223,7 +333,7 @@ impl Panel {
                                 self.material.open = !self.material.open;
                             }
                             if ui
-                                .selectable_label(self.transform.open, "实体变换")
+                                .selectable_label(self.transform.open, "实体属性")
                                 .clicked()
                             {
                                 self.transform.open = !self.transform.open;
@@ -261,140 +371,17 @@ impl Panel {
                         });
                     });
                 });
-            self.transform.show(root.ctx());
             self.transform.overlay(
                 root.ctx(),
                 self.tools
                     .frame_args
                     .filter(|_| !self.material.picking && self.photo.progress.is_none()),
             );
-            if let Some((layer, rt)) = materials {
-                self.material.show(root.ctx(), layer, rt);
+            if materials.is_some() && self.material.open {
+                self.material.overlay(root.ctx());
             } else {
                 self.material.cancel();
             }
-            if let Some(catalog) = &self.texture_plugins {
-                egui::Window::new("导入插件 · glTF 纹理")
-                    .open(&mut self.plugins_visible)
-                    .show(root.ctx(), |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.plugin_filter)
-                                .hint_text("搜索名称、扩展或格式"),
-                        );
-                        let query = self.plugin_filter.trim().to_lowercase();
-                        let mut found = false;
-                        for plugin in &catalog.plugins {
-                            if ![plugin.title, plugin.id, plugin.description]
-                                .iter()
-                                .any(|s| s.to_lowercase().contains(&query))
-                            {
-                                continue;
-                            }
-                            found = true;
-                            ui.separator();
-                            let mut on = catalog.enabled(plugin.id);
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut on, plugin.title).changed() {
-                                    self.plugin_message = match catalog.set_enabled(plugin.id, on) {
-                                        Ok(()) => "下次打开模型生效；当前文档保持不变。".into(),
-                                        Err(e) => format!("无法保存：{e:#}"),
-                                    };
-                                }
-                                ui.small(if !on {
-                                    "已禁用"
-                                } else if catalog.active(plugin.id) {
-                                    "本会话已使用"
-                                } else {
-                                    "按需加载"
-                                });
-                            });
-                            ui.monospace(plugin.id);
-                            ui.label(plugin.description);
-                        }
-                        if !found {
-                            ui.label("没有匹配的插件");
-                        }
-                        if let Some(e) = catalog.error() {
-                            ui.colored_label(egui::Color32::LIGHT_RED, e);
-                        }
-                        ui.small(&self.plugin_message);
-                    });
-            }
-            self.tools.show(root.ctx());
-            self.photo
-                .show(root.ctx(), self.tools.frame_args, self.tools.hdr_ready);
-            self.browser.show(root.ctx());
-            egui::Window::new("环境光照")
-                .default_width(280.)
-                .anchor(egui::Align2::RIGHT_TOP, [-14., 14.])
-                .resizable(false)
-                .open(&mut self.open)
-                .show(root.ctx(), |ui| {
-                    if ui.button("打开 HDR / EXR…").clicked() {
-                        self.pick = true;
-                    }
-                    let Some(mut l) = sky.cloned() else {
-                        ui.label("拖入全景图，为模型照明");
-                        return;
-                    };
-                    ui.label(&l.map.name);
-                    ui.separator();
-                    let mut dirty = ui
-                        .add(Slider::new(&mut l.yaw, 0.0..=360.).text("旋转").suffix("°"))
-                        .changed();
-                    dirty |= ui
-                        .add(
-                            Slider::new(&mut l.ev, -12.0..=12.)
-                                .text("曝光")
-                                .suffix(" EV"),
-                        )
-                        .changed();
-                    dirty |= ui.checkbox(&mut l.visible, "显示环境背景").changed();
-                    dirty |= ui
-                        .add_enabled(
-                            l.visible,
-                            Slider::new(&mut l.background_ev, -8.0..=8.0)
-                                .text("背景补偿")
-                                .suffix(" EV"),
-                        )
-                        .on_hover_text("只改变相机看到的天球亮度，保留模型受光与反射")
-                        .changed();
-                    ui.separator();
-                    ui.strong("太阳与阴影");
-                    dirty |= ui
-                        .add(Slider::new(&mut l.key, 0.0..=8.).text("主光倍率"))
-                        .changed();
-                    dirty |= ui.checkbox(&mut l.linked, "方位跟随天球旋转").changed();
-                    dirty |= ui
-                        .add(
-                            Slider::new(&mut l.azimuth, 0.0..=360.)
-                                .text("方位角")
-                                .suffix("°"),
-                        )
-                        .changed();
-                    dirty |= ui
-                        .add(
-                            Slider::new(&mut l.elevation, 0.0..=90.)
-                                .text("高度角")
-                                .suffix("°"),
-                        )
-                        .changed();
-                    dirty |= ui
-                        .add(
-                            Slider::new(&mut l.diameter, 0.1..=30.)
-                                .text("太阳角直径")
-                                .suffix("°"),
-                        )
-                        .changed();
-                    ui.weak("角直径越大，阴影边缘越柔和");
-                    if ui.button("重置光照").clicked() {
-                        l = Lighting::new(l.map);
-                        dirty = true;
-                    }
-                    if dirty {
-                        self.pending = Some(l);
-                    }
-                });
         });
         let mut output = output;
         self.state

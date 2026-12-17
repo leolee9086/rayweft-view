@@ -93,13 +93,8 @@ pub struct Controls {
     pub shots: Vec<Orbit>,
 }
 impl Controls {
-    pub fn show(&mut self, ctx: &egui::Context, view: Option<(Orbit, [u32; 2])>, ready: bool) {
-        egui::Window::new("摄像出图")
-            .open(&mut self.open)
-            .default_width(320.)
-            .resizable(true)
-            .vscroll(true)
-            .show(ctx, |ui| {
+    pub fn show(&mut self, ui:&mut egui::Ui, view: Option<(Orbit, [u32; 2])>, ready: bool) {
+egui::ScrollArea::vertical().show(ui,|ui|{
                 let Some((camera, [w, h])) = view else {
                     ui.label("请先打开模型");
                     return;

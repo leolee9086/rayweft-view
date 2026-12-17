@@ -32,6 +32,7 @@ struct MaterialServices {
 mod panel;
 mod outliner;
 mod tool_window;
+mod panel_host;
 mod window_group;
 use window_group::InstanceTitle;
 use rayweft_view::gizmos;
@@ -131,8 +132,7 @@ struct Pointer {
     rotate: bool,
     pan: bool,
 }
-impl App{fn sync_tree(&mut self,el:&ActiveEventLoop){let Some(v)=self.view.as_mut()else{return};let o=&mut self.outliner;if v.panel.as_mut().is_some_and(|p|std::mem::take(&mut p.tree_request)){o.request=Some(o.window.is_none());}
-if let Some(open)=o.request.take(){if !open{o.window=None;}else if o.window.is_none(){match tool_window::ToolWindow::new(el,v,"实体树"){Ok(win)=>o.window=Some(win),Err(e)=>{eprintln!("实体树: {e}");return;}}}}
+impl App{fn sync_tree(&mut self){let Some(v)=self.view.as_mut()else{return};let o=&mut self.outliner;if v.panel.as_mut().is_some_and(|p|std::mem::take(&mut p.tree_request)){o.open=!o.open;}
 let stamp=self.active.as_ref().map(|m|(m.id,self.trees.revision(&m._document.world)));
 if o.stamp!=stamp{
     if o.stamp.map(|s|s.0)!=stamp.map(|s|s.0){o.model=Default::default();}
@@ -143,18 +143,17 @@ if o.stamp!=stamp{
         if let Some(id)=self.trees.selected(w){o.model.reveal(self.trees.get(w),id);}else{o.model.selected=None;}
         if let Some(p)=&mut v.panel{p.transform.refresh=p.transform.open;}
     }
-    if let Some(win)=&o.window{win.window.request_redraw();}
+self.windows.refresh("tree");
 }}
-fn tree_event(&mut self,id:WindowId,event:WindowEvent)->anyhow::Result<()>{let o=&mut self.outliner;let Some(win)=o.window.as_mut().filter(|w|w.window.id()==id)else{return Ok(())};if matches!(event,WindowEvent::CloseRequested){o.window=None;return Ok(());}win.event(&event);if !matches!(event,WindowEvent::RedrawRequested){return Ok(());}let Some(v)=self.view.as_mut()else{return Ok(())};let mut selected=None;let tree=self.active.as_mut().map(|m|self.trees.get(&mut m._document.world));
-if win.draw(v,|ui|{if let Some(t)=tree{if let Some(id)=o.model.show(ui,t){selected=Some(id);}}else{ui.label("等待场景");}})?{o.frames+=1;}if let Some(id)=selected{self.select_node(id)?;}Ok(())}
 fn select_node(&mut self,id:bevy_ecs::entity::Entity)->anyhow::Result<bool>{
 let (Some(v),Some(m))=(&mut self.view,&mut self.active)else{return Ok(false)};let w=&mut m._document.world;anyhow::ensure!(!w.contains_resource::<gizmos::Gesture>(),"请先结束拖动");
-self.trees.select(w,id)?;let tree=self.trees.get(w);let o=&mut self.outliner;if o.stamp!=Some((m.id,tree.revision)){o.model.invalidate();o.stamp=Some((m.id,tree.revision));}o.model.reveal(tree,id);if let Some(win)=&o.window{win.window.request_redraw();}
-let row=self.transforms.transform_row(w,id);let editable=row.is_some();if let Some(p)=&mut v.panel{p.transform.focus_entity(row);v.window.request_redraw();}Ok(editable)}
+self.trees.select(w,id)?;let tree=self.trees.get(w);let o=&mut self.outliner;if o.stamp!=Some((m.id,tree.revision)){o.model.invalidate();o.stamp=Some((m.id,tree.revision));}o.model.reveal(tree,id);self.windows.refresh("tree");
+let row=self.transforms.transform_row(w,id);let editable=row.is_some();if let Some(p)=&mut v.panel{p.transform.focus_entity(row);self.windows.refresh("properties");v.window.request_redraw();}Ok(editable)}
 fn pick_node(&mut self,document:u64,pixel:[f32;2],select:bool)->anyhow::Result<Option<(rayweft_view::picking::Hit,bool)>>{let m=self.active.as_mut().ok_or_else(||anyhow::anyhow!("等待场景"))?;anyhow::ensure!(m.id==document&&!self.loading,"文档已切换");let v=self.view.as_ref().ok_or_else(||anyhow::anyhow!("等待视口"))?;let s=v.window.inner_size();let w=&mut m._document.world;let Some(hit)=self.picking.pixel(w,m.camera,[s.width,s.height],pixel)?else{return Ok(None)};let editable=if select{self.select_node(hit.entity)?}else{self.transforms.transform_row(w,hit.entity).is_some()};Ok(Some((hit,editable)))}}
 struct App {
     picking:Arc<rayweft_view::picking::Picking>,
     trees:Arc<rayweft_view::hierarchy::Trees>,outliner:outliner::Outliner,
+windows:panel_host::Host,
     gizmos: Arc<gizmos::Gizmos>,
     transforms: Arc<rayweft_view::transforms::Transforms>,
     status: Arc<status::Status>,
@@ -262,6 +261,7 @@ impl App {
             ));
         }
         self.lighting = Some(next);
+self.windows.refresh("environment");
     }
     fn open(&mut self, path: PathBuf) {
         if Panorama::accepts(&path) {
@@ -558,6 +558,7 @@ self.transforms.attach_camera(&mut document.world,camera);
 }
 impl ApplicationHandler<Message> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
+self.windows.clear();
         // 此时事件线程仍可操作原生窗口。不要等 Cordis 服务和 GPU 驱动析构完才响应关闭。
         if let Some(window) = self.window.take() {
             window.set_visible(false);
@@ -567,7 +568,7 @@ impl ApplicationHandler<Message> for App {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        self.sync_tree(el);
+self.sync_tree();self.sync_windows(el);
         // 不让等待驱动的阶段停在一张静态预览，也不在就绪后持续轮询。
         let busy = self.status.busy();
         if busy && let Some(view) = &self.view {
@@ -606,6 +607,7 @@ impl ApplicationHandler<Message> for App {
         }
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
+if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(..)|Message::Traced(..)){self.windows.refresh("material");}
         match event {
             Message::Execute(work) => {
                 work(self);
@@ -693,7 +695,7 @@ impl ApplicationHandler<Message> for App {
                 if let Some(view) = &mut self.view
                     && let Some(panel) = &mut view.panel
                 {
-                    panel.reply(r);
+                    panel.browser.reply(self.windows.context("browser"),r);self.windows.refresh("browser");
                     view.window.request_redraw();
                 }
                 return;
@@ -879,7 +881,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         // 工具窗事件必须先按窗口分流，尤其是关闭、焦点及缩放。
-        if self.window.as_ref().is_none_or(|main|main.id()!=id){if let Err(e)=self.tree_event(id,event){eprintln!("实体树: {e}");}return;}
+        if self.window.as_ref().is_none_or(|main|main.id()!=id){if let Err(e)=self.tool_event(id,event){eprintln!("工具窗: {e}");}return;}
         if let Some(view) = &mut self.view
             && let Some(panel) = &mut view.panel
             && panel.event(&view.window, &event)
@@ -1120,6 +1122,7 @@ if let Err(e)=view.set_display(!view.enabled,&model.title){view.window.set_insta
                     && let Some(p) = self.pointer.last
                 {
                     let hit = model.sample_material(p, size);
+self.windows.refresh("material");
                     panel.material.select(hit);
                     view.window.request_redraw();
                     return;
@@ -1618,6 +1621,7 @@ if let Err(e)=view.set_display(!view.enabled,&model.title){view.window.set_insta
                                         Ok(()) => format!("已保存 {}", path.display()),
                                         Err(e) => format!("保存失败（请使用新文件名）：{e}"),
                                     });
+self.windows.refresh("tools");
                                 }
                                 view.window.request_redraw();
                                 return;
@@ -2001,6 +2005,7 @@ fn run(
     let mut app = App {
         picking:ctx.try_service()?,
         trees:ctx.try_service()?,outliner:Default::default(),
+windows:panel_host::Host::new(ctx.try_service()?),
         gizmos:ctx.try_service::<gizmos::Gizmos>()?,
         transforms:ctx.try_service::<rayweft_view::transforms::Transforms>()?,
         status,
