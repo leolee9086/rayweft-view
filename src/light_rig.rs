@@ -279,12 +279,22 @@ impl PhotometricLights {
         name: String,
         position: Vec3,
     ) -> Result<bevy_ecs::entity::Entity> {
+        Ok(w.spawn(self.bundle(profile, name, position)?).id())
+    }
+
+    /// 运行时插入交给文档服务持有实体所有权，启动时仍可直接 spawn。
+    pub fn bundle(
+        &self,
+        profile: Photometry,
+        name: String,
+        position: Vec3,
+    ) -> Result<impl bevy_ecs::bundle::Bundle + use<>> {
         ensure!(position.is_finite(), "无效灯位");
         let local = glam::Mat4::from_rotation_translation(
             Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
             position,
         );
-        Ok(w.spawn((
+        Ok((
             crate::scene::Node {
                 source_index: usize::MAX,
                 parent: None,
@@ -294,7 +304,6 @@ impl PhotometricLights {
             crate::native::Label(name.into()),
             profile,
         ))
-        .id())
     }
 }
 impl Rig {

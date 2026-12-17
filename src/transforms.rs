@@ -10,6 +10,9 @@ use std::{
     convert::Infallible,
     sync::Arc,
 };
+mod history;
+use history::Entry;
+pub use history::SceneChange;
 
 /// 保留原始仿射基（包括剪切、镜像），不经过有损 TRS 分解。
 /// 父空间绕自身原点按 X、Y、Z 依次旋转；缩放沿节点本地各轴。
@@ -137,8 +140,8 @@ struct History {
     navigation: Option<Entity>,
     world_drag: Option<WorldDrag>,
     drag: Option<Drag>,
-    undo: Vec<Arc<[Edit]>>,
-    redo: Vec<Arc<[Edit]>>,
+    undo: Vec<Entry>,
+    redo: Vec<Entry>,
 }
 // 父先子后：只有各棵子树的根需要向外查询父节点，其余直接按下标读暂存矩阵。
 struct Step {
@@ -357,12 +360,10 @@ impl WorldDrag {
         }
         Ok(status)
     }
-    fn commit(mut self, h: &mut History) {
+    fn commit(mut self, w: &mut World) {
         self.roots.retain(|e| e.before != e.after);
         if !self.roots.is_empty() {
-            h.navigation = None;
-            h.undo.push(self.roots.into());
-            h.redo.clear();
+            History::push(w, Entry::Pose(self.roots.into()));
         }
     }
 }
@@ -392,22 +393,24 @@ impl Transforms {
         n.global = global;
         let mut h = w.resource_mut::<History>();
         if h.navigation == Some(id)
-            && let Some(last) = h.undo.last_mut()
+            && let Some(Entry::Pose(last)) = h.undo.last_mut()
             && last[0].after == before
             && last[0].parent == parent
         {
             Arc::make_mut(last)[0].after = after;
-        } else {
-            h.undo.push(Arc::from([Edit {
+            return Ok(());
+        }
+        History::push(
+            w,
+            Entry::Pose(Arc::from([Edit {
                 id,
                 parent,
                 next_parent: parent,
                 before,
                 after,
-            }]));
-        }
-        h.navigation = Some(id);
-        h.redo.clear();
+            }])),
+        );
+        w.resource_mut::<History>().navigation = Some(id);
         Ok(())
     }
     /// 世界增量统一左乘，选中的后代只经父节点传播。提交回调失败时保留原有重做栈。
@@ -420,7 +423,7 @@ impl Transforms {
     ) -> Result<T> {
         let mut drag = WorldDrag::capture(w, ids)?;
         let status = drag.sample(w, delta, sync)?;
-        drag.commit(&mut w.resource_mut::<History>());
+        drag.commit(w);
         Ok(status)
     }
     pub fn begin_world(&self, w: &mut World, ids: &[Entity]) -> Result<()> {
@@ -452,10 +455,9 @@ impl Transforms {
             ensure!(n.parent == e.parent && n.local == e.after, "拖动冲突");
             ensure!(commit || e.before == e.after, "取消前请恢复起始位姿");
         }
-        let mut h = w.resource_mut::<History>();
-        let drag = h.world_drag.take().unwrap();
+        let drag = w.resource_mut::<History>().world_drag.take().unwrap();
         if commit {
-            drag.commit(&mut h);
+            drag.commit(w);
         }
         Ok(())
     }
@@ -482,10 +484,7 @@ impl Transforms {
             after: local,
         };
         Self::link(w, edit, true)?;
-        let mut h = w.resource_mut::<History>();
-        h.navigation = None;
-        h.undo.push(Arc::from([edit]));
-        h.redo.clear();
+        History::push(w, Entry::Pose(Arc::from([edit])));
         Ok(())
     }
     fn link(w: &mut World, e: Edit, forward: bool) -> Result<()> {
@@ -566,12 +565,9 @@ impl Transforms {
             node.parent == e.parent && node.local == e.after,
             "提交时位姿已被其他系统修改"
         );
-        let mut h = w.resource_mut::<History>();
-        h.drag = None;
+        w.resource_mut::<History>().drag = None;
         if e.before != e.after {
-            h.navigation = None;
-            h.undo.push(Arc::from([e]));
-            h.redo.clear();
+            History::push(w, Entry::Pose(Arc::from([e])));
         }
         Ok(())
     }
@@ -585,43 +581,6 @@ impl Transforms {
         let ids = self.preview(w, m)?;
         w.resource_mut::<History>().drag = None;
         Ok(ids)
-    }
-    /// 文档删除节点或外部系统接管变换时，放弃过期的编辑记录；保留当前场景。
-    pub fn invalidate_history(&self, w: &mut World) {
-        w.remove_resource::<History>();
-    }
-    fn replay(&self, w: &mut World, redo: bool) -> Result<Vec<Entity>> {
-        let h = w.get_resource::<History>().context("暂无历史")?;
-        ensure!(h.idle(), "请先结束拖动");
-        let entry = (if redo { h.redo.last() } else { h.undo.last() })
-            .context("暂无可用记录")?
-            .clone();
-        let ids = match entry.as_ref() {
-            [e] if e.parent != e.next_parent => {
-                Self::link(w, *e, redo)?;
-                Vec::new()
-            }
-            edits => {
-                let order = Drag::forest(w, edits)?;
-                Drag::propagate(w, &order, edits, redo)?
-            }
-        };
-        let mut h = w.resource_mut::<History>();
-        h.navigation = None;
-        if redo {
-            h.redo.pop();
-            h.undo.push(entry);
-        } else {
-            h.undo.pop();
-            h.redo.push(entry);
-        }
-        Ok(ids)
-    }
-    pub fn undo(&self, w: &mut World) -> Result<Vec<Entity>> {
-        self.replay(w, false)
-    }
-    pub fn redo(&self, w: &mut World) -> Result<Vec<Entity>> {
-        self.replay(w, true)
     }
 }
 

@@ -504,7 +504,7 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     bus.register(
         ctx,
         "transform_history",
-        "撤销最近一次变换；redo=true 重做",
+        "撤销最近一次位姿、重挂或新增灯具；redo=true 重做",
         SHARED,
         move |p: Replay| {
             let h = h.clone();
@@ -611,6 +611,7 @@ fn execute_transform(
         action,
         Action::StartDrag(..) | Action::Drag(_, None) | Action::RemoteSample(_, _, None)
     );
+    let mut warning = None;
     let (updated, rebuilt) = match action {
         Action::RemoteStart(ids, rule) => {
             app.gizmos.begin(w, ids, rule, true)?;
@@ -640,15 +641,21 @@ fn execute_transform(
             (0, false)
         }
         Action::History(redo) => {
-            let ids = if redo { api.redo(w)? } else { api.undo(w)? };
-            match sync(w, &ids) {
-                Ok(result) => result,
-                Err(e) => {
-                    let restored = if redo { api.undo(w)? } else { api.redo(w)? };
-                    sync(w, &restored)?;
-                    return Err(e);
+            use rayweft_view::transforms::SceneChange;
+            api.replay_with(w, redo, |w, change| match change {
+                SceneChange::Poses(ids) => view.sync_nodes(w, &ids, native),
+                SceneChange::Inserted(id) | SceneChange::Removed(id) => {
+                    let present = matches!(change, SceneChange::Inserted(_));
+                    let (rebuilt, caution) = view.sync_ies(w, id, present)?;
+                    warning = caution;
+                    if !present && let Some(panel) = &mut view.panel {
+                        panel.transform.forget(id);
+                    }
+                    app.windows.refresh("tree");
+                    app.windows.refresh("material");
+                    Ok((1, rebuilt))
                 }
-            }
+            })?
         }
     };
     let camera_changed = api.pull_camera(w, &mut model.camera)?;
@@ -676,9 +683,9 @@ fn execute_transform(
     if updated > 0 {
         view.invalidate();
     }
-    Ok(Output::Json(
-        json!({"document":document,"updated":updated,"rebuilt":rebuilt}),
-    ))
+    let mut result = json!({"document":document,"updated":updated,"rebuilt":rebuilt});
+    if let Some(msg) = warning { result["warning"] = json!(msg); }
+    Ok(Output::Json(result))
 }
 fn camera(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();

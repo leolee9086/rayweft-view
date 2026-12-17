@@ -1,4 +1,5 @@
 """窗口实测。连续追加 PNG、DDS 实例，保护编辑历史与 IES，验证打开、取消和失败。"""
+import argparse
 from pathlib import Path
 import tempfile
 
@@ -60,10 +61,15 @@ def check(v, original, second):
     assert len(after) == len(before) + 4
     assert all(after[e] == before[e] for e in (camera, left, ies))
     assert v.call("entity_tree", document=d)["selected"] == left
-    for redo in (False, True):
+    # 追加改变了渲染对象表；跨过新增灯具这一步，再用同一句柄重做。
+    for redo, exists, moved in ((False, True, False), (False, False, False),
+                                 (True, True, False), (True, True, True)):
         status = v.call("transform_history", document=d, redo=redo)
         assert status["updated"] == 1 and not status["rebuilt"], status
-        assert nodes()[left] == (before if redo else initial)[left]
+        page = nodes()
+        assert page[left] == (before if moved else initial)[left]
+        assert (ies in page) == exists and (not exists or page[ies] == before[ies])
+    assert v.call("entity_tree", document=d)["selected"] == left and emission() == [3, 1, 1]
     change = move(ies, [120, 3, 0])
     assert change["updated"] == 1 and not change["rebuilt"], change
     newcomers = [e for e in after if e not in before and after[e]["position"][0] < 0]
@@ -92,8 +98,11 @@ def check(v, original, second):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exe", default="target/release/rayweft-view.exe")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="target") as root:
         a = fixture(Path(root).resolve())
         b = fixture(Path(root).resolve(), True)
-        with Viewer(a, timeout=180) as viewer:
+        with Viewer(a, timeout=180, exe=args.exe) as viewer:
             check(viewer, a, b)

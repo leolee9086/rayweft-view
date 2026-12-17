@@ -26,6 +26,8 @@ pub struct Editor {
     factors: Option<[f32; 3]>,
     #[cfg(test)]
     apply_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    redo_rect: Option<egui::Rect>,
     pub open: bool,
     pub refresh: bool,
     pub pending: Option<Action>,
@@ -37,6 +39,21 @@ pub struct Editor {
     scale: [f32; 3],
 }
 impl Editor {
+    /// 撤销创建时清除引用该实体的草稿，保留其余多选。
+    pub fn forget(&mut self, id: bevy_ecs::entity::Entity) {
+        let handle = id.to_bits().to_string();
+        self.marked.remove(&handle);
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|(entity, _)| *entity == handle)
+        {
+            self.target = None;
+        }
+        if self.row.as_ref().is_some_and(|row| row.entity == handle) {
+            self.load(None);
+        }
+    }
     pub fn abort_input(&mut self) {
         self.gizmo.stop();
         self.drag = None;
@@ -244,14 +261,22 @@ impl Editor {
                                 },
                             ));
                         }
-                        if ui.button("撤销").clicked() {
-                            self.pending = Some(Action::History(false));
-                        }
-                        if ui.button("重做").clicked() {
-                            self.pending = Some(Action::History(true));
-                        }
                     });
                 }
+                // 撤销新建后可能没有当前行。历史是文档的操作，始终保留入口。
+                ui.horizontal(|ui| {
+                    if ui.button("撤销").clicked() {
+                        self.pending = Some(Action::History(false));
+                    }
+                    let redo = ui.button("重做");
+                    #[cfg(test)]
+                    {
+                        self.redo_rect = Some(redo.rect);
+                    }
+                    if redo.clicked() {
+                        self.pending = Some(Action::History(true));
+                    }
+                });
                 if let Some(error) = &self.error {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);
                 }
@@ -285,6 +310,58 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_selection_redoes_after_forgetting_a_light() {
+        use bevy_ecs::world::World;
+        let id = World::new().spawn_empty().id();
+        let key = id.to_bits().to_string();
+        let mut editor = Editor {
+            open: true,
+            marked: [key.clone(), "other".into()].into(),
+            target: Some((key.clone(), "配光灯".into())),
+            ..Default::default()
+        };
+        editor.load(Some(TransformRow {
+            parent: None,
+            entity: key,
+            name: None,
+            kind: "light",
+            position: [0.; 3],
+            world_position: [0.; 3],
+            local_matrix: glam::Mat4::IDENTITY.to_cols_array(),
+        }));
+        editor.forget(id);
+        assert!(editor.row.is_none() && editor.target.is_none());
+        assert_eq!(editor.marked, ["other".into()].into());
+        let ctx = egui::Context::default();
+        let frame = |editor: &mut Editor, events| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |root| editor.show(root),
+            );
+        };
+        frame(&mut editor, vec![]);
+        frame(&mut editor, vec![]);
+        let pos = editor.redo_rect.unwrap().center();
+        for pressed in [true, false] {
+            frame(
+                &mut editor,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert!(matches!(editor.pending, Some(Action::History(true))));
+    }
     #[test]
     fn numeric_panel_emits_only_on_apply() {
         let mut editor = Editor {

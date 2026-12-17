@@ -68,34 +68,51 @@ impl App {
             .context("缺少配光文件名")?
             .to_string_lossy()
             .into_owned();
-        let id = self.photometry.spawn(w, profile, name, position)?;
-        let mut rebuilt = false;
-        let mut warning = None;
-        let bound = if let Some(t) = v.trace.as_mut().or(v.detached.as_mut()) {
-            rebuilt = match t.attach_photometry(w) {
-                Ok(b) => b,
-                Err(e) => {
-                    w.despawn(id);
-                    return Err(e);
-                }
-            };
-            if rebuilt && let Err(e) = rayweft_view::materials::rebind(w, t) {
-                warning = Some(format!("灯具已添加，材质恢复失败：{e:#}"));
-            }
-            true
-        } else {
-            false
-        };
+        self.transforms.navigation(w, model.camera)?;
+        let bundle = self.photometry.bundle(profile, name, position)?;
+        let bound = v.trace.is_some() || v.detached.is_some();
+        let (id, (rebuilt, warning)) = self
+            .transforms
+            .create_root(w, bundle, |w, id| v.sync_ies(w, id, true))?;
         v.invalidate();
         self.windows.refresh("material");
         self.select_node(id)?;
-        if let Some(msg) = &warning
-            && let Some(window) = &self.window
-        {
-            window.set_instance_title(msg);
-        }
         Ok(
             serde_json::json!({"document":document,"entity":id.to_bits().to_string(),"position":position.to_array(),"bound":bound,"rebuilt":rebuilt,"warning":warning}),
         )
+    }
+}
+
+impl super::viewport::Viewport {
+    /// 初建和历史回放走相同的绑定路径。模型追加期间旧场景已移出视口，
+    /// 此时移除过期槽位；新场景到达后只会提取仍有 Node 的配光灯。
+    pub(super) fn sync_ies(
+        &mut self,
+        w: &mut bevy_ecs::world::World,
+        id: bevy_ecs::entity::Entity,
+        present: bool,
+    ) -> Result<(bool, Option<String>)> {
+        use rayweft_view::trace::RigLight;
+        ensure!(
+            w.get::<Photometry>(id).is_some(),
+            "该实体需要相应的渲染绑定服务"
+        );
+        let Some(trace) = self.trace.as_mut().or(self.detached.as_mut()) else {
+            w.entity_mut(id).remove::<RigLight>();
+            return Ok((false, None));
+        };
+        let rebuilt = if present {
+            trace.attach_photometry(w)?
+        } else {
+            trace.detach_photometry(w, id)?
+        };
+        // 绑定已成功提交；材质恢复失败应单独报告，保留真实的历史位置。
+        let mut warning = None;
+        if rebuilt && let Err(e) = rayweft_view::materials::rebind(w, trace) {
+            let msg = format!("灯光已更新，材质恢复失败：{e:#}");
+            self.window.set_instance_title(&msg);
+            warning = Some(msg);
+        }
+        Ok((rebuilt, warning))
     }
 }

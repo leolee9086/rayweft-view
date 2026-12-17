@@ -4,7 +4,13 @@
 
 窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境。主窗口仍负责视口操纵器和材质吸管。
 
-拖入 `.ies` 到主视口：在鼠标射线命中位置上方 1 米创建灯具，未命中时用相机观察目标上方 1 米。局部 -Z 朝世界 -Y，使用文件坎德拉表，倍率 1。窗口 MCP `ies_add` 接受 `document`、绝对路径 `path`、世界位置 `position`（米，不加高度偏移）。返回新实体字符串 `entity` 和光追绑定状态 `bound`。未绑定时可以先编辑，后续挂接读取最新世界矩阵；光栅预览不计算 IES 光照。变换支持撤销；新增灯具本身暂不进入撤销栈。
+拖入 `.ies` 到主视口：在鼠标射线命中位置上方 1 米创建灯具，未命中时用相机观察目标上方 1 米。局部 -Z 朝世界 -Y，使用文件坎德拉表，倍率 1。窗口 MCP `ies_add` 接受 `document`、绝对路径 `path`、世界位置 `position`（米，不加高度偏移）。返回新实体字符串 `entity` 和光追绑定状态 `bound`。未绑定时可以先编辑，后续挂接读取最新世界矩阵；光栅预览不计算 IES 光照。
+
+**Alpha 83 新增灯具的历史。** 拖入和 `ies_add` 每次成功创建一条记录，和位姿、重挂、相机导航按发生顺序排列。假设新增灯后执行一次 `transform_translate`，连续两次 `transform_history {"document":1,"redo":false}` 先还原位置，再移除该灯；将 `redo` 设为 `true` 依次恢复。`document` 换成当前文档编号。撤销时实体从列表和树消失，原句柄暂时失效。重做使用保留的配光表和原句柄，无需再读取磁盘文件；渲染器对象编号由当前场景分配。面板在空选择时同样提供撤销和重做。
+
+成功提交另一项变换或新建后释放被撤销的灯具。导入失败、取消拖动和零位移保留重做分支。光追尚在准备时可以直接撤销创建，最终只绑定活动灯具。追加模型保留这条历史，另开文档重新开始。范围限于运行时新增的独立配光灯，启动灯组和模型导入沿用原有规则。
+
+实现参考 [Qt 的撤销栈与分支管理](https://doc.qt.io/qt-6/qundostack.html#push) 和 [Bevy 的实体组件移动](https://docs.rs/bevy_ecs/0.20.1/bevy_ecs/world/struct.EntityWorldMut.html#method.take)。撤销时从原实体取出 `Node` 并停用常规查询，保留重做所需组件，绑定成功后才移动历史游标。`tools/check_ies_insert.py` 用窗口亮度和句柄验收，`tools/check_model_append.py` 覆盖追加模型后的历史与材质，两者均可用 `--exe` 指定发行程序。
 
 `transform_pose` 示例：`{"document":1,"entity":"4294967286","edit":{"position":[1,2,3],"rotate_deg":[0,0,90],"scale_by":[2,3,4]}}`。edit 中各字段均可省略。以节点原点为枢轴，局部线性部分变为 `Rz Ry Rx A S`，旋转沿父坐标轴，正倍率沿本地轴；保留已有剪切。`transform_list` 的 `local_matrix` 是列主序。灯具配光只取刚性坐标架，保留 Z 轴和 X 在垂直平面的投影，缩放不会拉伸角度表；暂拒绝镜像配光。
 

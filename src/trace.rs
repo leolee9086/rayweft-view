@@ -782,6 +782,34 @@ impl Trace {
         self.refresh_tree(ecs);
         Ok(rebuilt)
     }
+    /// 仅移除运行时创建的光度灯。新场景和绑定在提交成功后一起发布，
+    /// 撤销失败时旧槽位仍归原实体，重做时由 attach_photometry 重新分配。
+    pub fn detach_photometry(
+        &mut self,
+        ecs: &mut bevy_ecs::world::World,
+        id: bevy_ecs::entity::Entity,
+    ) -> Result<bool> {
+        ensure!(
+            self.bindings.as_ref().is_some_and(|b| b.world == ecs.id()),
+            "灯具文档不匹配"
+        );
+        let binding = ecs.get::<RigLight>(id).context("找不到光度灯渲染绑定")?;
+        ensure!(binding.slot.is_none(), "仅运行时配光灯支持单独移除");
+        let object = binding.object;
+        let light = self.world.objects.get(&object).context("光度灯渲染对象已移除")?;
+        ensure!(
+            matches!(light.kind, Kind::Light(threert_render::desc::Light::Photometric { .. })),
+            "灯具绑定与渲染对象不匹配"
+        );
+        let mut next = self.world.clone();
+        ensure!(next.remove(object) == [object], "不能连带移除其他渲染对象");
+        let rebuilt = self.core.commit(&mut next)?;
+        self.world = next;
+        self.core.reset_history();
+        ecs.entity_mut(id).remove::<RigLight>();
+        self.refresh_tree(ecs);
+        Ok(rebuilt)
+    }
     pub fn attach_lights(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
         // 新场景对象编号会随几何增长而变化。动态 IES 在 attach_photometry 中按实体重新分配。
         let dynamic: Vec<_> = ecs

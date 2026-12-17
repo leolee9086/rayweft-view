@@ -12,8 +12,8 @@ from PIL import Image
 
 
 class Viewer:
-    def __init__(self, *args, exe="target/release/rayweft-view.exe", timeout=120):
-        self.args = [exe, "--mcp", *args]
+    def __init__(self, *args, exe="target/release/rayweft-view.exe", timeout=120, startup=()):
+        self.args = [exe, *startup, "--mcp", *args]
         self.timeout = timeout
         self.seq = itertools.count(1)
 
