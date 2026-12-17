@@ -294,11 +294,11 @@ pub struct Trace {
 
 use crate::native::Snapshot;
 // 每个共享网格一次注册，材质组复用同一份局部几何，实体仅提交全局矩阵。
-// 预览与光追共享同一编码源和内容键，不把展开后的 RGBA 再复制进 ECS。
-fn embedded(bytes: std::sync::Arc<Vec<u8>>) -> threert_render::world::Texture {
+// 颜色空间由材质槽决定。原生材质与模型纹理均使用导入时分配的像素。
+fn shared_texture(image: &crate::texture::Texture) -> threert_render::world::Texture {
     use threert_render::world::{Texture, TextureSource};
     Texture {
-        source: TextureSource::Encoded(bytes),
+        source: TextureSource::Shared(image.pixels().clone()),
         srgb: true,
         wrap: true,
         repeat: [1.; 2],
@@ -306,24 +306,11 @@ fn embedded(bytes: std::sync::Arc<Vec<u8>>) -> threert_render::world::Texture {
     }
 }
 
-/// 只供原生模型使用；Encoded 不查文件系统，原始压缩字节仍由文档快照持有。
-pub fn decode_embedded(bytes: std::sync::Arc<Vec<u8>>) -> Result<std::sync::Arc<image::RgbaImage>> {
-    Ok(threert_render::scene::texture_image(&embedded(bytes), Path::new(""))?.1)
-}
-
-#[cfg(test)]
 #[test]
-fn embedded_preview_reuses_rt_pixels() -> Result<()> {
-    use std::sync::Arc;
-    let pixels = image::RgbaImage::from_raw(2, 1, vec![255, 0, 3, 127, 1, 12, 91, 0]).unwrap();
-    let mut buf = std::io::Cursor::new(Vec::new());
-    pixels.write_to(&mut buf, image::ImageFormat::Png)?;
-    let bytes = buf.into_inner();
-    let preview = decode_embedded(Arc::new(bytes.clone()))?;
-    let (_, rt) = threert_render::scene::texture_image(&embedded(Arc::new(bytes)), Path::new(""))?;
-    assert_eq!(preview.as_raw(), pixels.as_raw());
-    assert!(Arc::ptr_eq(&preview, &rt));
-    assert!(decode_embedded(Arc::new(vec![1, 2, 3])).is_err());
+fn native_preview_reuses_rt_pixels() -> Result<()> {
+    let image = crate::texture::Texture::new(image::RgbaImage::new(2, 1))?;
+    let (_, rt) = threert_render::scene::texture_image(&shared_texture(&image), Path::new(""))?;
+    assert!(std::sync::Arc::ptr_eq(image.pixels(), &rt));
     Ok(())
 }
 /// 配光使用刚性坐标架。保持发光轴 Z 和横向 X 的投影，缩放不改变角度表。
@@ -433,7 +420,7 @@ pub(crate) fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
     use std::{collections::HashMap, sync::Arc};
     use threert_render::world::Geometry;
     for (&id, data) in &src.images {
-        w.set_texture(id.try_into()?, embedded(data.clone()))?;
+        w.set_texture(id.try_into()?, shared_texture(data))?;
     }
     for (id, m) in src.materials.iter().enumerate() {
         let original = rayweft_material_api::Settings {
@@ -455,7 +442,32 @@ pub(crate) fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
         w.set_material(id.try_into()?, from_value(desc)?);
     }
     let mut meshes = HashMap::new();
-    for (index, (mesh, matrix, name)) in src.instances.iter().enumerate() {
+    let uris = src
+        .libraries
+        .0
+        .iter()
+        .map(|library| library.uri())
+        .collect::<Result<Vec<_>>>()?;
+    for (index, (mesh, matrix, name, source)) in src.instances.iter().enumerate() {
+        if let Some(source) = source {
+            let id = crate::native::InstanceBindings::object_id(index)?;
+            let uri = uris.get(source.library).context("实例网格库越界")?;
+            w.set_object(
+                id,
+                name.to_string(),
+                None,
+                Kind::Model {
+                    uri: (*uri).to_owned(),
+                    nodes: Some(vec![source.mesh.to_string()]),
+                    animation: None,
+                    functions: vec![],
+                },
+                true,
+                false,
+            )?;
+            w.set_matrix(id, *matrix)?;
+            continue;
+        }
         let key = Arc::as_ptr(&mesh.0) as *const crate::scene::Primitive;
         let next = u32::try_from(meshes.len())?;
         if let std::collections::hash_map::Entry::Vacant(slot) = meshes.entry(key) {
@@ -596,6 +608,13 @@ fn studio(
     });
     Ok((world, lights))
 }
+// HostModel 只在空资产根下解析。文档持有已校验的所有来源，无需借用第一个文件的目录。
+fn asset_root<'a>(path: &'a Path, src: Option<&Snapshot>) -> Result<&'a Path> {
+    if src.is_some_and(|s| !s.libraries.0.is_empty()) {
+        return Ok(Path::new(""));
+    }
+    path.parent().context("GLB parent")
+}
 impl Trace {
     /// 调用前由 Document 验证自包含 GLB；上游从同一资产路径读取材质。
     pub fn open(gpu: Gpu, path: &Path, camera: Orbit, size: [u32; 2]) -> Result<Self> {
@@ -630,7 +649,7 @@ impl Trace {
             .file_name()
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
-        let assets = path.parent().context("GLB parent")?;
+        let assets = asset_root(path, native)?;
         let (mut world, lights) = studio(name.to_owned(), camera, native, light)?;
         let core = LiveCore::new(
             gpu,
@@ -676,8 +695,7 @@ impl Trace {
             .context("GLB file name")?;
         let (mut world, lights) = studio(name.to_owned(), camera, native, light)?;
         self.core.set_background_ev(0.);
-        self.core
-            .open(&world, path.parent().context("GLB parent")?)?;
+        self.core.open(&world, asset_root(path, native)?)?;
         world.take_changes();
         self.world = world;
         self.lights = lights;

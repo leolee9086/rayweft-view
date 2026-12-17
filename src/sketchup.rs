@@ -33,12 +33,10 @@ impl ModelFormat for SketchUp {
     fn extensions(&self) -> &'static [&'static str] {
         &["skp"]
     }
-    fn open(&self, path: &Path) -> Result<Document> {
-        self.open_reporting(path, &|_| {})
-    }
-    fn open_reporting(
+    fn import(
         &self,
         path: &Path,
+        textures: &crate::texture_plugins::Snapshot<'_>,
         notify: &(dyn Fn(&'static str) + Sync),
     ) -> Result<Document> {
         let mut builder = tempfile::Builder::new();
@@ -60,11 +58,12 @@ impl ModelFormat for SketchUp {
             let entry = root.join(key);
             // 直接打开，避免命中时额外的 stat；暂时读不到也不能当作损坏删除。
             match std::fs::read(&entry) {
-                Ok(bytes) => match crate::native::decode(&bytes) {
+                Ok(bytes) => match crate::native::decode(&bytes, textures) {
                     Ok(doc) => {
                         crate::diagnostic!("skp_cache=hit");
                         return Ok(doc);
                     }
+                    Err(e) if e.is::<crate::native::TextureError>() => return Err(e),
                     Err(e) => {
                         eprintln!("SKP 缓存损坏，重新读取：{e}");
                         if let Err(err) = std::fs::remove_file(&entry) {
@@ -119,7 +118,7 @@ impl ModelFormat for SketchUp {
         );
         crate::diagnostic!("skp={}", String::from_utf8_lossy(&result.stderr).trim());
         notify("解析场景与实例");
-        let doc = crate::native::decode(&result.stdout)?;
+        let doc = crate::native::decode(&result.stdout, textures)?;
         if let Some((root, key)) = cache
             && crate::cache::key(path, &self.0).is_ok_and(|now| now == key)
         {

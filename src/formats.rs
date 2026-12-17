@@ -1,6 +1,6 @@
 //! 静态单体素材的格式适配器。不同源统一进入已验证的 GLB/ECS/ThreeRT 路径。
 use crate::{
-    fbx::{convert_mesh, document, pack},
+    fbx::{convert_mesh, pack},
     scene::Document,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 const LIMIT: usize = 1 << 30;
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     std::fs::File::open(path)
         .with_context(|| format!("无法读取 {}", path.display()))?
@@ -50,52 +50,59 @@ fn resource(dir: &Path, uri: &str, limit: usize) -> Result<Vec<u8>> {
         limit,
     )
 }
-pub fn gltf(path: &Path) -> Result<Document> {
-    open_scene(path, &crate::texture_plugins::Catalog::discover())
-}
 pub(crate) fn open_scene(
     path: &Path,
-    catalog: &crate::texture_plugins::Catalog,
+    textures: &crate::texture_plugins::Snapshot<'_>,
 ) -> Result<Document> {
     let dir = path.parent().context("glTF 目录")?;
     let bytes = read(path, LIMIT)?;
+    parse_scene(&bytes, Some(dir), textures)
+}
+
+/// 无路径入口也走完整的纹理选择和规范化，只允许容器或 data URI 自带的数据。
+pub(crate) fn parse_scene(
+    bytes: &[u8],
+    dir: Option<&Path>,
+    plugins: &crate::texture_plugins::Snapshot<'_>,
+) -> Result<Document> {
+    use rayon::prelude::*;
+    use std::{borrow::Cow, collections::HashMap};
+    ensure!(bytes.len() <= LIMIT, "输入文件超过 1 GiB");
+    let fetch = |uri: &str, limit| -> Result<Vec<u8>> {
+        ensure!(
+            dir.is_some() || uri.starts_with("data:"),
+            "内存模型不能访问外部资源"
+        );
+        resource(dir.unwrap_or_else(|| Path::new("")), uri, limit)
+    };
     let container = if bytes.starts_with(b"glTF") {
-        Some(gltf::binary::Glb::from_slice(&bytes)?)
+        Some(gltf::binary::Glb::from_slice(bytes)?)
     } else {
         None
     };
-    let header = container
-        .as_ref()
-        .map_or(bytes.as_slice(), |g| g.json.as_ref());
+    let header = container.as_ref().map_or(bytes, |g| g.json.as_ref());
     let mut doc: Value = serde_json::from_slice(header)?;
-    let needs_plugins = doc["textures"].as_array().is_some_and(|textures| {
-        textures.iter().any(|t| {
-            catalog
-                .plugins
-                .iter()
-                .any(|p| t["extensions"].get(p.id).is_some())
-        })
-    });
-    if container.is_some() && !needs_plugins {
-        return Document::parse(&bytes);
-    }
     let mut bin = Vec::new();
     let mut offsets = Vec::new();
-    for b in doc["buffers"].as_array().context("缺少 buffers")? {
+    for (i, b) in doc["buffers"]
+        .as_array()
+        .context("缺少 buffers")?
+        .iter()
+        .enumerate()
+    {
         bin.resize(bin.len().next_multiple_of(4), 0);
-        let size = b["byteLength"].as_u64().context("缺少缓冲区长度")? as usize;
-        let data = if let Some(uri) = b["uri"].as_str() {
-            resource(
-                dir,
-                uri,
-                LIMIT.checked_sub(bin.len()).context("缓冲区过大")?,
-            )?
+        let size = usize::try_from(b["byteLength"].as_u64().context("缺少缓冲区长度")?)?;
+        ensure!(size <= LIMIT.saturating_sub(bin.len()), "缓冲区过大");
+        let data: Cow<'_, [u8]> = if let Some(uri) = b["uri"].as_str() {
+            Cow::Owned(fetch(uri, LIMIT - bin.len())?)
         } else {
-            container
-                .as_ref()
-                .and_then(|g| g.bin.as_deref())
-                .context("缺少二进制块")?
-                .to_vec()
+            ensure!(i == 0, "内嵌二进制块必须是第一个缓冲区");
+            Cow::Borrowed(
+                container
+                    .as_ref()
+                    .and_then(|g| g.bin.as_deref())
+                    .context("缺少二进制块")?,
+            )
         };
         ensure!(size <= data.len(), "glTF 缓冲区被截断");
         offsets.push((bin.len(), size));
@@ -116,165 +123,105 @@ pub(crate) fn open_scene(
         view["buffer"] = json!(0);
         view["byteOffset"] = json!(base + offset);
     }
-    if needs_plugins {
-        return resolve_textures(doc, bin, views, dir, catalog);
-    }
-    if let Some(images) = doc.get_mut("images").and_then(Value::as_array_mut) {
-        for img in images {
-            let Some(uri) = img.get("uri").and_then(Value::as_str) else {
-                continue;
-            };
-            bin.resize(bin.len().next_multiple_of(4), 0);
-            let data = resource(dir, uri, LIMIT - bin.len())?;
-            let mime = match image::guess_format(&data)? {
-                image::ImageFormat::Png => "image/png",
-                image::ImageFormat::Jpeg => "image/jpeg",
-                _ => bail!("glTF 贴图仅支持 PNG 和 JPEG"),
-            };
-            img.as_object_mut().context("无效 image")?.remove("uri");
-            img["mimeType"] = json!(mime);
-            img["bufferView"] = json!(views.len());
-            views.push(json!({"buffer":0,"byteOffset":bin.len(),"byteLength":data.len()}));
-            bin.extend(data);
-        }
-    }
-    doc["bufferViews"] = Value::Array(views);
-    doc["buffers"] = json!([{"byteLength":bin.len()}]);
-    document(pack(doc, bin)?)
-}
-// 在读取资源之前按 texture 选择来源。扩展提供的贴图与核心备用图不是两个必需文件。
-fn resolve_textures(
-    mut doc: Value,
-    bin: Vec<u8>,
-    views: Vec<Value>,
-    dir: &Path,
-    catalog: &crate::texture_plugins::Catalog,
-) -> Result<Document> {
-    use rayon::prelude::*;
-    use std::{collections::HashMap, sync::Arc};
-    let enabled = catalog.snapshot();
-    let mut ids = HashMap::new();
-    let mut selected = Vec::new();
-    let mut remapped = Vec::new();
-    let images = doc["images"].take();
-    let source = images.as_array().context("无图像表")?;
+
+    // 扩展只参与容器选源。先选后读，选中的扩展无需备用图片存在。
+    let known = |name: &str| plugins.known_extension(name);
     for name in ["extensionsRequired", "extensionsUsed"] {
         if let Some(list) = doc.get_mut(name).and_then(Value::as_array_mut) {
             if name == "extensionsRequired" {
-                for p in &catalog.plugins {
-                    if list.iter().any(|x| x == p.id) {
-                        ensure!(
-                            enabled.iter().any(|e| e.id == p.id),
-                            "必需插件 {} 已禁用，请在导入插件中启用",
-                            p.id
-                        );
-                    }
+                for ext in list.iter().filter_map(Value::as_str).filter(|n| known(n)) {
+                    ensure!(
+                        plugins.supports(ext),
+                        "必需插件 {ext} 已禁用，请在导入插件中启用"
+                    );
                 }
             }
-            list.retain(|x| !catalog.plugins.iter().any(|p| x == p.id));
+            list.retain(|n| !n.as_str().is_some_and(known));
         }
     }
-    for tex in doc["textures"].as_array_mut().context("无纹理表")? {
-        let decoder = enabled
-            .iter()
-            .copied()
-            .find(|p| tex["extensions"].get(p.id).is_some());
-        let idx = if let Some(p) = decoder {
-            tex["extensions"][p.id]["source"]
-                .as_u64()
-                .with_context(|| format!("{} 缺少有效 source", p.id))?
-        } else {
-            tex["source"]
-                .as_u64()
-                .context("无可用纹理源；请检查导入插件")?
-        };
-        let img = source.get(usize::try_from(idx)?).context("纹理源越界")?;
-        let id = *ids.entry((idx, decoder.map(|p| p.id))).or_insert_with(|| {
-            let id = selected.len();
-            selected.push((img, decoder));
-            remapped.push(json!({"uri":format!("resolved-{id}")}));
-            id
-        });
-        tex["source"] = json!(id);
-        if let Some(ext) = tex.get_mut("extensions").and_then(Value::as_object_mut) {
-            for p in &catalog.plugins {
-                ext.remove(p.id);
+    let source = doc
+        .as_object_mut()
+        .context("glTF 根节点无效")?
+        .remove("images")
+        .unwrap_or_else(|| json!([]));
+    let images = source.as_array().context("无效图像表")?;
+    let mut ids = HashMap::new();
+    let mut selected = Vec::new();
+    if let Some(textures) = doc.get_mut("textures") {
+        for tex in textures.as_array_mut().context("无效纹理表")? {
+            let extension = plugins.select(tex)?;
+            let entry = extension.map_or(&*tex, |ext| &tex["extensions"][ext]);
+            let idx = usize::try_from(
+                entry["source"]
+                    .as_u64()
+                    .context("没有可用的纹理源，请检查纹理插件")?,
+            )?;
+            let image = images.get(idx).context("纹理源越界")?;
+            // 按实际字节来源去重。采样器、UV 和色彩语义仍属于各个材质槽。
+            let location = match (image["uri"].as_str(), image["bufferView"].as_u64()) {
+                (Some(uri), None) => Source::Uri(uri),
+                (None, Some(slot)) => {
+                    let v = views.get(usize::try_from(slot)?).context("图像视图越界")?;
+                    Source::Range(
+                        v["byteOffset"].as_u64().unwrap_or(0) as usize,
+                        v["byteLength"].as_u64().context("图片缺少长度")? as usize,
+                    )
+                }
+                _ => bail!("纹理必须且只能引用 URI 或 bufferView"),
+            };
+            // 同一个图像也可被普通槽和扩展槽同时引用，只解码一次。
+            let id = *ids.entry(location).or_insert_with(|| {
+                selected.push((location, None));
+                selected.len() - 1
+            });
+            if let Some(name) = extension {
+                let constraint = &mut selected[id].1;
+                ensure!(
+                    constraint.is_none_or(|other| other == name),
+                    "同一图像声明了不同的纹理扩展"
+                );
+                *constraint = Some(name);
+            }
+            tex["source"] = json!(id);
+            if let Some(ext) = tex.get_mut("extensions").and_then(Value::as_object_mut) {
+                ext.retain(|name, _| !known(name));
             }
         }
     }
-    doc["images"] = Value::Array(remapped);
+    // glTF 保留逻辑槽号。图像内容只经同序的规范资源表传递，渲染后端不追踪源文件。
+    if !selected.is_empty() {
+        doc["images"] = Value::Array(
+            (0..selected.len())
+                .map(|i| json!({"uri":format!("resolved-{i}")}))
+                .collect(),
+        );
+    }
     doc["buffers"] = json!([{"byteLength":bin.len()}]);
     doc["bufferViews"] = Value::Array(views);
     let mut scene = gltf::Gltf::from_slice(&serde_json::to_vec(&doc)?)?;
-    scene.blob = Some(bin);
-    let raw = selected
-        .iter()
-        .map(|(img, _)| -> Result<_> {
-            let data = if let Some(uri) = img["uri"].as_str() {
-                resource(dir, uri, LIMIT)?
-            } else {
-                let slot =
-                    usize::try_from(img["bufferView"].as_u64().context("缺少图片 bufferView")?)?;
-                let v = doc["bufferViews"].get(slot).context("图像视图越界")?;
-                let start = v["byteOffset"].as_u64().unwrap_or(0) as usize;
-                let n = v["byteLength"].as_u64().context("图像长度无效")? as usize;
-                scene
-                    .blob
-                    .as_ref()
-                    .unwrap()
-                    .get(start..start.checked_add(n).context("图像地址溢出")?)
-                    .context("图像数据越界")?
-                    .to_vec()
-            };
-            Ok(Arc::new(data))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut result = Document::build(&scene, Some(&raw))?;
-    let decoded = raw
+    let textures = selected
         .par_iter()
-        .zip(&selected)
-        .map(|(bytes, (img, plugin))| -> Result<_> {
-            if let Some(p) = plugin {
-                return (p.decode)(bytes).with_context(|| {
-                    format!(
-                        "{} 解码失败：{}",
-                        p.id,
-                        img.get("uri").unwrap_or(&img["bufferView"])
-                    )
-                });
-            }
-            let rgba = image::load_from_memory(bytes)?.into_rgba8();
-            Ok(gltf::image::Data {
-                width: rgba.width(),
-                height: rgba.height(),
-                format: gltf::image::Format::R8G8B8A8,
-                pixels: rgba.into_raw(),
-            })
+        .enumerate()
+        .map(|(index, &(location, ext))| -> Result<_> {
+            let bytes: Cow<'_, [u8]> = match location {
+                Source::Uri(uri) => Cow::Owned(fetch(uri, LIMIT)?),
+                Source::Range(offset, len) => Cow::Borrowed(&bin[offset..offset + len]),
+            };
+            plugins
+                .resolve(ext, &bytes)
+                .with_context(|| format!("导入图像 {index}"))
         })
         .collect::<Result<Vec<_>>>()?;
-    for p in enabled {
-        let mut n = 0;
-        let mut pixels = 0u64;
-        for ((_, decoder), img) in selected.iter().zip(&decoded) {
-            if decoder.is_some_and(|d| d.id == p.id) {
-                n += 1;
-                pixels += u64::from(img.width) * u64::from(img.height);
-            }
-        }
-        if n > 0 {
-            catalog.activate(p.id);
-            crate::diagnostic!("texture_plugin={} textures={n} pixels={pixels}", p.id);
-        }
-    }
-    let buffers = vec![gltf::buffer::Data(scene.blob.take().unwrap())];
-    let model = threert_render::scene::HostModel::register((scene.document, buffers, decoded))?;
-    result.render_asset = Some(Arc::new(crate::scene::RenderAsset::Decoded(
-        model,
-        selected.iter().map(|(_, p)| *p).collect(),
-    )));
-    Ok(result)
+    scene.blob = Some(bin);
+    Document::from_gltf(scene, textures)
 }
-pub fn obj(path: &Path) -> Result<Document> {
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum Source<'a> {
+    Uri(&'a str),
+    Range(usize, usize),
+}
+pub fn obj(path: &Path, textures: &crate::texture_plugins::Snapshot<'_>) -> Result<Document> {
     let dir = path.parent().context("OBJ 目录")?;
     let data = read(path, LIMIT)?;
     let rel = data
@@ -293,10 +240,14 @@ pub fn obj(path: &Path) -> Result<Document> {
         vec![]
     };
     let glb = convert_mesh(&data, material.parent().unwrap_or(dir), Some(mtl))?;
-    document(glb)
+    parse_scene(&glb, None, textures)
 }
 // 无材质网格只携带位置与索引，法线交给已有渲染器处理。
-fn mesh(vertices: Vec<[f32; 3]>, indices: Vec<u32>) -> Result<Document> {
+fn mesh(
+    vertices: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+    textures: &crate::texture_plugins::Snapshot<'_>,
+) -> Result<Document> {
     ensure!(
         !vertices.is_empty() && !indices.is_empty(),
         "没有三角面；暂不支持纯点云"
@@ -317,9 +268,9 @@ fn mesh(vertices: Vec<[f32; 3]>, indices: Vec<u32>) -> Result<Document> {
     let offset = bin.len();
     bin.extend_from_slice(bytemuck::cast_slice(&indices));
     let doc = json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"buffers":[{"byteLength":bin.len()}],"bufferViews":[{"buffer":0,"byteLength":offset},{"buffer":0,"byteOffset":offset,"byteLength":bin.len()-offset}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":vertices.len(),"min":lo.to_array(),"max":hi.to_array()},{"bufferView":1,"componentType":5125,"type":"SCALAR","count":indices.len()}]});
-    document(pack(doc, bin)?)
+    parse_scene(&pack(doc, bin)?, None, textures)
 }
-pub fn stl(path: &Path) -> Result<Document> {
+pub fn stl(path: &Path, textures: &crate::texture_plugins::Snapshot<'_>) -> Result<Document> {
     let file = std::fs::File::open(path)?;
     ensure!(file.metadata()?.len() <= LIMIT as u64, "STL 文件过大");
     let raw = stl_io::read_stl(&mut BufReader::new(file))?;
@@ -329,9 +280,10 @@ pub fn stl(path: &Path) -> Result<Document> {
             .iter()
             .flat_map(|face| face.vertices.map(|i| i as u32))
             .collect(),
+        textures,
     )
 }
-pub fn ply(path: &Path) -> Result<Document> {
+pub fn ply(path: &Path, textures: &crate::texture_plugins::Snapshot<'_>) -> Result<Document> {
     use ply_rs::{
         parser::Parser,
         ply::{DefaultElement, Property as P},
@@ -383,5 +335,5 @@ pub fn ply(path: &Path) -> Result<Document> {
             }
         }
     }
-    mesh(vertices, indices)
+    mesh(vertices, indices, textures)
 }

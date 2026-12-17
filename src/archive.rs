@@ -120,14 +120,28 @@ impl Export {
     }
 }
 pub fn load_material(path: &Path) -> Result<Recipe> {
-    standards::material(path)
+    load_material_with(
+        path,
+        &crate::texture_plugins::Catalog::discover().snapshot()?,
+    )
+}
+pub fn load_material_with(
+    path: &Path,
+    textures: &crate::texture_plugins::Snapshot<'_>,
+) -> Result<Recipe> {
+    standards::material(path, textures)
 }
 pub struct Usd;
 impl ModelFormat for Usd {
     fn extensions(&self) -> &'static [&'static str] {
         &["usd", "usdc", "usda", "usdz"]
     }
-    fn open(&self, path: &Path) -> Result<Document> {
-        standards::scene(path)
+    fn import(
+        &self,
+        path: &Path,
+        textures: &crate::texture_plugins::Snapshot<'_>,
+        _: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<Document> {
+        standards::scene(path, textures)
     }
 }

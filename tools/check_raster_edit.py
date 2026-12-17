@@ -39,17 +39,34 @@ try:
     assert not call("viewer_snapshot")["rt"]
     print(call("transform_history",document=d,redo=False));z=capture();assert not ImageChops.difference(a,z).getbbox();print("undo_exact")
     print(call("transform_history",document=d,redo=True));assert not ImageChops.difference(b,capture()).getbbox();print("redo_exact")
-    print(call("viewer_snapshot"))
-    for _ in range(160):
-        s=call("viewer_snapshot")
-        if s["raster_only"]:break
-        time.sleep(.25)
-    print("late",s);assert s["raster_only"] and not s["rt"] and not ImageChops.difference(b,capture()).getbbox()
-    if s["raster_only"]:
-        try:call("viewer_render_mode",document=d,rt=True);raise AssertionError("stale RT")
-        except ValueError as e:print("blocked",e)
-        call("transform_history",document=d,redo=False)
-    assert call("viewer_render_mode",document=d,rt=True)["rt"];print("resume_ok")
+    # 光追晚于编辑完成时应接手最新位置。光栅显示开关保持关闭直至主动切换。
+    for _ in range(200):
+        state=call("viewer_snapshot")
+        assert not state["raster_only"] and not state["rt"],state
+        try:
+            assert call("viewer_render_mode",document=d,rt=True)["rt"]
+            break
+        except ValueError:
+            time.sleep(.2)
+    else:raise AssertionError("RT not ready")
+    def frame():
+        for _ in range(150):
+            s=call("viewer_snapshot")
+            if s["rt"] and s["samples"]>=16:return capture()
+            time.sleep(.1)
+        raise AssertionError(s)
+    from PIL import ImageStat
+    def mae(i,j):return sum(ImageStat.Stat(ImageChops.difference(i,j)).mean)/3
+    moved=frame()
+    status=call("transform_history",document=d,redo=False);print("rt_undo",status)
+    assert status["updated"]==1 and not status["rebuilt"]
+    original=frame()
+    status=call("transform_history",document=d,redo=True);print("rt_redo",status)
+    assert status["updated"]==1 and not status["rebuilt"]
+    repeated=frame()
+    change,noise=mae(moved,original),mae(moved,repeated)
+    print("rt_mae",change,"repeat_mae",noise)
+    assert change>noise*1.5 and change>.1,(change,noise)
 finally:
     p.stdin.close()
     try:p.wait(6)

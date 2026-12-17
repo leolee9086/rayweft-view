@@ -356,7 +356,7 @@ impl Host {
                 .map(rayweft_view::trace::Illumination::UniformSky)
                 .unwrap_or_default()
         };
-        let resolved = document.render_asset.as_deref().map(|a| a.to_path_buf());
+        let resolved = document.render_asset.as_deref().map(|a| PathBuf::from(a.uri()));
         let mut trace = Trace::open_lit(
             gpu,
             resolved.as_deref().unwrap_or(&self.input),

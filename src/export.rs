@@ -98,26 +98,10 @@ pub fn export(importer: &Importers, path: &Path, out: &Path, start: Instant) -> 
             Ok((device, queue, preview))
         });
         let mut doc = importer.open(path)?;
-        let asset = doc.render_asset.clone();
-        let images = std::mem::take(&mut doc.images);
-        let (raster, decoded) = rayon::join(
-            || doc.extract(),
-            || {
-                use rayon::prelude::*;
-                images
-                    .into_par_iter()
-                    .map(|(id, bytes)| {
-                        Ok((
-                            id,
-                            rayweft_view::scene::preview_pixels(asset.as_deref(), id, &bytes)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            },
-        );
+        let raster = doc.extract()?;
         println!("geometry_and_textures={:?}", start.elapsed());
         Ok((
-            (raster?, decoded?),
+            (raster, doc.images),
             graphics
                 .join()
                 .map_err(|_| anyhow::anyhow!("GPU initialization failed"))??,
@@ -126,11 +110,12 @@ pub fn export(importer: &Importers, path: &Path, out: &Path, start: Instant) -> 
     let mut mesh = Mesh::from_snapshot(&device, &raster)?;
     for (id, img) in images {
         ensure!(
-            img.width().max(img.height()) <= device.limits().max_texture_dimension_2d,
+            img.pixels().width().max(img.pixels().height())
+                <= device.limits().max_texture_dimension_2d,
             "texture exceeds GPU limits"
         );
         mesh.textures
-            .insert(id, preview.texture(&device, &queue, &img));
+            .insert(id, preview.albedo(&device, &queue, &img)?);
     }
     let size = w::Extent3d {
         width: 1100,

@@ -5,9 +5,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    io::{Read, Write},
+    io::Read,
     path::Path,
-    sync::Arc,
 };
 const LIMIT: usize = 1 << 30;
 #[derive(Default)]
@@ -89,17 +88,15 @@ impl Asset {
             }
             &external
         };
-        let mime = match image::guess_format(data) {
-            Ok(image::ImageFormat::Png) => "image/png",
-            Ok(image::ImageFormat::Jpeg) => "image/jpeg",
-            _ => {
-                self.image_ids.insert(key, None);
-                return Ok(None);
-            }
-        };
+        if data.is_empty() {
+            self.image_ids.insert(key, None);
+            return Ok(None);
+        }
+        // 内部容器仅传递字节范围，交给本次导入的纹理插件识别签名。
         let view = self.view(data)?;
         let id = self.images.len();
-        self.images.push(json!({"bufferView":view,"mimeType":mime}));
+        self.images
+            .push(json!({"bufferView":view,"mimeType":"application/octet-stream"}));
         self.textures.push(json!({"source":id}));
         self.image_ids.insert(key, Some(id));
         Ok(Some(id))
@@ -277,7 +274,7 @@ pub(crate) fn convert_mesh(bytes: &[u8], dir: &Path, obj_mtl: Option<Vec<u8>>) -
     }
     out.finish()
 }
-pub fn open(path: &Path) -> Result<Document> {
+pub fn open(path: &Path, textures: &crate::texture_plugins::Snapshot<'_>) -> Result<Document> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(LIMIT as u64 + 1)
@@ -285,28 +282,7 @@ pub fn open(path: &Path) -> Result<Document> {
     ensure!(bytes.len() <= LIMIT, "FBX 超过 1 GiB");
     let glb = convert(&bytes, path.parent().context("FBX 目录")?)?;
     drop(bytes);
-    document(glb)
-}
-pub(crate) fn document(glb: Vec<u8>) -> Result<Document> {
-    let mut doc = Document::parse(&glb)?;
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("rayweft-").suffix(".glb");
-    // 部分便携部署限制系统临时目录；仅在权限受限时改用程序目录。
-    let mut temp = match builder.tempfile() {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let exe = std::env::current_exe()?;
-            builder
-                .tempfile_in(exe.parent().context("程序目录")?)
-                .context("系统临时目录和便携目录均不可写")?
-        }
-        Err(e) => return Err(e.into()),
-    };
-    temp.write_all(&glb)?;
-    doc.render_asset = Some(Arc::new(crate::scene::RenderAsset::File(
-        temp.into_temp_path(),
-    )));
-    Ok(doc)
+    crate::formats::parse_scene(&glb, None, textures)
 }
 
 #[cfg(test)]

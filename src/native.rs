@@ -55,7 +55,37 @@ impl<'a> Input<'a> {
         Ok(out)
     }
 }
-pub(crate) fn decode(bytes: &[u8]) -> Result<Document> {
+/// SKP 缓存保存原始消息。解码器相冲突或被禁用时不应驱逐有效缓存。
+#[derive(Debug)]
+pub(crate) struct TextureError(pub usize);
+impl std::fmt::Display for TextureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "原生纹理 {} 解码失败", self.0)
+    }
+}
+pub(crate) fn decode(
+    bytes: &[u8],
+    textures: &crate::texture_plugins::Snapshot<'_>,
+) -> Result<Document> {
+    decode_with(bytes, |input, count| {
+        let mut images = Vec::new();
+        for i in 0..count {
+            let blob = input.blob()?;
+            images.push(textures.resolve(None, blob).context(TextureError(i))?);
+        }
+        Ok(images)
+    })
+}
+
+/// USD 的材质图与文档共享同一批像素，几何仍使用相同的原生校验。
+pub(crate) fn from_parts(bytes: &[u8], images: Vec<crate::texture::Texture>) -> Result<Document> {
+    decode_with(bytes, |_, _| Ok(images))
+}
+
+fn decode_with(
+    bytes: &[u8],
+    read_images: impl FnOnce(&mut Input<'_>, usize) -> Result<Vec<crate::texture::Texture>>,
+) -> Result<Document> {
     let mut input = Input(bytes);
     ensure!(
         input.take(8)? == b"RWAS0001",
@@ -109,12 +139,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Document> {
         }
         meshes.push(Geometry(parts.into()));
     }
-    let mut images = HashMap::new();
-    for i in 0..h.images {
-        let bytes = input.blob()?;
-        ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "贴图头无效");
-        images.insert(i, Arc::new(bytes.to_vec()));
-    }
+    let images = read_images(&mut input, h.images)?;
+    ensure!(images.len() == h.images, "原生资产图像数量不符");
+    let images = images.into_iter().enumerate().collect();
     ensure!(input.0.is_empty(), "资产尾部包含意外数据");
     let mut world = World::new();
     world.insert_resource(crate::materials::Names(
@@ -177,8 +204,16 @@ pub struct Snapshot {
     pub(crate) bindings: InstanceBindings,
     pub(crate) materials: Arc<[Material]>,
     pub(crate) surfaces: HashMap<usize, rayweft_material_api::Settings>,
-    pub(crate) images: HashMap<usize, Arc<Vec<u8>>>,
-    pub(crate) instances: Arc<[(Geometry, Mat4, Arc<str>)]>,
+    pub(crate) images: HashMap<usize, crate::texture::Texture>,
+    pub(crate) libraries: crate::mesh_library::Libraries,
+    pub(crate) instances: Arc<
+        [(
+            Geometry,
+            Mat4,
+            Arc<str>,
+            Option<crate::mesh_library::MeshRef>,
+        )],
+    >,
 }
 impl Snapshot {
     /// 绑定本次快照中的物理表面。名称只是防止材质表重排后覆盖错误对象，不推断光学参数。
@@ -216,16 +251,32 @@ pub(crate) fn ancestors(
 }
 impl Document {
     pub fn native_snapshot(&mut self) -> Option<Snapshot> {
-        let materials = self.world.get_resource::<Palette>()?.0.clone();
+        use crate::mesh_library::{Libraries, MeshRef};
+        let libraries = self
+            .world
+            .get_resource::<Libraries>()
+            .cloned()
+            .unwrap_or_default();
+        let materials = match self.world.get_resource::<Palette>() {
+            Some(palette) => palette.0.clone(),
+            None if !libraries.0.is_empty() => Arc::from([]),
+            None => return None,
+        };
         let mut objects = HashMap::new();
         let instances = self
             .world
-            .query::<(bevy_ecs::entity::Entity, &Geometry, &Node, &Label)>()
+            .query::<(
+                bevy_ecs::entity::Entity,
+                &Geometry,
+                &Node,
+                &Label,
+                Option<&MeshRef>,
+            )>()
             .iter(&self.world)
             .enumerate()
-            .map(|(index, (id, g, n, l))| {
+            .map(|(index, (id, g, n, l, mesh))| {
                 objects.insert(id, index);
-                (g.clone(), n.global, l.0.clone())
+                (g.clone(), n.global, l.0.clone(), mesh.copied())
             })
             .collect();
         let ancestors = ancestors(&self.world, objects.keys().copied());
@@ -236,8 +287,13 @@ impl Document {
                 world: self.world.id(),
                 objects: Arc::new(objects),
             },
+            images: if materials.is_empty() {
+                HashMap::new()
+            } else {
+                self.images.clone()
+            },
             materials,
-            images: self.images.clone(),
+            libraries,
             surfaces: HashMap::new(),
             instances,
         })
@@ -246,6 +302,12 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn decode(bytes: &[u8]) -> Result<Document> {
+        super::decode(
+            bytes,
+            &crate::texture_plugins::Catalog::discover().snapshot()?,
+        )
+    }
     #[test]
     #[ignore = "需要硬件光追"]
     fn photometric_receiver_motion() -> Result<()> {
@@ -748,7 +810,32 @@ mod tests {
         bytes
     }
     #[test]
-
+    fn plugin_policy_does_not_invalidate_native_cache() -> Result<()> {
+        let mut bytes = fixture();
+        let slot = bytes
+            .windows(10)
+            .position(|s| s == br#""images":0"#)
+            .unwrap();
+        bytes[slot + 9] = b'1';
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png)?;
+        bytes.extend((png.get_ref().len() as u64).to_le_bytes());
+        bytes.extend(png.into_inner());
+        let catalog = crate::texture_plugins::Catalog::from_plugins(
+            inventory::iter::<crate::texture_plugins::Plugin>,
+        )?;
+        let old = catalog.snapshot()?;
+        catalog.set_enabled("image/png", false)?;
+        let err = super::decode(&bytes, &catalog.snapshot()?)
+            .err()
+            .context("禁用开关失效")?;
+        assert!(err.is::<TextureError>() && format!("{err:#}").contains("已禁用"));
+        assert!(!catalog.active("image/png"));
+        assert_eq!(super::decode(&bytes, &old)?.images.len(), 1);
+        assert!(catalog.active("image/png"));
+        Ok(())
+    }
+    #[test]
     fn standard_roundtrip() -> Result<()> {
         use crate::{
             archive::{Contents, Export, Usd, load_material},
@@ -777,6 +864,10 @@ mod tests {
         let restored = load_material(&path)?;
         assert_eq!(restored.settings, r.settings);
         assert_eq!(restored.maps[7].as_ref(), Some(&image));
+        assert!(Arc::ptr_eq(
+            restored.maps[0].as_ref().unwrap(),
+            restored.maps[7].as_ref().unwrap()
+        ));
         let model = Export::capture(&mut doc.world, contents, true)?;
         for ext in ["usda", "usd", "usdc", "usdz"] {
             let p = dir.path().join(format!("场景.{ext}"));
@@ -788,6 +879,14 @@ mod tests {
             let result = &reopened.world.resource::<Contents>().items[0].2;
             assert_eq!(result.settings, r.settings);
             assert_eq!(result.maps, r.maps);
+            assert!(Arc::ptr_eq(
+                reopened.images[&0].pixels(),
+                result.maps[0].as_ref().unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                result.maps[0].as_ref().unwrap(),
+                result.maps[7].as_ref().unwrap()
+            ));
         }
         if let Some(dst) = std::env::var_os("RAYWEFT_TEST_EXPORT_DIR") {
             std::fs::rename(dir.path(), dst)?;

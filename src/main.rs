@@ -83,7 +83,7 @@ enum Message {
     DropError(u64, String),
     Saved(u64, String),
     ImportStage(u64, &'static str),
-    Texture(u64, usize, Result<rayweft_view::preview::Albedo>),
+    Texture(u64, usize, rayweft_view::preview::Albedo),
     Browser(Result<browser::Reply>),
     Sky(u64, Result<Panorama>),
     Traced(u64, Result<Box<Trace>>),
@@ -332,18 +332,10 @@ self.windows.refresh("environment");
                     raster,
                 })
             };
-            let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("invalid model: decoder failed")));
-            // native_snapshot 已提取完毕。由导入线程移交原有字节，不等待 UI 完成交换链配置或网格上传。
-            let native = result.as_ref().is_ok_and(|m| m.native.is_some());
-            let asset = result
-                .as_ref()
-                .ok()
-                .and_then(|m| m.document.render_asset.clone());
-            let images = result
-                .as_mut()
-                .ok()
-                .map(|model| std::mem::take(&mut model.document.images));
+            // 导入阶段已解析全部纹理。这里仅移交底色上传句柄，文档继续持有其资源。
+            let images = result.as_ref().ok().map(|model| model.document.images.clone());
             // 先将计数和场景入队，再派发每张图；同一事件队列内的消费者始终先建立代次。
             if proxy
                 .send_event(Message::Loaded(generation, Box::new(result)))
@@ -354,22 +346,13 @@ self.windows.refresh("environment");
             let Some(images) = images.filter(|maps| !maps.is_empty()) else {
                 return;
             };
-            use rayon::prelude::*;
-            images.into_par_iter().for_each(|(key, bytes)| {
-                let current = || latest.load(std::sync::atomic::Ordering::Acquire) == generation;
-                if !current() {
-                    return;
+            for (key, img) in images {
+                if latest.load(std::sync::atomic::Ordering::Acquire) != generation
+                    || proxy.send_event(Message::Texture(generation, key, img)).is_err()
+                {
+                    break;
                 }
-                let img = if native {
-                    rayweft_view::trace::decode_embedded(bytes)
-                        .map(rayweft_view::preview::Albedo::Rgba)
-                } else {
-                    rayweft_view::preview::Albedo::from_source(asset.as_ref(), key, bytes)
-                };
-                if current() {
-                    let _ = proxy.send_event(Message::Texture(generation, key, img));
-                }
-            });
+            }
         });
     }
     fn fail(&mut self, el: &ActiveEventLoop, e: anyhow::Error) {
@@ -420,7 +403,7 @@ self.windows.refresh("environment");
         std::thread::spawn(move || {
             let path = render_asset
                 .as_deref()
-                .map(|p| p.to_path_buf())
+                .map(|p| PathBuf::from(p.uri()))
                 .unwrap_or(path);
             // 同一设备从 LiveCore 创建到第一帧预热只需一次持久化。
             // 作用域在后台结束，失败路径也不会把变体保存永久禁用。
@@ -661,7 +644,7 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                             | MaterialEdit::PickMap(_, _)
                     ) {
                         if let Err(e) =
-                            material_file(model, b, cmd, &view.window, self.proxy.clone())
+                            material_file(model, b, cmd, &view.window, self.proxy.clone(), self.importer.textures.clone())
                         {
                             view.window.set_instance_title(&e.to_string());
                             if let Some(p) = &mut view.panel {
@@ -805,7 +788,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 }
                 println!("device+surface={:?}", self.start.elapsed());
             }
-            Message::Texture(id, key, result) => {
+            Message::Texture(id, key, img) => {
                 if id != self.generation {
                     return;
                 }
@@ -813,30 +796,19 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 if let Some(task) = &self.texture_task {
                     task.count(self.texture_count - self.remaining, self.texture_count);
                 }
-                match result {
-                    Ok(img) => {
-                        if let Some(view) = &mut self.view
-                            && self.active.as_ref().is_some_and(|m| m.id == id)
-                        {
-                            if let Err(e) = view.texture(key, &img) {
-                                return self.fail(el, e);
-                            }
-                        } else {
-                            self.textures.push((key, img));
-                        }
+                if let Some(view) = &mut self.view
+                    && self.active.as_ref().is_some_and(|m| m.id == id)
+                {
+                    if let Err(e) = view.texture(key, &img) {
+                        return self.fail(el, e);
                     }
-                    Err(e) => {
-                        self.texture_count -= 1;
-                        if self.smoke {
-                            return self.fail(el, e);
-                        }
-                        eprintln!("texture {key}: {e}");
-                    }
+                } else {
+                    self.textures.push((key, img));
                 }
                 if self.remaining == 0 {
                     self.texture_task = None;
                     println!(
-                        "albedo_decode_done={:?} maps={}",
+                        "albedo_upload_ready={:?} maps={}",
                         self.start.elapsed(),
                         self.texture_count
                     );
@@ -981,7 +953,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
             WindowEvent::DroppedFile(path) => {
 if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=self.drop_ies(path) && let Some(win)=&self.window{win.set_instance_title(&format!("IES：{e:#}"));}return;}
                 if let Some(plugin) = self.materials.dropper.clone()
-                    && plugin.accepts(&path)
+                    && self.importer.textures.accepts_path(&path)
                 {
                     if let (Some(view), Some(model)) = (&self.view, &mut self.active) {
                         if view.trace.is_none() || self.loading {
@@ -1015,10 +987,13 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                         };
                         let id = model.id;
                         let proxy = self.proxy.clone();
+                        let catalog = self.importer.textures.clone();
                         view.window.set_instance_title("正在解码固有色贴图…");
                         rayon::spawn(move || {
-                            if let Err(e) = plugin.load(id, index, &path) {
-                                let _ = proxy.send_event(Message::DropError(id, e.to_string()));
+                            if let Err(e) = plugin.load(id, index, &path, |path| {
+                                Ok(catalog.snapshot()?.load(path)?.pixels().clone())
+                            }) {
+                                let _ = proxy.send_event(Message::DropError(id, format!("{e:#}")));
                             }
                         });
                     }
@@ -2123,6 +2098,7 @@ fn material_file(
     cmd: MaterialEdit,
     window: &Window,
     proxy: EventLoopProxy<Message>,
+    catalog: Arc<rayweft_view::texture_plugins::Catalog>,
 ) -> Result<()> {
     use rayweft_material_api::MaterialService;
     use rayweft_view::archive::{self, Export};
@@ -2151,7 +2127,7 @@ fn material_file(
             .save_file()
     } else if matches!(cmd, MaterialEdit::PickMap(..)) {
         dialog
-            .add_filter("贴图", &["png", "jpg", "jpeg", "webp"])
+            .add_filter("贴图", &catalog.suffixes())
             .pick_file()
     } else {
         dialog.add_filter("MaterialX", &["mtlx"]).pick_file()
@@ -2180,15 +2156,16 @@ fn material_file(
         b.snapshot().context("材质未就绪")?;
         rayon::spawn(move || {
             let result = (|| -> Result<MaterialEdit> {
+                let textures = catalog.snapshot()?;
                 match cmd {
                     MaterialEdit::LoadMaterial(i) => Ok(MaterialEdit::Replace(
                         i,
-                        Box::new(archive::load_material(&path)?),
+                        Box::new(archive::load_material_with(&path, &textures)?),
                     )),
                     MaterialEdit::PickMap(i, k) => Ok(MaterialEdit::Map(
                         i,
                         k,
-                        Arc::new(image::open(path)?.into_rgba8()),
+                        textures.load(&path)?.pixels().clone(),
                     )),
                     _ => anyhow::bail!("未知材质命令"),
                 }

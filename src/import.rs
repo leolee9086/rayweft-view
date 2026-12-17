@@ -1,55 +1,56 @@
 //! 模型导入插件。每个格式仅负责把文件转换为场景和渲染资产，窗口不感知格式。
-use crate::scene::Document;
+use crate::{scene::Document, texture_plugins::Snapshot};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
 use std::{convert::Infallible, path::Path, sync::Arc};
 
 pub trait ModelFormat: Send + Sync + 'static {
     fn extensions(&self) -> &'static [&'static str];
-    fn open(&self, path: &Path) -> Result<Document>;
+    /// 格式实现仅消费宿主为本次导入冻结的能力。进度通知不要求持有窗口。
+    fn import(
+        &self,
+        path: &Path,
+        textures: &Snapshot<'_>,
+        notify: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<Document>;
+    fn open(&self, path: &Path) -> Result<Document> {
+        self.open_reporting(path, &|_| {})
+    }
     fn open_reporting(
         &self,
         path: &Path,
-        _notify: &(dyn Fn(&'static str) + Sync),
+        notify: &(dyn Fn(&'static str) + Sync),
     ) -> Result<Document> {
-        self.open(path)
-    }
-}
-#[derive(Default)]
-pub struct Glb;
-impl ModelFormat for Glb {
-    fn extensions(&self) -> &'static [&'static str] {
-        &["glb"]
-    }
-    fn open(&self, path: &Path) -> Result<Document> {
-        crate::formats::open_scene(path, &crate::texture_plugins::Catalog::discover())
-    }
-}
-#[derive(Default)]
-pub struct Fbx;
-impl ModelFormat for Fbx {
-    fn extensions(&self) -> &'static [&'static str] {
-        &["fbx"]
-    }
-    fn open(&self, path: &Path) -> Result<Document> {
-        crate::fbx::open(path)
+        self.import(
+            path,
+            &crate::texture_plugins::Catalog::discover().snapshot()?,
+            notify,
+        )
     }
 }
 macro_rules! format_plugin {
     ($name:ident,$ext:literal,$load:path) => {
+        #[derive(Default)]
         pub struct $name;
         impl ModelFormat for $name {
             fn extensions(&self) -> &'static [&'static str] {
                 &[$ext]
             }
-            fn open(&self, path: &Path) -> Result<Document> {
-                $load(path)
+            fn import(
+                &self,
+                path: &Path,
+                textures: &Snapshot<'_>,
+                _: &(dyn Fn(&'static str) + Sync),
+            ) -> Result<Document> {
+                $load(path, textures)
             }
         }
     };
 }
+format_plugin!(Glb, "glb", crate::formats::open_scene);
+format_plugin!(Gltf, "gltf", crate::formats::open_scene);
+format_plugin!(Fbx, "fbx", crate::fbx::open);
 format_plugin!(Obj, "obj", crate::formats::obj);
-format_plugin!(Gltf, "gltf", crate::formats::gltf);
 format_plugin!(Stl, "stl", crate::formats::stl);
 format_plugin!(Ply, "ply", crate::formats::ply);
 pub struct Importers {
@@ -58,25 +59,19 @@ pub struct Importers {
 }
 impl Default for Importers {
     fn default() -> Self {
-        Self {
-            formats: Vec::new(),
-            textures: crate::texture_plugins::Catalog::discover(),
-        }
-    }
-}
-struct SceneFormat(Arc<crate::texture_plugins::Catalog>);
-impl ModelFormat for SceneFormat {
-    fn extensions(&self) -> &'static [&'static str] {
-        &["gltf", "glb"]
-    }
-    fn open(&self, path: &Path) -> Result<Document> {
-        crate::formats::open_scene(path, &self.0)
+        Self::with_textures(crate::texture_plugins::Catalog::discover())
     }
 }
 impl Service for Importers {
     const NAME: &'static str = "rayweft/document/importers";
 }
 impl Importers {
+    pub fn with_textures(textures: Arc<crate::texture_plugins::Catalog>) -> Self {
+        Self {
+            formats: Vec::new(),
+            textures,
+        }
+    }
     pub fn register(&mut self, plugin: impl ModelFormat) -> Result<()> {
         for ext in plugin.extensions() {
             ensure!(
@@ -109,7 +104,7 @@ impl Importers {
             .iter()
             .find(|p| p.extensions().iter().any(|x| x.eq_ignore_ascii_case(ext)))
             .with_context(|| format!("不支持的模型格式：{ext}"))?;
-        plugin.open_reporting(path, notify)
+        plugin.import(path, &self.textures.snapshot()?, notify)
     }
 }
 // Cordis 持有完整的插件集合；加载失败不会发布半初始化的注册表。
@@ -127,9 +122,8 @@ impl Plugin for ImportPlugin {
         formats
             .register(crate::archive::Usd)
             .expect("OpenUSD 插件冲突");
-        formats
-            .register(SceneFormat(formats.textures.clone()))
-            .expect("glTF 插件冲突");
+        formats.register(Glb).expect("GLB 插件冲突");
+        formats.register(Gltf).expect("glTF 插件冲突");
         formats.register(Fbx).expect("FBX 插件冲突");
         formats.register(Obj).expect("OBJ 插件冲突");
 

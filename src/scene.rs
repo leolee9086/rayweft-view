@@ -6,12 +6,10 @@ use glam::Mat4;
 use gltf::{Gltf, buffer::Source, mesh::Mode};
 use std::{
     collections::{HashMap, HashSet},
-    io::Read,
     path::Path,
     sync::Arc,
 };
 
-const MAX_FILE: u64 = 1024 * 1024 * 1024;
 const MAX_VERTICES: usize = 12_000_000;
 const MAX_INDICES: usize = 48_000_000;
 
@@ -36,63 +34,56 @@ pub struct Primitive {
     pub color: [f32; 4],
     pub material: Option<usize>,
 }
-pub enum RenderAsset {
-    File(tempfile::TempPath),
-    Decoded(
-        threert_render::scene::HostModel,
-        Vec<Option<&'static crate::texture_plugins::Plugin>>,
-    ),
-}
-impl RenderAsset {
-    pub fn to_path_buf(&self) -> std::path::PathBuf {
-        match self {
-            Self::File(path) => path.to_path_buf(),
-            Self::Decoded(model, _) => model.uri().into(),
-        }
-    }
-}
-/// 对宿主已经解码的图像只做上传所需的拷贝，不重新打开 DDS、也不寻找 PNG 替代图。
-pub fn preview_pixels(
-    asset: Option<&RenderAsset>,
-    index: usize,
-    bytes: &[u8],
-) -> Result<image::RgbaImage> {
-    if let Some(RenderAsset::Decoded(m, _)) = asset {
-        let img = m.model().gltf.2.get(index).context("纹理槽越界")?;
-        return image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone())
-            .context("纹理尺寸无效");
-    }
-    Ok(image::load_from_memory(bytes)?.into_rgba8())
-}
 pub struct Document {
-    /// 非原生格式的临时渲染资产。后台任务也持有引用，防止切换模型时提前删除。
-    pub render_asset: Option<Arc<RenderAsset>>,
-    pub images: HashMap<usize, Arc<Vec<u8>>>,
+    /// 只有需要骨骼的模型保留整模注册。纹理始终在进入文档前完成规范化。
+    pub render_asset: Option<Arc<threert_render::scene::HostModel>>,
+    pub images: HashMap<usize, crate::texture::Texture>,
     pub world: World,
 }
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .with_context(|| format!("open {}", path.display()))?
-            .take(MAX_FILE + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= MAX_FILE,
-            "GLB exceeds 1 GiB input limit"
-        );
-        Self::parse(&bytes)
+        crate::formats::open_scene(
+            path,
+            &crate::texture_plugins::Catalog::discover().snapshot()?,
+        )
     }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_with(
+            bytes,
+            &crate::texture_plugins::Catalog::discover().snapshot()?,
+        )
+    }
+    /// 内存导入可与文件、转换器共享同一插件快照。
+    pub fn parse_with(
+        bytes: &[u8],
+        textures: &crate::texture_plugins::Snapshot<'_>,
+    ) -> Result<Self> {
         ensure!(bytes.starts_with(b"glTF"), "expected a binary GLB");
-        let gltf = Gltf::from_slice(bytes).context("invalid GLB")?;
-        Self::from_gltf(gltf)
+        crate::formats::parse_scene(bytes, None, textures)
     }
-    fn from_gltf(gltf: Gltf) -> Result<Self> {
-        Self::build(&gltf, None)
+
+    pub(crate) fn from_gltf(gltf: Gltf, textures: Vec<crate::texture::Texture>) -> Result<Self> {
+        let mut result = Self::build(&gltf, &textures)?;
+        let rigid = gltf.nodes().all(|n| n.skin().is_none());
+        let data = (
+            gltf.document,
+            vec![gltf::buffer::Data(gltf.blob.context("缺少几何数据")?)],
+            textures.into_iter().map(|t| t.pixels).collect(),
+        );
+        if rigid {
+            result
+                .world
+                .insert_resource(crate::mesh_library::Libraries::new(data));
+        } else {
+            result.render_asset = Some(Arc::new(
+                threert_render::scene::HostModel::register_shared(data, false)?,
+            ));
+        }
+        Ok(result)
     }
-    pub(crate) fn build(gltf: &Gltf, resolved: Option<&[Arc<Vec<u8>>]>) -> Result<Self> {
+
+    fn build(gltf: &Gltf, textures: &[crate::texture::Texture]) -> Result<Self> {
         let (max_vertices, max_indices) = (MAX_VERTICES, MAX_INDICES);
         let bin = gltf.blob.as_deref().context("missing GLB binary chunk")?;
         for ext in gltf.extensions_required() {
@@ -122,25 +113,6 @@ impl Document {
                     .checked_add(view.length())
                     .is_some_and(|end| end <= view.buffer().length()),
                 "buffer view exceeds embedded data"
-            );
-        }
-        // 按图校验文件头。累计像素数并不代表同时驻留的内存或显存。
-        for image in gltf.images().filter(|_| resolved.is_none()) {
-            let gltf::image::Source::View { view, mime_type } = image.source() else {
-                bail!("expected embedded PNG/JPEG images")
-            };
-            let format = match mime_type {
-                "image/png" => image::ImageFormat::Png,
-                "image/jpeg" => image::ImageFormat::Jpeg,
-                _ => bail!("unsupported image type {mime_type}"),
-            };
-            let data = &bin[view.offset()..view.offset() + view.length()];
-            let (width, height) =
-                image::ImageReader::with_format(std::io::Cursor::new(data), format)
-                    .into_dimensions()?;
-            ensure!(
-                (1..=16384).contains(&width) && (1..=16384).contains(&height),
-                "image dimension outside 1..=16384"
             );
         }
         for accessor in gltf.accessors() {
@@ -258,23 +230,10 @@ impl Document {
                                             ];
                                         }
                                     }
-                                    let src = info.texture().source();
-                                    if let Some(all) = resolved {
-                                        images
-                                            .entry(src.index())
-                                            .or_insert_with(|| all[src.index()].clone());
-                                        image = Some(src.index());
-                                    } else if let gltf::image::Source::View { view, .. } =
-                                        src.source()
-                                    {
-                                        images.entry(src.index()).or_insert_with(|| {
-                                            Arc::new(
-                                                bin[view.offset()..view.offset() + view.length()]
-                                                    .to_vec(),
-                                            )
-                                        });
-                                        image = Some(src.index());
-                                    }
+                                    let id = info.texture().source().index();
+                                    let texture = textures.get(id).context("材质图像槽越界")?;
+                                    images.entry(id).or_insert_with(|| texture.clone());
+                                    image = Some(id);
                                 }
                             }
                             if uv.is_empty()
@@ -302,7 +261,13 @@ impl Document {
                         e.insert(Geometry(primitives.into()))
                     }
                 };
-                entity.insert(geometry.clone());
+                entity.insert((
+                    geometry.clone(),
+                    crate::mesh_library::MeshRef {
+                        library: 0,
+                        mesh: mesh.index(),
+                    },
+                ));
             }
             stack.extend(
                 node.children()
@@ -339,9 +304,7 @@ mod tests {
             "bufferViews":[{"buffer":0,"byteLength":offset},{"buffer":0,"byteOffset":offset,"byteLength":bin.len()-offset}],
             "images":images,"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3,"min":[0,0,0],"max":[1,1,0]}],
             "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}]});
-        let mut gltf = Gltf::from_slice(&serde_json::to_vec(&desc)?)?;
-        gltf.blob = Some(bin);
-        Document::from_gltf(gltf)?;
+        Document::parse(&crate::fbx::pack(desc, bin)?)?;
         Ok(())
     }
 }

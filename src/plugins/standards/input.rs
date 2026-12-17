@@ -12,7 +12,10 @@ fn parse(ty: &str, v: &str) -> Result<Json> {
         ),
     })
 }
-pub(in crate::archive) fn material(path: &Path) -> Result<Recipe> {
+pub(in crate::archive) fn material(
+    path: &Path,
+    textures: &crate::texture_plugins::Snapshot<'_>,
+) -> Result<Recipe> {
     let xml = fs::read_to_string(path)?;
     let doc = roxmltree::Document::parse(&xml)?;
     let root = doc.root_element();
@@ -78,6 +81,7 @@ pub(in crate::archive) fn material(path: &Path) -> Result<Recipe> {
         ..Default::default()
     };
     crate::materials::validate(&r.settings)?;
+    let mut images = HashMap::new();
     for (k, map) in r.maps.iter_mut().enumerate() {
         if let Some(n) = named(&format!("Map{k}")) {
             let file = n
@@ -85,9 +89,13 @@ pub(in crate::archive) fn material(path: &Path) -> Result<Recipe> {
                 .find(|x| x.attribute("type") == Some("filename"))
                 .and_then(|x| x.attribute("value"))
                 .context("无贴图路径")?;
-            *map = Some(Arc::new(
-                image::load_from_memory(&texture(path, file)?)?.into_rgba8(),
-            ));
+            let image = match images.entry(file) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(textures.resolve(None, &texture(path, file)?)?)
+                }
+            };
+            *map = Some(image.pixels().clone());
         }
     }
     Ok(r)
@@ -121,20 +129,27 @@ fn index(p: &str, prefix: &str) -> Result<usize> {
         .context("无效实例引用")?
         .parse()?)
 }
-pub(in crate::archive) fn scene(path: &Path) -> Result<Document> {
+pub(in crate::archive) fn scene(
+    path: &Path,
+    textures: &crate::texture_plugins::Snapshot<'_>,
+) -> Result<Document> {
     if path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("usdz"))
     {
         let mut z = usdz::Archive::open(path)?;
         let d = z.read_root()?;
-        decode(&*d, |n| Ok(z.entry(n)?.to_vec()))
+        decode(&*d, textures, |n| Ok(z.entry(n)?.to_vec()))
     } else {
         let l = sdf::Layer::open(path.to_str().context("路径编码无效")?)?;
-        decode(l.data(), |n| texture(path, n))
+        decode(l.data(), textures, |n| texture(path, n))
     }
 }
-fn decode(d: &dyn AbstractData, mut read: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Document> {
+fn decode(
+    d: &dyn AbstractData,
+    textures: &crate::texture_plugins::Snapshot<'_>,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Document> {
     let mut items = vec![];
     let mut materials = vec![];
     let mut albedos = vec![];
@@ -159,17 +174,17 @@ fn decode(d: &dyn AbstractData, mut read: impl FnMut(&str) -> Result<Vec<u8>>) -
         let mut m = json!({"name":name,"color":r.settings.base,"double":r.settings.double,"cutoff":(r.settings.cutoff>0.).then_some(r.settings.cutoff)});
         for (k, map) in r.maps.iter_mut().enumerate() {
             if let Some(Value::AssetPath(file)) = attr(d, &p, &format!("rayweft:map{k}"))? {
-                let key = file.as_str();
-                if !images.contains_key(key) {
-                    let bytes = read(key)?;
-                    let img = Arc::new(image::load_from_memory(&bytes)?.into_rgba8());
-                    images.insert(key.to_owned(), (img, Some(bytes), None::<usize>));
-                }
-                let (img, bytes, id) = images.get_mut(key).unwrap();
-                *map = Some(img.clone());
+                let (image, id) = match images.entry(file.as_str().to_owned()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let image = textures.resolve(None, &read(e.key())?)?;
+                        e.insert((image, None::<usize>))
+                    }
+                };
+                *map = Some(image.pixels().clone());
                 if k == 0 {
                     m["image"] = json!(*id.get_or_insert_with(|| {
-                        albedos.push(bytes.take().unwrap());
+                        albedos.push(image.clone());
                         albedos.len() - 1
                     }));
                 }
@@ -293,10 +308,7 @@ fn decode(d: &dyn AbstractData, mut read: impl FnMut(&str) -> Result<Vec<u8>>) -
             b.extend_from_slice(bytemuck::cast_slice(&idx));
         }
     }
-    for a in albedos {
-        blob(&mut b, &a);
-    }
-    let mut doc = crate::native::decode(&b)?;
+    let mut doc = crate::native::from_parts(&b, albedos)?;
     doc.world.insert_resource(Contents {
         enabled: true,
         items,

@@ -129,57 +129,8 @@ impl Mesh {
     }
 }
 
-/// 预览共享源 DDS 块，设备未启用 BC 时从文档解码结果上传，不重编码或降采样。
-pub enum Albedo {
-    Rgba(std::sync::Arc<image::RgbaImage>),
-    Blocks {
-        width: u32,
-        height: u32,
-        bytes: std::sync::Arc<Vec<u8>>,
-        format: w::TextureFormat,
-        start: usize,
-        len: usize,
-        asset: std::sync::Arc<crate::scene::RenderAsset>,
-        index: usize,
-    },
-}
-impl Albedo {
-    pub fn from_source(
-        asset: Option<&std::sync::Arc<crate::scene::RenderAsset>>,
-        index: usize,
-        bytes: std::sync::Arc<Vec<u8>>,
-    ) -> Result<Self> {
-        if let Some(asset) = asset
-            && let crate::scene::RenderAsset::Decoded(_, plugins) = asset.as_ref()
-            && let Some(Some(plugin)) = plugins.get(index)
-            && let Some(crate::texture_plugins::BlockImage {
-                size: [width, height],
-                range,
-                format,
-            }) = (plugin.preview)(&bytes)
-        {
-            return Ok(Self::Blocks {
-                width,
-                height,
-                bytes,
-                format,
-                start: range.start,
-                len: range.len(),
-                asset: asset.clone(),
-                index,
-            });
-        }
-        Ok(Self::Rgba(std::sync::Arc::new(
-            crate::scene::preview_pixels(asset.map(|v| v.as_ref()), index, &bytes)?,
-        )))
-    }
-    pub fn dimensions(&self) -> (u32, u32) {
-        match self {
-            Self::Rgba(i) => i.dimensions(),
-            Self::Blocks { width, height, .. } => (*width, *height),
-        }
-    }
-}
+pub use crate::texture::Texture as Albedo;
+
 pub struct Preview {
     pipeline: w::RenderPipeline,
     camera: w::Buffer,
@@ -335,37 +286,23 @@ impl Preview {
         queue: &w::Queue,
         pixels: &Albedo,
     ) -> Result<w::BindGroup> {
-        Ok(match pixels {
-            Albedo::Rgba(img) => self.texture(device, queue, img),
-            Albedo::Blocks {
-                width,
-                height,
-                bytes,
-                format,
-                start,
-                len,
-                asset,
-                index,
-            } => {
-                if device.features().contains(format.required_features()) {
-                    Self::binding(
-                        device,
-                        queue,
-                        &self.pipeline,
-                        &self.sampler,
-                        [*width, *height],
-                        *format,
-                        &bytes[*start..*start + *len],
-                    )
-                } else {
-                    self.texture(
-                        device,
-                        queue,
-                        &crate::scene::preview_pixels(Some(asset), *index, bytes)?,
-                    )
-                }
-            }
-        })
+        let (width, height) = pixels.dimensions();
+        if let Some(blocks) = &pixels.blocks
+            && device
+                .features()
+                .contains(blocks.format.required_features())
+        {
+            return Ok(Self::binding(
+                device,
+                queue,
+                &self.pipeline,
+                &self.sampler,
+                [width, height],
+                blocks.format,
+                &blocks.bytes,
+            ));
+        }
+        Ok(self.texture(device, queue, pixels.pixels()))
     }
     pub fn depth(device: &w::Device, size: w::Extent3d) -> w::TextureView {
         device

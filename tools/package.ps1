@@ -10,6 +10,8 @@ $dest=Join-Path $OutputDir $name
 New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -LiteralPath 'target/release/rayweft-view.exe','LICENSE','README.md' -Destination $dest
 Copy-Item -LiteralPath 'presets','third-party' -Destination $dest -Recurse
+$docs=New-Item -ItemType Directory -Path "$dest/docs"
+Copy-Item -LiteralPath 'docs/texture-plugins.md','docs/transform-commands.md' -Destination $docs.FullName
 
 # 原生桥是可移除插件，不分发 SketchUp 的专有 DLL。
 $skpDir=New-Item -ItemType Directory -Path "$dest/plugins/sketchup"

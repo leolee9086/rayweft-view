@@ -2,32 +2,26 @@
 //! 不做色调映射或 gamma 变换，颜色/数据语义由材质槽决定。
 use super::Plugin;
 use anyhow::{Context, Result, ensure};
-inventory::submit! { Plugin{id:"MSFT_texture_dds",title:"DDS 纹理",description:"glTF / GLB · 原尺寸二维 DDS（含 BC1–BC5、BC7）。按扩展声明自动启用。",preview:|b|bc7_level(b).map(|(width,height,range)|super::BlockImage{size:[width,height],range,format:wgpu::TextureFormat::Bc7RgbaUnormSrgb}),decode} }
-pub(crate) fn bc7_level(bytes: &[u8]) -> Option<(u32, u32, std::ops::Range<usize>)> {
-    let mut src = bytes;
-    let d = dds::Decoder::new(&mut src).ok()?;
-    let size = d.main_size();
-    if d.format() != dds::Format::BC7_UNORM
-        || !d.layout().is_texture()
-        || !size.width.is_multiple_of(4)
-        || !size.height.is_multiple_of(4)
-    {
-        return None;
-    }
-    let len = usize::try_from(d.surface_info()?.data_len()).ok()?;
-    let start = bytes.len() - src.len();
-    (len <= src.len()).then(|| (size.width, size.height, start..start + len))
-}
-fn decode(bytes: &[u8]) -> Result<gltf::image::Data> {
+inventory::submit! { Plugin {
+    id:"MSFT_texture_dds", title:"DDS 纹理", description:"glTF / GLB · 原尺寸二维 DDS（含 BC1–BC5、BC7）。",
+    extension:Some("MSFT_texture_dds"), suffixes:&["dds"], accepts:|bytes|bytes.starts_with(b"DDS "),decode
+} }
+fn decode(bytes: &[u8]) -> Result<super::Texture> {
     let mut source = bytes;
-    let mut d = dds::Decoder::new(&mut source)?;
+    // 和 Decoder::new 一样只读一次头。让解码器持有切片副本，顶层块仍可直接引用。
+    let header = dds::header::Header::read(&mut source, &Default::default())?;
+    let mut d = dds::Decoder::from_header(source, header)?;
     ensure!(
         d.layout().is_texture(),
         "需要二维 DDS，不能把数组、体积或立方体当作颜色贴图"
     );
     let size = d.main_size();
-    let need = d.surface_info().context("无顶层纹理")?.data_len();
-    ensure!(need <= bytes.len() as u64, "DDS 数据被截断");
+    crate::texture::validate_size(size.width, size.height)?;
+    let need = usize::try_from(d.surface_info().context("无顶层纹理")?.data_len())?;
+    let blocks = source.get(..need).context("DDS 数据被截断")?;
+    let direct = d.format() == dds::Format::BC7_UNORM
+        && size.width.is_multiple_of(4)
+        && size.height.is_multiple_of(4);
     ensure!(
         d.native_color().precision == dds::Precision::U8,
         "DDS {:?} 需要高精度纹理后端，拒绝截断",
@@ -42,10 +36,34 @@ fn decode(bytes: &[u8]) -> Result<gltf::image::Data> {
     let v = dds::ImageViewMut::new(&mut pixels, size, dds::ColorFormat::RGBA_U8)
         .context("无效 DDS 行跨度")?;
     d.read_surface(v)?;
-    Ok(gltf::image::Data {
-        pixels,
-        width: size.width,
-        height: size.height,
-        format: gltf::image::Format::R8G8B8A8,
-    })
+    let image =
+        image::RgbaImage::from_raw(size.width, size.height, pixels).context("无效 RGBA 尺寸")?;
+    let texture = super::Texture::new(image)?;
+    if direct {
+        return texture.with_blocks(wgpu::TextureFormat::Bc7RgbaUnormSrgb, blocks);
+    }
+    Ok(texture)
+}
+
+#[test]
+fn bc7_keeps_exact_top_level() -> Result<()> {
+    // DX10 头后是一个 4×4 BC7 块，附加的 2×2 mip 不应串入直传数据。
+    let mut h = [0u32; 37];
+    h[..8].copy_from_slice(&[u32::from_le_bytes(*b"DDS "), 124, 0xa1007, 4, 4, 16, 0, 2]);
+    h[19..22].copy_from_slice(&[32, 4, u32::from_le_bytes(*b"DX10")]);
+    h[27] = 0x401008;
+    h[32..].copy_from_slice(&[98, 3, 0, 1, 0]);
+    let mut bytes = bytemuck::cast_slice::<u32, u8>(&h).to_vec();
+    let mut top = [0u8; 16];
+    top[0] = 0x40; // BC7 mode 6，两端点均为全零。
+    bytes.extend(top);
+    assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+    bytes.extend([0xff; 16]);
+    let texture = decode(&bytes)?;
+    assert_eq!(texture.dimensions(), (4, 4));
+    assert!(texture.pixels().as_raw().iter().all(|&v| v == 0));
+    let blocks = texture.blocks.as_ref().context("未保留 BC7")?;
+    assert_eq!(blocks.format, wgpu::TextureFormat::Bc7RgbaUnormSrgb);
+    assert_eq!(&*blocks.bytes, &top);
+    Ok(())
 }

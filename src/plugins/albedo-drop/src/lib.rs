@@ -21,15 +21,14 @@ impl Plugin for DropPlugin {
     }
 }
 impl ImageDrop {
-    pub fn accepts(&self, path: &Path) -> bool {
-        path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "webp"
-            )
-        })
-    }
-    pub fn load(&self, document: u64, index: usize, path: &Path) -> anyhow::Result<()> {
+    /// 由宿主提供本次导入的解码能力，先验证目标再读取贴图。
+    pub fn load(
+        &self,
+        document: u64,
+        index: usize,
+        path: &Path,
+        decode: impl FnOnce(&Path) -> anyhow::Result<Arc<image::RgbaImage>>,
+    ) -> anyhow::Result<()> {
         let snap = self
             .0
             .0
@@ -40,10 +39,7 @@ impl ImageDrop {
             "材质已失效"
         );
         anyhow::ensure!(snap.enabled, "请先启用材质覆盖");
-        let pixels = image::ImageReader::open(path)?
-            .with_guessed_format()?
-            .decode()?
-            .into_rgba8();
+        let pixels = decode(path)?;
         let label = path
             .file_name()
             .unwrap_or_default()
@@ -54,7 +50,7 @@ impl ImageDrop {
             Edit::Albedo {
                 index,
                 label,
-                pixels: Arc::new(pixels),
+                pixels,
             },
         )
     }

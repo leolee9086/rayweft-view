@@ -46,9 +46,8 @@ async fn independent_consumers() -> Result<(), cordis::BoxError> {
     let client = ctx.try_service::<PanelClient>()?;
     let mut ui = MaterialPanel::default();
     ui.open = true;
-    let output = egui::Context::default().run_ui(Default::default(), |root| {
-        ui.show(root.ctx(), &client, true)
-    });
+    let output =
+        egui::Context::default().run_ui(Default::default(), |root| ui.show(root, &client, true));
     assert!(!output.shapes.is_empty());
     panel.dispose().await?;
     assert!(ctx.try_service::<PanelClient>().is_err());
@@ -56,9 +55,17 @@ async fn independent_consumers() -> Result<(), cordis::BoxError> {
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     let path = dir.path().join("木材.PNG");
     image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(&path)?;
-    assert!(plugin.accepts(&path));
-    assert!(plugin.load(76, 0, &path).is_err());
-    plugin.load(77, 0, &path)?;
+    let textures = rayweft_view::texture_plugins::Catalog::discover();
+    assert!(textures.accepts_path(&path));
+    assert!(
+        plugin
+            .load(76, 0, &path, |_| panic!("过期的文档不能触发解码"))
+            .is_err()
+    );
+    plugin.load(77, 0, &path, |path| {
+        Ok(textures.snapshot()?.load(path)?.pixels().clone())
+    })?;
+    assert!(textures.active("image/png"));
     assert!(
         matches!(mock.0.lock().unwrap().pop(),Some(Edit::Albedo{index:0,pixels,..}) if pixels.width()==4)
     );
