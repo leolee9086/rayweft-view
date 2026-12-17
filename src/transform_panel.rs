@@ -1,4 +1,4 @@
-//! UI 仅缓存可见页和输入草稿。提交在视口线程复用自动化命令，绝不在绘制中修改场景。
+//! 检查器只保留当前实体的属性快照与编辑草稿。
 mod gizmo;
 use rayweft_view::trace::TransformRow;
 pub enum Action {
@@ -28,12 +28,10 @@ pub struct Editor {
     apply_rect: Option<egui::Rect>,
     pub open: bool,
     pub refresh: bool,
-    pub offset: usize,
     pub pending: Option<Action>,
     target: Option<(String, String)>,
     pub error: Option<String>,
-    rows: Vec<TransformRow>,
-    selected: usize,
+    row: Option<TransformRow>,
     position: [f32; 3],
     rotation: [f32; 3],
     scale: [f32; 3],
@@ -54,21 +52,15 @@ impl Editor {
             };
         }
     }
-    pub fn focus_entity(&mut self, index: usize, rows: Vec<TransformRow>) {
+    pub fn focus_entity(&mut self, row: Option<TransformRow>) {
         self.open = true;
         self.refresh = false;
-        self.offset = index / 128 * 128;
-        self.selected = index % 128;
-        self.marked.clear();
         self.error = None;
-        self.load(rows);
+        self.load(row);
     }
-    pub fn load(&mut self, rows: Vec<TransformRow>) {
-        self.rows = rows;
-        self.selected = self
-            .selected
-            .min(self.rows.len().min(128).saturating_sub(1));
-        if let Some(row) = self.rows.get(self.selected) {
+    pub fn load(&mut self, row: Option<TransformRow>) {
+        self.row = row;
+        if let Some(row) = &self.row {
             self.position = row.position;
             self.rotation = [0.; 3];
             self.scale = [1.; 3];
@@ -84,64 +76,19 @@ impl Editor {
             .default_width(306.)
             .show(ctx, |ui| {
                 ui.small("场景拖动：箭头沿轴 · 色块沿面 · 白心自由移 · Esc 取消");
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(self.offset > 0, egui::Button::new("上一页"))
-                        .clicked()
-                    {
-                        self.offset = self.offset.saturating_sub(128);
-                        self.selected = 0;
-                        self.refresh = true;
-                    }
-                    ui.label(format!("第 {} 页", self.offset / 128 + 1));
-                    if ui
-                        .add_enabled(self.rows.len() > 128, egui::Button::new("下一页"))
-                        .clicked()
-                    {
-                        self.offset += 128;
-                        self.selected = 0;
-                        self.refresh = true;
-                    }
-                    if ui.button("刷新").clicked() {
-                        self.refresh = true;
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .max_height(180.)
-                    .show(ui, |ui| {
-                        for (i, row) in self.rows.iter().take(128).enumerate() {
-                            let kind = match row.kind {
-                                "light" => "灯光",
-                                "camera" => "相机",
-                                "group" => "组合",
-                                _ => "网格",
-                            };
-                            let name = row.name.as_deref().unwrap_or("");
-                            if ui
-                                .selectable_label(
-                                    i == self.selected,
-                                    format!(
-                                        "{}{} · {}  {}",
-                                        if self.marked.contains(&row.entity) {
-                                            "✓ "
-                                        } else {
-                                            ""
-                                        },
-                                        self.offset + i + 1,
-                                        kind,
-                                        name
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                self.selected = i;
-                                self.position = row.position;
-                                self.rotation = [0.; 3];
-                                self.scale = [1.; 3];
-                            }
-                        }
-                    });
-                if let Some(row) = self.rows.get(self.selected) {
+                if let Some(row) = &self.row {
+                    let kind = match row.kind {
+                        "light" => "灯光",
+                        "camera" => "相机",
+                        "group" => "组合",
+                        _ => "网格",
+                    };
+                    let name = row.name.as_deref().unwrap_or("");
+                    ui.strong(format!("{kind} · {name}  #{}", row.entity));
+                } else {
+                    ui.weak("请从实体树或视口选取可编辑的对象。未绑定的节点仅供查看。");
+                }
+                if let Some(row) = &self.row {
                     ui.horizontal(|ui| {
                         ui.label(if self.marked.is_empty() {
                             "拖动当前"
@@ -177,7 +124,7 @@ impl Editor {
                 }
                 ui.collapsing(format!("世界多选 · {} 项", self.marked.len()), |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        if let Some(row) = self.rows.get(self.selected) {
+                        if let Some(row) = &self.row {
                             if ui.button("加入 / 移出当前项").clicked()
                                 && !self.marked.remove(&row.entity)
                             {
@@ -229,7 +176,7 @@ impl Editor {
                     }
                 });
                 ui.separator();
-                if let Some(row) = self.rows.get(self.selected) {
+                if let Some(row) = &self.row {
                     egui::Grid::new("pose_fields").show(ui, |ui| {
                         for label in ["轴", "位置 m", "旋转 +°", "缩放 ×"] {
                             ui.label(label);
@@ -351,7 +298,7 @@ mod tests {
             open: true,
             ..Default::default()
         };
-        editor.load(vec![TransformRow {
+        editor.load(Some(TransformRow {
             parent: None,
             entity: "41".into(),
             name: None,
@@ -359,7 +306,7 @@ mod tests {
             position: [0.; 3],
             world_position: [0.; 3],
             local_matrix: glam::Mat4::IDENTITY.to_cols_array(),
-        }]);
+        }));
         editor.position = [1., 2., 3.];
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, events| {

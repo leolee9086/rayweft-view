@@ -133,14 +133,25 @@ struct Pointer {
 }
 impl App{fn sync_tree(&mut self,el:&ActiveEventLoop){let Some(v)=self.view.as_mut()else{return};let o=&mut self.outliner;if v.panel.as_mut().is_some_and(|p|std::mem::take(&mut p.tree_request)){o.request=Some(o.window.is_none());}
 if let Some(open)=o.request.take(){if !open{o.window=None;}else if o.window.is_none(){match tool_window::ToolWindow::new(el,v,"实体树"){Ok(win)=>o.window=Some(win),Err(e)=>{eprintln!("实体树: {e}");return;}}}}
-let stamp=self.active.as_ref().map(|m|(m.id,self.trees.revision(&m._document.world)));if o.stamp!=stamp{if o.stamp.map(|s|s.0)!=stamp.map(|s|s.0){o.model=Default::default();}o.model.invalidate();o.stamp=stamp;if let Some(win)=&o.window{win.window.request_redraw();}}}
+let stamp=self.active.as_ref().map(|m|(m.id,self.trees.revision(&m._document.world)));
+if o.stamp!=stamp{
+    if o.stamp.map(|s|s.0)!=stamp.map(|s|s.0){o.model=Default::default();}
+    o.model.invalidate();o.stamp=stamp;
+    // 重挂可能把当前节点移入折叠的组合。只在结构变化后重新展开路径。
+    if let Some(m)=&mut self.active{
+        let w=&mut m._document.world;
+        if let Some(id)=self.trees.selected(w){o.model.reveal(self.trees.get(w),id);}else{o.model.selected=None;}
+        if let Some(p)=&mut v.panel{p.transform.refresh=p.transform.open;}
+    }
+    if let Some(win)=&o.window{win.window.request_redraw();}
+}}
 fn tree_event(&mut self,id:WindowId,event:WindowEvent)->anyhow::Result<()>{let o=&mut self.outliner;let Some(win)=o.window.as_mut().filter(|w|w.window.id()==id)else{return Ok(())};if matches!(event,WindowEvent::CloseRequested){o.window=None;return Ok(());}win.event(&event);if !matches!(event,WindowEvent::RedrawRequested){return Ok(());}let Some(v)=self.view.as_mut()else{return Ok(())};let mut selected=None;let tree=self.active.as_mut().map(|m|self.trees.get(&mut m._document.world));
 if win.draw(v,|ui|{if let Some(t)=tree{if let Some(id)=o.model.show(ui,t){selected=Some(id);}}else{ui.label("等待场景");}})?{o.frames+=1;}if let Some(id)=selected{self.select_node(id)?;}Ok(())}
 fn select_node(&mut self,id:bevy_ecs::entity::Entity)->anyhow::Result<bool>{
 let (Some(v),Some(m))=(&mut self.view,&mut self.active)else{return Ok(false)};let w=&mut m._document.world;anyhow::ensure!(!w.contains_resource::<gizmos::Gesture>(),"请先结束拖动");
-let tree=self.trees.get(w);anyhow::ensure!(tree.nodes.contains_key(&id),"实体已移除");let o=&mut self.outliner;if o.stamp!=Some((m.id,tree.revision)){o.model.invalidate();o.stamp=Some((m.id,tree.revision));}o.model.reveal(tree,id);if let Some(win)=&o.window{win.window.request_redraw();}
-let Some(t)=&v.trace else{return Ok(false)};let index=t.transform_index(w,id);if let Some(p)=&mut v.panel{if let Some(i)=index{p.transform.focus_entity(i,t.transform_page(w,i/128*128)?);}else{p.transform.open=false;}v.window.request_redraw();}Ok(index.is_some())}
-fn pick_node(&mut self,document:u64,pixel:[f32;2],select:bool)->anyhow::Result<Option<(rayweft_view::picking::Hit,bool)>>{let m=self.active.as_mut().ok_or_else(||anyhow::anyhow!("等待场景"))?;anyhow::ensure!(m.id==document&&!self.loading,"文档已切换");let v=self.view.as_ref().ok_or_else(||anyhow::anyhow!("等待视口"))?;let s=v.window.inner_size();let w=&mut m._document.world;let Some(hit)=self.picking.pixel(w,m.camera,[s.width,s.height],pixel)?else{return Ok(None)};let editable=if select{self.select_node(hit.entity)?}else{v.trace.as_ref().is_some_and(|t|t.transform_index(w,hit.entity).is_some())};Ok(Some((hit,editable)))}}
+self.trees.select(w,id)?;let tree=self.trees.get(w);let o=&mut self.outliner;if o.stamp!=Some((m.id,tree.revision)){o.model.invalidate();o.stamp=Some((m.id,tree.revision));}o.model.reveal(tree,id);if let Some(win)=&o.window{win.window.request_redraw();}
+let row=v.trace.as_ref().and_then(|t|t.transform_row(w,id));let editable=row.is_some();if let Some(p)=&mut v.panel{p.transform.focus_entity(row);v.window.request_redraw();}Ok(editable)}
+fn pick_node(&mut self,document:u64,pixel:[f32;2],select:bool)->anyhow::Result<Option<(rayweft_view::picking::Hit,bool)>>{let m=self.active.as_mut().ok_or_else(||anyhow::anyhow!("等待场景"))?;anyhow::ensure!(m.id==document&&!self.loading,"文档已切换");let v=self.view.as_ref().ok_or_else(||anyhow::anyhow!("等待视口"))?;let s=v.window.inner_size();let w=&mut m._document.world;let Some(hit)=self.picking.pixel(w,m.camera,[s.width,s.height],pixel)?else{return Ok(None)};let editable=if select{self.select_node(hit.entity)?}else{v.trace.as_ref().is_some_and(|t|t.transform_row(w,hit.entity).is_some())};Ok(Some((hit,editable)))}}
 struct App {
     picking:Arc<rayweft_view::picking::Picking>,
     trees:Arc<rayweft_view::hierarchy::Trees>,outliner:outliner::Outliner,

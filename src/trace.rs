@@ -630,13 +630,22 @@ impl Trace {
         }
         Ok(())
     }
-    /// 字符串句柄保留实体代次，不经过 JSON 浮点数。仅列出本次渲染实际绑定的节点。
-    /// 只在命中时扫描可编辑行，直接跳到目标页，不构造前面所有页的字符串。
-    pub fn transform_index(&self,w:&mut bevy_ecs::world::World,id:bevy_ecs::entity::Entity)->Option<usize>{
-        use crate::{native::Label,scene::Node};use bevy_ecs::entity::Entity;
-        let b=self.bindings.as_ref()?;if b.world!=w.id(){return None;}let cam=active_camera(w);
-        w.query::<(Entity,&Node,Option<&Label>,Option<&RigLight>)>().iter(w).filter(|(e,_,_,l)|b.transform_kind(*e,l.is_some(),cam).is_some()).position(|(e,_,_,_)|e==id)
+    /// 单选、属性刷新直接读组件；分页仅用于外部枚举。
+    pub fn transform_row(&self,w:&bevy_ecs::world::World,e:bevy_ecs::entity::Entity)->Option<TransformRow>{
+        let b=self.bindings.as_ref()?;if b.world!=w.id(){return None;}
+        let n=w.get::<crate::scene::Node>(e)?;let label=w.get::<crate::native::Label>(e);
+        let kind=b.transform_kind(e,w.get::<RigLight>(e).is_some(),active_camera(w))?;
+        Some(TransformRow{
+                    parent: n.parent.map(|p| p.to_bits().to_string()),
+                    entity: e.to_bits().to_string(),
+                    name: label.map(|l| l.0.to_string()),
+                    kind,
+                    position: n.local.w_axis.truncate().to_array(),
+                    world_position: n.global.w_axis.truncate().to_array(),
+                    local_matrix: n.local.to_cols_array(),
+                })
     }
+    /// 字符串句柄保留实体代次，不经过 JSON 浮点数。仅列出本次渲染实际绑定的节点。
     pub fn transform_page(
         &self,
         w: &mut bevy_ecs::world::World,

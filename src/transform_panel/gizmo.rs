@@ -189,7 +189,7 @@ impl Editor {
         let Some(start) = frame.point(self.gizmo.specs[h].shape, p) else {
             return false;
         };
-        let Some(row) = self.rows.get(self.selected) else {
+        let Some(row) = &self.row else {
             return false;
         };
         let ids = if self.marked.is_empty() {
@@ -308,7 +308,7 @@ impl Editor {
             }
             return;
         }
-        let Some(row) = self.rows.get(self.selected) else {
+        let Some(row) = &self.row else {
             return;
         };
         if row.kind == "camera" || self.drag.is_some() || self.refresh || h == 0 {
@@ -401,7 +401,7 @@ mod tests {
                 .map(|p| p.0)
                 .into(),
         );
-        e.load(vec![super::super::TransformRow {
+        e.load(Some(super::super::TransformRow {
             entity: "5".into(),
             kind: "mesh",
             name: None,
@@ -409,7 +409,7 @@ mod tests {
             local_matrix: glam::Mat4::IDENTITY.to_cols_array(),
             position: [0.; 3],
             world_position: [0.; 3],
-        }]);
+        }));
         let ctx = egui::Context::default();
         let paint = |e: &mut Editor| {
             let _ = ctx.run_ui(

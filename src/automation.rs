@@ -126,7 +126,7 @@ let nodes=rows.iter().skip(offset).take(128).map(|id|{let n=&t.nodes[id];json!({
 let total=rows.len();
 let rev=t.revision;
 let editable=select.map(|id|app.select_node(id)).transpose()?;
-let o=&mut app.outliner;if let Some(open)=p.open{o.request=Some(open);}Ok(Output::Json(json!({"document":p.document,"open":o.window.is_some(),"frames":o.frames,"revision":rev,"nodes":nodes,"total":total,"editable":editable,"selected":o.model.selected.map(|e|e.to_bits().to_string())}))) }).await}})
+let o=&mut app.outliner;if let Some(open)=p.open{o.request=Some(open);}Ok(Output::Json(json!({"document":p.document,"open":o.window.is_some(),"frames":o.frames,"revision":rev,"nodes":nodes,"total":total,"editable":editable,"selected":api.selected(&app.active.as_ref().unwrap()._document.world).map(|e|e.to_bits().to_string())}))) }).await}})
 }
 fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
@@ -492,10 +492,12 @@ pub(super) fn panel_tick(app: &mut App) {
     };
     let editor = &mut panel.transform;
     if std::mem::take(&mut editor.refresh) {
-        match trace.transform_page(&mut model._document.world, editor.offset) {
-            Ok(rows) => editor.load(rows),
-            Err(err) => editor.error = Some(err.to_string()),
-        }
+        let w = &model._document.world;
+        editor.load(
+            app.trees
+                .selected(w)
+                .and_then(|id| trace.transform_row(w, id)),
+        );
     }
 }
 fn execute_transform(

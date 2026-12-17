@@ -40,7 +40,19 @@ pub struct Forest {
     pub roots: Vec<Entity>,
     pub nodes: HashMap<Entity, Branch>,
 }
+/// 主选择属于文档，不依赖某个面板的生命周期或排序。
+#[derive(Resource)]
+struct Active(Entity);
 impl Trees {
+    pub fn selected(&self, w: &World) -> Option<Entity> {
+        let id = w.get_resource::<Active>()?.0;
+        w.get::<Node>(id).map(|_| id)
+    }
+    pub fn select(&self, w: &mut World, id: Entity) -> anyhow::Result<()> {
+        anyhow::ensure!(w.get::<Node>(id).is_some(), "实体已移除");
+        w.insert_resource(Active(id));
+        Ok(())
+    }
     pub fn revision(&self, w: &World) -> u64 {
         w.get_resource::<HierarchyRevision>().map_or(0, |r| r.0)
     }

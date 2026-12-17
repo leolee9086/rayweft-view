@@ -146,3 +146,9 @@ ctx.try_service::<Gizmos>()?.register_handle(&ctx, spec, move |raw| {
 - `transform_pick {"document":1,"pixel":[550,360],"select":true}` 使用主窗左上原点物理像素。默认只查询；返回 `hit` 为空或含实体、世界位置、距离和 `editable`。
 
 层级快照以 World 的拓扑版本失效；折叠和选中保存在实例侧。两窗共用事件循环和 GPU 设备，独立表面按需呈现。首次射线建立局部包围盒，后续按实例包围盒剔除，命中候选仍逐三角形求交。当前版本未测十万实体延迟和多实例并行开销。
+
+### Alpha 75：按文档句柄检查当前对象
+
+主选择由 ECS World 保存，树、视口和 `entity_tree.select` 共用。实体变换面板仅显示当前可编辑对象，取消重复分页。先从实体树选择，或打开检查器后在场景中单击。多选使用「世界多选 → 加入 / 移出当前项」，跨实体保留，结束后用「清空选择」回到单项拖动。`transform_list` 仍保留外部枚举分页契约。
+
+Windows Release 单次 CPU 实测：十万节点 16 叉树首次快照 37.60 ms、展开行与反向索引 19.84 ms；可见行稳定时 10000 次切换并验证目标行共 6.01 ms，不包含 UI 绘制、首次建立或折叠后重建。复现：`cargo test --release --locked --bin rayweft-view large_selection -- --ignored --nocapture`。双进程实窗同时选灯具和相机，关闭灯具所在树窗后另一窗保持打开，两侧选中句柄保持独立。
