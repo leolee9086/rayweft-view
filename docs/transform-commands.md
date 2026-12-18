@@ -4,6 +4,48 @@
 
 窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境。主窗口仍负责视口操纵器和材质吸管。
 
+## Alpha 85：中文实体树、旋转与缩放、修改器
+
+### 实体树
+
+在「查找」中输入名称片段或完整实体编号，点「清除」返回层级。使用「名称」输入中文，点「改名」提交。新组默认名为「新建组合」。同名节点依靠实体编号区分。选择「移动此项」后再选目标父节点，点击「挂到所选节点」，也可「移到根层」。重挂保持世界位姿。界面删除整枝需确认，MCP 的 `delete` 直接执行，调用前先用 `entity_tree` 核实范围。活动相机不能作为父级或随所在分支一起删除。
+
+命令中的文档和实体编号请替换为实际返回值。`document` 为数字，`entity`、`parent` 是十进制字符串。
+
+| 命令 | 参数示例 | 结果 |
+| --- | --- | --- |
+| `entity_edit` | `{"document":1,"edit":{"action":"create","name":"一楼"}}` | 新建根组，返回 `entity`；加 `parent` 可创建子组 |
+| `entity_edit` | `{"document":1,"edit":{"action":"rename","entity":"41","name":"书房 · 吊灯"}}` | 修改当前节点的名称 |
+| `entity_tree` | `{"document":1,"search":"书房","offset":0}` | 递归查找，传 `parent` 可限定范围；省略 `search` 则列直接子级 |
+| `entity_edit` | `{"document":1,"edit":{"action":"reparent","entity":"42","parent":"41"}}` | 移动到另一父级；这里 `parent:null` 表示根层 |
+| `entity_edit` | `{"document":1,"edit":{"action":"delete","entity":"41"}}` | 同时移除后代。用 `transform_history` 撤销，恢复原句柄、几何、配光和挂载参数 |
+
+### 视口与手势
+
+在「实体属性」选择模式。红、绿、蓝对应世界 X、Y、Z。抓住彩环绕轴旋转，沿方头柄拖动可单轴缩放，拖白色中心等比缩放。单选以节点世界位置为枢轴，多选用「以当前项为枢轴」或手填。父子同时选中时只对最上层选中项施加一次增量。
+
+`transform_drag_begin` 可传世界坐标 `pivot`，省略时取首个实体的世界位置。例如 `{"document":1,"entities":["41","42"],"constraint":"rotate_z","pivot":[0,0,0]}`。把返回的 `session` 交给 `transform_drag_preview`，使用 `offset:[0,0,90]` 绕 Z 转 90°。`transform_drag_commit` 提交为一条历史，或用 `transform_drag_cancel` 取消。`offset` 始终是相对按下时的总量。
+
+| 约束 | `offset` 的含义 |
+| --- | --- |
+| `x`、`y`、`z`、`xy`、`xz`、`yz`、`free` | 世界位移（米） |
+| `rotate_x`、`rotate_y`、`rotate_z` | 取对应分量的角度（度） |
+| `scale_x`、`scale_y`、`scale_z` | 取对应分量的正倍率，其余轴保持 1 |
+| `scale` | 用第一项等比缩放，例如 `[1.5,1.5,1.5]` |
+
+### 手动变换和插件动画
+
+`TransformModifier` 随首次手动变换挂载，保存完整局部仿射矩阵。`modifier_list` 的 `transform.input` 和 `transform.output` 是列主序数组；没有手动层时 `transform` 为 `null`。`reset` 恢复首次输入的**局部**矩阵，保留当前父级和动画。它与撤销不同：撤销会按操作的先后顺序恢复文档状态。
+
+1. `modifier_list {"document":1,"entity":"41"}` 返回已注册 `types`、实体挂载列表 `layers`、手动层 `transform` 和文档时钟 `playback`。省略 `entity` 可查询类型和时钟。
+2. `modifier_edit {"document":1,"entity":"41","edit":{"action":"set","layer":{"kind":"oscillation","enabled":true,"values":[1,0,0,4]}}}` 挂载「往返动画」。前三项是父空间 X、Y、Z 振幅（米），第四项是周期（秒）。更新同类型保留顺序；将 `enabled` 设为 `false` 可停用。界面改完数值点「应用参数」。
+3. `modifier_playback {"document":1,"control":{"action":"seek","seconds":1}}` 定位并暂停。上例 1 秒位于创作姿态右侧 1 米，3 秒位于相反方向。将 `control` 改为 `{"action":"play"}`、`{"action":"pause"}` 或 `{"action":"stop"}` 可继续、暂停或停止。暂停保留采样姿态，停止恢复创作姿态。需积累多次光追采样的截图应先暂停或定位。
+4. `modifier_edit {"document":1,"entity":"41","edit":{"action":"remove","kind":"oscillation"}}` 移除插件层。`edit:{"action":"reset"}` 只重置手动变换。配置、移除、重置均可撤销。手动编辑先退出预览；动画帧不写历史。
+
+插件入口见 `src/animation.rs`。Rust Cordis 插件取得 `rayweft/scene/modifiers` 服务，用 `register` 贡献类型、中文参数说明和求值函数。每个节点按挂载顺序从 `Node.local` 求值，再沿父子关系传播到 `Node.global`。每个文档共享一个播放时钟。卸载贡献者保留参数，下次调度恢复创作姿态。通过 `transform_list` 比较 `position`（手动局部）和 `world_position`（含预览）。仅在当前文档内生效。
+
+验证：`tools/check_scene_edit.py` 使用同一对并排网格，比较光追和光栅的左右色条面积，同时验证中文树、父子手势和追加后恢复。`tools/check_ies_insert.py` 使用接收面灰度检查动画确实改变照明；它测的是截图亮度，不能当作照度读数。
+
 拖入 `.ies` 到主视口：在鼠标射线命中位置上方 1 米创建灯具，未命中时用相机观察目标上方 1 米。局部 -Z 朝世界 -Y，使用文件坎德拉表，倍率 1。窗口 MCP `ies_add` 接受 `document`、绝对路径 `path`、世界位置 `position`（米，不加高度偏移）。返回新实体字符串 `entity` 和光追绑定状态 `bound`。未绑定时可以先编辑，后续挂接读取最新世界矩阵；光栅预览不计算 IES 光照。
 
 **Alpha 83 新增灯具的历史。** 拖入和 `ies_add` 每次成功创建一条记录，和位姿、重挂、相机导航按发生顺序排列。假设新增灯后执行一次 `transform_translate`，连续两次 `transform_history {"document":1,"redo":false}` 先还原位置，再移除该灯；将 `redo` 设为 `true` 依次恢复。`document` 换成当前文档编号。撤销时实体从列表和树消失，原句柄暂时失效。重做使用保留的配光表和原句柄，无需再读取磁盘文件；渲染器对象编号由当前场景分配。面板在空选择时同样提供撤销和重做。
@@ -32,13 +74,13 @@ Alpha 79 起，刚性 glTF 和 GLB 的每个网格节点都有独立的光追实
 
 ## 原生层级与组合
 
-列表中的 `kind` 为 `mesh`、`light` 或 `group`。`parent` 是直接父节点的十进制字符串句柄，根节点为 null。组合可以跨页，按句柄关联。仅包含已绑定网格的祖先会作为纯组合显示，空组省略。自身也带网格的父节点仍标为网格。
+列表中的 `kind` 为 `mesh`、`light`、`camera` 或 `group`。`parent` 是直接父节点的十进制字符串句柄，根节点为 null。组合可以跨页，按句柄关联。空组合也可编辑。自身带网格的父节点仍标为网格。
 
 对组合执行已有位置或位姿命令即可移动整棵子树，子节点的局部矩阵保持原样，一次撤销恢复整组。
 
 ## 保持世界位姿重挂
 
-先选组合，点击「设为待用父级」，再选外部 IES 灯具或其他节点（可跨页），点击「挂到 …」。选择「移至根级」解除挂接。请先应用数值草稿。若最后一个子对象移出，空组合会从列表隐藏，撤销可恢复。
+先选组合，点击「设为待用父级」，再选外部 IES 灯具或其他节点（可跨页），点击「挂到 …」。选择「移至根级」解除挂接。请先应用数值草稿。也可以在实体树用「移动此项」选择新的父级。
 
 窗口 MCP `transform_reparent` 示例：`{"document":1,"entity":"41","parent":"42"}`。使用列表实际句柄；`parent` 填字符串 `root` 表示解除挂接。局部矩阵改为新父世界矩阵的逆乘原世界矩阵，子树世界位姿保持不变，所以返回 `updated:0`。父级变化与位姿修改共用历史。拒绝循环、不可逆或精度不足的变换。只在本次会话有效。
 
@@ -112,7 +154,7 @@ cargo test --release --locked --lib photometric_receiver_motion -- --ignored --n
 
 左键抓红 X、绿 Y、蓝 Z 箭头沿轴移动；黄 XY、品红 XZ、青 YZ 色块在对应平面移动；白心在穿过原点且平行于画面的平面移动。松开提交一次；Esc、右键、失焦、离开窗口或窗口尺寸改变取消。
 
-按下时冻结相机和约束，使用透视射线解算世界位移。近乎正对的轴或侧视的平面会隐藏。当前是世界平移手柄，暂需列表选择；活动相机自身、原点在镜头后方的实体没有可见手柄。旋转与缩放仍使用面板。
+按下时冻结相机和约束，使用透视射线解算世界位移。近乎正对的轴或侧视的平面会隐藏。活动相机自身、原点在镜头后方的实体没有可见手柄。Alpha 85 起可直接切换旋转、缩放模式。
 
 ### Cordis 扩展与窗口 MCP
 

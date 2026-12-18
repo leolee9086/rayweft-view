@@ -1,4 +1,6 @@
 //! 贡献者之间没有调用依赖。仅宿主桥负责把工作送回拥有 ECS 和 GPU 的线程。
+mod modifiers;
+pub(crate) use modifiers::stop as stop_animation;
 use super::{App, Message};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, FiberHandle, Plugin, PreparedPlugin};
@@ -92,6 +94,7 @@ struct TreeQuery {
     open: Option<bool>,
     parent: Option<String>,
     select: Option<String>,
+    search: Option<String>,
     offset: Option<usize>,
 }
 #[derive(Deserialize, JsonSchema)]
@@ -164,19 +167,28 @@ fn windows(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         },
     )
 }
+#[derive(Deserialize,JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TreeCommand { document:u64, edit:crate::outliner::TreeEdit }
 fn hierarchy(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let api = ctx.try_service::<rayweft_view::hierarchy::Trees>()?;
-    let h = host.clone();
-    bus.register(ctx,"entity_tree","独立树窗：open 申请开关，parent 查询直接子节点，select 定位实体，offset 分页",SHARED,move|p:TreeQuery|{let h=h.clone();
+    let h=host.clone();
+    bus.register(ctx,"entity_edit","场景树编辑。create 创建组合，rename 改名，delete 删除整枝，reparent 改挂，省略父节点表示根层",SHARED,move|p:TreeCommand|{
+        let h=h.clone();
+        async move{h.ask(move|app|{let api=app.transforms.clone(); execute_transform(app,p.document,&api,p.edit.action())}).await}
+    })?;
+    let h=host.clone();
+    bus.register(ctx,"entity_tree","独立树窗：open 申请开关，parent 查询直接子节点，search 按中文名称或编号递归查询，select 定位实体，offset 分页",SHARED,move|p:TreeQuery|{let h=h.clone();
 let api=api.clone();async move{h.ask(move|app|{let m=app.active.as_mut().context("等待场景")?;ensure!(m.id==p.document,"文档已切换");
 let t=api.get(&mut m._document.world);
 let parse=|s:String|->Result<bevy_ecs::entity::Entity>{let id=bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体")?;ensure!(t.nodes.contains_key(&id),"实体已失效");
 Ok(id)};
 let parent=p.parent.map(parse).transpose()?;
 let select=p.select.map(parse).transpose()?;
-let rows=parent.map_or(&t.roots,|id|&t.nodes[&id].children);
+let matches=p.search.as_deref().filter(|s|!s.trim().is_empty()).map(|s|t.search(parent,s));
+let rows=matches.as_ref().unwrap_or_else(||parent.map_or(&t.roots,|id|&t.nodes[&id].children));
 let offset=p.offset.unwrap_or(0);
-let nodes=rows.iter().skip(offset).take(128).map(|id|{let n=&t.nodes[id];json!({"entity":id.to_bits().to_string(),"name":n.name.as_ref(),"children":n.children.len(),"mesh":n.mesh})}).collect::<Vec<_>>();
+let nodes=rows.iter().skip(offset).take(128).map(|id|{let n=&t.nodes[id];json!({"entity":id.to_bits().to_string(),"name":n.name.as_ref(),"children":n.children.len(),"parent":n.parent.map(|e|e.to_bits().to_string()),"mesh":n.mesh})}).collect::<Vec<_>>();
 let total=rows.len();
 let rev=t.revision;
 let editable=select.map(|id|app.select_node(id)).transpose()?;
@@ -301,6 +313,7 @@ struct BeginDrag {
     document: u64,
     entities: Vec<String>,
     constraint: Option<String>,
+    pivot: Option<[f32; 3]>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -340,6 +353,7 @@ fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                         Action::RemoteStart(
                             p.entities,
                             p.constraint.unwrap_or_else(|| "free".into()),
+                            p.pivot,
                         ),
                     )
                 })
@@ -353,7 +367,7 @@ fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     bus.register(
         ctx,
         "transform_drag_preview",
-        "预览从开始时算起的世界总位移 offset [x,y,z] 米，按约束投影",
+        "offset 为从按下起算的总量。平移用米，rotate_x/y/z 用对应轴角度，scale_x/y/z 用对应轴倍率，scale 用首项等比倍率",
         SHARED,
         move |p: SampleDrag| {
             let h = h.clone();
@@ -407,8 +421,10 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                 h.ask(move |app| {
                     let model = app.active.as_mut().context("等待文档")?;
                     let offset = p.offset.unwrap_or(0);
+                    if !rayweft_view::transforms::modifiers::Modifiers::active(&model._document.world){
                     app.transforms
                         .navigation(&mut model._document.world, model.camera)?;
+                    }
                     let mut nodes = app
                         .transforms
                         .transform_page(&mut model._document.world, offset);
@@ -518,6 +534,7 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
 }
 
 pub(super) fn panel_tick(app: &mut App) {
+    modifiers::tick(app);
     if let Some(model) = &mut app.active {
         let nav = app
             .transforms
@@ -578,6 +595,10 @@ pub(super) fn panel_tick(app: &mut App) {
         return;
     };
     let editor = &mut panel.transform;
+    if editor.open {
+        let w=&model._document.world;
+        editor.sync_modifiers(&app.modifiers,w,app.trees.selected(w));
+    }
     if std::mem::take(&mut editor.refresh) {
         let w = &model._document.world;
         editor.load(
@@ -588,13 +609,21 @@ pub(super) fn panel_tick(app: &mut App) {
         app.windows.refresh("properties");
     }
 }
-fn execute_transform(
+pub(super) fn execute_transform(
     app: &mut App,
     document: u64,
     api: &rayweft_view::transforms::Transforms,
     action: Action,
 ) -> Result<Output> {
     ensure!(!app.loading, "等待场景就绪");
+    if let Action::Playback(control)=action {
+        ensure!(app.active.as_ref().is_some_and(|m|m.id==document),"文档已切换");
+        let (updated,rebuilt)=modifiers::run(app,control)?;
+        let playback=rayweft_view::transforms::modifiers::Modifiers::state(&app.active.as_ref().unwrap()._document.world);
+        if let Some(view)=&app.view{view.window.request_redraw();}
+        return Ok(Output::Json(json!({"document":document,"updated":updated,"rebuilt":rebuilt,"playback":playback})));
+    }
+    if app.active.as_ref().is_some_and(|m|m.id==document){stop_animation(app)?;}
     let model = app.active.as_mut().context("等待文档")?;
     ensure!(model.id == document, "文档已切换");
     let view = app.view.as_mut().context("等待视口")?;
@@ -611,17 +640,29 @@ fn execute_transform(
         action,
         Action::StartDrag(..) | Action::Drag(_, None) | Action::RemoteSample(_, _, None)
     );
+    let mut created=None;
+    let old_revision=app.trees.revision(w);
     let mut warning = None;
     let (updated, rebuilt) = match action {
-        Action::RemoteStart(ids, rule) => {
-            app.gizmos.begin(w, ids, rule, true)?;
+        Action::Playback(_)=>unreachable!(),
+        Action::Modifier(handle,edit)=>{
+            use crate::transform_panel::ModifierEdit;
+            let id=api.resolve(w,&handle)?;
+            match edit {
+                ModifierEdit::Set{layer}=>{app.modifiers.configure(w,id,layer)?;(0,false)}
+                ModifierEdit::Remove{kind}=>{app.modifiers.remove(w,id,&kind)?;(0,false)}
+                ModifierEdit::Reset=>app.modifiers.reset(w,id,&mut sync)?,
+            }
+        }
+        Action::RemoteStart(ids, rule, pivot) => {
+            app.gizmos.begin(w, ids, rule, true, pivot)?;
             let s = w.resource::<Gesture>();
             return Ok(Output::Json(
-                json!({"document":document,"session":s.session,"constraint":s.constraint}),
+                json!({"document":document,"session":s.session,"constraint":s.constraint,"mode":s.mode,"pivot":s.pivot}),
             ));
         }
-        Action::StartDrag(ids, rule) => {
-            app.gizmos.begin(w, ids, rule, false)?;
+        Action::StartDrag(ids, rule, pivot) => {
+            app.gizmos.begin(w, ids, rule, false, pivot)?;
             (0, false)
         }
         Action::Drag(d, end) => app.gizmos.sample(w, None, Some(d), end, &mut sync)?,
@@ -640,9 +681,28 @@ fn execute_transform(
             api.reparent_handles(w, &entity, parent.as_deref())?;
             (0, false)
         }
-        Action::History(redo) => {
+        Action::Group(name,parent)=>{
+            let parent=parent.map(|s|api.resolve(w,&s)).transpose()?;
+            let id=api.group(w,parent,&name)?;
+            app.trees.select(w,id)?;
+            created=Some(id);
+            (0,false)
+        }
+        Action::Rename(entity,name)=>{
+            let id=api.resolve(w,&entity)?;
+            api.rename(w,id,&name)?;
+            (0,false)
+        }
+        Action::Delete(_) | Action::History(_)=>{
             use rayweft_view::transforms::SceneChange;
-            api.replay_with(w, redo, |w, change| match change {
+            let publish=|w:&mut bevy_ecs::world::World, change|match change {
+                SceneChange::Renamed(_)=>Ok((0,false)),
+                SceneChange::Branch(ids,present)=>{
+                    let status=view.sync_branch(w,&ids,present,native)?;
+                    if !present && let Some(panel)=&mut view.panel{for &id in ids.iter(){panel.transform.forget(id);}}
+                    app.windows.refresh("material");
+                    Ok(status)
+                }
                 SceneChange::Poses(ids) => view.sync_nodes(w, &ids, native),
                 SceneChange::Inserted(id) | SceneChange::Removed(id) => {
                     let present = matches!(change, SceneChange::Inserted(_));
@@ -655,7 +715,12 @@ fn execute_transform(
                     app.windows.refresh("material");
                     Ok((1, rebuilt))
                 }
-            })?
+            };
+            match action{
+                Action::Delete(entity)=>{let id=api.resolve(w,&entity)?;api.delete_branch(w,id,publish)?},
+                Action::History(redo)=>api.replay_with(w,redo,publish)?,
+                _=>unreachable!(),
+            }
         }
     };
     let camera_changed = api.pull_camera(w, &mut model.camera)?;
@@ -684,6 +749,8 @@ fn execute_transform(
         view.invalidate();
     }
     let mut result = json!({"document":document,"updated":updated,"rebuilt":rebuilt});
+    if let Some(id)=created {result["entity"]=json!(id.to_bits().to_string());}
+    if app.trees.revision(w)!=old_revision || created.is_some(){view.window.request_redraw();app.sync_tree();}
     if let Some(msg) = warning { result["warning"] = json!(msg); }
     Ok(Output::Json(result))
 }
@@ -913,6 +980,8 @@ pub(super) async fn install(
         ))
         .await?,
     );
+    handles.push(ctx.spawn(PreparedPlugin::from_input(crate::gizmos::AffineHandles, ())).await?);
+    handles.push(ctx.spawn(PreparedPlugin::from_input(rayweft_view::animation::Oscillation, ())).await?);
     handles.push(
         ctx.spawn(PreparedPlugin::from_input(
             rayweft_view::hierarchy::TreePlugin,
@@ -930,6 +999,7 @@ pub(super) async fn install(
     let mut providers = vec![
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
         hierarchy,
+        modifiers::register,
         import_model,
         windows,
         ies,

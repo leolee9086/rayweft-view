@@ -10,6 +10,9 @@ use std::{
     convert::Infallible,
     sync::Arc,
 };
+pub mod modifiers;
+mod tree;
+pub(crate) use history::Parked;
 mod history;
 use history::Entry;
 pub use history::SceneChange;
@@ -88,6 +91,7 @@ impl Plugin for TransformPlugin {
     }
     async fn apply(&self, ctx: Context, _: &()) -> Result<(), ServicePublishError> {
         let _publication = ctx.provide(Arc::new(Transforms))?;
+        let _modifiers = ctx.provide(Arc::new(modifiers::Modifiers::default()))?;
         Ok(())
     }
 }
@@ -137,6 +141,7 @@ impl ChildrenIndex {
 }
 #[derive(Default, Resource)]
 struct History {
+    preview: bool,
     navigation: Option<Entity>,
     world_drag: Option<WorldDrag>,
     drag: Option<Drag>,
@@ -205,6 +210,16 @@ impl Drag {
         roots: &[Edit],
         forward: bool,
     ) -> Result<Vec<Entity>> {
+        Self::evaluate(w, order, roots, forward, None)
+    }
+    // 编辑直接发布局部基，动画只在传播时覆盖采样节点，保留 Node.local 供下次编辑。
+    fn evaluate(
+        w: &mut World,
+        order: &[Step],
+        roots: &[Edit],
+        forward: bool,
+        sample: Option<&HashMap<Entity, Mat4>>,
+    ) -> Result<Vec<Entity>> {
         let mut globals = Vec::<Mat4>::with_capacity(order.len());
         let mut writes = Vec::with_capacity(order.len());
         for (index, step) in order.iter().enumerate() {
@@ -224,7 +239,10 @@ impl Drag {
                 );
                 local
             } else {
-                node.local
+                sample
+                    .and_then(|s| s.get(&id))
+                    .copied()
+                    .unwrap_or(node.local)
             };
             let global = match (step.parent_slot, parent) {
                 (Some(slot), _) => globals[slot] * m,
@@ -233,7 +251,7 @@ impl Drag {
             };
             ensure!(global.is_finite(), "世界变换溢出");
             globals.push(global);
-            if node.local != m || node.global != global {
+            if (index < roots.len() && node.local != m) || node.global != global {
                 writes.push(index);
             }
         }
@@ -241,11 +259,10 @@ impl Drag {
         let mut changed = Vec::with_capacity(writes.len());
         for i in writes {
             let id = order[i].id;
-            let mut n = w.get_mut::<Node>(id).unwrap();
             if let Some(e) = roots.get(i) {
-                n.local = if forward { e.after } else { e.before };
+                modifiers::author(w, id, if forward { e.after } else { e.before });
             }
-            n.global = globals[i];
+            w.get_mut::<Node>(id).unwrap().global = globals[i];
             changed.push(id);
         }
         Ok(changed)
@@ -259,7 +276,7 @@ struct WorldDrag {
 }
 impl History {
     fn idle(&self) -> bool {
-        self.drag.is_none() && self.world_drag.is_none()
+        !self.preview && self.drag.is_none() && self.world_drag.is_none()
     }
 }
 impl WorldDrag {
@@ -388,9 +405,8 @@ impl Transforms {
             after.is_finite() && after.inverse().is_finite(),
             "导航位姿不可逆"
         );
-        let mut n = w.get_mut::<Node>(id).unwrap();
-        n.local = after;
-        n.global = global;
+        modifiers::author(w, id, after);
+        w.get_mut::<Node>(id).unwrap().global = global;
         let mut h = w.resource_mut::<History>();
         if h.navigation == Some(id)
             && let Some(Entry::Pose(last)) = h.undo.last_mut()
@@ -517,9 +533,8 @@ impl Transforms {
                 .all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs().max(1.)),
             "父级已变化或重挂精度不足"
         );
-        let mut node = w.get_mut::<Node>(e.id).unwrap();
-        node.parent = parent;
-        node.local = local;
+        modifiers::author(w, e.id, local);
+        w.get_mut::<Node>(e.id).unwrap().parent = parent;
         w.init_resource::<HierarchyRevision>();
         let mut revision = w.resource_mut::<HierarchyRevision>();
         revision.0 = revision.0.wrapping_add(1);

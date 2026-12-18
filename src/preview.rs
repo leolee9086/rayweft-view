@@ -64,11 +64,9 @@ impl Mesh {
         let mut writes = Vec::new();
         for &id in ids {
             if let Some(&(slot, initial)) = self.slots.get(&id) {
-                let global = source
-                    .get::<crate::scene::Node>(id)
-                    .expect("已校验变换节点")
-                    .global
-                    .to_cols_array_2d();
+                // 齐次坐标 w=0 标识被移出的槽位，恢复时直接上传节点的原矩阵。
+                let global=source.get::<crate::scene::Node>(id)
+                    .map_or(glam::Mat4::ZERO,|n|n.global).to_cols_array_2d();
                 changed(id, initial != global);
                 writes.push((slot, global));
             }

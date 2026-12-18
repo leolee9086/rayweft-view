@@ -13,6 +13,9 @@ pub(super) enum Entry {
     Pose(Arc<[Edit]>),
     // 保存创建时的根位姿，用于拒绝外部未登记的覆盖。普通位姿记录无需为矩阵留空间。
     Created(Arc<(Entity, Mat4)>),
+    Branch(Arc<[Entity]>, bool),
+    Label(Entity, Option<Arc<str>>, Arc<str>),
+    Modifier(Arc<super::modifiers::StackEdit>),
 }
 
 /// 渲染桥按变更类型消费，不把移除节点误交给仍需读取 Node 的位姿更新。
@@ -20,12 +23,14 @@ pub enum SceneChange {
     Poses(Vec<Entity>),
     Inserted(Entity),
     Removed(Entity),
+    Branch(Arc<[Entity]>, bool),
+    Renamed(Entity),
 }
 
 // 保留同一代次的实体和插件组件，重做不需要重新读文件，也不必改写未来记录中的句柄。
 // Disabled 屏蔽普通查询；同时移走 Node，直接按句柄读写也无法访问已撤销节点。
 #[derive(Component)]
-struct Parked(Node);
+pub(crate) struct Parked(pub(crate) Node);
 
 /// 更改实体是否属于场景。只接管本服务的停放标记，不擅自恢复外部停用的节点。
 fn set_present(w: &mut World, id: Entity, initial: Mat4, present: bool) -> Result<SceneChange> {
@@ -54,9 +59,21 @@ fn set_present(w: &mut World, id: Entity, initial: Mat4, present: bool) -> Resul
 }
 
 impl History {
-    fn discard(w: &mut World, entries: Vec<Entry>) {
+    // 放弃重做时，仅被撤销的创建记录拥有实体。删除记录引用的同一实体
+    // 可能刚被新分支再次删除，此时它由新分支持有，必须保留供撤销。
+    fn discard(w: &mut World, entries: Vec<Entry>, redo: bool) {
         for entry in entries {
-            if let Entry::Created(item) = entry
+            if let Entry::Branch(ids, created) = &entry
+                && *created == redo
+            {
+                for &id in ids.iter() {
+                    if w.get::<Parked>(id).is_some() {
+                        w.despawn(id);
+                    }
+                }
+            }
+            if redo
+                && let Entry::Created(item) = entry
                 && w.get::<Parked>(item.0).is_some()
             {
                 w.despawn(item.0);
@@ -70,7 +87,7 @@ impl History {
         h.undo.push(entry);
         if !h.redo.is_empty() {
             let abandoned = std::mem::take(&mut h.redo);
-            Self::discard(w, abandoned);
+            Self::discard(w, abandoned, true);
         }
     }
 }
@@ -106,7 +123,8 @@ impl Transforms {
     /// 外部系统接管文档时，保留场景上当前的实体，回收仅供重做使用的实体。
     pub fn invalidate_history(&self, w: &mut World) {
         if let Some(h) = w.remove_resource::<History>() {
-            History::discard(w, h.redo);
+            History::discard(w, h.undo, false);
+            History::discard(w, h.redo, true);
         }
     }
 
@@ -123,6 +141,38 @@ impl Transforms {
             .context("暂无可用记录")?
             .clone();
         let result = match &entry {
+            Entry::Modifier(edit) => {
+                edit.apply(w, redo)?;
+                match sync(w, SceneChange::Poses(Vec::new())) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        edit.apply(w, !redo)?;
+                        return Err(err);
+                    }
+                }
+            }
+            Entry::Branch(ids, created) => {
+                super::tree::publish(w, ids.clone(), *created == redo, &mut sync)?
+            }
+            Entry::Label(id, before, after) => {
+                let (from, to) = if redo {
+                    (before.clone(), Some(after.clone()))
+                } else {
+                    (Some(after.clone()), before.clone())
+                };
+                ensure!(
+                    w.get::<crate::native::Label>(*id).map(|v| &v.0) == from.as_ref(),
+                    "名称被其他系统修改"
+                );
+                super::tree::label(w, *id, to)?;
+                match sync(w, SceneChange::Renamed(*id)) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        super::tree::label(w, *id, from)?;
+                        return Err(err);
+                    }
+                }
+            }
             Entry::Created(item) => {
                 let (id, initial) = **item;
                 let change = set_present(w, id, initial, redo)?;

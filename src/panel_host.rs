@@ -101,12 +101,17 @@ fn specs() -> Vec<Spec> {
                     ui.label("等待场景");
                     return;
                 };
+                let document=m.id;
                 let tree = a.trees.get(&mut m._document.world);
-                if let Some(id) = a.outliner.model.show(ui, tree) {
-                    if let Err(e) = a.select_node(id) {
-                        eprintln!("选中实体：{e}");
-                    }
-                }
+                let click=a.outliner.model.show(ui,tree);
+                let status=if let Some(id)=click{a.select_node(id).map(drop)}
+                else if let Some(action)=a.outliner.model.action.take(){
+                    let api=a.transforms.clone();
+                    crate::automation::execute_transform(a,document,&api,action).map(drop)
+                }else{return};
+                a.outliner.model.error=status.err().map(|e|e.to_string());
+                ui.ctx().request_repaint();
+                if let Some(v)=&a.view{v.window.request_redraw();}
             },
         },
         Spec {

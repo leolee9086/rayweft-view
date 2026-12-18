@@ -17,7 +17,7 @@ struct ViewCamera {
     last: Orbit,
     last_world: glam::Mat4,
 }
-fn active_camera(w: &bevy_ecs::world::World) -> Option<bevy_ecs::entity::Entity> {
+pub(crate) fn active_camera(w: &bevy_ecs::world::World) -> Option<bevy_ecs::entity::Entity> {
     w.get_resource::<ViewCamera>().map(|c| c.entity)
 }
 fn camera_frame(global: glam::Mat4) -> Result<(Vec3, Quat)> {
@@ -41,7 +41,7 @@ fn bind_lights(
     let mut restore = Vec::new();
     let mut existing = std::collections::HashMap::new();
     for (e, light) in ecs
-        .query::<(bevy_ecs::entity::Entity, &RigLight)>()
+        .query_filtered::<(bevy_ecs::entity::Entity, &RigLight),bevy_ecs::query::Allow<bevy_ecs::entity_disabling::Disabled>>()
         .iter(ecs)
     {
         if let Some(slot) = light.slot {
@@ -53,6 +53,7 @@ fn bind_lights(
         let local = glam::Mat4::from_rotation_translation(o.rotation, o.position);
         if let Some(&entity) = existing.get(&index) {
             ecs.get_mut::<RigLight>(entity).unwrap().object = id;
+            if ecs.get::<crate::transforms::Parked>(entity).is_some(){continue;}
             // 同文档重建光追世界时，编辑后的 ECS 位姿优先于灯组初值。
             if ecs.get::<Node>(entity).context("灯具缺少变换")?.global != o.matrix.unwrap_or(local)
             {
@@ -160,6 +161,9 @@ impl crate::transforms::Transforms {
                 last_world: global,
             });
         }
+    }
+    pub fn navigation_changed(&self,w:&bevy_ecs::world::World,cam:Orbit)->bool{
+        w.get_resource::<ViewCamera>().is_some_and(|c| c.last != cam)
     }
     pub fn navigation(&self, w: &mut bevy_ecs::world::World, cam: Orbit) -> Result<bool> {
         let Some(c) = w.get_resource::<ViewCamera>() else {
@@ -270,11 +274,14 @@ impl crate::transforms::Transforms {
         w: &mut bevy_ecs::world::World,
         handle: &str,
         edit: crate::transforms::PoseEdit,
-        mut sync: impl FnMut(&bevy_ecs::world::World, &[bevy_ecs::entity::Entity]) -> Result<T>,
+        sync: impl FnMut(&bevy_ecs::world::World, &[bevy_ecs::entity::Entity]) -> Result<T>,
     ) -> Result<T> {
         let e = self.resolve(w, handle)?;
         let local = w.get::<crate::scene::Node>(e).context("节点已移除")?.local;
         let next = edit.matrix(local)?;
+        self.edit_local(w,e,next,sync)
+    }
+    pub(crate) fn edit_local<T>(&self,w:&mut bevy_ecs::world::World,e:bevy_ecs::entity::Entity,next:glam::Mat4,mut sync:impl FnMut(&bevy_ecs::world::World,&[bevy_ecs::entity::Entity])->Result<T>)->Result<T>{
         self.begin(w, e)?;
         let result = self.preview(w, next).and_then(|ids| sync(w, &ids));
         match result {
@@ -750,7 +757,34 @@ impl Trace {
         if lights.peek().is_none() {
             return Ok(false);
         }
-        let mut next = self.world.clone();
+        self.commit_presence(ecs,self.world.clone(),false)
+    }
+    /// 子树的可见性和本次恢复时需要重绑的配光灯共用一次提交。
+    pub fn sync_presence(&mut self,ecs:&mut bevy_ecs::world::World,ids:&[bevy_ecs::entity::Entity],present:bool)->Result<bool>{
+        use crate::{light_rig::Photometry,scene::Node};
+        if !ids.iter().any(|&id|ecs.get::<RigLight>(id).is_some() || ecs.get::<Photometry>(id).is_some() || ecs.get::<crate::scene::Geometry>(id).is_some()){return Ok(false);}
+        let b=self.bindings.as_ref().context("当前资产缺少实体映射")?;
+        ensure!(b.world==ecs.id(),"渲染绑定来自其他文档");
+        let mut next=self.world.clone();
+        let mut changed=false;
+        for &entity in ids {
+            let object=if let Some(light)=ecs.get::<RigLight>(entity){light.object}
+                else if let Some(index)=b.objects.get(&entity){crate::native::InstanceBindings::object_id(*index)?}
+                else{ensure!(ecs.get::<crate::scene::Geometry>(entity).is_none(),"几何绑定尚未完成"); continue};
+            next.set_visible(object,present)?; changed=true;
+            // 跨追加的恢复可能带回已移动的灯具，灯组快照只包含导入时的位姿。
+            if present {let node=ecs.get::<Node>(entity).context("恢复时缺少变换")?;
+                let matrix=if ecs.get::<RigLight>(entity).is_some(){light_frame(node.global)?}else{node.global};
+                next.set_matrix(object,matrix)?;
+            }
+        }
+        self.commit_presence(ecs,next,changed)
+    }
+    fn commit_presence(&mut self,ecs:&mut bevy_ecs::world::World,mut next:World,changed:bool)->Result<bool>{
+        use crate::{light_rig::Photometry,native::Label,scene::Node};
+        use bevy_ecs::prelude::{Entity,Without};
+        let mut pending=ecs.query_filtered::<(Entity,&Node,&Label,&Photometry),Without<RigLight>>();
+        let lights=pending.iter(ecs);
         let mut added = Vec::new();
         let mut id = next.objects.keys().next_back().copied().unwrap_or(0).max(3);
         for (entity, node, label, profile) in lights {
@@ -772,6 +806,7 @@ impl Trace {
             )?;
             added.push((entity, id));
         }
+        if added.is_empty() && !changed {return Ok(false);}
         let rebuilt = self.core.commit(&mut next)?;
         self.world = next;
         self.core.reset_history();
@@ -815,6 +850,7 @@ impl Trace {
         let dynamic: Vec<_> = ecs
             .query_filtered::<bevy_ecs::entity::Entity, (
                 bevy_ecs::prelude::With<crate::light_rig::Photometry>,
+                bevy_ecs::query::Allow<bevy_ecs::entity_disabling::Disabled>,
                 bevy_ecs::prelude::With<RigLight>,
             )>()
             .iter(ecs)
@@ -823,7 +859,7 @@ impl Trace {
             ecs.entity_mut(e).remove::<RigLight>();
         }
         if self.lights.is_empty() {
-            return Ok(());
+            return self.restore_visibility(ecs);
         }
         let bindings = self
             .bindings
@@ -839,6 +875,12 @@ impl Trace {
         if !restore.is_empty() {
             self.sync_transforms(ecs, &restore)?;
         }
+        self.restore_visibility(ecs)
+    }
+    fn restore_visibility(&mut self,ecs:&mut bevy_ecs::world::World)->Result<()> {
+        use bevy_ecs::{entity_disabling::Disabled,prelude::{With,Entity}};
+        let hidden=ecs.query_filtered::<Entity,(With<Disabled>,With<crate::transforms::Parked>)>().iter(ecs).collect::<Vec<_>>();
+        if !hidden.is_empty(){self.sync_presence(ecs,&hidden,false)?;}
         Ok(())
     }
     /// 单选、属性刷新直接读组件；分页仅用于外部枚举。

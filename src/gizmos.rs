@@ -1,4 +1,4 @@
-//! 可插拔的世界平移约束。插件贡献算法，文档保存当前会话，输入源仅提交总位移。
+//! 插件贡献三维手柄与输入约束。以按下时的世界枢轴和基姿对总量求值。
 use crate::transforms::Transforms;
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::prelude::{Resource, World};
@@ -65,12 +65,87 @@ impl Plugin for TranslationHandles {
         Ok(())
     }
 }
+/// 旋转与缩放也是普通插件，卸载后只保留已开始的手势。
+pub struct AffineHandles;
+impl Plugin for AffineHandles {
+    type Config = ();
+    type Input = ();
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+    fn prepare(&self, (): ()) -> Result<(), Self::PrepareError> {
+        Ok(())
+    }
+    async fn apply(&self, ctx: Context, _: &()) -> Result<(), Self::ApplyError> {
+        let api = ctx.try_service::<Gizmos>().map_err(std::io::Error::other)?;
+        for (i, (name, rgb)) in [
+            ("x", [239, 56, 53]),
+            ("y", [121, 218, 32]),
+            ("z", [28, 143, 255]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let axis = glam::Vec3::AXES[i].to_array();
+            for (prefix, shape, identity) in [
+                ("rotate", Shape3::Ring(axis), 0.),
+                ("scale", Shape3::Scale(axis), 1.),
+            ] {
+                let spec = HandleSpec::new(&format!("{prefix}_{name}"), shape, rgb, 92.);
+                api.register_handle(&ctx, spec, move |raw| {
+                    let mut projected = [identity; 3];
+                    projected[i] = raw[i];
+                    Ok(projected)
+                })
+                .map_err(std::io::Error::other)?;
+            }
+        }
+        api.register_handle(
+            &ctx,
+            HandleSpec::new("scale", Shape3::Uniform, [245; 3], 8.),
+            |v| Ok([v[0]; 3]),
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Move,
+    Rotate,
+    Scale,
+}
+impl Mode {
+    pub fn identity(self) -> [f32; 3] {
+        if self == Self::Scale {
+            [1.; 3]
+        } else {
+            [0.; 3]
+        }
+    }
+    fn delta(self, pivot: [f32; 3], value: [f32; 3]) -> Result<glam::Mat4> {
+        let mut edit = crate::transforms::WorldEdit {
+            pivot: Some(pivot),
+            ..Default::default()
+        };
+        match self {
+            Self::Move => edit.translation = Some(value),
+            Self::Rotate => edit.rotate_deg = Some(value),
+            Self::Scale => edit.scale_by = Some(value),
+        }
+        edit.matrix()
+    }
+}
 #[derive(Resource, serde::Serialize)]
 pub struct Gesture {
     pub session: Option<String>,
     pub entities: Vec<String>,
     pub constraint: String,
     pub offset: [f32; 3],
+    pub mode: Mode,
+    pub pivot: [f32; 3],
     #[serde(skip)]
     rule: Rule,
 }
@@ -81,6 +156,18 @@ pub enum Shape3 {
     Arrow([f32; 3]),
     Plane { u: [f32; 3], v: [f32; 3] },
     Center,
+    Ring([f32; 3]),
+    Scale([f32; 3]),
+    Uniform,
+}
+impl Shape3 {
+    pub fn mode(self) -> Mode {
+        match self {
+            Self::Ring(_) => Mode::Rotate,
+            Self::Scale(_) | Self::Uniform => Mode::Scale,
+            _ => Mode::Move,
+        }
+    }
 }
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct HandleSpec {
@@ -103,10 +190,10 @@ impl HandleSpec {
         ensure!(self.size.is_finite() && self.size > 0., "手柄大小无效");
         ensure!(
             match self.shape {
-                Shape3::Arrow(a) => unit(a),
+                Shape3::Arrow(a) | Shape3::Ring(a) | Shape3::Scale(a) => unit(a),
                 Shape3::Plane { u, v } =>
                     unit(u) && unit(v) && glam::Vec3::from(u).dot(v.into()).abs() < 1e-5,
-                Shape3::Center => true,
+                Shape3::Center | Shape3::Uniform => true,
             },
             "手柄需要正交单位向量"
         );
@@ -199,13 +286,22 @@ impl Gizmos {
     pub fn names(&self) -> Vec<String> {
         self.rules.read().unwrap().entries.keys().cloned().collect()
     }
+    #[cfg(test)]
     fn resolve(&self, name: &str) -> Result<Rule> {
+        Ok(self.snapshot(name)?.0)
+    }
+    fn snapshot(&self, name: &str) -> Result<(Rule, Mode)> {
         self.rules
             .read()
             .unwrap()
             .entries
             .get(name)
-            .map(|(rule, _)| rule.clone())
+            .map(|(rule, spec)| {
+                (
+                    rule.clone(),
+                    spec.as_ref().map_or(Mode::Move, |s| s.shape.mode()),
+                )
+            })
             .context("约束未注册或已卸载")
     }
     pub fn begin(
@@ -214,17 +310,29 @@ impl Gizmos {
         entities: Vec<String>,
         constraint: String,
         remote: bool,
+        pivot: Option<[f32; 3]>,
     ) -> Result<()> {
         ensure!(!entities.is_empty(), "请至少选择一个实体");
         ensure!(!w.contains_resource::<Gesture>(), "已有拖动会话");
-        let rule = self.resolve(&constraint)?;
-        let ids=entities.iter().map(|s|bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄")).collect::<Result<Vec<_>>>()?;self.api.begin_world(w,&ids)?;
+        let (rule, mode) = self.snapshot(&constraint)?;
+        let ids = entities
+            .iter()
+            .map(|s| bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄"))
+            .collect::<Result<Vec<_>>>()?;
+        let pivot = pivot.unwrap_or_else(|| {
+            w.get::<crate::scene::Node>(ids[0])
+                .map_or([0.; 3], |n| n.global.w_axis.truncate().to_array())
+        });
+        ensure!(pivot.iter().all(|x| x.is_finite()), "枢轴必须有限");
+        self.api.begin_world(w, &ids)?;
         let session = remote.then(|| self.next.fetch_add(1, Ordering::Relaxed).to_string());
         w.insert_resource(Gesture {
             session,
             entities,
             constraint,
-            offset: [0.; 3],
+            offset: mode.identity(),
+            pivot,
+            mode,
             rule,
         });
         Ok(())
@@ -236,16 +344,21 @@ impl Gizmos {
         owner: Option<&str>,
         d: Option<[f32; 3]>,
         finish: Option<bool>,
-        sync:impl FnMut(&World,&[bevy_ecs::entity::Entity])->Result<T>,)->Result<T>{
+        sync: impl FnMut(&World, &[bevy_ecs::entity::Entity]) -> Result<T>,
+    ) -> Result<T> {
         let s = w.get_resource::<Gesture>().context("拖动已结束")?;
         ensure!(s.session.as_deref() == owner, "拖动会话不匹配");
         let offset = match (finish, d) {
-            (Some(false), _) => [0.; 3],
+            (Some(false), _) => s.mode.identity(),
             (_, Some(raw)) => (s.rule)(raw)?,
             _ => s.offset,
         };
-        ensure!(offset.iter().all(|x| x.is_finite()), "位移必须有限");
-        let out=self.api.preview_world(w,glam::Mat4::from_translation(offset.into()),sync)?;if let Some(commit)=finish{self.api.finish_world(w,commit)?;}
+        ensure!(offset.iter().all(|x| x.is_finite()), "拖动量必须有限");
+        let delta = s.mode.delta(s.pivot, offset)?;
+        let out = self.api.preview_world(w, delta, sync)?;
+        if let Some(commit) = finish {
+            self.api.finish_world(w, commit)?;
+        }
         if finish.is_some() {
             w.remove_resource::<Gesture>();
         } else {
@@ -294,15 +407,64 @@ mod tests {
         let standard = mount!(TranslationHandles);
         let api = ctx.try_service::<Gizmos>()?;
         // 仅挂载编辑服务；没有窗口、GPU、Trace 或材质插件。
-        let mut w=World::new();let id=w.spawn(crate::scene::Node{source_index:0,parent:None,local:glam::Mat4::IDENTITY,global:glam::Mat4::IDENTITY}).id();
-        let ids=vec![id.to_bits().to_string()];let read=|w:&World|w.get::<crate::scene::Node>(id).unwrap().global.w_axis.truncate();
-        for commit in [false,true]{
-            api.begin(&mut w,ids.clone(),"xz".into(),false)?;
-            let changes=api.sample(&mut w,None,Some([1.,4.,-2.]),None,|_,changes|Ok(changes.to_vec()))?;
-            assert_eq!(changes,[id]);assert_eq!(read(&w),glam::Vec3::new(1.,0.,-2.));
-            api.sample(&mut w,None,None,Some(commit),|_,_|Ok(()))?;assert!(!w.contains_resource::<Gesture>());
-            if commit{api.api.undo(&mut w)?;}assert_eq!(read(&w),glam::Vec3::ZERO);
+        let mut w = World::new();
+        let id = w
+            .spawn(crate::scene::Node {
+                source_index: 0,
+                parent: None,
+                local: glam::Mat4::IDENTITY,
+                global: glam::Mat4::IDENTITY,
+            })
+            .id();
+        let ids = vec![id.to_bits().to_string()];
+        let read = |w: &World| {
+            w.get::<crate::scene::Node>(id)
+                .unwrap()
+                .global
+                .w_axis
+                .truncate()
+        };
+        for commit in [false, true] {
+            api.begin(&mut w, ids.clone(), "xz".into(), false, None)?;
+            let changes = api.sample(&mut w, None, Some([1., 4., -2.]), None, |_, changes| {
+                Ok(changes.to_vec())
+            })?;
+            assert_eq!(changes, [id]);
+            assert_eq!(read(&w), glam::Vec3::new(1., 0., -2.));
+            api.sample(&mut w, None, None, Some(commit), |_, _| Ok(()))?;
+            assert!(!w.contains_resource::<Gesture>());
+            if commit {
+                api.api.undo(&mut w)?;
+            }
+            assert_eq!(read(&w), glam::Vec3::ZERO);
         }
+        let affine = mount!(AffineHandles);
+        // 主选在原点，枢轴在 (1,0,0)。多次预览必须从按下姿态计算。
+        api.begin(
+            &mut w,
+            ids.clone(),
+            "rotate_z".into(),
+            false,
+            Some([1., 0., 0.]),
+        )?;
+        for deg in [45., 90.] {
+            api.sample(&mut w, None, Some([9., 8., deg]), None, |_, _| Ok(()))?;
+        }
+        assert!(read(&w).abs_diff_eq(glam::Vec3::new(1., -1., 0.), 1e-5));
+        api.sample(&mut w, None, None, Some(true), |_, _| Ok(()))?;
+        api.api.undo(&mut w)?;
+        for name in ["scale_x", "scale"] {
+            api.begin(&mut w, ids.clone(), name.into(), false, Some([1., 0., 0.]))?;
+            assert!(
+                api.sample(&mut w, None, Some([0.; 3]), None, |_, _| Ok(()))
+                    .is_err()
+            );
+            api.sample(&mut w, None, Some([2.; 3]), None, |_, _| Ok(()))?;
+            assert_eq!(read(&w), -glam::Vec3::X);
+            api.sample(&mut w, None, None, Some(false), |_, _| Ok(()))?;
+            assert_eq!(read(&w), glam::Vec3::ZERO);
+        }
+        rt.block_on(affine.dispose())?;
         let grid = mount!(Grid);
         let before = api.handles();
         assert!(before.iter().any(|h| h.name == "grid"));

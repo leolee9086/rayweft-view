@@ -3,7 +3,7 @@ use super::{Action, Editor};
 use egui::{Color32 as C, Pos2, Shape, Stroke, Vec2};
 use glam::Vec3;
 use rayweft_view::camera::Orbit;
-use rayweft_view::gizmos::{HandleSpec, Shape3 as Handle};
+use rayweft_view::gizmos::{HandleSpec, Mode, Shape3 as Handle};
 use std::sync::Arc;
 use winit::event::{ElementState, MouseButton, WindowEvent as E};
 #[cfg(test)]
@@ -33,7 +33,7 @@ impl Frame {
         let r = self.ray(p);
         let o = self.origin - self.cam.eye();
         let n = match h {
-            Handle::Arrow(axis) => {
+            Handle::Arrow(axis) | Handle::Scale(axis) => {
                 let a = Vec3::from(axis);
                 let c = a.dot(r);
                 let d = 1. - c * c;
@@ -44,6 +44,8 @@ impl Frame {
                 return (t > 0.).then_some(a * (t * c - a.dot(o)));
             }
             Handle::Plane { u, v } => Vec3::from(u).cross(v.into()),
+            Handle::Uniform => return Some(Vec3::new(p.x - p.y, 0., 0.)),
+            Handle::Ring(n) => Vec3::from(n),
             Handle::Center => self.cam.rotation() * Vec3::Z,
         };
         let den = n.dot(r);
@@ -54,6 +56,26 @@ impl Frame {
         (t > 0.).then_some(t * r - o)
     }
     // 同一套投影顶点用于绘制和拾取；近乎侧视的控制面省略。
+    /// 从按下点重新求总量。杆缩放按屏幕距离指数映射，穿过中心仍为正。
+    fn sample(self, spec: &HandleSpec, start: Vec3, p: Pos2) -> Option<Vec3> {
+        let q = self.point(spec.shape, p)?;
+        let delta = match spec.shape {
+            Handle::Ring(axis) => {
+                let n = Vec3::from(axis);
+                let (a, b) = (start.try_normalize()?, q.try_normalize()?);
+                n * n.dot(a.cross(b)).atan2(a.dot(b)).to_degrees()
+            }
+            Handle::Scale(axis) => {
+                let n = Vec3::from(axis);
+                let depth = (self.origin - self.cam.eye()).dot(self.cam.rotation() * Vec3::NEG_Z);
+                let amount = (q - start).dot(n) * self.f / (depth * spec.size);
+                Vec3::ONE + n.abs() * (amount.clamp(-12., 12.).exp2() - 1.)
+            }
+            Handle::Uniform => Vec3::splat(((q.x - start.x) / 100.).clamp(-12., 12.).exp2()),
+            _ => q - start,
+        };
+        delta.is_finite().then_some(delta)
+    }
     fn layout(
         self,
         specs: &[HandleSpec],
@@ -101,8 +123,47 @@ impl Frame {
                 ));
             }
         }
+        // 同一圈透视投影线段负责拾取与绘制，掠射视角隐藏退化的圆。
         for (h, spec) in specs.iter().enumerate() {
-            let Handle::Arrow(a) = spec.shape else {
+            let Handle::Ring(axis) = spec.shape else {
+                continue;
+            };
+            let n = Vec3::from(axis);
+            if n.dot(self.ray(c)).abs() < 0.06 {
+                continue;
+            }
+            let u = n.any_orthonormal_vector();
+            let v = n.cross(u);
+            let col = color(h, C::from_rgb(spec.rgb[0], spec.rgb[1], spec.rgb[2]));
+            let vertex = |i: usize| {
+                let (s, t) = (std::f32::consts::TAU * (i as f32 / 80.)).sin_cos();
+                self.project(self.origin + (u * t + v * s) * scale * spec.size)
+            };
+            let mut last = vertex(0);
+            for i in 1..=80 {
+                let next = vertex(i);
+                if let (Some(a), Some(b)) = (last, next) {
+                    if let Some(p) = pointer {
+                        let ab = b - a;
+                        let t = ((p - a).dot(ab) / ab.length_sq().max(1e-7)).clamp(0., 1.);
+                        let dist = p.distance(a + t * ab);
+                        if dist < best {
+                            best = dist;
+                            hit = Some(h);
+                        }
+                    }
+                    if let Some(g) = painter {
+                        g.line_segment(
+                            [a, b],
+                            Stroke::new(if hot == Some(h) { 5. } else { 3. }, col),
+                        );
+                    }
+                }
+                last = next;
+            }
+        }
+        for (h, spec) in specs.iter().enumerate() {
+            let (Handle::Arrow(a) | Handle::Scale(a)) = spec.shape else {
                 continue;
             };
             let [r, g, b] = spec.rgb;
@@ -127,6 +188,11 @@ impl Frame {
                 let base = tip - d * 14.;
                 let side = Vec2::new(-d.y, d.x) * 6.;
                 let col = color(h, tint);
+                if matches!(spec.shape, Handle::Scale(_)) {
+                    g.line_segment([c, tip], Stroke::new(4., col));
+                    g.rect_filled(egui::Rect::from_center_size(tip, Vec2::splat(13.)), 1., col);
+                    continue;
+                }
                 g.line_segment([c, base], Stroke::new(6., C::BLACK.gamma_multiply(0.45)));
                 g.line_segment([c, base], Stroke::new(4., col));
                 g.add(Shape::convex_polygon(
@@ -137,13 +203,21 @@ impl Frame {
             }
         }
         for (h, spec) in specs.iter().enumerate() {
-            if spec.shape != Handle::Center {
+            if !matches!(spec.shape, Handle::Center | Handle::Uniform) {
                 continue;
             }
             let [r, g, b] = spec.rgb;
             let tint = C::from_rgb(r, g, b);
             if let Some(g) = painter {
-                g.circle(c, spec.size, color(h, tint), Stroke::new(1.5, C::BLACK));
+                if spec.shape == Handle::Uniform {
+                    g.rect_filled(
+                        egui::Rect::from_center_size(c, Vec2::splat(spec.size * 2.)),
+                        1.,
+                        color(h, tint),
+                    );
+                } else {
+                    g.circle(c, spec.size, color(h, tint), Stroke::new(1.5, C::BLACK));
+                }
             }
             if pointer.is_some_and(|p| p.distance(c) <= spec.size + 2.) {
                 hit = Some(h);
@@ -162,21 +236,64 @@ struct Grab {
 }
 #[derive(Default)]
 pub(super) struct Gizmo {
+    all: Arc<[HandleSpec]>,
+    mode: Mode,
     specs: Arc<[HandleSpec]>,
     cursor: Option<Pos2>,
     frame: Option<Frame>,
     grab: Option<Grab>,
 }
 impl Gizmo {
+    fn filter(&mut self) {
+        self.specs = self
+            .all
+            .iter()
+            .filter(|s| s.shape.mode() == self.mode)
+            .cloned()
+            .collect();
+        self.frame = None;
+    }
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui) {
+        let old = self.mode;
+        ui.add_enabled_ui(self.grab.is_none(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (mode, label) in [
+                    (Mode::Move, "移动"),
+                    (Mode::Rotate, "旋转"),
+                    (Mode::Scale, "缩放"),
+                ] {
+                    if self.all.iter().any(|s| s.shape.mode() == mode) {
+                        ui.selectable_value(&mut self.mode, mode, label);
+                    }
+                }
+            });
+        });
+        if self.mode != old {
+            self.filter();
+        }
+        ui.small(match self.mode {
+            Mode::Move => "沿箭头或色块拖动，白心自由移动 · Esc 取消",
+            Mode::Rotate => "沿彩环绕世界轴旋转 · Esc 取消",
+            Mode::Scale => "方头沿轴缩放，白心向右上拖动等比放大 · Esc 取消",
+        });
+    }
     pub(super) fn stop(&mut self) -> bool {
         self.grab.take().is_some()
     }
 }
 impl Editor {
     pub fn set_handles(&mut self, specs: Arc<[HandleSpec]>) {
-        if !Arc::ptr_eq(&specs, &self.gizmo.specs) {
-            self.gizmo.frame = None;
-            self.gizmo.specs = specs;
+        if !Arc::ptr_eq(&specs, &self.gizmo.all) {
+            self.gizmo.all = specs;
+            if !self
+                .gizmo
+                .all
+                .iter()
+                .any(|s| s.shape.mode() == self.gizmo.mode)
+            {
+                self.gizmo.mode = Mode::Move;
+            }
+            self.gizmo.filter();
         }
     }
     fn begin_handle(&mut self, p: Pos2) -> bool {
@@ -197,13 +314,17 @@ impl Editor {
         } else {
             self.marked.iter().cloned().collect()
         };
-        self.pending = Some(Action::StartDrag(ids, self.gizmo.specs[h].name.clone()));
+        self.pending = Some(Action::StartDrag(
+            ids,
+            self.gizmo.specs[h].name.clone(),
+            Some(frame.origin.to_array()),
+        ));
         self.gizmo.grab = Some(Grab {
             specs: self.gizmo.specs.clone(),
             frame,
             h,
             start,
-            offset: Vec3::ZERO,
+            offset: self.gizmo.mode.identity().into(),
             released: false,
         });
         true
@@ -282,15 +403,27 @@ impl Editor {
         let g = ctx.layer_painter(egui::LayerId::background());
         if let Some(a) = &mut self.gizmo.grab {
             if let Some(p) = pointer
-                && let Some(q) = a.frame.point(a.specs[a.h].shape, p)
+                && let Some(value) = a.frame.sample(&a.specs[a.h], a.start, p)
             {
-                let delta = q - a.start;
-                if delta.is_finite() {
-                    a.offset = delta;
-                }
+                a.offset = value;
             }
             let mut draw = a.frame;
-            draw.origin += a.offset;
+            if a.specs[a.h].shape.mode() == Mode::Move {
+                draw.origin += a.offset;
+            } else if let Some(p) = pointer {
+                let label = match a.specs[a.h].shape {
+                    Handle::Ring(n) => format!("{:.1}°", a.offset.dot(n.into())),
+                    Handle::Scale(n) => format!("× {:.3}", a.offset.dot(n.into())),
+                    _ => format!("× {:.3}", a.offset.x),
+                };
+                g.text(
+                    p + Vec2::new(12., -12.),
+                    egui::Align2::LEFT_BOTTOM,
+                    label,
+                    egui::FontId::monospace(15.),
+                    C::WHITE,
+                );
+            }
             draw.layout(&a.specs, Some(&g), None, Some(a.h));
             if !matches!(self.pending, Some(Action::StartDrag(..))) {
                 let delta = a.offset.to_array();
@@ -321,7 +454,11 @@ impl Editor {
             cam,
             center,
             f,
-            origin: row.world_position.into(),
+            origin: if self.marked.is_empty() {
+                row.world_position.into()
+            } else {
+                self.pivot.into()
+            },
         };
         let hot = frame.layout(&self.gizmo.specs, None, pointer, None);
         frame.layout(&self.gizmo.specs, Some(&g), None, hot);
@@ -340,6 +477,40 @@ mod tests {
             center: egui::pos2(500., 500.),
             f: 500. / (cam.vertical_fov().to_radians() * 0.5).tan(),
             origin: Vec3::ZERO,
+        }
+    }
+    #[test]
+    fn ring_and_scale_follow_projected_geometry() {
+        let f = frame();
+        let r = f.cam.distance() * 92. / f.f;
+        for (i, n) in AX.into_iter().enumerate() {
+            let a = AX[(i + 1) % 3] * r;
+            let b = n.cross(a);
+            let ring = HandleSpec::new("r", Handle::Ring(n.into()), [255; 3], 92.);
+            let p = f.project(a).unwrap();
+            let q = f.project(b).unwrap();
+            assert_eq!(
+                f.layout(std::slice::from_ref(&ring), None, Some(p), None),
+                Some(0)
+            );
+            let start = f.point(ring.shape, p).unwrap();
+            assert!(
+                f.sample(&ring, start, q)
+                    .unwrap()
+                    .abs_diff_eq(n * 90., 0.002)
+            );
+            let bar = HandleSpec::new("s", Handle::Scale(n.into()), [255; 3], 92.);
+            let p = f.project(n * r).unwrap();
+            assert_eq!(
+                f.layout(std::slice::from_ref(&bar), None, Some(p), None),
+                Some(0)
+            );
+            let start = f.point(bar.shape, p).unwrap();
+            assert!(
+                f.sample(&bar, start, f.project(n * r * 2.).unwrap())
+                    .unwrap()
+                    .abs_diff_eq(Vec3::ONE + n, 0.002)
+            );
         }
     }
     #[test]

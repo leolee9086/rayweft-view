@@ -40,6 +40,25 @@ pub struct Forest {
     pub roots: Vec<Entity>,
     pub nodes: HashMap<Entity, Branch>,
 }
+impl Forest {
+    /// 深度优先，保留显示顺序。只在搜索词或树版本变化后重建匹配列表。
+    pub fn search(&self, parent: Option<Entity>, text: &str) -> Vec<Entity> {
+        let key = text.trim().to_lowercase();
+        let roots = parent
+            .and_then(|p| self.nodes.get(&p))
+            .map_or(&self.roots, |p| &p.children);
+        let mut stack = roots.iter().rev().copied().collect::<Vec<_>>();
+        let mut matches = Vec::new();
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[&id];
+            if node.name.to_lowercase().contains(&key) || id.to_bits().to_string() == key {
+                matches.push(id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        matches
+    }
+}
 /// 主选择属于文档，不依赖某个面板的生命周期或排序。
 #[derive(Resource)]
 struct Active(Entity);

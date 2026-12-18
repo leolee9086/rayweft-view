@@ -393,6 +393,49 @@ impl Viewport {
         Ok(())
     }
     /// 未就绪时只记变更句柄，异步管线完成后始终读取最新世界矩阵。
+    pub(super) fn sync_branch(
+        &mut self,
+        w: &mut bevy_ecs::world::World,
+        ids: &[bevy_ecs::entity::Entity],
+        present: bool,
+        native: bool,
+    ) -> Result<(usize, bool)> {
+        let mut rebuilt = false;
+        if let Some(trace) = self.trace.as_mut().or(self.detached.as_mut()) {
+            if native {
+                rebuilt = trace.sync_presence(w, ids, present)?;
+            } else {
+                let lights = ids
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        w.get::<rayweft_view::trace::RigLight>(id).is_some()
+                            || w.get::<rayweft_view::light_rig::Photometry>(id).is_some()
+                    })
+                    .collect::<Vec<_>>();
+                if !lights.is_empty() {
+                    rebuilt = trace.sync_presence(w, &lights, present)?;
+                }
+            }
+            if rebuilt && let Err(err) = rayweft_view::materials::rebind(w, trace) {
+                eprintln!("分支已更新，材质恢复失败 {err:#}");
+            }
+        }
+        let pending = native && self.trace.is_none();
+        for mesh in &self.meshes {
+            mesh.update_instances(&self.queue, w, ids, |id, moved| {
+                if (!native || (pending && present)) && moved {
+                    self.dirty.insert(id);
+                } else {
+                    self.dirty.remove(&id);
+                }
+            });
+        }
+        if !native {
+            self.reconcile_model();
+        }
+        Ok((ids.len(), rebuilt))
+    }
     pub fn sync_nodes(
         &mut self,
         w: &bevy_ecs::world::World,

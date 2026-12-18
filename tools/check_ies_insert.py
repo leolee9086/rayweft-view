@@ -101,6 +101,41 @@ def check(v):
     assert rows()[e]["position"] == far
     print("luma dark/first/old/hot/moved/undo/removed/redone",
           dark, first, survivor, lit, moved, restored, unlit, relit)
+    # 灯具从远处移动到接收面上方。验证动画在实际光追场景中更新了配光。
+    layer = dict(kind="oscillation", enabled=True, values=[-100, 0, 0, 4])
+    v.call("modifier_edit", document=d, entity=e, edit=dict(action="set", layer=layer))
+    sample = v.call("modifier_playback", document=d, control=dict(action="seek", seconds=1))
+    animated = level()
+    assert sample["updated"] == 1 and not sample["rebuilt"], sample
+    assert rows()[e]["position"] == far and rows()[e]["world_position"] == near
+    v.call("modifier_playback", document=d, control=dict(action="stop"))
+    stopped = level()
+    assert abs(animated - lit) < 1 and abs(stopped - dark) < 1 and animated > stopped + 1
+    print("ies_animation", animated, stopped, sample)
+    # 动态 IES 和启动方向光挂在同一组合。删除时自动停止预览，恢复后仍能按原句柄采样。
+    def edit(action, **args):
+        return v.call("entity_edit", document=d, edit=dict(action=action, **args))
+
+    sun = next(i for i, row in rows().items() if row["kind"] == "light" and i not in (e, keep))
+    group = edit("create", name="一楼 · 混合灯组")["entity"]
+    for entity in [sun, e]:
+        edit("reparent", entity=entity, parent=group)
+    move(e, near)
+    before = level()
+    v.call("modifier_playback", document=d, control=dict(action="seek", seconds=1))
+    deleted = edit("delete", entity=group)
+    assert not {group, sun, e}.intersection(rows()), deleted
+    assert not v.call("modifier_list", document=d)["playback"]["active"]
+    off = level()
+    undo = v.call("transform_history", document=d, redo=False)
+    restored = level()
+    assert abs(restored - before) < 1 and restored > off + 1, (before, off, restored)
+    assert rows()[sun]["parent"] == group and rows()[e]["parent"] == group
+    assert v.call("modifier_list", document=d, entity=e)["layers"] == [layer]
+    v.call("modifier_playback", document=d, control=dict(action="seek", seconds=1))
+    assert level() < restored - 1
+    v.call("modifier_playback", document=d, control=dict(action="stop"))
+    print("light_branch", before, off, restored, deleted, undo)
     print("ies_ok", e, removed, inserted)
 
 

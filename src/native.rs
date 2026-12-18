@@ -266,7 +266,7 @@ impl Document {
             None => return None,
         };
         let mut objects = HashMap::new();
-        let instances = self
+        let mut instances:Vec<_> = self
             .world
             .query::<(
                 bevy_ecs::entity::Entity,
@@ -282,6 +282,13 @@ impl Document {
                 (g.clone(), n.global, l.0.clone(), mesh.copied())
             })
             .collect();
+        // 追加时给被删除的几何保留槽位。恢复历史沿用原实体，不重载资产。
+        use bevy_ecs::{entity_disabling::Disabled,prelude::{With,Entity}};
+        let mut hidden=self.world.query_filtered::<(Entity,&Geometry,&crate::transforms::Parked,&Label,Option<&MeshRef>),With<Disabled>>();
+        for (id,g,n,l,mesh) in hidden.iter(&self.world){
+            objects.insert(id,instances.len());
+            instances.push((g.clone(),n.0.global,l.0.clone(),mesh.copied()));
+        }
         let ancestors = ancestors(&self.world, objects.keys().copied());
         Some(Snapshot {
             bindings: InstanceBindings {
@@ -299,7 +306,7 @@ impl Document {
             materials,
             libraries,
             surfaces: HashMap::new(),
-            instances,
+            instances: instances.into(),
         })
     }
 }

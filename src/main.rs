@@ -161,6 +161,7 @@ struct App {
     picking:Arc<rayweft_view::picking::Picking>,
     trees:Arc<rayweft_view::hierarchy::Trees>,outliner:outliner::Outliner,
 windows:panel_host::Host,
+    modifiers:Arc<rayweft_view::transforms::modifiers::Modifiers>,
     gizmos: Arc<gizmos::Gizmos>,
 photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
     transforms: Arc<rayweft_view::transforms::Transforms>,
@@ -506,6 +507,7 @@ self.windows.refresh("environment");
         }
     }
     fn activate(&mut self) -> Result<()> {
+        if self.imports.append && self.pending.is_some() {automation::stop_animation(self)?;}
         // GPU 与文件解析并行完成。新网格成功上传后再替换当前文档。
         let Some(view) = &mut self.view else {
             return Ok(());
@@ -2063,6 +2065,7 @@ fn run(
         trees:ctx.try_service()?,outliner:Default::default(),
 windows:panel_host::Host::new(ctx.try_service()?),
 photometry:ctx.try_service()?,
+        modifiers:ctx.try_service()?,
         gizmos:ctx.try_service::<gizmos::Gizmos>()?,
         transforms:ctx.try_service::<rayweft_view::transforms::Transforms>()?,
         status,

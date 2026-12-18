@@ -15,6 +15,7 @@ pub mod environment;
 pub mod extract;
 mod fbx;
 mod formats;
+pub mod animation;
 pub mod gizmos;
 pub mod hierarchy;
 pub mod ies;

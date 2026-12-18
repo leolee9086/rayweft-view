@@ -1,19 +1,27 @@
 //! 检查器只保留当前实体的属性快照与编辑草稿。
 mod gizmo;
+mod modifiers;
+pub use modifiers::Edit as ModifierEdit;
 use rayweft_view::trace::TransformRow;
 pub enum Action {
-    StartDrag(Vec<String>, String),
-    RemoteStart(Vec<String>, String),
+    StartDrag(Vec<String>, String, Option<[f32; 3]>),
+    RemoteStart(Vec<String>, String, Option<[f32; 3]>),
     RemoteSample(String, Option<[f32; 3]>, Option<bool>),
     Drag([f32; 3], Option<bool>),
     World(Vec<String>, rayweft_view::transforms::WorldEdit),
     Reparent(String, Option<String>),
     Apply(String, rayweft_view::transforms::PoseEdit),
     History(bool),
+    Modifier(String, ModifierEdit),
+    Playback(rayweft_view::transforms::modifiers::Transport),
+    Group(String, Option<String>),
+    Rename(String, String),
+    Delete(String),
 }
 #[derive(Default)]
 pub struct Editor {
     gizmo: gizmo::Gizmo,
+    modifiers: modifiers::Controls,
     pub deferred_cancel: bool,
     drag: Option<(usize, f32)>,
     last_offset: Option<[f32; 3]>,
@@ -39,6 +47,21 @@ pub struct Editor {
     scale: [f32; 3],
 }
 impl Editor {
+    pub fn sync_modifiers(
+        &mut self,
+        api: &rayweft_view::transforms::modifiers::Modifiers,
+        w: &bevy_ecs::world::World,
+        id: Option<bevy_ecs::entity::Entity>,
+    ) {
+        // 预览只移动世界姿态，避免逐帧重载局部输入框，保留未提交的旋转和缩放草稿。
+        if let (Some(row), Some(id)) = (&mut self.row, id)
+            && row.entity.parse::<u64>().ok() == Some(id.to_bits())
+            && let Some(node) = w.get::<rayweft_view::scene::Node>(id)
+        {
+            row.world_position = node.global.w_axis.truncate().to_array();
+        }
+        self.modifiers.sync(api, w, id);
+    }
     /// 撤销创建时清除引用该实体的草稿，保留其余多选。
     pub fn forget(&mut self, id: bevy_ecs::entity::Entity) {
         let handle = id.to_bits().to_string();
@@ -88,8 +111,8 @@ impl Editor {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("变换");
-                ui.small("场景拖动：箭头沿轴 · 色块沿面 · 白心自由移 · Esc 取消");
+                ui.heading("变换修改器");
+                self.gizmo.controls(ui);
                 if let Some(row) = &self.row {
                     let kind = match row.kind {
                         "light" => "灯光",
@@ -130,8 +153,11 @@ impl Editor {
                                 };
                                 self.last_offset = None;
                                 self.drag = Some((axis, origin.x));
-                                self.pending =
-                                    Some(Action::StartDrag(ids, ["x", "y", "z"][axis].into()));
+                                self.pending = Some(Action::StartDrag(
+                                    ids,
+                                    ["x", "y", "z"][axis].into(),
+                                    None,
+                                ));
                             }
                         }
                     });
@@ -143,6 +169,9 @@ impl Editor {
                                 && !self.marked.remove(&row.entity)
                             {
                                 self.marked.insert(row.entity.clone());
+                                if self.marked.len() == 1 {
+                                    self.pivot = row.world_position;
+                                }
                             }
                             if ui.button("以当前项为枢轴").clicked() {
                                 self.pivot = row.world_position;
@@ -263,6 +292,11 @@ impl Editor {
                         }
                     });
                 }
+                self.modifiers.show(
+                    ui,
+                    self.row.as_ref().map(|r| r.entity.as_str()),
+                    &mut self.pending,
+                );
                 // 撤销新建后可能没有当前行。历史是文档的操作，始终保留入口。
                 ui.horizontal(|ui| {
                     if ui.button("撤销").clicked() {
@@ -310,6 +344,24 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sampling_preserves_numeric_draft() -> anyhow::Result<()> {
+        use rayweft_view::transforms::{Transforms, modifiers::Modifiers};
+        let mut w = bevy_ecs::world::World::new();
+        let id = Transforms.group(&mut w, None, "书房")?;
+        let mut editor = Editor::default();
+        editor.load(Transforms.transform_row(&w, id));
+        editor.rotation = [0., 45., 0.];
+        editor.scale = [1., 2., 1.];
+        w.get_mut::<rayweft_view::scene::Node>(id).unwrap().global =
+            glam::Mat4::from_translation(glam::Vec3::Y);
+        editor.sync_modifiers(&Modifiers::default(), &w, Some(id));
+        assert_eq!(editor.row.unwrap().world_position, [0., 1., 0.]);
+        assert_eq!(editor.rotation, [0., 45., 0.]);
+        assert_eq!(editor.scale, [1., 2., 1.]);
+        Ok(())
+    }
+
     #[test]
     fn empty_selection_redoes_after_forgetting_a_light() {
         use bevy_ecs::world::World;
@@ -426,7 +478,7 @@ mod tests {
             &mut editor,
             vec![egui::Event::PointerMoved(start + egui::vec2(20., 0.))],
         );
-        assert!(matches!(editor.pending.take(),Some(Action::StartDrag(ids,_)) if ids==["41"]));
+        assert!(matches!(editor.pending.take(),Some(Action::StartDrag(ids,_,None)) if ids==["41"]));
         let end = start + egui::vec2(50., 0.);
         frame(&mut editor, vec![egui::Event::PointerMoved(end)]);
         assert!(matches!(
