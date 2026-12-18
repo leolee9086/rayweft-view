@@ -365,7 +365,7 @@ mod tests {
             .look_at(Vec3::Z * 2., Vec3::ZERO)?
             .with_vertical_fov(53.13)?;
         let mut trace = Trace::open_lit(
-            threert_render::gpu::Gpu::new()?,
+            crate::device::open(crate::device::Workload::Trace, None, |_| {})?,
             &dir.path().join("wall.skp"),
             cam,
             [128, 128],
@@ -630,7 +630,7 @@ mod tests {
         let mut camera = Orbit::fit(glam::Vec3::splat(-1.), glam::Vec3::ONE, 1.);
         camera.orient(0., 0.);
         let mut t = Trace::open_lit(
-            threert_render::gpu::Gpu::new()?,
+            crate::device::open(crate::device::Workload::Trace, None, |_| {})?,
             std::path::Path::new("./corner.skp"),
             camera,
             [160, 160],

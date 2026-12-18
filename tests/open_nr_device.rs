@@ -5,18 +5,10 @@ use wgpu::hal::api::Vulkan;
 #[test]
 #[ignore = "需要 Vulkan 硬件光追设备"]
 fn shared_device() -> Result<()> {
-    let mut config = wgpu::InstanceDescriptor::new_without_display_handle();
-    config.backends = wgpu::Backends::VULKAN;
-    let instance = wgpu::Instance::new(config);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-    let (device, queue) = open(
-        &adapter,
-        &wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY | wgpu::Features::SHADER_F16,
-            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-            ..Default::default()
-        },
-    )?;
+    use rayweft_view::device::{self, Workload};
+    let gpu = device::open(Workload::Trace, Some(open), |_| {})?;
+    let pipelines = device::pipelines(&gpu);
+    let (adapter, device, queue) = (gpu.adapter, gpu.device, gpu.queue);
     {
         let hal = unsafe { device.as_hal::<Vulkan>() }.unwrap();
         assert!(missing_extensions(hal.enabled_device_extensions().iter().copied()).is_empty());
@@ -28,7 +20,7 @@ fn shared_device() -> Result<()> {
             let mut session = rayweft_open_dlss_nr::native::Session::open(&device, dir)?;
             assert!(rayweft_open_dlss_nr::native::Session::open(&device, dir).is_err());
             session.probe()?;
-            rayweft_open_dlss_nr::check_interop(&session, &device, &queue)?;
+            rayweft_open_dlss_nr::check_interop(&session, &pipelines, &queue)?;
             println!("NR Vulkan -> wgpu: 6 frames, all pixels match");
             assert!(session.prepare(std::path::Path::new("."), 0, 768).is_err());
             if let Some(model) = std::env::var_os("RAYWEFT_NR_MODEL") {
@@ -40,7 +32,7 @@ fn shared_device() -> Result<()> {
         }
     }
     if let Some(output) = std::env::var_os("RAYWEFT_NR_REPLAY") {
-        replay(&device, &queue, std::path::Path::new(&output))?;
+        replay(&pipelines, &queue, std::path::Path::new(&output))?;
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -60,7 +52,12 @@ fn shared_device() -> Result<()> {
 }
 
 /// 固定输入和运动轨迹，隔离相机、光追采样数及窗口节奏。输出供独立进程逐像素比较。
-fn replay(d: &wgpu::Device, q: &wgpu::Queue, path: &std::path::Path) -> Result<()> {
+fn replay(
+    pipelines: &rayweft_render_device_api::Pipelines,
+    q: &wgpu::Queue,
+    path: &std::path::Path,
+) -> Result<()> {
+    let d = pipelines.device();
     use rayweft_render_device_api::Sources;
     use std::{
         io::Write,
@@ -76,9 +73,9 @@ fn replay(d: &wgpu::Device, q: &wgpu::Queue, path: &std::path::Path) -> Result<(
     let tiles = std::env::var_os("RAYWEFT_NR_TILE_REPLAY").is_some();
     let side = if tiles { 960usize } else { 768 };
     let size = [side as u32; 2];
-    pass.prepare(d, size)?;
+    pass.prepare(pipelines, size)?;
     recv.recv_timeout(std::time::Duration::from_secs(45))?;
-    pass.prepare(d, size)?;
+    pass.prepare(pipelines, size)?;
     anyhow::ensure!(!pass.pending(), "prepare not finished");
     let storage = |data: &[[f32; 4]]| {
         d.create_buffer_init(&wgpu::util::BufferInitDescriptor {

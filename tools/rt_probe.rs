@@ -4,7 +4,6 @@ use glam::{Quat, Vec3};
 use serde_json::{from_value, json};
 use std::{path::Path, time::Instant};
 use threert_render::{
-    gpu::Gpu,
     live::LiveCore,
     world::{Geometry, Kind, Settings, World},
 };
@@ -83,7 +82,11 @@ fn center_x(bgra: &[u8]) -> Result<f64> {
     Ok(sum as f64 / count as f64)
 }
 
-fn draw_preview(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64> {
+fn draw_preview(
+    pipelines: &rayweft_render_device_api::Pipelines,
+    queue: &wgpu::Queue,
+) -> Result<f64> {
+    let device = pipelines.device();
     use rayweft_view::preview::{Mesh, Preview, Vertex};
     let size = wgpu::Extent3d {
         width: WIDTH,
@@ -102,7 +105,7 @@ fn draw_preview(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64> {
         view_formats: &[],
     });
     let depth = Preview::depth(device, size);
-    let raster = Preview::new(device, queue, format);
+    let raster = Preview::new(pipelines, queue, format);
     let vertices = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]].map(|position| Vertex {
         position,
         color: [1., 0., 0.],
@@ -154,7 +157,7 @@ fn draw_preview(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64> {
 
 fn main() -> Result<()> {
     let start = Instant::now();
-    let gpu = Gpu::new()?;
+    let gpu = rayweft_view::device::open(rayweft_view::device::Workload::Trace, None, |_| {})?;
     let info = gpu.adapter.get_info();
     println!(
         "adapter={} backend={:?} hwrt={} init={:?}",
@@ -171,6 +174,7 @@ fn main() -> Result<()> {
                 .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
         "hardware ray queries required"
     );
+    let pipelines = rayweft_view::device::pipelines(&gpu);
     let device = gpu.device.clone();
     let queue = gpu.queue.clone();
     let builder = std::thread::spawn(move || -> Result<_> {
@@ -185,7 +189,7 @@ fn main() -> Result<()> {
         )?;
         Ok((world, core, start.elapsed()))
     });
-    let preview = draw_preview(&device, &queue);
+    let preview = draw_preview(&pipelines, &queue);
     let preview_at = start.elapsed();
     let (mut world, mut core, ready_at) = builder
         .join()

@@ -33,7 +33,7 @@ pub(crate) fn directory(kind: &str) -> Option<PathBuf> {
         }
     }
 }
-pub fn gpu_options() -> GpuOptions {
+pub(crate) fn gpu_options() -> GpuOptions {
     let mut opts = GpuOptions::from_env();
     // 保留 ThreeRT 原生参数；显式空字符串禁用。驱动兼容性与校验由内核负责。
     if env::var_os("THREERT_PIPELINE_CACHE").is_none() {

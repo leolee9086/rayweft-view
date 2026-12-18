@@ -16,7 +16,9 @@ pub struct Graphics {
     pub provider: Option<Arc<rayweft_render_device_api::DeviceProvider>>,
     pub instance: w::Instance,
     pub adapter: w::Adapter,
-    pub device: w::Device,
+    pub pipelines: rayweft_render_device_api::Pipelines,
+    // 窗口若晚于光追准备完成，最后一个批次由预览与呈现管线共同结束。
+    pub startup: Option<threert_render::pipeline_cache::CacheBatch>,
     pub queue: w::Queue,
     pub hwrt: bool,
 }
@@ -42,6 +44,7 @@ pub struct Viewport {
     pub(crate) adapter: w::Adapter,
     pub(crate) instance: w::Instance,
     pub(crate) device: w::Device,
+    pipelines: rayweft_render_device_api::Pipelines,
     pub(crate) queue: w::Queue,
     pub gpu: Option<Gpu>,
     pub transfer_gate: Option<Arc<std::sync::Mutex<()>>>,
@@ -55,7 +58,7 @@ pub struct Viewport {
     // 同一文档只缓存一份。休眠实例不参与任何呈现、截图或调度。
     parked: Option<Box<dyn FramePass>>,
     switch_started: Option<std::time::Instant>,
-    presenter: Option<Presenter>,
+    presenter: Presenter,
     surface: w::Surface<'static>,
     config: w::SurfaceConfiguration,
     preview: Preview,
@@ -72,10 +75,10 @@ fn extent(config: &w::SurfaceConfiguration) -> w::Extent3d {
 impl Viewport {
     pub fn new(window: Arc<Window>, gpu: Graphics) -> Result<Self> {
         let started = std::time::Instant::now();
+        let device = gpu.pipelines.device();
         anyhow::ensure!(
             gpu.hwrt
-                && gpu
-                    .device
+                && device
                     .features()
                     .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
             "需要支持 Vulkan 硬件光线查询的设备与驱动"
@@ -92,10 +95,12 @@ impl Viewport {
             .find(|f| f.is_srgb())
             .context("sRGB output unavailable")?;
         let acquired = started.elapsed();
-        surface.configure(&gpu.device, &config);
+        surface.configure(device, &config);
         let configured = started.elapsed();
-        let preview = Preview::new(&gpu.device, &gpu.queue, config.format);
-        let depth = Preview::depth(&gpu.device, extent(&config));
+        let preview = Preview::new(&gpu.pipelines, &gpu.queue, config.format);
+        let presenter = Presenter::new(&gpu.pipelines, config.format);
+        drop(gpu.startup);
+        let depth = Preview::depth(device, extent(&config));
         println!(
             "surface_acquire={acquired:?} configure={:?} preview_pipeline={:?}",
             configured - acquired,
@@ -106,7 +111,8 @@ impl Viewport {
             shot: None,
             window,
             adapter: gpu.adapter.clone(),
-            device: gpu.device.clone(),
+            device: device.clone(),
+            pipelines: gpu.pipelines,
             queue: gpu.queue.clone(),
             instance: gpu.instance.clone(),
             enabled: gpu.hwrt,
@@ -123,7 +129,7 @@ impl Viewport {
             trace: None,
             detached: None,
             dirty: Default::default(),
-            presenter: None,
+            presenter,
             surface,
             config,
             preview,
@@ -323,7 +329,7 @@ impl Viewport {
         }
         drop((
             self.panel.take(),
-            self.presenter.take(),
+            self.presenter,
             self.preview,
             self.depth,
             self.meshes,
@@ -338,6 +344,7 @@ impl Viewport {
         if log {
             println!("surface_dropped={:?}", start.elapsed());
         }
+        drop(self.pipelines);
         drop(self.queue);
         drop(self.device);
         if log {
@@ -505,19 +512,17 @@ impl Viewport {
         let color = target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if let Some(trace) = self.trace.as_ref().filter(|_| self.enabled) {
-            self.presenter
-                .as_mut()
-                .context("wait for first RT frame")?
-                .draw(
-                    &self.device,
-                    &mut encoder,
-                    self.enhancement
-                        .as_ref()
-                        .and_then(|p| p.output())
-                        .unwrap_or(&trace.core.targets.out),
-                    self.shot.as_ref().map_or(size.width, |job| job.size[0]),
-                    &color,
-                );
+            anyhow::ensure!(self.presenter.has_frame(), "wait for first RT frame");
+            self.presenter.draw(
+                &self.device,
+                &mut encoder,
+                self.enhancement
+                    .as_ref()
+                    .and_then(|p| p.output())
+                    .unwrap_or(&trace.core.targets.out),
+                self.shot.as_ref().map_or(size.width, |job| job.size[0]),
+                &color,
+            );
         } else {
             self.preview.update_camera(
                 &self.queue,
@@ -657,9 +662,7 @@ impl Viewport {
                 Some(Ok(crate::photography::Preparation::Training)) => true,
                 _ => false,
             };
-            let presenter = self
-                .presenter
-                .get_or_insert_with(|| Presenter::new(&self.device, self.config.format));
+            let presenter = &mut self.presenter;
             if settled || training {
                 // 窗口遮挡恢复或仅有面板变化时复用最后的 GPU 输出，禁止继续注入随机样本。
                 let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -680,7 +683,7 @@ impl Viewport {
             } else {
                 let mut failure = None;
                 if let Some(pass) = self.enhancement.as_mut()
-                    && let Err(err) = pass.prepare(&self.device, dim)
+                    && let Err(err) = pass.prepare(&self.pipelines, dim)
                 {
                     failure = Some(err);
                 }

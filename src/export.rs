@@ -57,45 +57,24 @@ pub fn readback(
     }
     Ok(img)
 }
-
-async fn graphics() -> Result<(w::Device, w::Queue)> {
-    let mut desc = w::InstanceDescriptor::new_without_display_handle();
-    let forced = w::Backends::from_env();
-    desc.backends = forced.unwrap_or(w::Backends::VULKAN);
-    let options = w::RequestAdapterOptions {
-        power_preference: w::PowerPreference::HighPerformance,
-        ..Default::default()
-    };
-    let adapter = match w::Instance::new(desc).request_adapter(&options).await {
-        Ok(adapter) => adapter,
-        Err(_) if forced.is_none() => {
-            w::Instance::new(w::InstanceDescriptor::new_without_display_handle())
-                .request_adapter(&options)
-                .await?
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let limits = adapter.limits();
-    let required_limits = w::Limits {
-        max_texture_dimension_2d: limits.max_texture_dimension_2d,
-        max_buffer_size: limits.max_buffer_size,
-        ..Default::default()
-    };
-    Ok(adapter
-        .request_device(&w::DeviceDescriptor {
-            required_limits,
-            ..Default::default()
-        })
-        .await?)
-}
-
-pub fn export(importer: &Importers, path: &Path, out: &Path, start: Instant) -> Result<()> {
+pub fn export(
+    importer: &Importers,
+    path: &Path,
+    out: &Path,
+    start: Instant,
+    factory: Option<rayweft_render_device_api::Factory>,
+) -> Result<()> {
     let ((raster, images), (device, queue, preview)) = std::thread::scope(|scope| -> Result<_> {
         let graphics = scope.spawn(|| -> Result<_> {
-            let (device, queue) = pollster::block_on(graphics())?;
-            let preview = Preview::new(&device, &queue, w::TextureFormat::Rgba8UnormSrgb);
+            use rayweft_view::device::{self, Workload};
+            let gpu = device::open(Workload::Raster, factory, |_| {})?;
+            let preview = Preview::new(
+                &device::pipelines(&gpu),
+                &gpu.queue,
+                w::TextureFormat::Rgba8UnormSrgb,
+            );
             println!("device_ready={:?}", start.elapsed());
-            Ok((device, queue, preview))
+            Ok((gpu.device, gpu.queue, preview))
         });
         let mut doc = importer.open(path)?;
         let raster = doc.extract()?;

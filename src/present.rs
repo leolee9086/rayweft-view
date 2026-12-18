@@ -5,34 +5,42 @@ pub struct Presenter {
     binding: Option<(w::Buffer, [u32; 4], w::BindGroup)>,
 }
 impl Presenter {
-    pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
+    pub fn new(pipelines: &rayweft_render_device_api::Pipelines, format: w::TextureFormat) -> Self {
+        let device = pipelines.device();
         let shader = device.create_shader_module(w::include_wgsl!("present.wgsl"));
-        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("Rayweft RT presentation"),
-            layout: None,
-            vertex: w::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(w::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                targets: &[Some(format.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
+        let pipeline = pipelines.build(|device, cache| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("Rayweft RT presentation"),
+                layout: None,
+                vertex: w::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(w::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    targets: &[Some(format.into())],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache,
+            })
         });
         Self {
             pipeline,
             binding: None,
         }
     }
+    /// 启动期只创建管线。真实画面首次绘制后才有可供截图的绑定。
+    pub fn has_frame(&self) -> bool {
+        self.binding.is_some()
+    }
+
     pub fn draw(
         &mut self,
         device: &w::Device,

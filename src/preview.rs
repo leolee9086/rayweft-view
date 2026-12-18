@@ -146,9 +146,15 @@ pub struct Preview {
     white: w::BindGroup,
 }
 impl Preview {
-    pub fn new(device: &w::Device, queue: &w::Queue, format: w::TextureFormat) -> Self {
+    pub fn new(
+        pipelines: &rayweft_render_device_api::Pipelines,
+        queue: &w::Queue,
+        format: w::TextureFormat,
+    ) -> Self {
+        let device = pipelines.device();
         let shader = device.create_shader_module(w::include_wgsl!("preview.wgsl"));
-        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+        let pipeline = pipelines.build(|device, cache| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
             label: Some("Rayweft preview"),
             layout: None,
             vertex: w::VertexState {
@@ -177,7 +183,8 @@ impl Preview {
             }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+                cache,
+            })
         });
         let camera = device.create_buffer(&w::BufferDescriptor {
             label: Some("preview camera"),

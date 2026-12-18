@@ -31,7 +31,12 @@ fn main() -> Result<()> {
     let mut sky = Lighting::new(Panorama::load(&hdr)?);
     let data = Document::open(&path)?.extract()?;
     let camera = Orbit::fit(data.min, data.max, 16. / 9.);
-    let mut trace = Trace::open(threert_render::gpu::Gpu::new()?, &path, camera, [640, 360])?;
+    let mut trace = Trace::open(
+        rayweft_view::device::open(rayweft_view::device::Workload::Trace, None, |_| {})?,
+        &path,
+        camera,
+        [640, 360],
+    )?;
     let mut previous = None;
     let mut reference = None;
     for (name, yaw, ev, visible) in [

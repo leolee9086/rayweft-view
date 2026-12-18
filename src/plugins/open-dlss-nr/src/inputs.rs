@@ -14,7 +14,11 @@ pub struct Images {
     pipeline: w::ComputePipeline,
 }
 impl Images {
-    pub fn new(device: &w::Device, [width, height]: [u32; 2]) -> Self {
+    pub fn new(
+        device: &w::Device,
+        cache: Option<&w::PipelineCache>,
+        [width, height]: [u32; 2],
+    ) -> Self {
         let texture = |label, format, usage| {
             device.create_texture(&w::TextureDescriptor {
                 label: Some(label),
@@ -65,7 +69,7 @@ impl Images {
             layout: None,
             entry_point: Some("pack"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         Self {
             hdr,

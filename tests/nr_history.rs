@@ -8,10 +8,11 @@ use wgpu as w;
 #[test]
 #[ignore = "需要可用的 GPU；cargo test --release --test nr_history -- --ignored"]
 fn reprojected_coverage() {
-    let instance = w::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    let (d, q) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-    let mut images = inputs::Images::new(&d, [8, 1]);
+    use rayweft_view::device::{self, Workload};
+    let gpu = device::open(Workload::Raster, None, |_| {}).unwrap();
+    let mut images =
+        device::pipelines(&gpu).build(|d, cache| inputs::Images::new(d, cache, [8, 1]));
+    let (d, q) = (gpu.device, gpu.queue);
     let buf = |values: &[[f32; 4]]| {
         d.create_buffer_init(&w::util::BufferInitDescriptor {
             label: None,

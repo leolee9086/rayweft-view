@@ -4,6 +4,37 @@ use wgpu::{Adapter, Device, DeviceDescriptor, Queue};
 
 pub type Factory = fn(&Adapter, &DeviceDescriptor<'_>) -> Result<(Device, Queue)>;
 
+/// 宿主为一次创建提供缓存，批次析构时由宿主统一写回。
+pub trait PipelineBatch {
+    fn cache(&self) -> &wgpu::PipelineCache;
+}
+
+/// 可克隆到后台线程，实际创建管线时才开启批次。
+#[derive(Clone)]
+pub struct Pipelines {
+    device: Device,
+    begin: std::sync::Arc<dyn Fn() -> Option<Box<dyn PipelineBatch>> + Send + Sync>,
+}
+
+impl Pipelines {
+    pub fn new(
+        device: Device,
+        begin: impl Fn() -> Option<Box<dyn PipelineBatch>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            device,
+            begin: std::sync::Arc::new(begin),
+        }
+    }
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+    pub fn build<T>(&self, create: impl FnOnce(&Device, Option<&wgpu::PipelineCache>) -> T) -> T {
+        let batch = (self.begin)();
+        create(&self.device, batch.as_ref().map(|b| b.cache()))
+    }
+}
+
 /// 同一视口的预览与光追必须使用同一对设备和队列。
 pub struct DeviceProvider {
     pub open: Factory,
@@ -34,7 +65,7 @@ pub trait FramePass {
     /// 准备完成时唤醒静止窗口；只有回调，不持有窗口生命周期。
     fn set_waker(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>);
     fn completed(&self) -> bool;
-    fn prepare(&mut self, device: &Device, size: [u32; 2]) -> Result<()>;
+    fn prepare(&mut self, pipelines: &Pipelines, size: [u32; 2]) -> Result<()>;
     fn encode(
         &mut self,
         device: &Device,

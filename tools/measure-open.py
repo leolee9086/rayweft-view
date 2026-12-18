@@ -68,6 +68,13 @@ def launch(exe, model, timeout, gpu_timing=False, *, cache=None):
     for segment in re.findall(r"(?m)^gpu_timing (.*)$", text):
         for name, value in re.findall(r"([a-z_]+)_us=(\d+)", segment):
             row.setdefault("duration_" + name, int(value) / 1000)
+    # 设备级的内核组装和着色模块创建在管线前执行。旧版缺少这两项时留空。
+    for label, wesl, shader in re.findall(
+        r"(?m)^kernel_module=([a-z_-]+) wesl_us=([0-9]+) shader_us=([0-9]+)\r?$", text
+    ):
+        prefix = "duration_" + label.replace("-", "_")
+        row.setdefault(prefix + "_wesl", int(wesl) / 1000)
+        row.setdefault(prefix + "_shader", int(shader) / 1000)
     return row
 
 
@@ -127,7 +134,7 @@ def main():
     )
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument(
-        "--gpu-timing", action="store_true", help="分列驱动与实例调用持续时间"
+        "--gpu-timing", action="store_true", help="分列内核、驱动与实例调用持续时间"
     )
     opts = parser.parse_args()
     if opts.runs is None:

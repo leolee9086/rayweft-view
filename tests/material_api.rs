@@ -80,7 +80,12 @@ fn gpu_albedo() -> anyhow::Result<()> {
     let mut doc = Document::open(&path)?;
     let data = doc.extract()?;
     let camera = Orbit::fit(data.min, data.max, 1.);
-    let mut trace = Trace::open(threert_render::gpu::Gpu::new()?, &path, camera, [160, 160])?;
+    let mut trace = Trace::open(
+        rayweft_view::device::open(rayweft_view::device::Workload::Trace, None, |_| {})?,
+        &path,
+        camera,
+        [160, 160],
+    )?;
     let b = Bridge::default();
     b.start(1, &mut doc.world, &mut trace)?;
     let snap = b.snapshot().unwrap();

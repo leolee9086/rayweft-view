@@ -371,7 +371,7 @@ impl Photography {
         let size = tiles.as_ref().map_or(full, |t| [t.side; 2]);
         ensure!(trace.core.g.view_fits(size[0], size[1]), "设备不支持工作块");
         let film = (!settings.enhanced && tiles.is_none())
-            .then(|| SampleFilm::mean(&trace.core.g.device, size))
+            .then(|| SampleFilm::mean(&trace.core.g, size))
             .transpose()?;
         let core = &mut trace.core;
         let previous = (
@@ -554,7 +554,7 @@ impl Shot {
             )?);
             self.film = None;
         } else if self.film.is_some() {
-            self.film = Some(SampleFilm::mean(&trace.core.g.device, self.size)?);
+            self.film = Some(SampleFilm::mean(&trace.core.g, self.size)?);
         }
         self.done = 0;
         self.clock = ShotClock::default();
@@ -603,7 +603,7 @@ impl Shot {
         if t.begin_once(|origin, full| core.begin_film_window(origin, full))?
             && !self.settings.enhanced
         {
-            self.film = Some(SampleFilm::mean(&core.g.device, self.size)?);
+            self.film = Some(SampleFilm::mean(&core.g, self.size)?);
         }
         Ok(Preparation::Ready)
     }

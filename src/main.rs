@@ -1826,6 +1826,8 @@ fn run(
     materials: MaterialServices,
     #[cfg(windows)] device_provider: Option<Arc<rayweft_render_device_api::DeviceProvider>>,
 ) -> Result<()> {
+    #[cfg(not(windows))]
+    let device_provider: Option<Arc<rayweft_render_device_api::DeviceProvider>> = None;
     let importer = ctx.try_service::<Importers>()?;
     let catalog = ctx.try_service::<Catalog>()?;
     let tools = ctx.try_service::<ViewTools>()?;
@@ -1955,7 +1957,13 @@ fn run(
     if export_preview {
         let path = PathBuf::from(args.next().context("expected model input")?);
         let output = PathBuf::from(args.next().context("expected new PNG path")?);
-        return export::export(&importer, &path, &output, start);
+        return export::export(
+            &importer,
+            &path,
+            &output,
+            start,
+            device_provider.as_ref().map(|p| p.open),
+        );
     }
     let file = if smoke {
         Some(args.next().context("--smoke requires a model path")?)
@@ -2001,35 +2009,33 @@ fn run(
     std::thread::spawn(move || {
         // GPU 就绪即启动预览；光追模块可在同一设备后台编译。
         let init = || {
-            #[cfg(not(windows))]
-            let device_provider: Option<
-                Arc<rayweft_render_device_api::DeviceProvider>,
-            > = None;
-            let device_factory = device_provider.as_ref().map(|p| p.open);
-            let gpu = pollster::block_on(Gpu::new_async_with_factory(
-                rayweft_view::cache::gpu_options(),
-                device_factory,
-                |instance, adapter, device, queue, hwrt| {
-                    println!(
-                        "pipeline_cache_supported={} device_ready={:?}",
-                        device.features().contains(wgpu::Features::PIPELINE_CACHE),
-                        start.elapsed()
-                    );
-                    let _ = proxy.send_event(Message::Device(viewport::Graphics {
-                        instance: instance.clone(),
-                        provider: device_provider.clone(),
-                        adapter: adapter.clone(),
-                        device: device.clone(),
-                        queue: queue.clone(),
-                        hwrt,
-                    }));
-                },
-            ))?;
-            if smoke && !rt_smoke {
-                return Ok(gpu);
-            }
-            device_task.stage("准备固定光追管线 · 可继续操作预览");
-            gpu.into_fixed_view()
+            use rayweft_view::device::{self, Workload};
+            let work = if smoke && !rt_smoke {
+                Workload::Raster
+            } else {
+                Workload::Trace
+            };
+            device::open(work, device_provider.as_ref().map(|p| p.open), |gpu| {
+                println!(
+                    "pipeline_cache_supported={} device_ready={:?}",
+                    gpu.device
+                        .features()
+                        .contains(wgpu::Features::PIPELINE_CACHE),
+                    start.elapsed()
+                );
+                let _ = proxy.send_event(Message::Device(viewport::Graphics {
+                    instance: gpu.instance.clone(),
+                    provider: device_provider.clone(),
+                    adapter: gpu.adapter.clone(),
+                    pipelines: device::pipelines(gpu),
+                    startup: gpu.pipeline_batch(),
+                    queue: gpu.queue.clone(),
+                    hwrt: gpu.hwrt,
+                }));
+                if work == Workload::Trace {
+                    device_task.stage("准备场景无关管线集 · 可继续操作预览");
+                }
+            })
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(init))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("GPU initialization failed")));

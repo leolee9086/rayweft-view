@@ -10,6 +10,7 @@ pub mod archive;
 pub mod cache;
 pub mod camera;
 pub mod catalog;
+pub mod device;
 pub mod environment;
 pub mod extract;
 mod fbx;

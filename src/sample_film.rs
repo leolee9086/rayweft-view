@@ -1,6 +1,7 @@
 //! 逐帧在线统计。只在任务完成时回读，避免每帧 CPU 等 GPU。
 //! 输入为 ThreeRT 的原生路径分量；方差衡量帧间波动，不把复用帧当独立样本。
 use anyhow::{Result, ensure};
+use threert_render::gpu::Gpu;
 use wgpu as w;
 
 pub struct SampleFilm {
@@ -16,13 +17,14 @@ enum FilmOutput {
 }
 impl SampleFilm {
     /// 成片只消费 RGB 均值和计数；不分配、累积或回读未使用的二阶矩。
-    pub fn mean(d: &w::Device, size: [u32; 2]) -> Result<Self> {
-        Self::create(d, size, FilmOutput::Mean)
+    pub fn mean(gpu: &Gpu, size: [u32; 2]) -> Result<Self> {
+        Self::create(gpu, size, FilmOutput::Mean)
     }
-    pub fn with_guides(d: &w::Device, size: [u32; 2], signals: bool, guides: bool) -> Result<Self> {
-        Self::create(d, size, FilmOutput::Stats { signals, guides })
+    pub fn with_guides(gpu: &Gpu, size: [u32; 2], signals: bool, guides: bool) -> Result<Self> {
+        Self::create(gpu, size, FilmOutput::Stats { signals, guides })
     }
-    fn create(d: &w::Device, size: [u32; 2], output: FilmOutput) -> Result<Self> {
+    fn create(gpu: &Gpu, size: [u32; 2], output: FilmOutput) -> Result<Self> {
+        let d = &gpu.device;
         let (signals, guides, variance) = match output {
             FilmOutput::Mean => (false, false, false),
             FilmOutput::Stats { signals, guides } => (signals, guides, true),
@@ -95,13 +97,15 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
     }"#}else{""}).replace("NUM",&n.to_string()).replace("LAYERS",&layers.join(",")).into(),
             ),
         });
-        let pipeline = d.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some("film accumulation"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("accumulate"),
-            compilation_options: Default::default(),
-            cache: None,
+        let pipeline = rayweft_view::device::pipelines(gpu).build(|d, cache| {
+            d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some("film accumulation"),
+                layout: None,
+                module: &shader,
+                entry_point: Some("accumulate"),
+                compilation_options: Default::default(),
+                cache,
+            })
         });
         Ok(Self {
             pipeline,

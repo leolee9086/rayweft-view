@@ -2,7 +2,6 @@
 use anyhow::{Context, Result, ensure};
 use rayweft_view::{camera::Orbit, scene::Document, trace::Trace};
 use std::{path::PathBuf, time::Instant};
-use threert_render::gpu::Gpu;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1).map(PathBuf::from);
     let path = args.next().context("expected GLB and output PNG")?;
@@ -11,7 +10,12 @@ fn main() -> Result<()> {
     let raster = Document::open(&path)?.extract()?;
     let mut camera = Orbit::fit(raster.min, raster.max, 16. / 9.);
     let size = [960, 540];
-    let mut trace = Trace::open(Gpu::new()?, &path, camera, size)?;
+    let mut trace = Trace::open(
+        rayweft_view::device::open(rayweft_view::device::Workload::Trace, None, |_| {})?,
+        &path,
+        camera,
+        size,
+    )?;
     println!("ready={:?}", start.elapsed());
     // 同一相机长时间静置，区分随时间出现的离群点与固定材质高光。
     if args.next().as_deref() == Some(std::path::Path::new("--still")) {

@@ -4,16 +4,17 @@ use crate::{
     native::{Frame, Session},
 };
 use anyhow::{Context, Result};
-use rayweft_render_device_api::{FramePass, Sources};
+use rayweft_render_device_api::{FramePass, Pipelines, Sources};
 use std::{collections::VecDeque, path::PathBuf};
 use wgpu::{self as w, hal::api::Vulkan};
 
 /// 在同一设备上覆盖首次分配、连续帧、奇数尺寸和尺寸变化。仅用于集成测试。
 /// # Safety
-/// session 必须完成 probe 且未绑定模型，d 和 q 必须是该会话独占的设备与队列。
-pub unsafe fn check_interop(session: &Session, d: &w::Device, q: &w::Queue) -> Result<()> {
+/// session 必须完成 probe 且未绑定模型，pipelines 和 q 必须是该会话独占的设备与队列。
+pub unsafe fn check_interop(session: &Session, pipelines: &Pipelines, q: &w::Queue) -> Result<()> {
+    let d = pipelines.device();
     for size in [[17, 9], [129, 67]] {
-        let t = Targets::new(d, size);
+        let t = Targets::new(pipelines, size);
         let out = &t.images.output;
         let read = d.create_buffer(&w::BufferDescriptor {
             label: Some("NR self-test readback"),
@@ -160,47 +161,50 @@ impl Targets {
             1,
         );
     }
-    fn new(d: &w::Device, size: [u32; 2]) -> Self {
-        let images = Images::new(d, size);
-        let display = d.create_buffer(&w::BufferDescriptor {
-            label: Some("NR BGRA"),
-            size: u64::from(size[0]) * u64::from(size[1]) * 4,
-            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("NR output"),
-            source: w::ShaderSource::Wgsl(include_str!("output.wgsl").into()),
-        });
-        let pipeline = d.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some("NR output"),
-            module: &module,
-            layout: None,
-            entry_point: Some("present"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let view = images.output.create_view(&Default::default());
-        let group = d.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("NR output"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                w::BindGroupEntry {
-                    binding: 0,
-                    resource: w::BindingResource::TextureView(&view),
-                },
-                w::BindGroupEntry {
-                    binding: 1,
-                    resource: display.as_entire_binding(),
-                },
-            ],
-        });
-        Self {
-            images,
-            display,
-            pipeline,
-            group,
-        }
+    fn new(pipelines: &Pipelines, size: [u32; 2]) -> Self {
+        // 输入和呈现共用同一批次。下载权重、等待 GPU 期间不持有批次。
+        pipelines.build(|d, cache| {
+            let images = Images::new(d, cache, size);
+            let display = d.create_buffer(&w::BufferDescriptor {
+                label: Some("NR BGRA"),
+                size: u64::from(size[0]) * u64::from(size[1]) * 4,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let module = d.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("NR output"),
+                source: w::ShaderSource::Wgsl(include_str!("output.wgsl").into()),
+            });
+            let pipeline = d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some("NR output"),
+                module: &module,
+                layout: None,
+                entry_point: Some("present"),
+                compilation_options: Default::default(),
+                cache,
+            });
+            let view = images.output.create_view(&Default::default());
+            let group = d.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("NR output"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    w::BindGroupEntry {
+                        binding: 0,
+                        resource: w::BindingResource::TextureView(&view),
+                    },
+                    w::BindGroupEntry {
+                        binding: 1,
+                        resource: display.as_entire_binding(),
+                    },
+                ],
+            });
+            Self {
+                images,
+                display,
+                pipeline,
+                group,
+            }
+        })
     }
 }
 impl Drop for Pass {
@@ -243,7 +247,8 @@ impl FramePass for Pass {
         self.reset = true;
         self.ready = false;
     }
-    fn prepare(&mut self, d: &w::Device, size: [u32; 2]) -> Result<()> {
+    fn prepare(&mut self, pipelines: &Pipelines, size: [u32; 2]) -> Result<()> {
+        let d = pipelines.device();
         if self
             .targets
             .as_ref()
@@ -285,6 +290,7 @@ impl FramePass for Pass {
             let downloading = self.downloading.clone();
             self.device = Some(d.clone());
             let device = d.clone();
+            let pipelines = pipelines.clone();
             let session = self.session.take();
             let previous = std::mem::take(&mut self.flight);
             let keep_alive = self.targets.take();
@@ -345,7 +351,7 @@ impl FramePass for Pass {
                     if cancelled.load(Ordering::Acquire) {
                         return Ok(None);
                     }
-                    let targets = Targets::new(&device, size);
+                    let targets = Targets::new(&pipelines, size);
                     session.signal_upload()?;
                     eprintln!("nr_targets={size:?} inference=true");
                     Ok(Some((session, targets)))
@@ -354,7 +360,7 @@ impl FramePass for Pass {
             return Ok(());
         }
         self.device = Some(d.clone());
-        self.targets = Some(Targets::new(d, size));
+        self.targets = Some(Targets::new(pipelines, size));
         self.reset = true;
         eprintln!("nr_targets={size:?} inference={}", self.session.is_some());
         Ok(())

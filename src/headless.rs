@@ -341,12 +341,11 @@ impl Host {
         let resident = previous.is_some();
         let gpu = match previous {
             Some(gpu) => gpu,
-            None => pollster::block_on(Gpu::new_async_with_factory(
-                rayweft_view::cache::gpu_options(),
+            None => rayweft_view::device::open(
+                rayweft_view::device::Workload::Trace,
                 self.provider.as_ref().map(|p| p.open),
-                |_, _, _, _, _| {},
-            ))?
-            .into_fixed_view()?,
+                |_| {},
+            )?,
         };
         clock.mark("device");
         let light = if let Some(rig) = &self.rig {
@@ -356,7 +355,10 @@ impl Host {
                 .map(rayweft_view::trace::Illumination::UniformSky)
                 .unwrap_or_default()
         };
-        let resolved = document.render_asset.as_deref().map(|a| PathBuf::from(a.uri()));
+        let resolved = document
+            .render_asset
+            .as_deref()
+            .map(|a| PathBuf::from(a.uri()));
         let mut trace = Trace::open_lit(
             gpu,
             resolved.as_deref().unwrap_or(&self.input),
@@ -439,7 +441,7 @@ impl Host {
                 let writer = crate::tiled_exr::TiledExr::new(&temp, layout)?;
                 pass.mark("exr_open");
                 // 尺寸在整个遍历中固定；清零和下一块首帧在同一队列有序执行。
-                let film = crate::sample_film::SampleFilm::mean(&d, [side; 2])?;
+                let film = crate::sample_film::SampleFilm::mean(&core.g, [side; 2])?;
                 writer.pipeline(|send| {
                     for j in 0..count {
                         let i = if r.reverse_tiles ^ (second && r.verify_order) {
@@ -507,10 +509,7 @@ impl Host {
             // 单帧有均值但无样本方差；SampleFilm::read 仅在 n>=2 时输出方差。
             core.path_film = true;
             Some(crate::sample_film::SampleFilm::with_guides(
-                &core.g.device,
-                size,
-                r.signals,
-                r.guides,
+                &core.g, size, r.signals, r.guides,
             )?)
         } else {
             None
