@@ -600,11 +600,8 @@ mod tests {
         Ok(())
     }
     // 左侧斜灯板和右侧漫反射墙分区采样，避免只测到灯板本身。
-    #[test]
-    #[ignore = "需要硬件光追"]
-    fn emission_receiver() -> Result<()> {
-        use crate::{camera::Orbit, materials::Bridge, trace::Trace};
-        use rayweft_material_api::{Edit, MaterialService};
+    fn lamp_scene() -> Result<(Document, Snapshot, crate::camera::Orbit, crate::trace::Trace)> {
+        use crate::{camera::Orbit, trace::Trace};
         let header = serde_json::to_vec(
             &serde_json::json!({"nodes":[{"name":"room","matrix":Mat4::IDENTITY.to_cols_array(),"children":[1,2]},{"name":"panel","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0},{"name":"receiver","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":1}],"materials":[{"name":"lamp","double":true,"color":[0.25,0.25,0.25,1]},{"name":"wall","double":true,"color":[0.45,0.45,0.45,1]}],"images":0,"meshes":2}),
         )?;
@@ -641,7 +638,7 @@ mod tests {
         )?;
         let mut camera = Orbit::fit(glam::Vec3::splat(-1.), glam::Vec3::ONE, 1.);
         camera.orient(0., 0.);
-        let mut t = Trace::open_lit(
+        let t = Trace::open_lit(
             crate::device::open(crate::device::Workload::Trace, None, |_| {})?,
             std::path::Path::new("./corner.skp"),
             camera,
@@ -649,6 +646,29 @@ mod tests {
             Some(&native),
             crate::trace::Illumination::UniformSky(0.),
         )?;
+        Ok((doc, native, camera, t))
+    }
+
+    // 每次都读同一块接收墙。该区域没有相机直见的发射三角形。
+    const WALL_X: usize = 79;
+
+    // 按同一顺序保留 10 × 40 个线性红通道样本，便于逐像素比较相邻帧。
+    fn region_red(rgb: &[f32], start: usize) -> [f32; 400] {
+        std::array::from_fn(|i| rgb[3 * ((60 + i / 10) * 160 + start + i % 10)])
+    }
+
+    fn lamp_regions(rgb: &[f32]) -> [f32; 2] {
+        [44, WALL_X].map(|start| region_red(rgb, start).iter().sum::<f32>() / 400.)
+    }
+
+    mod animated_emission;
+
+    #[test]
+    #[ignore = "需要硬件光追"]
+    fn emission_receiver() -> Result<()> {
+        use crate::{materials::Bridge, trace::Trace};
+        use rayweft_material_api::{Edit, MaterialService};
+        let (mut doc, native, camera, mut t) = lamp_scene()?;
         // 仅有几何灯板。读曝光前线性 HDR，避开灯板与接收墙的接缝。
         // 诊断只改变最后一次撤销的历史标志；对照两次运行保持相同帧序。
         let probe = std::env::var("RAYWEFT_EMISSION_PROBE").ok();
@@ -668,15 +688,7 @@ mod tests {
                     continue;
                 }
                 let rgb = t.core.read_hdr()?;
-                last = [44usize, 79].map(|start| {
-                    let mut sum = 0.;
-                    for y in 60..100 {
-                        for x in start..start + 10 {
-                            sum += rgb[3 * (y * 160 + x)];
-                        }
-                    }
-                    sum / 400.
-                });
+                last = lamp_regions(&rgb);
                 if checkpoint {
                     curve.push(last[1]);
                 }
