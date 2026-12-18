@@ -129,7 +129,7 @@ fn gpu_albedo() -> anyhow::Result<()> {
     assert!((values[4] - values[2]).abs() < delta / 3);
     assert!((values[5] - orig).abs() < delta / 3);
     use rayweft_view::{
-        archive::{Export, Usd},
+        archive::Usd,
         import::ModelFormat,
     };
     let mut r = b.snapshot().unwrap().entries[0].recipe.clone();
@@ -168,8 +168,7 @@ fn gpu_albedo() -> anyhow::Result<()> {
     b.execute(1, &mut doc.world, &mut trace, Edit::Redo)?;
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     let target = dir.path().join("model.usdz");
-    let contents = b.export(&doc.world, None)?;
-    Export::capture(&mut doc.world, contents, true)?.save(&target)?;
+    doc.export_snapshot(None)?.save(&target)?;
     let mut reopened = Usd.open(&target)?;
     let native = reopened.native_snapshot().unwrap();
     trace.reopen_asset(&target, camera, [160, 160], Some(&native))?;

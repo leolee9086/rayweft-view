@@ -1,5 +1,10 @@
 // stdio 会话独占 stdout，普通启动保留基准脚本依赖的输出。
 macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
+#[cfg(test)]
+#[path="plugins/input_probe.rs"]
+mod input_probe;
+mod input;
+mod window_input;
 mod model_queue;
 mod placement;
 mod automation;
@@ -65,9 +70,8 @@ use viewport::Viewport;
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition},
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::WindowEvent,
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::Key,
     window::{Window, WindowId},
 };
 
@@ -134,10 +138,7 @@ impl ActiveModel {
 }
 #[derive(Default)]
 struct Pointer {
-    click:Option<PhysicalPosition<f64>>,
     last: Option<PhysicalPosition<f64>>,
-    rotate: bool,
-    pan: bool,
 }
 impl App{fn sync_tree(&mut self){let Some(v)=self.view.as_mut()else{return};let o=&mut self.outliner;if v.panel.as_mut().is_some_and(|p|std::mem::take(&mut p.tree_request)){o.open=!o.open;}
 let stamp=self.active.as_ref().map(|m|(m.id,self.trees.revision(&m._document.world)));
@@ -206,8 +207,9 @@ photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
     motion_pending: bool,
     frozen: Option<image::RgbaImage>,
     benchmark: Option<benchmark::OrbitRun>,
-    ctrl: bool,
-    shift: bool,
+    input:input::Input,
+    navigation:automation::navigation::Navigation,
+    clock:automation::navigation::Clock,
     capture: bool,
     smoke_output: Option<PathBuf>,
     tracing: bool,
@@ -624,7 +626,7 @@ self.sync_tree();self.sync_windows(el);
             return;
         }
         match el.create_window(
-            window_group::attributes("Rayweft View · Drop a model or press Ctrl+O")
+            window_group::attributes("Rayweft View · 拖入模型或打开文件")
                 .with_active(!self.smoke)
                 .with_inner_size(if self.benchmark.is_some() {
                     winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
@@ -678,10 +680,9 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                 return;
             }
             Message::Material(id, cmd) => {
-                if let (Some(b), Some(view), Some(model)) =
-                    (&self.materials.bridge, &mut self.view, &mut self.active)
+                if let (Some(view), Some(model)) =
+                    (&mut self.view, &mut self.active)
                     && model.id == id
-                    && let Some(trace) = &mut view.trace
                 {
                     #[cfg(windows)]
                     if matches!(
@@ -694,7 +695,7 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                             | MaterialEdit::PickMap(_, _)
                     ) {
                         if let Err(e) =
-                            material_file(model, b, cmd, &view.window, self.proxy.clone(), self.importer.textures.clone())
+                            material_file(model, cmd, &view.window, self.proxy.clone(), self.importer.textures.clone())
                         {
                             view.window.set_instance_title(&e.to_string());
                             if let Some(p) = &mut view.panel {
@@ -707,8 +708,9 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                         MaterialEdit::Albedo { index, .. } => Some(*index),
                         _ => None,
                     };
-                    let err = b
-                        .execute(id, &mut model._document.world, trace, cmd)
+                    let err = self.materials.bridge.as_ref().zip(view.trace.as_mut())
+                        .context("材质编辑需要已就绪的渲染材质服务")
+                        .and_then(|(b,trace)|b.execute(id,&mut model._document.world,trace,cmd))
                         .err()
                         .map(|e| e.to_string());
                     if let Some(msg) = &err {
@@ -917,99 +919,15 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         // 工具窗事件必须先按窗口分流，尤其是关闭、焦点及缩放。
         if self.window.as_ref().is_none_or(|main|main.id()!=id){if let Err(e)=self.tool_event(id,event){eprintln!("工具窗: {e}");}return;}
-        if self.placement_event(&event) {return;}
-        if let Some(view) = &mut self.view
-            && let Some(panel) = &mut view.panel
-            && panel.event(&view.window, &event)
-            && matches!(
-                event,
-                WindowEvent::MouseInput { .. }
-                    | WindowEvent::MouseWheel { .. }
-                    | WindowEvent::CursorMoved { .. }
-                    | WindowEvent::KeyboardInput { .. }
-            )
-        {
-            self.pointer = Pointer::default();
-            return;
+        match self.route_input(&event) {
+            Ok(true)=>return,
+            Ok(false)=>{},
+            Err(e)=>{if let Some(w)=&self.window {w.set_instance_title(&format!("操作失败：{e:#}"));} return;}
         }
         match event {
-            WindowEvent::KeyboardInput { ref event, .. }
-                if event.state.is_pressed()
-                    && !event.repeat
-                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("h")) =>
-            {
-                if let Some(view) = &mut self.view {
-                    view.toggle_panel(false);
-                }
-                return;
-            }
-            WindowEvent::KeyboardInput { ref event, .. }
-                if event.state.is_pressed()
-                    && !event.repeat
-                    && event.logical_key == Key::Named(winit::keyboard::NamedKey::F11) =>
-            {
-                if let Some(window) = &self.window {
-                    fullscreen(window);
-                }
-                return;
-            }
             WindowEvent::CloseRequested => {
                 el.exit();
                 return;
-            }
-            #[cfg(windows)]
-            WindowEvent::KeyboardInput { event, .. }
-                if self.ctrl
-                    && event.state.is_pressed()
-                    && !event.repeat
-                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("o")) =>
-            {
-                self.ctrl = false;
-                if let Some(window) = &self.window
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_parent(window.as_ref())
-                        .add_filter(
-                            "Model or panorama",
-                            &self
-                                .importer
-                                .extensions()
-                                .chain(["hdr", "exr"])
-                                .collect::<Vec<_>>(),
-                        )
-                        .pick_file()
-                {
-                    self.open(path);
-                }
-                return;
-            }
-            WindowEvent::KeyboardInput { ref event, .. }
-                if event.state.is_pressed() && !self.ctrl && self.lighting.is_some() =>
-            {
-                let mut l = self.lighting.clone().unwrap();
-                let key = event.logical_key.to_text().unwrap_or("");
-                let changed = match key {
-                    "[" | "]" => {
-                        l.yaw = (l.yaw + if key == "[" { -5. } else { 5. }).rem_euclid(360.);
-                        true
-                    }
-                    "-" | "=" | "+" => {
-                        l.ev = (l.ev + if key == "-" { -0.5 } else { 0.5 }).clamp(-12., 12.);
-                        true
-                    }
-                    "b" | "B" => {
-                        l.visible = !l.visible;
-                        true
-                    }
-                    "l" | "L" => {
-                        l.key = if l.key > 0. { 0. } else { 2.5 };
-                        true
-                    }
-                    _ => false,
-                };
-                if changed {
-                    self.set_lighting(l);
-                    return;
-                }
             }
             WindowEvent::DroppedFile(path) => {
 if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=self.drop_ies(path) && let Some(win)=&self.window{win.set_instance_title(&format!("IES：{e:#}"));}return;}
@@ -1071,14 +989,6 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                 self.enqueue_at(path, false, anchor);
                 return;
             }
-            WindowEvent::ModifiersChanged(m) => {
-                self.ctrl = m.state().control_key();
-                self.shift = m.state().shift_key();
-            }
-            WindowEvent::Focused(false) => {
-                self.ctrl = false;
-                self.pointer = Pointer::default();
-            }
             WindowEvent::Resized(_) | WindowEvent::Occluded(false) => {
                 if let Some(v) = &mut self.view {
                     v.resize();
@@ -1119,100 +1029,6 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
         };
         let size = view.window.inner_size();
         match event {
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state.is_pressed()
-                    && !event.repeat
-                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("r")) =>
-            {
-if let Err(e)=view.set_display(!view.enabled,&model.title){view.window.set_instance_title(&e.to_string());}
-            }
-            WindowEvent::KeyboardInput { event, .. }
-                if self.ctrl
-                    && event.state.is_pressed()
-                    && !event.repeat
-                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("s")) =>
-            {
-                if self.shift {
-                    self.shift = false;
-                    self.ctrl = false;
-                    if self.materials.bridge.is_some() && view.trace.is_some() {
-                        let _ = self
-                            .proxy
-                            .send_event(Message::Material(model.id, MaterialEdit::SaveModel));
-                    } else {
-                        view.window.set_instance_title("保存需要材质服务和已就绪的光追场景");
-                    }
-                    return;
-                }
-                self.capture = true;
-                view.window.request_redraw();
-            }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state.is_pressed()
-                    && !event.repeat
-                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("i")) =>
-            {
-                let mode = if view.trace.is_some() && view.enabled {
-                    "Hardware RT"
-                } else {
-                    "Preview"
-                };
-                view.window.set_instance_title(&format!(
-                    "{} · {}×{} · {} · {} RT frames",
-                    model.title, size.width, size.height, mode, self.rt_frames
-                ));
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let pressed = state == ElementState::Pressed;
-                if pressed
-                    && button == MouseButton::Left
-                    && let Some(panel) = &mut view.panel
-                    && panel.material.picking
-                    && let Some(p) = self.pointer.last
-                {
-                    let hit = model.sample_material(p, size);
-self.windows.refresh("material");
-                    panel.material.select(hit);
-                    view.window.request_redraw();
-                    return;
-                }
-                match button {
-                    MouseButton::Left=>{self.pointer.rotate=pressed;if pressed{{self.pointer.click=self.pointer.last;}}else if let Some(p)=self.pointer.click.take(){let doc=model.id;if let Err(e)=self.pick_node(doc,[p.x as f32,p.y as f32],true){eprintln!("场景选物：{e}");}return;}}
-                    MouseButton::Right => self.pointer.pan = pressed,
-                    _ => {}
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                if let Some(last) = self.pointer.last.replace(position) {
-                    let (dx, dy) = ((position.x - last.x) as f32, (position.y - last.y) as f32);
-                    if self.pointer.rotate {
-                        if let Some(p)=self.pointer.click{if (position.x-p.x).hypot(position.y-p.y)<4.*view.window.scale_factor(){return;}self.pointer.click=None;model.camera.rotate((position.x-p.x)as f32,(position.y-p.y)as f32);}else{model.camera.rotate(dx,dy);}
-                    } else if self.pointer.pan {
-                        model.camera.pan(dx, dy, size.height as f32);
-                    } else {
-                        return;
-                    }
-                    view.window.request_redraw();
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                model.camera.zoom(match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 100.,
-                });
-                view.window.request_redraw();
-            }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state.is_pressed()
-                    && matches!(event.logical_key,Key::Character(ref s) if s.eq_ignore_ascii_case("f")) =>
-            {
-                model.camera = model.camera.refit(
-                    model.min,
-                    model.max,
-                    size.width.max(1) as f32 / size.height.max(1) as f32,
-                );
-                view.window.request_redraw();
-            }
             WindowEvent::RedrawRequested => {
                 if self.measure_open && self.tracing {
                     println!("preview_begin={:?}", self.start.elapsed());
@@ -2109,8 +1925,8 @@ photometry:ctx.try_service()?,
         motion_pending: false,
         frozen: None,
         benchmark: bench.then(benchmark::OrbitRun::default),
-        ctrl: false,
-        shift: false,
+        input:input::Input::new(ctx.try_service()?),
+        navigation:Default::default(),clock:Default::default(),
         capture: false,
         smoke_output: if smoke {
             args.next().map(PathBuf::from)
@@ -2131,7 +1947,18 @@ photometry:ctx.try_service()?,
         anyhow::ensure!(Panorama::accepts(&hdr), "expected HDR or EXR");
         app.open(hdr);
     }
+    // 事件循环使用 Wait；热装卸时唤醒一次，不靠鼠标移动或空转同步配置。
+    let mut changes = app.input.notifications();
+    let proxy = events.create_proxy();
+    let input_watch = runtime.spawn(async move {
+        while changes.changed().await.is_ok() {
+            if proxy.send_event(Message::Execute(Box::new(App::refresh_inputs))).is_err() {
+                break;
+            }
+        }
+    });
     let result = events.run_app(&mut app);
+    input_watch.abort();
     for handle in providers.into_iter().rev() {
         runtime.block_on(handle.dispose())?;
     }
@@ -2174,14 +2001,12 @@ fn drop_position(
 #[cfg(windows)]
 fn material_file(
     model: &mut ActiveModel,
-    b: &Bridge,
     cmd: MaterialEdit,
     window: &Window,
     proxy: EventLoopProxy<Message>,
     catalog: Arc<rayweft_view::texture_plugins::Catalog>,
 ) -> Result<()> {
-    use rayweft_material_api::MaterialService;
-    use rayweft_view::archive::{self, Export};
+    use rayweft_view::archive;
     let id = model.id;
     let dialog = rfd::FileDialog::new().set_parent(window);
     let (label, extension) = match cmd {
@@ -2222,8 +2047,7 @@ fn material_file(
         } else {
             None
         };
-        let contents = b.export(&model._document.world, only)?;
-        let export = Export::capture(&mut model._document.world, contents, only.is_none())?;
+        let export=model._document.export_snapshot(only)?;
         window.set_title("正在导出开放标准资产…");
         rayon::spawn(move || {
             let result = export.save(&path);
@@ -2233,7 +2057,6 @@ fn material_file(
             });
         });
     } else {
-        b.snapshot().context("材质未就绪")?;
         rayon::spawn(move || {
             let result = (|| -> Result<MaterialEdit> {
                 let textures = catalog.snapshot()?;

@@ -34,6 +34,15 @@ def check(v, original, second):
     camera = next(e for e in initial if initial[e]["kind"] == "camera")
     profile = str(Path("target/ies-profiles/Overhead.ies").resolve())
     ies = v.call("ies_add", document=d, path=profile, position=[100, 3, 0])["entity"]
+
+    def lamp():
+        return v.call("light_get", document=d, entity=ies)["values"]
+
+    initial_lamp = lamp()
+    edit = v.call("light_edit", document=d, entity=ies, edit=dict(action="set", intensity=3, kelvin=3200))
+    assert edit["updated"] == 1 and not edit["rebuilt"], edit
+    changed = lamp()
+    assert changed["kelvin"] == 3200 and changed["intensity"] == 3, changed
     v.call("material_emission", document=d, index=0, color=[1, 1, 1], intensity=3)
     move(left, [-10, 0, 0])
     v.call("entity_tree", document=d, select=left)
@@ -60,15 +69,20 @@ def check(v, original, second):
     after = nodes()
     assert len(after) == len(before) + 4
     assert all(after[e] == before[e] for e in (camera, left, ies))
+    assert lamp() == changed, lamp()
     assert v.call("entity_tree", document=d)["selected"] == left
     # 追加改变了渲染对象表；跨过新增灯具这一步，再用同一句柄重做。
-    for redo, exists, moved in ((False, True, False), (False, False, False),
-                                 (True, True, False), (True, True, True)):
+    # 每步只动一个实体：先撤销移动、调光、插灯，再按相反顺序重做。
+    for redo, expected, moved in ((False, changed, False), (False, initial_lamp, False), (False, None, False),
+                                  (True, initial_lamp, False), (True, changed, False), (True, changed, True)):
         status = v.call("transform_history", document=d, redo=redo)
         assert status["updated"] == 1 and not status["rebuilt"], status
         page = nodes()
         assert page[left] == (before if moved else initial)[left]
-        assert (ies in page) == exists and (not exists or page[ies] == before[ies])
+        assert (ies in page) == (expected is not None)
+        if expected is not None:
+            assert page[ies] == before[ies] and lamp() == expected
+    print("lamp_after_append", ies, changed["intensity"], changed["kelvin"])
     assert v.call("entity_tree", document=d)["selected"] == left and emission() == [3, 1, 1]
     change = move(ies, [120, 3, 0])
     assert change["updated"] == 1 and not change["rebuilt"], change

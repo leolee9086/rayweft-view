@@ -2,7 +2,55 @@
 
 界面：在视口或实体树选中节点后，可在独立原生窗口「实体属性」编辑属性，填写局部绝对位置（米）、旋转增量（度）和缩放倍率，点击「应用变换」。一次撤销恢复整组参数。面板和 MCP 共用文档历史。
 
-窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境。主窗口仍负责视口操纵器和材质吸管。
+窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境、`shortcuts` 快捷键与鼠标。主窗口仍负责视口操纵器和材质吸管。
+
+## Alpha 86：灯光、输入与文档保存
+
+### 灯具属性与配光
+
+示例中的 `document` 用 `viewer_snapshot` 返回的文档号，`entity` 用实体树或 `ies_add` 返回的字符串句柄。
+
+```text
+light_get  {"document":1,"entity":"41"}
+light_edit {"document":1,"entity":"41","edit":{"action":"set","intensity":3,"kelvin":3200}}
+light_edit {"document":1,"entity":"41","edit":{"action":"set","enabled":false}}
+light_edit {"document":1,"entity":"41","edit":{"action":"reset"}}
+```
+
+`light_get` 返回 `kind`、`unit`、当前 `values`、初始 `initial`、有效线性光色 `emission_color`、配光曲线数 `profile_curves` 和配光峰值 `peak_cd`。独立 IES 强度为原光强的倍率，方向光用 lx，点光和聚光用 cd，矩形光用 cd/m²。以返回的单位为准。
+
+`set` 只改给出的字段。`kelvin`（1000–15000 K）和 `color`（线性 RGB）不能同时设置。`enabled:false` 让灯停止发光但保留原强度。`cast_shadow` 控制投影；`radius`、`range`、`angular_diameter`（度）仅用于支持该参数的灯种。`reset` 恢复初始值。调灯和变换共用 `transform_history`，与材质撤销栈分开。
+
+选中有配光数据的灯具时，视口按实际角表和聚光遮罩绘制峰值归一的光强分布。线框跟随灯的刚性坐标架，不受节点非均匀缩放扭曲，不参与手柄拾取，也不表示光照半径。
+
+### 操作查询与导航
+
+- `viewer_shortcuts {}` 返回数组，行内有 `name`、`title`、`scope`、`trigger`、`editable`、`keys` 和 `default`。`viewer_panels {"key":"shortcuts","open":true}` 打开配置窗。改键保存为用户差异；设置 `RAYWEFT_CONFIG_DIR` 可指定 `shortcuts.json` 所在目录，Windows 默认使用 `%APPDATA%/Rayweft`。
+- 临时加载插件时，个人设置优先于默认键。同一作用域内冲突的键会显示提示，其他键继续生效；释放占用或卸载插件后会重新计算。手动改键不能制造新冲突。
+- `camera_navigation {}` 查询 `mode`、基础 `speed`（m/s）和 `eye`。例如 `camera_navigation {"mode":"fly","speed":3.5}`。模式为 `orbit`、`fly`、`walk`；速度为 0.01–1000，切换模式不移动眼位。行走保持世界高度，不做地形或碰撞求解。
+- 插件通过 `rayweft_view::binding::Binding` 声明作用域、触发方式、默认键和回调，用 `mount` 注册到现有 `cordis_commands::Commands`。已有 JSON 命令可通过 `register_local` 附带本地绑定。键鼠分发、提示和配置查询读取本地路由。仅本地输入的端点不在 MCP 中公开。示例：`src/plugins/input_probe.rs`。
+
+### 取材、涂刷与历史
+
+```text
+material_panel   {"open":true,"picking":true}
+material_pointer {"x":306,"y":359,"sample":true}
+material_pointer {"x":739,"y":301,"sample":false,"paint":true}
+material_history {"document":1,"redo":false}
+material_history {"document":1,"redo":true}
+material_panel   {"open":false,"picking":false}
+```
+
+坐标以视口左上角为原点，单位为物理像素，请按当前截图选点。`sample` 与 `paint` 不能同时为真。返回 `selected` 是源材质行，`target` 是命中行或 `null`。取材或涂刷后继续处于工具状态。涂刷要求启用材质覆盖，复制源配方至整个目标槽，保持源选择；仅共用贴图的其他槽不变。`material_history` 返回时操作已提交，可立即查询 `material_list`。
+
+### 保存和验证
+
+主窗口「保存模型…」直接使用 `Document::export_snapshot`。导入时保留共享的 CPU 材质和纹理，保存时合并追加模型、原生材质、USD 配方和已提交的编辑。无需为保存建立光追场景。这是模型归档，不是包含编辑历史、灯具参数和动画时间轴的工程文件。
+
+- `python tools/check_interaction.py --screens target/interaction86`：窗口命令、双槽三实例涂刷与撤销重做、取材和配光截图。
+- `python tools/check_model_append.py`：跨追加保留灯具句柄和参数，依次撤销移动、调灯和插灯，再重做。
+- `python tools/check_native_panels.py <模型路径>`：打开九个原生工具窗，检查帧数、空闲和重开。上述脚本均可通过 `--exe` 指定发行程序，不注入系统键鼠。
+- `cargo test --release --locked --lib save_without_renderer_preserves_mixed_materials`：无光追设备、无材质桥的混合模型两次 USDC 往返。
 
 ## Alpha 85：中文实体树、旋转与缩放、修改器
 

@@ -136,6 +136,53 @@ def check(v):
     assert level() < restored - 1
     v.call("modifier_playback", document=d, control=dict(action="stop"))
     print("light_branch", before, off, restored, deleted, undo)
+
+    # 参数走和窗口相同的 ECS 事务，先比较原始配光，再验证亮度、暖冷色偏与历史。
+    def state_lamp(i=e):
+        return v.call("light_get", document=d, entity=i)
+
+    def light(i=e, action="set", **values):
+        return v.call("light_edit", document=d, entity=i, edit=dict(action=action, **values))
+
+    def rgb():
+        return ImageStat.Stat(v.frame(samples=24).convert("RGB")).mean
+
+    original = state_lamp()
+    assert original["kind"] == "photometric" and original["profile_curves"] > 2, original
+    assert state_lamp(sun)["unit"] == "lx"
+    light(sun, intensity=2.5, angular_diameter=0.53)
+    assert state_lamp(sun)["values"]["intensity"] == 2.5
+    history()
+    assert state_lamp(sun)["values"]["intensity"] == 1
+    rejected(lambda: light(kelvin=999))
+    rejected(lambda: light(color=[1, 0, 0], kelvin=3000))
+    hot = light(intensity=4)
+    assert hot["updated"] == 1 and not hot["rebuilt"], hot
+    bright = level()
+    assert bright > restored * 1.25, (bright, restored)
+    assert light(intensity=4)["updated"] == 0
+    history()
+    assert state_lamp()["values"] == original["values"]
+    history(True)
+    assert state_lamp()["values"]["intensity"] == 4
+    neutral = rgb()
+    light(kelvin=2700)
+    warm = rgb()
+    light(kelvin=10000)
+    cool = rgb()
+    # 用同场同强度白灯做参照，隔离材质、曝光和色调映射；另验算光源线性通道方向。
+    color = state_lamp()["emission_color"]
+    print("lamp_edit", original["profile_curves"], restored, bright, warm, neutral, cool, hot)
+    assert color[2] > color[0] and warm[0] > neutral[0] > cool[0] and warm[2] < neutral[2] < cool[2]
+    assert warm[0]*cool[2] > 2*warm[2]*cool[0]
+    light(enabled=False)
+    unlit = level()
+    assert unlit < bright * 0.2 and state_lamp()["values"]["kelvin"] == 10000, unlit
+    history()
+    assert state_lamp()["values"]["enabled"]
+    light(action="reset")
+    assert state_lamp() == original and abs(level()-restored) < 1
+    print("lamp_reset", unlit, original["values"])
     print("ies_ok", e, removed, inserted)
 
 

@@ -1,7 +1,11 @@
 """从仓库根目录运行：python tools/check_native_panels.py 场景.gltf（中心需有可选几何）。"""
-import sys
+import argparse
+args = argparse.ArgumentParser(description=__doc__)
+args.add_argument("model")
+args.add_argument("--exe", default="target/release/rayweft-view.exe")
+options = args.parse_args()
 import subprocess,json,time,itertools,threading
-p=subprocess.Popen(["target/release/rayweft-view.exe","--mcp",sys.argv[1]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,encoding="utf8")
+p=subprocess.Popen([options.exe,"--mcp",options.model],stdin=subprocess.PIPE,stdout=subprocess.PIPE,encoding="utf8")
 timer=threading.Timer(100,p.kill);timer.start()
 seq=itertools.count(1)
 def rpc(method,params):
@@ -24,7 +28,9 @@ try:
         if s["rt"]:break
         time.sleep(.15)
     def panels(**kw):return {p["key"]:p for p in call("viewer_panels",**kw)}
-    keys=list(panels());print("registered",keys);assert len(keys)==8
+    keys = list(panels())
+    print("registered", keys)
+    assert sorted(keys) == ["browser", "environment", "material", "photo", "plugins", "properties", "shortcuts", "tools", "tree"]
     for k in keys:panels(key=k,open=True)
     for _ in range(70):
         w=panels()

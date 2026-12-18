@@ -9,7 +9,7 @@ use rayweft_view::{
     scene::{Document, Node},
 };
 use serde_json::json;
-use winit::event::{MouseButton, WindowEvent};
+use winit::event::WindowEvent;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Anchor {
@@ -242,7 +242,7 @@ impl App {
         Ok(())
     }
 
-    pub fn placement_event(&mut self, event: &WindowEvent) -> bool {
+    pub fn placement_event(&mut self,event:&WindowEvent,gesture:crate::input::Gesture)->bool {
         let (Some(p), Some(v), Some(m)) = (self.imports.preview.as_mut(), &self.view, &self.active)
         else {
             return false;
@@ -260,11 +260,7 @@ impl App {
                     return true;
                 }
             }
-            WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state,
-                ..
-            } if state.is_pressed() => {
+            WindowEvent::MouseInput{..} if gesture==crate::input::Gesture::Start=>{
                 let mouse = self.imports.cursor.or(self.pointer.last);
                 let pin = project(m.camera, [size.width, size.height], p.anchor.point);
                 if let (Some(mouse), Some(pin)) = (mouse, pin)
@@ -277,12 +273,7 @@ impl App {
                     return true;
                 }
             }
-            WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                ..
-            }
-            | WindowEvent::Focused(false)
-                if p.dragging =>
+            _ if p.dragging && (gesture==crate::input::Gesture::Release || matches!(event,WindowEvent::Focused(false)))=>
             {
                 p.dragging = false;
                 self.pointer = Default::default();

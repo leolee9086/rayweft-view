@@ -16,6 +16,7 @@ pub(super) enum Entry {
     Branch(Arc<[Entity]>, bool),
     Label(Entity, Option<Arc<str>>, Arc<str>),
     Modifier(Arc<super::modifiers::StackEdit>),
+    Light(Arc<super::lights::Change>),
 }
 
 /// 渲染桥按变更类型消费，不把移除节点误交给仍需读取 Node 的位姿更新。
@@ -25,6 +26,7 @@ pub enum SceneChange {
     Removed(Entity),
     Branch(Arc<[Entity]>, bool),
     Renamed(Entity),
+    Light(Entity),
 }
 
 // 保留同一代次的实体和插件组件，重做不需要重新读文件，也不必改写未来记录中的句柄。
@@ -141,6 +143,16 @@ impl Transforms {
             .context("暂无可用记录")?
             .clone();
         let result = match &entry {
+            Entry::Light(edit) => {
+                let id = edit.apply(w, redo)?;
+                match sync(w, SceneChange::Light(id)) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        edit.apply(w, !redo)?;
+                        return Err(err);
+                    }
+                }
+            }
             Entry::Modifier(edit) => {
                 edit.apply(w, redo)?;
                 match sync(w, SceneChange::Poses(Vec::new())) {

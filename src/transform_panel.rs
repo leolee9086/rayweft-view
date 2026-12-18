@@ -1,6 +1,19 @@
 //! 检查器只保留当前实体的属性快照与编辑草稿。
 mod gizmo;
+mod lights;
 mod modifiers;
+use crate::input::{Scope,Binding,Trigger,Gesture,key,mouse};
+pub(crate) const HANDLE:Scope=Scope::region("transform.handle","变换手柄");
+pub(crate) const GRAB:Scope=Scope::region("transform.grab","手柄拖动中");
+pub(crate) const NUMERIC:Scope=Scope::region("properties.drag","属性数值拖动");
+pub(crate) fn register_inputs(ctx:&cordis::Context,bus:&std::sync::Arc<cordis_commands::Commands>)->anyhow::Result<()> {
+    use winit::{event::MouseButton as M,keyboard::KeyCode as K};
+    Binding::state("拖动变换手柄",HANDLE,Trigger::Drag,[mouse(M::Left)],Gesture::Start).mount(ctx,bus,"handle_drag")?;
+    Binding::state("取消手柄变换",GRAB,Trigger::Press,[key(K::Escape),mouse(M::Right)],Gesture::Cancel).mount(ctx,bus,"handle_cancel")?;
+    Binding::on("还原拖动前的数值",NUMERIC,Trigger::Press,[key(K::Escape)],|a:&mut crate::App,_|{
+        if let Some(p)=a.view.as_mut().and_then(|v|v.panel.as_mut()){p.transform.cancel_drag();}Ok(())
+    }).mount(ctx,bus,"numeric_cancel")
+}
 pub use modifiers::Edit as ModifierEdit;
 use rayweft_view::trace::TransformRow;
 pub enum Action {
@@ -13,6 +26,7 @@ pub enum Action {
     Apply(String, rayweft_view::transforms::PoseEdit),
     History(bool),
     Modifier(String, ModifierEdit),
+    Light(String, rayweft_view::transforms::lights::Edit),
     Playback(rayweft_view::transforms::modifiers::Transport),
     Group(String, Option<String>),
     Rename(String, String),
@@ -22,6 +36,7 @@ pub enum Action {
 pub struct Editor {
     gizmo: gizmo::Gizmo,
     modifiers: modifiers::Controls,
+    lamp: Option<lights::Controls>,
     pub deferred_cancel: bool,
     drag: Option<(usize, f32)>,
     last_offset: Option<[f32; 3]>,
@@ -60,6 +75,7 @@ impl Editor {
         {
             row.world_position = node.global.w_axis.truncate().to_array();
         }
+        lights::Controls::sync(&mut self.lamp, w, id);
         self.modifiers.sync(api, w, id);
     }
     /// 撤销创建时清除引用该实体的草稿，保留其余多选。
@@ -82,6 +98,7 @@ impl Editor {
         self.drag = None;
         self.last_offset = None;
     }
+    pub fn numeric_dragging(&self)->bool{self.drag.is_some()}
     pub fn cancel_drag(&mut self) {
         if self.gizmo.stop() || self.drag.take().is_some() {
             self.last_offset = None;
@@ -111,8 +128,6 @@ impl Editor {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("变换修改器");
-                self.gizmo.controls(ui);
                 if let Some(row) = &self.row {
                     let kind = match row.kind {
                         "light" => "灯光",
@@ -122,9 +137,16 @@ impl Editor {
                     };
                     let name = row.name.as_deref().unwrap_or("");
                     ui.strong(format!("{kind} · {name}  #{}", row.entity));
+                    if let Some(lamp) = &mut self.lamp
+                        && row.kind == "light"
+                    {
+                        lamp.show(ui, &row.entity, &mut self.pending);
+                    }
                 } else {
                     ui.weak("请从实体树或视口选取可编辑的对象。");
                 }
+                ui.heading("变换修改器");
+                self.gizmo.controls(ui);
                 if let Some(row) = &self.row {
                     ui.horizontal(|ui| {
                         ui.label(if self.marked.is_empty() {
@@ -138,7 +160,7 @@ impl Editor {
                                     egui::Button::new(format!("↔ {label}"))
                                         .sense(egui::Sense::drag()),
                                 )
-                                .on_hover_text("沿世界轴左右拖动，1 点 = 1 cm；松开提交，Esc 还原");
+                                .on_hover_text("沿世界轴左右拖动，1 点 = 1 cm；松开提交");
                             #[cfg(test)]
                             if axis == 0 {
                                 self.drag_rect = Some(r.rect);
@@ -318,7 +340,7 @@ impl Editor {
         if let Some((axis, start)) = self.drag {
             let (cancel, pos, released) = ctx.input(|i| {
                 (
-                    !i.focused || i.key_pressed(egui::Key::Escape),
+                    !i.focused,
                     i.pointer.interact_pos(),
                     i.pointer.primary_released(),
                 )

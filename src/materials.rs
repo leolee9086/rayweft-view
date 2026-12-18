@@ -1,4 +1,6 @@
 //! 文档级非破坏性材质覆盖。插件只提供命令和状态，不拥有窗口、设备或渲染循环。
+mod document;
+pub(crate) use document::Originals;
 use bevy_ecs::prelude::{Resource, World};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
 use glam::Vec3;
@@ -272,25 +274,7 @@ impl Bridge {
         Ok(())
     }
     pub fn export(&self, world: &World, only: Option<usize>) -> Result<Contents> {
-        let layer = world.get_resource::<Layer>().context("等待光追就绪")?;
-        let book = world.resource::<Book>();
-        let mut items = vec![];
-        for (i, (e, row)) in layer.entries.iter().zip(&book.rows).enumerate() {
-            if only.is_some_and(|n| n != i) {
-                continue;
-            }
-            let recipe = if only.is_some() || layer.enabled {
-                &row.current
-            } else {
-                &row.original
-            };
-            items.push((e.index(), e.name.clone(), recipe.clone()));
-        }
-        ensure!(only.is_none() || items.len() == 1, "未选择材质");
-        Ok(Contents {
-            enabled: layer.enabled,
-            items,
-        })
+        document::edited_contents(world,only)
     }
     pub fn execute(
         &self,

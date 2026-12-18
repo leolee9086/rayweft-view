@@ -64,6 +64,8 @@ impl Document {
             m.image = m.image.map(image).transpose()?;
             native.push((material(i)?, m));
         }
+        let mut originals=src.world.remove_resource::<crate::materials::Originals>().unwrap_or_default();
+        let originals=std::mem::take(&mut originals.0).into_iter().map(|(id,r)|Ok((material(id)?,r))).collect::<Result<Vec<_>>>()?;
         let mut contents = src.world.remove_resource::<Contents>();
         if let Some(c) = &mut contents {
             for (i, _, _) in &mut c.items {
@@ -135,6 +137,7 @@ impl Document {
             }
         }
         world.insert_resource(MaterialCount(end));
+        world.get_resource_or_init::<crate::materials::Originals>().0.extend(originals);
         world
             .get_resource_or_init::<Names>()
             .0
@@ -185,6 +188,53 @@ mod tests {
         data.extend([0u8; 60]);
         data.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2]));
         crate::native::from_parts(&data, vec![])
+    }
+    #[test]
+    fn save_without_renderer_preserves_mixed_materials() -> Result<()> {
+        use crate::{
+            archive::{Contents, Usd},
+            import::ModelFormat,
+        };
+        let mut bin =
+            bytemuck::cast_slice::<f32, u8>(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]).to_vec();
+        let mut png = std::io::Cursor::new(Vec::new());
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 28, 57, 255]));
+        image.write_to(&mut png, image::ImageFormat::Png)?;
+        bin.extend(png.into_inner());
+        let desc = json!({"asset":{"version":"2.0"},"buffers":[{"byteLength":bin.len()}],
+            "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":bin.len()-36}],
+            "images":[{"bufferView":1,"mimeType":"image/png"}],"textures":[{"source":0}],
+            "materials":[{"name":"玻璃样板","doubleSided":true,"emissiveFactor":[0.2,0.5,1.0],"emissiveTexture":{"index":0},
+                "pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0.25,"roughnessFactor":0.7}}],
+            "accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3,"min":[0,0,0],"max":[1,1,0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}]});
+        let mut doc = Document::parse(&crate::fbx::pack(desc, bin)?)?;
+        doc.append(native()?)?;
+        doc.append(glb()?)?;
+        assert!(!doc.world.contains_resource::<crate::materials::Layer>());
+        let dir = tempfile::tempdir()?;
+        for i in 0..2 {
+            let path = dir.path().join(format!("无光追-{i}.usdc"));
+            doc.export_snapshot(None)?.save(&path)?;
+            doc = Usd.open(&path)?;
+            let looks = &doc.world.resource::<Contents>().items;
+            assert_eq!(looks.len(), 3);
+            let r = &looks.iter().find(|(_, n, _)| n == "玻璃样板").unwrap().2;
+            assert_eq!(r.settings.emission, [0.2, 0.5, 1.]);
+            assert_eq!(r.settings.intensity, 1.);
+            assert_eq!(r.settings.metal, 0.25);
+            assert_eq!(r.settings.rough, 0.7);
+            assert!(r.settings.double);
+            assert_eq!(r.maps[0].as_deref(), Some(&image));
+            assert_eq!(r.maps[4], r.maps[0]);
+            assert!(
+                looks
+                    .iter()
+                    .any(|(_, n, r)| n == "white" && r.settings.rough == 0.8)
+            );
+            assert_eq!(doc.extract()?.transforms.len(), 4);
+        }
+        Ok(())
     }
     #[test]
     fn mixed_assets_preserve_defaults_and_instances() -> Result<()> {

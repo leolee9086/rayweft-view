@@ -1,8 +1,11 @@
 //! 静态灯组或独立全景天空。显式光源取代影棚主灯，不偷偷补光。
+mod distribution;
 use crate::ies::Profile;
 use anyhow::{Context, Result, bail, ensure};
+pub use distribution::Distribution;
 use glam::{Quat, Vec3};
 use serde::Deserialize;
+use std::sync::Arc;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -18,6 +21,7 @@ struct Fixture {
     position: Vec3,
     rotation: Quat,
     light: Light,
+    distribution: Distribution,
 }
 #[derive(Clone)]
 enum SkySource {
@@ -96,7 +100,7 @@ fn positive(n: f32) -> Result<f32> {
 #[derive(Default)]
 struct Builder {
     fixtures: Vec<Fixture>,
-    webs: HashMap<(PathBuf, u32), (Web, f32)>,
+    webs: HashMap<(PathBuf, u32), (Web, Arc<Profile>, Distribution)>,
     profiled: usize,
 }
 impl Node {
@@ -136,6 +140,7 @@ impl Builder {
                 }
                 _ => bail!("缺少外角"),
             };
+            let mut distribution = Distribution::default();
             let light = if let Some(profile) = n.profile {
                 ensure!(
                     matches!(
@@ -155,9 +160,20 @@ impl Builder {
                 if !self.webs.contains_key(&key) {
                     let p = Profile::open(&key.0, tilt)?;
                     let web = Web::new(p.kind, &p.vertical, &p.horizontal, &p.cd)?;
-                    self.webs.insert(key.clone(), (web, p.peak()));
+                    self.webs
+                        .insert(key.clone(), (web, Arc::new(p), Distribution::default()));
                 }
-                let (mut web, peak) = self.webs[&key].clone();
+                let (source, p, standard) = self.webs.get_mut(&key).unwrap();
+                let mut web = source.clone();
+                let peak = p.peak();
+                distribution = if cone.is_some() {
+                    Distribution::sample(p, cone)
+                } else {
+                    if standard.curves.is_empty() {
+                        *standard = Distribution::sample(p, None);
+                    }
+                    standard.clone()
+                };
                 // 光度灯为坎德拉表乘调光比例；Donut 的 profile 是峰值归一化的形状。
                 let intensity = if n.kind == "PhotometricLight" {
                     positive(n.intensity.unwrap_or(1.))?
@@ -218,6 +234,7 @@ impl Builder {
                 position,
                 rotation,
                 light,
+                distribution,
             });
         }
         for child in n.children {
@@ -230,6 +247,7 @@ impl Builder {
 #[derive(bevy_ecs::component::Component)]
 pub struct Photometry {
     pub(crate) light: Light,
+    distribution: Distribution,
 }
 pub struct PhotometricLights;
 impl cordis::Service for PhotometricLights {
@@ -261,6 +279,7 @@ impl PhotometricLights {
         let p = Profile::open(path, 0.)?;
         let web = Web::new(p.kind, &p.vertical, &p.horizontal, &p.cd)?;
         Ok(Photometry {
+            distribution: Distribution::sample(&p, None),
             light: Light::Photometric {
                 color: [1.; 3],
                 intensity: 1.,
@@ -302,6 +321,8 @@ impl PhotometricLights {
                 global: local,
             },
             crate::native::Label(name.into()),
+            crate::transforms::lights::Lamp::new(&profile.light),
+            profile.distribution.clone(),
             profile,
         ))
     }
@@ -369,7 +390,7 @@ impl Rig {
     pub fn install(&self, w: &mut World) -> Result<()> {
         self.install_with_ids(w).map(drop)
     }
-    pub(crate) fn install_with_ids(&self, w: &mut World) -> Result<Vec<u32>> {
+    pub(crate) fn install_with_ids(&self, w: &mut World) -> Result<Vec<(u32, Distribution)>> {
         let mut ids = Vec::with_capacity(self.count());
         if let Some(SkySource::Sample(map) | SkySource::Panorama(map)) = &self.sky {
             crate::environment::Lighting::new(map.clone()).apply(w)?;
@@ -386,7 +407,7 @@ impl Rig {
                 false,
             )?;
             w.set_transform(id, f.position, f.rotation, Vec3::ONE)?;
-            ids.push(id);
+            ids.push((id, f.distribution.clone()));
         }
         Ok(ids)
     }

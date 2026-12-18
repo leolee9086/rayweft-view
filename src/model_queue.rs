@@ -50,9 +50,6 @@ if ui.button("继续编辑").clicked(){result=Some(Choice::Append);}
 if ui.button("取消").clicked(){result=Some(Choice::Cancel);}
 });
 });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            return Some(Choice::Cancel);
-        }
         result
     }
 }

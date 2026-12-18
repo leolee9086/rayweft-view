@@ -74,7 +74,9 @@ try:
     assert data.startswith(b"\x89PNG")
     out.with_suffix(".png").write_bytes(data)
     assert call("material_pointer", x=5, y=h - 5, sample=True)["picking"]
-    assert not call("material_pointer", **pos, sample=True)["picking"]
+    selected = call("material_pointer", **pos, sample=True)
+    assert selected["picking"] and selected["selected"] == selected["target"] == 0, selected
+    call("material_panel", open=True, picking=False)
     layer = call("material_list")
     call(
         "material_emission",

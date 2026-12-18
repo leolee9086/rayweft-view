@@ -28,6 +28,11 @@ pub(crate) struct Material {
     pub image: Option<usize>,
     pub cutoff: Option<f32>,
 }
+impl Material {
+    pub(crate) fn settings(&self)->rayweft_material_api::Settings{
+        rayweft_material_api::Settings{base:self.color,metal:0.,rough:0.8,double:self.double,cutoff:self.cutoff.unwrap_or_default(),..Default::default()}
+    }
+}
 #[derive(Resource, Default)]
 pub(crate) struct Palette(pub(crate) Arc<std::collections::BTreeMap<usize, Material>>);
 #[derive(Component)]

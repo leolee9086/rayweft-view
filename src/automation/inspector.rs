@@ -1,0 +1,209 @@
+use super::*;
+use crate::{MaterialEdit, input::Input};
+use rayweft_material_api::MaterialService;
+use winit::dpi::PhysicalPosition;
+const BOTH: Scope = Scope::modes("吸管 / 油漆桶", &["material.sample", "material.paint"]);
+const SAMPLE: Scope = Scope::modes("材质吸管", &["material.sample"]);
+const PAINT: Scope = Scope::modes("油漆桶", &["material.paint"]);
+const BUCKET: &str = "material_bucket";
+const BRUSH: &str = "material_paint";
+const CANCEL: &str = "material_cancel";
+const PICK: &str = "material_pointer";
+struct Bucket;
+pub(crate) fn mode(input: &Input) -> &'static str {
+    if input.states::<Bucket>().next().is_some() {
+        "material.paint"
+    } else {
+        "material.sample"
+    }
+}
+impl App {
+    pub(crate) fn material_at(
+        &mut self,
+        pos: PhysicalPosition<f64>,
+        paint: bool,
+    ) -> Result<Option<usize>> {
+        let v = self.view.as_mut().context("等待窗口")?;
+        let p = v.panel.as_mut().context("请打开材质面板")?;
+        let m = self.active.as_mut().context("等待模型")?;
+        ensure!(p.material.picking && !self.loading, "请先启用吸管");
+        let hit = m.sample_material(pos, v.window.inner_size());
+        self.windows.refresh("material");
+        v.window.request_redraw();
+        if !paint {
+            p.material.sample(hit);
+            return Ok(hit);
+        }
+        let Some(target) = hit else {
+            p.material.sample(None);
+            return Ok(None);
+        };
+        // 只替换命中的材质槽，不就地改写源材质，不改变其他槽。历史与导出复用面板的材质事务。
+        let bridge = self.materials.bridge.as_ref().context("材质服务未启用")?;
+        let layer = bridge.snapshot().context("材质尚未就绪")?;
+        ensure!(
+            layer.document == m.id && layer.enabled,
+            "请先启用当前文档的材质覆盖"
+        );
+        let source = p.material.selected;
+        let recipe = &layer
+            .entries
+            .get(source)
+            .context("请选择要刷入的材质")?
+            .recipe;
+        let target_name = &layer.entries.get(target).context("目标材质不存在")?.name;
+        if source != target {
+            let trace = v.trace.as_mut().context("请等待光追就绪")?;
+            bridge.execute(
+                m.id,
+                &mut m._document.world,
+                trace,
+                MaterialEdit::Replace(target, Box::new(recipe.clone())),
+            )?;
+        }
+        p.material
+            .painted(format!("目标材质槽：{target_name}（共享此槽的面同步变化）"));
+        v.invalidate();
+        Ok(Some(target))
+    }
+    pub(crate) fn material_controls(&mut self) {
+        if let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            p.material.bucket =
+                p.material.picking && self.input.states::<Bucket>().next().is_some();
+            if p.material.picking && p.material.hint.is_empty() {
+                p.material.hint = format!(
+                    "{} 取材 · 按住 {} 涂刷 · {} 退出",
+                    self.input.hint(PICK),
+                    self.input.hint(BUCKET),
+                    self.input.hint(CANCEL)
+                );
+                p.material.paint_hint = format!(
+                    "{} 涂刷材质槽（共享面同步） · 松开 {} 恢复吸管",
+                    self.input.hint(BRUSH),
+                    self.input.hint(BUCKET)
+                );
+            }
+        }
+    }
+}
+pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    Binding::state(
+        "临时切换油漆桶",
+        BOTH,
+        Trigger::Hold,
+        [key(K::ShiftLeft)],
+        Bucket,
+    )
+    .mount(ctx, bus, BUCKET)?;
+    Binding::on(
+        "将当前材质涂到目标材质槽",
+        PAINT,
+        Trigger::Press,
+        [mouse(M::Left)],
+        |a: &mut App, _| {
+            a.material_at(a.pointer.last.context("请指向模型表面")?, true)?;
+            Ok(())
+        },
+    )
+    .mount(ctx, bus, BRUSH)?;
+    Binding::on(
+        "退出材质工具",
+        BOTH,
+        Trigger::Press,
+        [key(K::Escape), mouse(M::Right)],
+        |a: &mut App, _| {
+            if let Some(p) = a.view.as_mut().and_then(|v| v.panel.as_mut()) {
+                p.material.cancel();
+            }
+            a.input.interrupt();
+            a.windows.refresh("material");
+            Ok(())
+        },
+    )
+    .mount(ctx, bus, CANCEL)?;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "material_history",
+        "撤销材质编辑，redo=true 重做。返回时已提交到当前文档。",
+        SHARED,
+        move |p: Replay| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    let m = app.active.as_mut().context("等待模型")?;
+                    ensure!(p.document == m.id, "文档已切换");
+                    let v = app.view.as_mut().context("等待窗口")?;
+                    let b = app.materials.bridge.as_ref().context("材质服务未启用")?;
+                    b.execute(
+                        m.id,
+                        &mut m._document.world,
+                        v.trace.as_mut().context("等待材质就绪")?,
+                        if p.redo { Edit::Redo } else { Edit::Undo },
+                    )?;
+                    v.invalidate();
+                    v.window.request_redraw();
+                    app.windows.refresh("material");
+                    Ok(Output::Json(json!({"document":p.document,"redo":p.redo})))
+                })
+                .await
+            }
+        },
+    )?;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "material_panel",
+        "打开或关闭材质检查器，设置吸管模式",
+        SHARED,
+        move |p: Panel| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    let view = app.view.as_mut().context("等待窗口")?;
+                    let ui = view.panel.as_mut().context("等待面板")?;
+                    ui.material.open = p.open;
+                    ui.material.cancel();
+                    ui.material.picking = p.open && p.picking;
+                    view.window.request_redraw();
+                    Ok(Output::Json(json!({"picking":ui.material.picking})))
+                })
+                .await
+            }
+        },
+    )?;
+    let h = host.clone();
+    bus.register_local(
+        ctx,
+        PICK,
+        "按截图物理像素悬停、吸取或涂刷材质槽，不移动系统鼠标",
+        SHARED,
+        Binding::on("吸取材质",SAMPLE,Trigger::Press,[mouse(M::Left)],|a:&mut App,_|{a.material_at(a.pointer.last.context("请指向模型表面")?,false)?;Ok(())}),
+        move |p: Pointer| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    let view = app.view.as_mut().context("等待窗口")?;
+                    let ui = view.panel.as_mut().context("等待面板")?;
+                    let size = view.window.inner_size();
+                    ensure!(
+                        p.x < size.width && p.y < size.height && ui.material.picking,
+                        "必须在吸取状态且位于画面内"
+                    );
+                    let scale = view.window.scale_factor() as f32;
+                    ui.hover(egui::pos2(p.x as f32 / scale, p.y as f32 / scale));
+                    ensure!(!(p.sample && p.paint),"不能同时取样和涂刷");
+                    view.window.request_redraw();
+                    let target=if p.sample || p.paint {
+                        app.material_at(winit::dpi::PhysicalPosition::new(p.x as f64,p.y as f64),p.paint)?
+                    } else {None};
+                    let ui=app.view.as_ref().unwrap().panel.as_ref().unwrap();
+                    Ok(Output::Json(
+                        json!({"picking":ui.material.picking,"selected":ui.material.selected,"target":target}),
+                    ))
+                })
+                .await
+            }
+        },
+    )
+}

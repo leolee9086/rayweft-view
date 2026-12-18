@@ -1,5 +1,5 @@
 # 在仓库根目录运行。使用当前锁定的依赖树，同时收集第三方声明。
-param([string]$OutputDir="target")
+param([string]$OutputDir="target", [switch]$StandaloneSkp)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $meta=cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
@@ -19,7 +19,10 @@ Copy-Item -LiteralPath 'target/release/plugins/sketchup/rayweft-skp.exe' -Destin
 $goRoot=go env GOROOT
 Copy-Item -LiteralPath "$goRoot/LICENSE" -Destination "$($skpDir.FullName)/Go-LICENSE.txt"
 Copy-Item -LiteralPath 'LICENSE' -Destination "$($skpDir.FullName)/LICENSE"
-Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "$OutputDir/rayweft-skp-$tag-windows-x64.zip"
+# 默认主包已经包含可移除的桥。仅独立发布桥时再额外压缩。
+if ($StandaloneSkp) {
+    Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "$OutputDir/rayweft-skp-$tag-windows-x64.zip"
+}
 & "$PSScriptRoot/stage-oidn.ps1" -Destination "$dest/plugins/oidn"
 # 只打包运行库和开源内核产物；模型由首次主动开启的实例下载。
 $nr=(New-Item -ItemType Directory -Path "$dest/plugins/open-dlss-nr").FullName

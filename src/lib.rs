@@ -7,6 +7,8 @@ macro_rules! diagnostic { ($($t:tt)*)=>{{
 }} }
 mod append;
 pub mod archive;
+#[path="input/binding.rs"]
+pub mod binding;
 pub mod cache;
 pub mod camera;
 pub mod catalog;

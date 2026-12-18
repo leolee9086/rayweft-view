@@ -26,7 +26,7 @@ impl ToolPanel {
                         }
                     }
                 });
-                if ui.button("切换全屏  F11").clicked() {
+                if ui.button("切换全屏").clicked() {
                     self.fullscreen = true;
                 }
                 ui.separator();
@@ -57,6 +57,11 @@ impl ToolPanel {
 }
 pub struct Panel {
     pub tasks: Vec<crate::status::Row>,
+    pub shortcuts:bool,
+    pub save_model:bool,
+    pub navigation:crate::automation::navigation::Navigation,
+    pub request_nav:Option<crate::automation::navigation::Navigation>,
+    pub boost:bool,
     pub material: rayweft_material_panel::MaterialPanel,
     pub prompt:Option<crate::model_queue::Prompt>,
     pub placement: Option<crate::placement::Preview>,
@@ -200,6 +205,8 @@ impl Panel {
     pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let state = egui_state(window);
         Self {
+            save_model:false,
+            shortcuts:false,navigation:Default::default(),request_nav:None,boost:false,
             tree_request: false,
             state,
             renderer: Renderer::new(device, format, Default::default()),
@@ -223,7 +230,7 @@ impl Panel {
             browser: Default::default(),
         }
     }
-    pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+    pub fn event(&mut self,window:&Window,event:&WindowEvent,gesture:crate::input::Gesture)->bool {
         if self.prompt.is_some(){
             let r=self.state.on_window_event(window,event);
             if r.repaint && !matches!(event,WindowEvent::RedrawRequested){window.request_redraw();}
@@ -233,22 +240,13 @@ impl Panel {
             self.state.egui_ctx(),
             event,
             !self.material.picking && self.photo.progress.is_none(),
+            gesture,
         ) {
             window.request_redraw();
             return true;
         }
         let response = self.state.on_window_event(window, event);
-        if self.material.picking
-            && (matches!(event,WindowEvent::KeyboardInput{event,..} if event.state.is_pressed() && event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
-                || matches!(
-                    event,
-                    WindowEvent::MouseInput {
-                        button: winit::event::MouseButton::Right,
-                        state: winit::event::ElementState::Pressed,
-                        ..
-                    } | WindowEvent::Focused(false)
-                ))
-        {
+        if self.material.picking && matches!(event,WindowEvent::Focused(false)) {
             self.material.cancel();
             window.request_redraw();
             return true;
@@ -323,8 +321,14 @@ impl Panel {
                 .movable(false)
                 .show(root.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.set_max_width((root.ctx().content_rect().width()-52.).max(260.));
+                        ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().button_padding = egui::vec2(9., 5.);
+                            let mut nav=self.navigation;
+                            nav.ui(ui,self.boost);
+                            if nav!=self.navigation {self.request_nav=Some(nav);root.ctx().request_repaint();}
+                            if ui.selectable_label(self.shortcuts,"快捷键").clicked(){self.shortcuts=!self.shortcuts;}
+                            #[cfg(windows)] if ui.button("保存模型…").clicked(){self.save_model=true;root.ctx().request_repaint();}
                             if ui.button("实体树").clicked() {
                                 self.tree_request = true;
                             }
@@ -379,7 +383,7 @@ impl Panel {
                                     ui.small(snapshot.status.as_ref());
                                 }
                             }
-                            if ui.selectable_label(self.open, "环境参数  H").clicked() {
+                            if ui.selectable_label(self.open, "环境参数").clicked() {
                                 self.open = !self.open;
                             }
                         });

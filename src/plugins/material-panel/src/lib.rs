@@ -25,6 +25,9 @@ pub struct MaterialPanel {
     pub open: bool,
     pub status: Option<String>,
     pub picking: bool,
+    pub bucket:bool,
+    pub hint:String,
+    pub paint_hint:String,
     pub selected: usize,
     pending: Option<Edit>,
     pub error: Option<String>,
@@ -74,18 +77,64 @@ fn theme(ui: &mut Ui) {
     ui.spacing_mut().button_padding = vec2(7., 4.);
 }
 // 鼠标热点在取样尖端；直接绘制在最上层，不能创建会吞掉下一次点击的交互区。
+// 矢量轮廓的原点就是拾取热点。深色包边在高光与暗场上都清楚。
 fn pipette(p: &egui::Painter, tip: Pos2, c: C) {
-    for (w, color) in [(6., INK), (3., c)] {
-        for (a, b) in [([0., 0.], [13., -13.]), ([6., -13.], [13., -6.])] {
-            p.line_segment(
-                [tip + vec2(a[0], a[1]), tip + vec2(b[0], b[1])],
-                Stroke::new(w, color),
-            );
-        }
+    let q = |x, y| tip + vec2(x, y);
+    let body = vec![
+        q(0., 0.),
+        q(1.6, -5.),
+        q(10., -13.4),
+        q(13.4, -10.),
+        q(5., -1.6),
+    ];
+    p.add(egui::Shape::convex_polygon(
+        body.clone(),
+        INK,
+        Stroke::new(3.4, INK),
+    ));
+    p.add(egui::Shape::convex_polygon(
+        body,
+        C::from_rgb(46, 68, 78),
+        Stroke::new(1.45, C::WHITE),
+    ));
+    p.line_segment([q(2., -2.), q(7., -7.)], Stroke::new(2., c));
+    for (width, color) in [(8., INK), (5., c)] {
+        p.line_segment([q(11.5, -11.5), q(16., -16.)], Stroke::new(width, color));
+        p.line_segment(
+            [q(7.5, -14.), q(14., -7.5)],
+            Stroke::new(width * 0.56, color),
+        );
     }
-    p.circle_filled(tip + vec2(14., -14.), 4., c);
+    p.line_segment([q(12., -14.), q(14., -16.)], Stroke::new(1., C::WHITE));
+    p.circle_filled(tip, 1.35, c);
 }
-fn cursor(ctx: &egui::Context, miss: bool) {
+fn bucket(p: &egui::Painter, tip: Pos2, c: C) {
+    let q = |x, y| tip + vec2(x, y);
+    let body = vec![q(0., -8.), q(11., -19.), q(21., -9.), q(10., 2.)];
+    p.add(egui::Shape::convex_polygon(
+        body.clone(),
+        INK,
+        Stroke::new(4., INK),
+    ));
+    p.add(egui::Shape::convex_polygon(
+        body,
+        C::from_rgb(50, 63, 84),
+        Stroke::new(1.5, C::WHITE),
+    ));
+    p.add(egui::Shape::convex_polygon(
+        vec![q(0., -8.), q(19., -8.), q(10., 1.)],
+        c,
+        Stroke::NONE,
+    ));
+    p.line_segment([q(4., -20.), q(11., -13.)], Stroke::new(4., INK));
+    p.line_segment([q(4., -20.), q(11., -13.)], Stroke::new(1.6, C::WHITE));
+    p.circle_filled(q(11., -13.), 1.9, C::WHITE);
+    p.line_segment([q(0., -8.), tip], Stroke::new(3.5, INK));
+    p.line_segment([q(0., -8.), tip], Stroke::new(1.8, c));
+    p.circle_filled(tip, 3., INK);
+    p.circle_filled(tip, 2., c);
+}
+fn cursor(ctx: &egui::Context, miss: bool, paint: bool, hint: &str) {
     if ctx.is_pointer_over_egui() {
         return;
     }
@@ -97,38 +146,62 @@ fn cursor(ctx: &egui::Context, miss: bool) {
         egui::Order::Tooltip,
         "sample-tip".into(),
     ));
-    let c = if miss { C::LIGHT_YELLOW } else { ACCENT };
-    pipette(&p, at, c);
-    let area = ctx.content_rect();
-    let mut origin = at + vec2(20., 12.);
-    if origin.x + 192. > area.right() {
-        origin.x = at.x - 196.;
+    let c = if miss {
+        C::LIGHT_YELLOW
+    } else if paint {
+        C::from_rgb(255, 179, 91)
+    } else {
+        ACCENT
+    };
+    if paint {
+        bucket(&p, at, c);
+    } else {
+        pipette(&p, at, c);
     }
-    if origin.y + 32. > area.bottom() {
-        origin.y = at.y - 54.;
-    }
-    let rect = egui::Rect::from_min_size(origin, vec2(190., 30.));
-    p.rect_filled(rect, 7., INK);
-    p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        if miss {
-            "未命中 · 请重试   Esc 取消"
-        } else {
-            "点击取材   右键 / Esc 取消"
-        },
+    let area = ctx.content_rect().shrink(4.);
+    let text = if miss {
+        format!("未命中 · {hint}")
+    } else {
+        hint.to_owned()
+    };
+    let galley = p.layout(
+        text,
         egui::FontId::proportional(13.),
         c,
+        (area.width() - 28.).max(60.),
     );
+    let size = galley.size() + vec2(20., 12.);
+    let x = (at.x + 18.).min(area.right() - size.x).max(area.left());
+    let y = if at.y + size.y + 14. > area.bottom() {
+        at.y - 30. - size.y
+    } else {
+        at.y + 14.
+    };
+    let rect = egui::Rect::from_min_size(egui::pos2(x, y), size);
+    p.rect_filled(rect, 7., INK);
+    p.galley(rect.min + vec2(10., 6.), galley, c);
 }
 impl MaterialPanel {
+    pub fn painted(&mut self, status: String) {
+        self.status = Some(status);
+        self.error = None;
+        self.miss = false;
+    }
     pub fn cancel(&mut self) {
         self.picking = false;
+        self.bucket = false;
+        self.hint.clear();
+        self.paint_hint.clear();
         self.miss = false;
     }
     pub fn select(&mut self, index: Option<usize>) {
+        self.cancel();
+        self.sample(index);
+    }
+    /// 视口取材保持工具激活；从列表选材则走 select。
+    pub fn sample(&mut self, index: Option<usize>) {
         if let Some(i) = index {
-            self.cancel();
+            self.miss = false;
             self.selected = i;
             self.filter.clear();
             self.browse = false;
@@ -138,18 +211,37 @@ impl MaterialPanel {
             self.miss = true;
         }
     }
-pub fn release_textures(&mut self){self.thumbs=Default::default();self.cancel();}
-pub fn overlay(&self,ctx:&egui::Context){if self.picking && self.open{cursor(ctx,self.miss);}}
-pub fn show(&mut self,ui:&mut egui::Ui,client:&PanelClient,rt:bool){
-let ctx=ui.ctx().clone();
+    pub fn release_textures(&mut self) {
+        self.thumbs = Default::default();
+        self.cancel();
+    }
+    pub fn overlay(&self, ctx: &egui::Context) {
+        if self.picking && self.open {
+            cursor(
+                ctx,
+                self.miss,
+                self.bucket,
+                if self.bucket {
+                    &self.paint_hint
+                } else {
+                    &self.hint
+                },
+            );
+        }
+    }
+    pub fn show(&mut self, ui: &mut egui::Ui, client: &PanelClient, rt: bool) {
+        let ctx = ui.ctx().clone();
         let Some(layer) = client.0.snapshot() else {
-ui.label("当前文档尚无可用的材质层");
+            ui.label("当前文档尚无可用的材质层");
             self.cancel();
             return;
         };
         if self.document != Some(layer.document) {
             self.document = Some(layer.document);
-            self.select(Some(0));
+            // 首帧可能晚于第一次取材。新文档由宿主创建默认面板，不能在此覆盖取材结果。
+            if self.selected >= layer.entries.len() {
+                self.selected = 0;
+            }
             self.powers.clear();
             self.thumbs = Default::default();
         }
@@ -230,9 +322,10 @@ egui::ScrollArea::horizontal().show(ui,|ui|{
                                 })
                                 .selected(self.picking),
                             );
-                            pipette(ui.painter(), btn.rect.left_center() + vec2(11., 7.), ACCENT);
+                            let btn=btn.on_hover_text("吸取表面材质。临时切换到油漆桶后，当前材质会覆盖命中的材质槽，共享该槽的面同步变化，可撤销。");
+                            pipette(ui.painter(), btn.rect.left_center() + vec2(9., 9.), ACCENT);
                             if btn.clicked() {
-                                self.picking = !self.picking;
+                                if self.picking { self.cancel(); } else { self.picking = true; }
                                 self.miss = false;
                                 self.browse = false;
                             }

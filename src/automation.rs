@@ -1,4 +1,11 @@
 //! 贡献者之间没有调用依赖。仅宿主桥负责把工作送回拥有 ECS 和 GPU 的线程。
+pub(crate) mod navigation;
+pub(crate) mod inspector;
+mod sky;
+pub(crate) mod model_files;
+use crate::input::{Binding,Scope,Trigger,key,mouse};
+use winit::{event::MouseButton as M,keyboard::KeyCode as K};
+mod lights;
 mod modifiers;
 pub(crate) use modifiers::stop as stop_animation;
 use super::{App, Message};
@@ -60,6 +67,7 @@ struct Pointer {
     x: u32,
     y: u32,
     sample: bool,
+    #[serde(default)] paint:bool,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -106,12 +114,31 @@ struct PickNode {
 }
 fn pick_node(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
-    bus.register(ctx,"transform_pick","左上原点物理像素 pixel [x,y] 查询最近几何，select=true 联动实体树",SHARED,move|p:PickNode|{
-let h=h.clone();async move{h.ask(move|app|{
-let hit=app.pick_node(p.document,p.pixel,p.select.unwrap_or(false))?.map(|(hit,editable)|json!({"entity":hit.entity.to_bits().to_string(),"position":hit.position.to_array(),"distance":hit.distance,"editable":editable}));
-Ok(Output::Json(json!({"document":p.document,"hit":hit})))
-}).await}
-})
+    let pick = Binding::on(
+        "选择场景实体", navigation::SCENE, Trigger::Click, [mouse(M::Left)],
+        |app: &mut App, _| {
+            if let (Some(pos), Some(m)) = (app.pointer.last, &app.active) {
+                app.pick_node(m.id, [pos.x as f32, pos.y as f32], true)?;
+            }
+            Ok(())
+        },
+    );
+    bus.register_local(
+        ctx, "transform_pick", "左上原点物理像素 pixel [x,y] 查询最近几何，select=true 联动实体树",
+        SHARED, pick, move |p: PickNode| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    let hit = app.pick_node(p.document, p.pixel, p.select.unwrap_or(false))?
+                        .map(|(hit, editable)| json!({
+                            "entity": hit.entity.to_bits().to_string(), "position": hit.position.to_array(),
+                            "distance": hit.distance, "editable": editable,
+                        }));
+                    Ok(Output::Json(json!({"document":p.document,"hit":hit})))
+                }).await
+            }
+        },
+    )
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +159,7 @@ struct ModelImport {
     choice:Option<crate::model_queue::Choice>,
 }
 fn import_model(ctx:&Context,bus:&Arc<Commands>,host:&Main)->Result<()>{
+    model_files::register(ctx,bus)?;
     let h=host.clone();
     bus.register(ctx,"model_import","模型队列。drop 可传视口物理像素 pixel 指定落点。open 用原坐标打开。choose 按提示选择。reposition 用 ticket 与 pixel 调整加载中定位框。",SHARED,move |p:ModelImport| {
         let h=h.clone();async move{h.ask(move |app|{
@@ -152,6 +180,23 @@ fn import_model(ctx:&Context,bus:&Arc<Commands>,host:&Main)->Result<()>{
     })
 }
 fn windows(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    crate::panel_host::register_inputs(ctx,bus)?;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "viewer_shortcuts",
+        "从本地命令路由查询当前和默认键鼠绑定",
+        SHARED,
+        move |_: Empty| {
+            let h = h.clone();
+            async move {
+                h.ask(|a| {
+                    a.refresh_inputs();
+                    Ok(Output::Json(a.input.describe()))
+                }).await
+            }
+        },
+    )?;
     let h = host.clone();
     bus.register(
         ctx,
@@ -216,11 +261,16 @@ h.ask(move|app|Ok(Output::Json(app.insert_ies(p.document,p.path,profile,p.positi
 }
 fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
-    bus.register(
+    bus.register_local(
         ctx,
         "viewer_render_mode",
         "切换当前文档的光栅或光追显示，不改变实体编辑权限",
         SHARED,
+        Binding::on("切换光追与光栅", Scope::VIEW, Trigger::Press, [key(K::KeyR)], |a: &mut App, _| {
+            let v = a.view.as_mut().context("等待窗口")?;
+            v.set_display(!v.enabled, &a.active.as_ref().context("等待文档")?.title)?;
+            Ok(())
+        }),
         move |p: RenderMode| {
             let h = h.clone();
             async move {
@@ -334,6 +384,7 @@ struct DragStatus {
     document: u64,
 }
 fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    crate::transform_panel::register_inputs(ctx,bus)?;
     let api = ctx.try_service::<Gizmos>()?;
     let h = host.clone();
     bus.register(
@@ -645,6 +696,10 @@ pub(super) fn execute_transform(
     let mut warning = None;
     let (updated, rebuilt) = match action {
         Action::Playback(_)=>unreachable!(),
+        Action::Light(handle,edit)=>{
+            let id=api.resolve(w,&handle)?;
+            api.edit_light(w,id,edit,|w,id| lights::sync(view,w,id,&mut warning))?
+        }
         Action::Modifier(handle,edit)=>{
             use crate::transform_panel::ModifierEdit;
             let id=api.resolve(w,&handle)?;
@@ -697,6 +752,7 @@ pub(super) fn execute_transform(
             use rayweft_view::transforms::SceneChange;
             let publish=|w:&mut bevy_ecs::world::World, change|match change {
                 SceneChange::Renamed(_)=>Ok((0,false)),
+                SceneChange::Light(id)=>lights::sync(view,w,id,&mut warning),
                 SceneChange::Branch(ids,present)=>{
                     let status=view.sync_branch(w,&ids,present,native)?;
                     if !present && let Some(panel)=&mut view.panel{for &id in ids.iter(){panel.transform.forget(id);}}
@@ -754,36 +810,14 @@ pub(super) fn execute_transform(
     if let Some(msg) = warning { result["warning"] = json!(msg); }
     Ok(Output::Json(result))
 }
-fn camera(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
-    let h = host.clone();
-    bus.register(
-        ctx,
-        "camera_orbit",
-        "相机轨道旋转，增量为像素",
-        SHARED,
-        move |p: Orbit| {
-            let h = h.clone();
-            async move {
-                h.ask(move |app| {
-                    ensure!(p.dx.abs() <= 10000. && p.dy.abs() <= 10000., "旋转增量过大");
-                    app.active
-                        .as_mut()
-                        .context("等待模型")?
-                        .camera
-                        .rotate(p.dx, p.dy);
-                    app.view
-                        .as_ref()
-                        .context("等待窗口")?
-                        .window
-                        .request_redraw();
-                    Ok(Output::Json(json!({"updated":true})))
-                })
-                .await
-            }
-        },
-    )
-}
 fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    Binding::on("保存视口截图", Scope::VIEW, Trigger::Press,
+        [key(K::KeyS).with(crate::input::CTRL)], |a: &mut App, _| {
+            ensure!(a.active.is_some(), "等待模型");
+            a.capture = true;
+            Ok(())
+        },
+    ).mount(ctx, bus, "frame_save")?;
     use cordis_commands::Space;
     // 两个分支共享同一份工具契约，视口截图分支不会进入 UI 绘制。
     for include_ui in [false, true] {
@@ -826,65 +860,6 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         )?;
     }
     Ok(())
-}
-fn inspector(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
-    let h = host.clone();
-    bus.register(
-        ctx,
-        "material_panel",
-        "打开或关闭材质检查器，设置吸管模式",
-        SHARED,
-        move |p: Panel| {
-            let h = h.clone();
-            async move {
-                h.ask(move |app| {
-                    let view = app.view.as_mut().context("等待窗口")?;
-                    let ui = view.panel.as_mut().context("等待面板")?;
-                    ui.material.open = p.open;
-                    ui.material.cancel();
-                    ui.material.picking = p.open && p.picking;
-                    view.window.request_redraw();
-                    Ok(Output::Json(json!({"picking":ui.material.picking})))
-                })
-                .await
-            }
-        },
-    )?;
-    let h = host.clone();
-    bus.register(
-        ctx,
-        "material_pointer",
-        "按截图物理像素悬停或吸取，不移动系统鼠标",
-        SHARED,
-        move |p: Pointer| {
-            let h = h.clone();
-            async move {
-                h.ask(move |app| {
-                    let view = app.view.as_mut().context("等待窗口")?;
-                    let ui = view.panel.as_mut().context("等待面板")?;
-                    let size = view.window.inner_size();
-                    ensure!(
-                        p.x < size.width && p.y < size.height && ui.material.picking,
-                        "必须在吸取状态且位于画面内"
-                    );
-                    let scale = view.window.scale_factor() as f32;
-                    ui.hover(egui::pos2(p.x as f32 / scale, p.y as f32 / scale));
-                    if p.sample {
-                        let hit = app.active.as_mut().context("等待模型")?.sample_material(
-                            winit::dpi::PhysicalPosition::new(p.x as f64, p.y as f64),
-                            size,
-                        );
-                        ui.material.select(hit);
-                    }
-                    view.window.request_redraw();
-                    Ok(Output::Json(
-                        json!({"picking":ui.material.picking,"selected":ui.material.selected}),
-                    ))
-                })
-                .await
-            }
-        },
-    )
 }
 fn material(ctx: &Context, bus: &Arc<Commands>, api: &Arc<Materials>) -> Result<()> {
     let a = api.clone();
@@ -998,19 +973,21 @@ pub(super) async fn install(
     );
     let mut providers = vec![
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
+        sky::register,
         hierarchy,
         modifiers::register,
+        lights::register,
         import_model,
         windows,
         ies,
         pick_node,
         transforms,
         gizmos,
-        camera,
+        navigation::register,
         capture,
     ];
     if panel {
-        providers.push(inspector);
+        providers.push(inspector::register);
     }
     for register in providers {
         handles.push(

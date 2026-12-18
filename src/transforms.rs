@@ -10,6 +10,7 @@ use std::{
     convert::Infallible,
     sync::Arc,
 };
+pub mod lights;
 pub mod modifiers;
 mod tree;
 pub(crate) use history::Parked;

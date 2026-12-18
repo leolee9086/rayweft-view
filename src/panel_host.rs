@@ -7,6 +7,84 @@ use std::{
     sync::{Arc, RwLock},
 };
 use winit::{event::WindowEvent, event_loop::ActiveEventLoop, window::WindowId};
+pub(crate) fn register_inputs(ctx: &Context, bus: &Arc<cordis_commands::Commands>) -> Result<()> {
+    use crate::{
+        input::{Binding, CTRL, SHIFT, Scope, Trigger, key, mouse, wheel},
+        window_group::InstanceTitle,
+    };
+    use winit::{event::MouseButton as M, keyboard::KeyCode as K};
+    Binding::on(
+        "切换全屏",
+        Scope::VIEW,
+        Trigger::Press,
+        [key(K::F11)],
+        |a: &mut App, _| {
+            if let Some(w) = &a.window {
+                crate::fullscreen(w);
+            }
+            Ok(())
+        },
+    )
+    .mount(ctx, bus, "window_fullscreen")?;
+    Binding::on(
+        "显示视口信息",
+        Scope::VIEW,
+        Trigger::Press,
+        [key(K::KeyI)],
+        |a: &mut App, _| {
+            if let (Some(view), Some(model)) = (&a.view, &a.active) {
+                let size = view.window.inner_size();
+                let mode = if view.trace.is_some() && view.enabled {
+                    "Hardware RT"
+                } else {
+                    "Preview"
+                };
+                view.window.set_instance_title(&format!(
+                    "{} · {}×{} · {} · {} RT frames",
+                    model.title, size.width, size.height, mode, a.rt_frames
+                ));
+            }
+            Ok(())
+        },
+    )
+    .mount(ctx, bus, "frame_info")?;
+    let ui = Scope::region("egui", "基础操作 · 界面");
+    Binding::native("按钮、选择与文本定位", ui, "单击", [mouse(M::Left)]).mount(
+        ctx,
+        bus,
+        "ui_activate",
+    )?;
+    Binding::native("滑块、选中文字、调整数值", ui, "拖动", [mouse(M::Left)])
+        .mount(ctx, bus, "ui_drag")?;
+    Binding::native("滚动面板", ui, "滚动", [wheel(true), wheel(false)]).mount(
+        ctx,
+        bus,
+        "ui_scroll",
+    )?;
+    Binding::native(
+        "切换控件焦点",
+        ui,
+        "按下",
+        [key(K::Tab), key(K::Tab).with(SHIFT)],
+    )
+    .mount(ctx, bus, "ui_focus")?;
+    for (name, title, k) in [
+        ("ui_copy", "文本框复制", K::KeyC),
+        ("ui_cut", "文本框剪切", K::KeyX),
+        ("ui_paste", "文本框粘贴", K::KeyV),
+        ("ui_select_all", "文本框全选", K::KeyA),
+        ("ui_undo", "文本框撤销", K::KeyZ),
+    ] {
+        Binding::native(title, ui, "文本编辑", [key(k).with(CTRL)]).mount(ctx, bus, name)?;
+    }
+    Binding::native(
+        "文本框重做",
+        ui,
+        "文本编辑",
+        [key(K::KeyZ).with(CTRL | SHIFT)],
+    )
+    .mount(ctx, bus, "ui_redo")
+}
 type Key = &'static str;
 #[derive(Clone, Copy)]
 pub struct Spec {
@@ -188,6 +266,14 @@ fn specs() -> Vec<Spec> {
                 }
             }
         }),
+        panel!("shortcuts", "快捷键与鼠标", shortcuts, |a, ui| {
+            if a.input.settings_ui(ui) {
+                a.reset_input();
+                if let Some(v) = &a.view {
+                    v.window.request_redraw();
+                }
+            }
+        }),
         panel!("tools", "查看工具", tools.visible, |a, ui| {
             if let Some(v) = &mut a.view
                 && let Some(p) = &mut v.panel
@@ -327,6 +413,7 @@ impl App {
         self.windows.live.retain(|k, _| specs.contains_key(k));
         for s in specs.values() {
             if !(s.visible)(self) {
+                if s.key=="shortcuts" && self.windows.open(s.key) {self.input.close_settings();}
                 self.windows.live.remove(s.key);
                 continue;
             }
@@ -359,6 +446,22 @@ impl App {
         let Some(&spec) = self.windows.api.snapshot().get(key) else {
             return Ok(());
         };
+        self.refresh_inputs();
+        if key == "shortcuts" && self.input.recording(&event) {
+            self.windows.refresh(key);
+            return Ok(());
+        }
+        if key == "properties" {
+            let signal = self.input.tools.event(&event);
+            if self.view.as_ref().and_then(|v| v.panel.as_ref())
+                .is_some_and(|p| p.transform.numeric_dragging())
+                && let Some(r) = self.input.local(crate::transform_panel::NUMERIC, signal)
+            {
+                self.dispatch(&r, crate::input::Pulse::Press(1.))?;
+                self.windows.refresh(key);
+                return Ok(());
+            }
+        }
         if matches!(event, WindowEvent::CloseRequested) {
             (spec.toggle)(self, false);
             if let Some(v) = &self.view {
@@ -400,13 +503,15 @@ fn panels_follow_cordis_lifetime() -> Result<()> {
     assert!(api.snapshot().is_empty());
     let first = mount!(Builtins);
     let pinned = api.snapshot();
-    assert_eq!(pinned.len(), 8);
+    let expected = ["browser", "environment", "material", "photo", "plugins",
+        "properties", "shortcuts", "tools", "tree"];
+    assert!(pinned.keys().copied().eq(expected));
     assert!(api.register(&ctx, pinned["tree"]).is_err());
     rt.block_on(first.dispose())?;
     assert!(api.snapshot().is_empty());
-    assert_eq!(pinned.len(), 8);
+    assert!(pinned.keys().copied().eq(expected));
     let second = mount!(Builtins);
-    assert_eq!(api.snapshot().len(), 8);
+    assert!(api.snapshot().keys().copied().eq(expected));
     rt.block_on(second.dispose())?;
     Ok(())
 }

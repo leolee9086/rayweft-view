@@ -34,7 +34,7 @@ def texture(dds):
     return buf.getvalue()
 
 
-def fixture(root, dds=False):
+def fixture(root, dds=False, *, separate=False):
     positions = [-.5, -.5, 0, .5, -.5, 0, .5, .5, 0, -.5, .5, 0]
     uv = [0, 1, 1, 1, 1, 0, 0, 0]
     pixels = texture(dds)
@@ -60,6 +60,15 @@ def fixture(root, dds=False):
             dict(bufferView=3, componentType=5123, type="SCALAR", count=6),
         ],
     }
+    if separate:
+        # 两个右侧实例共享一个待刷槽，左侧保留原贴图。
+        scene["materials"].append(dict(name="蓝色目标", doubleSided=True, emissiveFactor=[0, 0, 1],
+                                       pbrMetallicRoughness=dict(baseColorFactor=[0, 0, 1, 1], metallicFactor=0)))
+        part = scene["meshes"][0]["primitives"][0]
+        scene["meshes"].append({"primitives": [dict(part, material=1)]})
+        scene["nodes"][1:] = [dict(name="目标", mesh=1, translation=[.9, y, 0], scale=[1, .44, 1])
+                              for y in [-.28, .28]]
+        scene["scenes"][0]["nodes"].append(2)
     if dds:
         ext = "MSFT_texture_dds"
         scene["extensionsUsed"] = scene["extensionsRequired"] = [ext]
@@ -68,7 +77,7 @@ def fixture(root, dds=False):
     header = json.dumps(scene).encode()
     header += b" " * (-len(header) % 4)
     data += bytes(-len(data) % 4)
-    path = root / ("dds.glb" if dds else "png.glb")
+    path = root / (("双槽-" if separate else "") + ("dds.glb" if dds else "png.glb"))
     path.write_bytes(struct.pack("<4sIIII", b"glTF", 2, 28 + len(header) + len(data),
                                  len(header), 0x4E4F534A) + header
                      + struct.pack("<II", len(data), 0x004E4942) + data)

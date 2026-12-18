@@ -1,11 +1,14 @@
 //! 三维世界轴和双轴平面。按下后固定投影与约束，鼠标采样始终相对按下点。
 use super::{Action, Editor};
+use crate::input::Gesture;
 use egui::{Color32 as C, Pos2, Shape, Stroke, Vec2};
 use glam::Vec3;
 use rayweft_view::camera::Orbit;
 use rayweft_view::gizmos::{HandleSpec, Mode, Shape3 as Handle};
 use std::sync::Arc;
-use winit::event::{ElementState, MouseButton, WindowEvent as E};
+use winit::event::WindowEvent as E;
+#[cfg(test)]
+use winit::event::{ElementState, MouseButton};
 #[cfg(test)]
 const AX: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 #[derive(Clone, Copy)]
@@ -16,6 +19,40 @@ struct Frame {
     origin: Vec3,
 }
 impl Frame {
+    /// 先画指示图，后画可拖动手柄；只有手柄参与命中测试。
+    fn light(self, g: &egui::Painter, c: &super::lights::Controls) {
+        let Some((pose, web)) = &c.drawing else {
+            return;
+        };
+        let point = pose.w_axis.truncate();
+        let Some(center) = self.project(point) else {
+            return;
+        };
+        let z = -(self.cam.rotation().conjugate() * (point - self.cam.eye())).z;
+        let unit = z / self.f;
+        let color = c.color();
+        g.circle_stroke(center, 8., Stroke::new(3., C::BLACK));
+        g.circle_stroke(center, 8., Stroke::new(1.7, color));
+        if !c.show_web || web.curves.is_empty() {
+            return;
+        }
+        // 距离随投影比例变化，远处仍能辨认形状，近处也不会跨过相机平面。
+        let radius = (unit * 156.).min(z * 0.75);
+        let project = |v| self.project(point + pose.transform_vector3(v) * radius);
+        for (i, line) in web.curves.iter().enumerate() {
+            let points: Vec<_> = line.iter().filter_map(|&v| project(v)).collect();
+            let stroke = if i == 0 {
+                Stroke::new(1.8, color)
+            } else {
+                Stroke::new(0.9, C::from_rgba_unmultiplied(139, 215, 244, 176))
+            };
+            g.add(Shape::line(points, stroke));
+        }
+        if let Some(tip) = project(Vec3::NEG_Z) {
+            g.line_segment([center, tip], Stroke::new(1., color));
+            g.circle_filled(tip, 2.5, color);
+        }
+    }
     fn project(self, p: Vec3) -> Option<Pos2> {
         let v = self.cam.rotation().conjugate() * (p - self.cam.eye());
         if v.z >= -1e-6 {
@@ -272,9 +309,9 @@ impl Gizmo {
             self.filter();
         }
         ui.small(match self.mode {
-            Mode::Move => "沿箭头或色块拖动，白心自由移动 · Esc 取消",
-            Mode::Rotate => "沿彩环绕世界轴旋转 · Esc 取消",
-            Mode::Scale => "方头沿轴缩放，白心向右上拖动等比放大 · Esc 取消",
+            Mode::Move => "沿箭头或色块拖动，白心自由移动",
+            Mode::Rotate => "沿彩环绕世界轴旋转",
+            Mode::Scale => "方头沿轴缩放，白心向右上拖动等比放大",
         });
     }
     pub(super) fn stop(&mut self) -> bool {
@@ -329,7 +366,16 @@ impl Editor {
         });
         true
     }
-    pub fn handle_event(&mut self, ctx: &egui::Context, e: &E, enabled: bool) -> bool {
+    pub fn grabbing(&self) -> bool {
+        self.gizmo.grab.is_some()
+    }
+    pub fn handle_event(
+        &mut self,
+        ctx: &egui::Context,
+        e: &E,
+        enabled: bool,
+        gesture: Gesture,
+    ) -> bool {
         if let E::CursorMoved { position, .. } = e {
             let s = ctx.pixels_per_point();
             self.gizmo.cursor = Some(egui::pos2(position.x as f32 / s, position.y as f32 / s));
@@ -344,22 +390,12 @@ impl Editor {
                     | E::CursorLeft { .. }
                     | E::Resized(_)
                     | E::ScaleFactorChanged { .. }
-                    | E::MouseInput {
-                        button: MouseButton::Right,
-                        state: ElementState::Pressed,
-                        ..
-                    }
-            ) || matches!(e,E::KeyboardInput{event,..} if event.logical_key==winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
+            ) || gesture == Gesture::Cancel
             {
                 self.cancel_drag();
                 return true;
             }
-            if let E::MouseInput {
-                button: MouseButton::Left,
-                state: ElementState::Released,
-                ..
-            } = e
-            {
+            if gesture == Gesture::Release {
                 self.gizmo.grab.as_mut().unwrap().released = true;
             }
             return matches!(
@@ -374,14 +410,7 @@ impl Editor {
             && self.open
             && self.pending.is_none()
             && self.drag.is_none()
-            && matches!(
-                e,
-                E::MouseInput {
-                    button: MouseButton::Left,
-                    state: ElementState::Pressed,
-                    ..
-                }
-            )
+            && gesture == Gesture::Start
             && let Some(p) = self.gizmo.cursor
             && ctx
                 .layer_id_at(p)
@@ -425,6 +454,9 @@ impl Editor {
                 );
             }
             draw.layout(&a.specs, Some(&g), None, Some(a.h));
+            if let Some(lamp) = &self.lamp {
+                draw.light(&g, lamp);
+            }
             if !matches!(self.pending, Some(Action::StartDrag(..))) {
                 let delta = a.offset.to_array();
                 if a.released {
@@ -460,6 +492,11 @@ impl Editor {
                 self.pivot.into()
             },
         };
+        if row.kind == "light"
+            && let Some(lamp) = &self.lamp
+        {
+            frame.light(&g, lamp);
+        }
         let hot = frame.layout(&self.gizmo.specs, None, pointer, None);
         frame.layout(&self.gizmo.specs, Some(&g), None, hot);
         self.gizmo.frame = Some(frame);
@@ -602,27 +639,37 @@ mod tests {
             device_id,
             position: winit::dpi::PhysicalPosition::new(p.x as f64, p.y as f64),
         };
-        assert!(!e.handle_event(&ctx, &cursor(Pos2::ZERO), true));
-        assert!(!e.handle_event(&ctx, &button(ElementState::Pressed), true));
-        e.handle_event(&ctx, &cursor(f.center), true);
-        assert!(e.handle_event(&ctx, &button(ElementState::Pressed), true));
+        assert!(!e.handle_event(&ctx, &cursor(Pos2::ZERO), true, Gesture::None));
+        assert!(!e.handle_event(&ctx, &button(ElementState::Pressed), true, Gesture::Start));
+        e.handle_event(&ctx, &cursor(f.center), true, Gesture::None);
+        assert!(e.handle_event(&ctx, &button(ElementState::Pressed), true, Gesture::Start));
         assert!(matches!(e.pending.take(), Some(Action::StartDrag(..))));
         let delta = f.cam.rotation() * Vec3::X * 0.3;
-        assert!(e.handle_event(&ctx, &cursor(f.project(delta).unwrap()), true));
+        assert!(e.handle_event(
+            &ctx,
+            &cursor(f.project(delta).unwrap()),
+            true,
+            Gesture::None
+        ));
         paint(&mut e);
         assert!(
             matches!(e.pending.take(),Some(Action::Drag(d,None)) if Vec3::from(d).abs_diff_eq(delta,1e-4))
         );
-        assert!(e.handle_event(&ctx, &E::Focused(false), true));
+        assert!(e.handle_event(&ctx, &E::Focused(false), true, Gesture::None));
         assert!(matches!(
             e.pending.take(),
             Some(Action::Drag(_, Some(false)))
         ));
         paint(&mut e);
-        e.handle_event(&ctx, &cursor(f.center), true);
-        assert!(e.handle_event(&ctx, &button(ElementState::Pressed), true));
+        e.handle_event(&ctx, &cursor(f.center), true, Gesture::None);
+        assert!(e.handle_event(&ctx, &button(ElementState::Pressed), true, Gesture::Start));
         e.pending.take();
-        assert!(e.handle_event(&ctx, &button(ElementState::Released), true));
+        assert!(e.handle_event(
+            &ctx,
+            &button(ElementState::Released),
+            true,
+            Gesture::Release
+        ));
         paint(&mut e);
         assert!(matches!(
             e.pending.take(),

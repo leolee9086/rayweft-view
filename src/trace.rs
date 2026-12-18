@@ -1,5 +1,7 @@
 //! Native ThreeRT scene with a studio sky and the same orbit as the preview.
 use crate::camera::Orbit;
+use crate::transforms::lights::Lamp;
+use crate::light_rig::Distribution;
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3};
 use serde_json::{from_value, json};
@@ -35,7 +37,7 @@ pub struct RigLight {
 fn bind_lights(
     ecs: &mut bevy_ecs::world::World,
     render: &World,
-    ids: &[u32],
+    ids: &[(u32, Distribution)],
 ) -> Result<Vec<bevy_ecs::entity::Entity>> {
     use crate::scene::Node;
     let mut restore = Vec::new();
@@ -48,7 +50,7 @@ fn bind_lights(
             existing.insert(slot, e);
         }
     }
-    for (index, &id) in ids.iter().enumerate() {
+    for (index, &(id, ref distribution)) in ids.iter().enumerate() {
         let o = render.objects.get(&id).context("灯具未安装")?;
         let local = glam::Mat4::from_rotation_translation(o.rotation, o.position);
         if let Some(&entity) = existing.get(&index) {
@@ -61,7 +63,10 @@ fn bind_lights(
             }
             continue;
         }
+        let Kind::Light(source) = &o.kind else { anyhow::bail!("灯组中包含非灯光对象") };
         ecs.spawn((
+            Lamp::new(source),
+            distribution.clone(),
             Node {
                 source_index: index,
                 parent: None,
@@ -112,7 +117,7 @@ fn photometric_node_motion() -> Result<()> {
     let changed = t.preview(&mut w, m)?;
     t.commit(&mut w)?;
     assert_eq!(bindings.stage(&w, &changed, &mut render)?, 1);
-    let obj = &render.objects[&ids[0]];
+    let obj = &render.objects[&ids[0].0];
     assert!(matches!(
         &obj.kind,
         Kind::Light(threert_render::desc::Light::Photometric { .. })
@@ -123,11 +128,11 @@ fn photometric_node_motion() -> Result<()> {
     let restore = bind_lights(&mut w, &fresh, &fresh_ids)?;
     assert_eq!(restore, vec![e]);
     bindings.stage(&w, &restore, &mut fresh)?;
-    assert_eq!(fresh.objects[&ids[0]].matrix, Some(m));
+    assert_eq!(fresh.objects[&ids[0].0].matrix, Some(m));
     assert!(bind_lights(&mut w, &fresh, &fresh_ids)?.is_empty());
     let changed = t.undo(&mut w)?;
     bindings.stage(&w, &changed, &mut render)?;
-    assert_eq!(render.objects[&ids[0]].position, Vec3::new(1., 2., 3.));
+    assert_eq!(render.objects[&ids[0].0].position, Vec3::new(1., 2., 3.));
     Ok(())
 }
 #[derive(serde::Serialize)]
@@ -298,7 +303,7 @@ impl crate::transforms::Transforms {
     }
 }
 pub struct Trace {
-    lights: Vec<u32>,
+    lights: Vec<(u32, Distribution)>,
     bindings: Option<crate::native::InstanceBindings>,
     pub core: LiveCore,
     pub world: World,
@@ -334,7 +339,7 @@ impl crate::light_rig::Photometry {
         light_frame(m).map(drop)
     }
 }
-fn light_frame(m: glam::Mat4) -> Result<glam::Mat4> {
+pub fn light_frame(m: glam::Mat4) -> Result<glam::Mat4> {
     let z = m
         .z_axis
         .truncate()
@@ -437,13 +442,7 @@ pub(crate) fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
         w.set_texture(id.try_into()?, shared_texture(data))?;
     }
     for (&id, m) in src.materials.iter() {
-        let original = rayweft_material_api::Settings {
-            base: m.color,
-            metal: 0.,
-            rough: 0.8,
-            double: m.double,
-            ..Default::default()
-        };
+        let original = m.settings();
         let s = src.surfaces.get(&id).unwrap_or(&original);
         let [r, g, b, a] = s.base;
         // 与实时 Coating 一致；ThreeRT 在打包 GPU 材质时将发射色乘以强度。
@@ -542,7 +541,7 @@ fn studio(
     camera: Orbit,
     native: Option<&Snapshot>,
     light: Illumination,
-) -> Result<(World, Vec<u32>)> {
+) -> Result<(World, Vec<(u32,Distribution)>)> {
     let mut world = World::default();
     let mut lights = Vec::new();
     // 相机移动沿用同一套投影，近远面预留给缩放。
@@ -743,6 +742,23 @@ impl Trace {
     pub fn pull_camera(&self, w: &mut bevy_ecs::world::World, cam: &mut Orbit) -> Result<bool> {
         crate::transforms::Transforms.pull_camera(w, cam)
     }
+    /// 单灯修改只替换光源表项。避免为调光复制整个场景或重新读取 IES。
+    pub fn sync_light(&mut self, ecs:&bevy_ecs::world::World, entity:bevy_ecs::entity::Entity) -> Result<bool> {
+        ensure!(self.bindings.as_ref().is_some_and(|b| b.world==ecs.id()),"灯具文档不匹配");
+        let object=ecs.get::<RigLight>(entity).context("灯具尚未绑定")?.object;
+        let lamp=ecs.get::<Lamp>(entity).context("缺少灯光参数")?;
+        let Kind::Light(light)=&self.world.objects.get(&object).context("灯具已移除")?.kind else {anyhow::bail!("渲染对象不是灯光")};
+        let original=light.clone();
+        self.world.set_light(object,lamp.output(&original)?)?;
+        match self.core.commit(&mut self.world){
+            Ok(rebuilt)=>{self.core.reset_history(); Ok(rebuilt)}
+            Err(err)=>{
+                self.world.set_light(object,original)?;
+                self.core.commit(&mut self.world).with_context(||format!("灯光更新失败（{err:#}），恢复渲染状态也失败"))?;
+                Err(err)
+            }
+        }
+    }
     /// 只为尚未绑定的文档灯具分配 ThreeRT 编号。一次批量构建，完成后才发布绑定。
     pub fn attach_photometry(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<bool> {
         use crate::{light_rig::Photometry, native::Label, scene::Node};
@@ -794,7 +810,7 @@ impl Trace {
                 id,
                 label.0.to_string(),
                 None,
-                Kind::Light(profile.light.clone()),
+                Kind::Light(ecs.get::<Lamp>(entity).context("配光灯缺少参数")?.output(&profile.light)?),
                 true,
                 false,
             )?;
@@ -875,6 +891,15 @@ impl Trace {
         if !restore.is_empty() {
             self.sync_transforms(ecs, &restore)?;
         }
+        // 追加模型会从原灯组重新生成光源。包括停放的灯，恢复其参数后再恢复可见性。
+        let mut edited=false;
+        for (binding,lamp) in ecs.query_filtered::<(&RigLight,&Lamp),bevy_ecs::query::Allow<bevy_ecs::entity_disabling::Disabled>>().iter(ecs) {
+            if binding.slot.is_none() || !lamp.changed() {continue;}
+            let Kind::Light(source)=&self.world.objects.get(&binding.object).context("新场景缺少启动灯具")?.kind else {anyhow::bail!("新场景灯具类型错误")};
+            self.world.set_light(binding.object,lamp.output(source)?)?;
+            edited=true;
+        }
+        if edited { self.core.commit(&mut self.world)?; }
         self.restore_visibility(ecs)
     }
     fn restore_visibility(&mut self,ecs:&mut bevy_ecs::world::World)->Result<()> {
