@@ -17,8 +17,6 @@ pub(super) struct Controls {
     initial: Values,
     pub(super) drawing: Option<(glam::Mat4, Distribution)>,
     pub(super) show_web: bool,
-    #[cfg(test)]
-    pub(super) apply_rect: Option<egui::Rect>,
 }
 
 impl Controls {
@@ -43,8 +41,6 @@ impl Controls {
                 initial: lamp.initial(),
                 drawing: None,
                 show_web: true,
-                #[cfg(test)]
-                apply_rect: None,
             });
         }
         let c = slot.as_mut().unwrap();
@@ -197,10 +193,6 @@ impl Controls {
             });
             ui.horizontal_wrapped(|ui| {
                 let apply = ui.add_enabled(self.draft != self.saved, egui::Button::new("应用灯光"));
-                #[cfg(test)]
-                {
-                    self.apply_rect = Some(apply.rect);
-                }
                 if apply.clicked() {
                     *pending = Some(Action::Light(handle.into(), Edit::Set(self.change())));
                 }

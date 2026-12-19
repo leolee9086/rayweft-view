@@ -28,7 +28,7 @@ light_edit {"document":1,"entity":"41","edit":{"action":"reset"}}
 - `viewer_shortcuts {}` 返回数组，行内有 `name`、`title`、`scope`、`trigger`、`editable`、`keys` 和 `default`。`viewer_panels {"key":"shortcuts","open":true}` 打开配置窗。改键保存为用户差异；设置 `RAYWEFT_CONFIG_DIR` 可指定 `shortcuts.json` 所在目录，Windows 默认使用 `%APPDATA%/Rayweft`。
 - 临时加载插件时，个人设置优先于默认键。同一作用域内冲突的键会显示提示，其他键继续生效；释放占用或卸载插件后会重新计算。手动改键不能制造新冲突。
 - `camera_navigation {}` 查询 `mode`、基础 `speed`（m/s）和 `eye`。例如 `camera_navigation {"mode":"fly","speed":3.5}`。模式为 `orbit`、`fly`、`walk`；速度为 0.01–1000，切换模式不移动眼位。行走保持世界高度，不做地形或碰撞求解。
-- 插件通过 `rayweft_view::binding::Binding` 声明作用域、触发方式、默认键和回调，用 `mount` 注册到现有 `cordis_commands::Commands`。已有 JSON 命令可通过 `register_local` 附带本地绑定。键鼠分发、提示和配置查询读取本地路由。仅本地输入的端点不在 MCP 中公开。示例：`src/plugins/input_probe.rs`。
+- 插件通过 `rayweft_view::binding::Binding` 声明作用域、触发方式、默认键和回调，用 `mount` 注册到现有 `cordis_commands::Commands`。已有 JSON 命令可通过 `register_local` 附带本地绑定。键鼠分发、提示和配置查询读取本地路由。仅本地输入的端点不在 MCP 中公开。示例：[独立输入插件的测试用例](../tests/unit/input/probe.rs)。
 
 ### 取材、涂刷与历史
 

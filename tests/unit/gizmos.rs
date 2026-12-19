@@ -1,0 +1,111 @@
+use super::*;
+struct Grid;
+impl Plugin for Grid {
+    type Config = ();
+    type Input = ();
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+    fn prepare(&self, (): ()) -> Result<(), Self::PrepareError> {
+        Ok(())
+    }
+    async fn apply(&self, c: Context, _: &()) -> Result<(), Self::ApplyError> {
+        c.try_service::<Gizmos>()
+            .map_err(std::io::Error::other)?
+            .register_handle(
+                &c,
+                HandleSpec::new("grid", Shape3::Arrow([-1., 0., 0.]), [255, 123, 3], 105.),
+                |d| Ok(d.map(f32::round)),
+            )
+            .map_err(std::io::Error::other)
+    }
+}
+#[test]
+fn gizmo_extension_lifecycle() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let ctx = Context::new();
+    macro_rules! mount {
+        ($p:expr) => {
+            rt.block_on(ctx.spawn(cordis::PreparedPlugin::from_input($p, ())))
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+        };
+    }
+    let _t = mount!(crate::transforms::TransformPlugin);
+    let _g = mount!(GizmoPlugin);
+    let standard = mount!(TranslationHandles);
+    let api = ctx.try_service::<Gizmos>()?;
+    // 仅挂载编辑服务；没有窗口、GPU、Trace 或材质插件。
+    let mut w = World::new();
+    let id = w
+        .spawn(crate::scene::Node {
+            source_index: 0,
+            parent: None,
+            local: glam::Mat4::IDENTITY,
+            global: glam::Mat4::IDENTITY,
+        })
+        .id();
+    let ids = vec![id.to_bits().to_string()];
+    let read = |w: &World| {
+        w.get::<crate::scene::Node>(id)
+            .unwrap()
+            .global
+            .w_axis
+            .truncate()
+    };
+    for commit in [false, true] {
+        api.begin(&mut w, ids.clone(), "xz".into(), false, None)?;
+        let changes = api.sample(&mut w, None, Some([1., 4., -2.]), None, |_, changes| {
+            Ok(changes.to_vec())
+        })?;
+        assert_eq!(changes, [id]);
+        assert_eq!(read(&w), glam::Vec3::new(1., 0., -2.));
+        api.sample(&mut w, None, None, Some(commit), |_, _| Ok(()))?;
+        assert!(!w.contains_resource::<Gesture>());
+        if commit {
+            api.api.undo(&mut w)?;
+        }
+        assert_eq!(read(&w), glam::Vec3::ZERO);
+    }
+    let affine = mount!(AffineHandles);
+    // 主选在原点，枢轴在 (1,0,0)。多次预览必须从按下姿态计算。
+    api.begin(
+        &mut w,
+        ids.clone(),
+        "rotate_z".into(),
+        false,
+        Some([1., 0., 0.]),
+    )?;
+    for deg in [45., 90.] {
+        api.sample(&mut w, None, Some([9., 8., deg]), None, |_, _| Ok(()))?;
+    }
+    assert!(read(&w).abs_diff_eq(glam::Vec3::new(1., -1., 0.), 1e-5));
+    api.sample(&mut w, None, None, Some(true), |_, _| Ok(()))?;
+    api.api.undo(&mut w)?;
+    for name in ["scale_x", "scale"] {
+        api.begin(&mut w, ids.clone(), name.into(), false, Some([1., 0., 0.]))?;
+        assert!(
+            api.sample(&mut w, None, Some([0.; 3]), None, |_, _| Ok(()))
+                .is_err()
+        );
+        api.sample(&mut w, None, Some([2.; 3]), None, |_, _| Ok(()))?;
+        assert_eq!(read(&w), -glam::Vec3::X);
+        api.sample(&mut w, None, None, Some(false), |_, _| Ok(()))?;
+        assert_eq!(read(&w), glam::Vec3::ZERO);
+    }
+    rt.block_on(affine.dispose())?;
+    let grid = mount!(Grid);
+    let before = api.handles();
+    assert!(before.iter().any(|h| h.name == "grid"));
+    let pinned = api.snapshot("grid")?.0;
+    assert_eq!(pinned([1.2, 2.7, 0.])?, [1., 3., 0.]);
+    rt.block_on(grid.dispose())?;
+    assert!(!api.handles().iter().any(|h| h.name == "grid"));
+    assert_eq!(before.len(), 8);
+    assert!(api.snapshot("grid").is_err());
+    assert_eq!((api.snapshot("xz")?.0)([1., 2., 3.])?, [1., 0., 3.]);
+    rt.block_on(standard.dispose())?;
+    assert!(api.handles().is_empty());
+    assert!(api.names().is_empty());
+    Ok(())
+}

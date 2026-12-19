@@ -51,7 +51,7 @@ async fn plugin_routes_drive_press_hold_and_unload() -> Result<(), cordis::BoxEr
         Ok(())
     })
     .mount(&ctx, &bus, "resident.mark")?;
-    let mut input = crate::input::Input::isolated(bus.clone(), path);
+    let mut input = super::Input::with_settings(bus.clone(), super::Settings::open(path));
     assert_eq!(input.hint("resident.mark"), "F9");
     let mut wake = input.notifications();
     let log = Log::default();

@@ -1,3 +1,4 @@
+//! 按模式分派、改键持久化和插件路由的行为测试。
 use super::*;
 use winit::{
     event::{DeviceId, ElementState, MouseButton as M},

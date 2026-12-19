@@ -1,8 +1,5 @@
 // stdio 会话独占 stdout，普通启动保留基准脚本依赖的输出。
 macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
-#[cfg(test)]
-#[path="plugins/input_probe.rs"]
-mod input_probe;
 mod input;
 mod window_input;
 mod model_queue;

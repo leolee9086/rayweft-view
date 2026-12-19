@@ -1,0 +1,306 @@
+use super::*;
+#[test]
+fn cached_forest_follows_topology() -> Result<()> {
+    let mut w = World::new();
+    let a = w.spawn(node(None, Mat4::IDENTITY)).id();
+    let b = w.spawn(node(None, Mat4::IDENTITY)).id();
+    let count = |w: &mut World, id| -> Result<usize> {
+        let n = w.get::<Node>(id).unwrap();
+        let edit = Edit {
+            id,
+            parent: n.parent,
+            next_parent: n.parent,
+            before: n.local,
+            after: n.local,
+        };
+        Ok(Drag::forest(w, &[edit])?.len())
+    };
+    assert_eq!(count(&mut w, a)?, 1);
+    let child = w.spawn(node(Some(a), Mat4::IDENTITY)).id();
+    assert_eq!(count(&mut w, a)?, 2);
+    let rev = w.resource::<ChildrenIndex>().revision;
+    Transforms.begin(&mut w, a)?;
+    Transforms.translate_to(&mut w, Vec3::X)?;
+    Transforms.cancel(&mut w)?;
+    assert_eq!(rev, w.resource::<HierarchyRevision>().0);
+    Transforms.reparent(&mut w, child, Some(b))?;
+    assert_eq!(count(&mut w, a)?, 1);
+    assert_eq!(count(&mut w, b)?, 2);
+    Transforms.undo(&mut w)?;
+    assert_eq!(count(&mut w, a)?, 2);
+    Transforms.redo(&mut w)?;
+    assert_eq!(count(&mut w, b)?, 2);
+    w.entity_mut(child).insert(node(Some(a), Mat4::IDENTITY));
+    assert_eq!(count(&mut w, a)?, 2);
+    w.despawn(child);
+    assert_eq!(count(&mut w, a)?, 1);
+    Ok(())
+}
+#[test]
+#[ignore = "手动 Release 大场景拖动计时"]
+fn motion_cost() -> Result<()> {
+    use std::time::Instant;
+    for (total, moving) in [
+        (1000, 100),
+        (100_000, 100),
+        (100_000, 10_000),
+        (100_000, 100_000),
+    ] {
+        let mut w = World::new();
+        let mut ids = Vec::with_capacity(total);
+        // 16 叉树；静态和运动分支各自独立。
+        for i in 0..total {
+            let base = if i < moving { 0 } else { moving };
+            let parent = (i > base).then(|| ids[base + (i - base - 1) / 16]);
+            ids.push(w.spawn(node(parent, Mat4::IDENTITY)).id());
+        }
+        let mut setup = Vec::new();
+        let mut frames = Vec::new();
+        for round in 0..7 {
+            let start = Instant::now();
+            Transforms.begin_world(&mut w, &ids[..1])?;
+            if round > 0 {
+                setup.push(start.elapsed().as_micros());
+            } else {
+                println!(
+                    "cold total={total} moving={moving} setup_us={}",
+                    start.elapsed().as_micros()
+                );
+            }
+            for frame in 1..=20 {
+                let m = Mat4::from_translation(Vec3::X * (frame as f32 * 0.01));
+                let start = Instant::now();
+                let count = Transforms.preview_world(&mut w, m, |_, changed| Ok(changed.len()))?;
+                if round > 0 {
+                    frames.push(start.elapsed().as_micros());
+                }
+                assert_eq!(count, moving);
+            }
+            Transforms.preview_world(&mut w, Mat4::IDENTITY, |_, _| Ok(()))?;
+            Transforms.finish_world(&mut w, false)?;
+            assert_eq!(
+                w.get::<Node>(ids[moving - 1]).unwrap().global,
+                Mat4::IDENTITY
+            );
+        }
+        setup.sort_unstable();
+        frames.sort_unstable();
+        println!(
+            "motion total={total} moving={moving} setup_us={} frame_us={} p95_us={}",
+            setup[3], frames[60], frames[113]
+        );
+    }
+    Ok(())
+}
+#[test]
+fn drag_many_frames() -> Result<()> {
+    let mut w = World::new();
+    let id = w.spawn(node(None, Mat4::IDENTITY)).id();
+    let sample = |w: &mut World, x: f32| {
+        Transforms.preview_world(w, Mat4::from_translation(Vec3::X * x), |_, ids| {
+            Ok(ids.len())
+        })
+    };
+    Transforms.begin_world(&mut w, &[id])?;
+    assert!(Transforms.begin(&mut w, id).is_err());
+    for i in 1..=20 {
+        assert_eq!(sample(&mut w, i as f32)?, 1);
+    }
+    assert_eq!(sample(&mut w, 20.)?, 0);
+    Transforms.finish_world(&mut w, true)?;
+    assert_eq!(w.get::<Node>(id).unwrap().global.w_axis.x, 20.);
+    Transforms.undo(&mut w)?;
+    assert_eq!(w.get::<Node>(id).unwrap().global, Mat4::IDENTITY);
+    Transforms.begin_world(&mut w, &[id])?;
+    sample(&mut w, 2.)?;
+    sample(&mut w, 0.)?;
+    Transforms.finish_world(&mut w, false)?;
+    Transforms.redo(&mut w)?;
+    assert_eq!(w.get::<Node>(id).unwrap().global.w_axis.x, 20.);
+    Ok(())
+}
+#[test]
+fn world_pivot_two_roots() -> Result<()> {
+    let mut w = World::new();
+    let roots = [1., 3.].map(|x| {
+        w.spawn(node(None, Mat4::from_translation(Vec3::X * x)))
+            .id()
+    });
+    let delta = WorldEdit {
+        pivot: Some([2., 0., 0.]),
+        translation: Some([0., 1., 0.]),
+        rotate_deg: Some([0., 0., 90.]),
+        scale_by: Some([2., 1., 1.]),
+    }
+    .matrix()?;
+    Transforms.world_batch(&mut w, &roots, delta, |_, changed| {
+        assert_eq!(changed.len(), 2);
+        Ok(())
+    })?;
+    for (id, y) in roots.into_iter().zip([-1., 3.]) {
+        assert!(
+            w.get::<Node>(id)
+                .unwrap()
+                .global
+                .w_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(2., y, 0.), 1e-5)
+        );
+    }
+    assert_eq!(Transforms.undo(&mut w)?.len(), 2);
+    Ok(())
+}
+#[test]
+fn world_batch_atomic() -> Result<()> {
+    let mut w = World::new();
+    let a = w.spawn(node(None, Mat4::IDENTITY)).id();
+    let b = w.spawn(node(Some(a), Mat4::from_translation(Vec3::X))).id();
+    let parent = Mat4::from_scale(Vec3::new(2., 3., 4.));
+    let p = w.spawn(node(None, parent)).id();
+    let mut other = node(Some(p), Mat4::IDENTITY);
+    other.global = parent;
+    let c = w.spawn(other).id();
+    let ids = [b, a, c, b];
+    let delta = Mat4::from_translation(Vec3::Y);
+    let count = Transforms.world_batch(&mut w, &ids, delta, |_, changed| Ok(changed.len()))?;
+    assert_eq!(count, 3);
+    assert_eq!(
+        w.get::<Node>(b).unwrap().global.w_axis.truncate(),
+        Vec3::X + Vec3::Y
+    );
+    assert_eq!(w.get::<Node>(c).unwrap().global, delta * parent);
+    assert_eq!(Transforms.undo(&mut w)?.len(), 3);
+    assert_eq!(w.get::<Node>(c).unwrap().global, parent);
+    let mut calls = 0;
+    assert!(
+        Transforms
+            .world_batch(&mut w, &ids, delta, |_, _| {
+                calls += 1;
+                ensure!(calls > 1, "模拟同步失败");
+                Ok(())
+            })
+            .is_err()
+    );
+    assert_eq!(w.get::<Node>(a).unwrap().global, Mat4::IDENTITY);
+    assert_eq!(Transforms.redo(&mut w)?.len(), 3);
+    w.get_mut::<Node>(c).unwrap().local = Mat4::IDENTITY;
+    assert!(Transforms.undo(&mut w).is_err());
+    assert_eq!(w.get::<Node>(a).unwrap().global, delta);
+    Ok(())
+}
+#[test]
+fn reparent_world_and_history() -> Result<()> {
+    let mut w = World::new();
+    let mut m = Mat4::from_scale(Vec3::new(-2., 3., 4.));
+    m.y_axis.x = 0.5;
+    m.w_axis = Vec3::Y.extend(1.);
+    let a = w.spawn(node(None, m)).id();
+    let pose = Mat4::from_translation(Vec3::X);
+    let b = w.spawn(node(None, pose)).id();
+    let bad = w.spawn(node(None, Mat4::from_scale(Vec3::ZERO))).id();
+    assert!(Transforms.reparent(&mut w, b, Some(bad)).is_err());
+    Transforms.reparent(&mut w, b, Some(a))?;
+    let child = w.get::<Node>(b).unwrap();
+    assert_eq!(child.global, pose);
+    assert!((m * child.local).abs_diff_eq(pose, 1e-5));
+    assert!(Transforms.reparent(&mut w, a, Some(b)).is_err());
+    Transforms.undo(&mut w)?;
+    assert_eq!(w.get::<Node>(b).unwrap().local, pose);
+    Transforms.redo(&mut w)?;
+    assert_eq!(w.get::<Node>(b).unwrap().parent, Some(a));
+    Transforms.reparent(&mut w, b, None)?;
+    assert_eq!(w.get::<Node>(b).unwrap().local, pose);
+    Ok(())
+}
+#[test]
+fn rotate_scale_affine_origin() -> Result<()> {
+    let mut m = Mat4::from_scale(Vec3::new(-2., 3., 1.));
+    m.y_axis.x = 1.;
+    m.w_axis = Vec3::Z.extend(1.);
+    let mut edit = PoseEdit {
+        position: None,
+        rotate_deg: Some([0., 0., 90.]),
+        scale_by: Some([2., 3., 1.]),
+    };
+    let next = edit.matrix(m)?;
+    assert!(next.x_axis.truncate().abs_diff_eq(-Vec3::Y * 4., 1e-5));
+    assert!(
+        next.y_axis
+            .truncate()
+            .abs_diff_eq(Vec3::new(-9., 3., 0.), 1e-5)
+    );
+    assert_eq!(next.w_axis, m.w_axis);
+    edit.scale_by = Some([1., 0., 1.]);
+    assert!(edit.matrix(m).is_err());
+    Ok(())
+}
+fn node(parent: Option<Entity>, local: Mat4) -> Node {
+    Node {
+        parent,
+        local,
+        global: local,
+        source_index: 0,
+    }
+}
+#[test]
+fn concurrent_change_keeps_external_pose() -> Result<()> {
+    let mut w = World::new();
+    let id = w.spawn(node(None, Mat4::IDENTITY)).id();
+    Transforms.begin(&mut w, id)?;
+    let pose = Mat4::from_translation(Vec3::Y);
+    w.get_mut::<Node>(id).unwrap().local = pose;
+    assert!(Transforms.commit(&mut w).is_err());
+    assert!(Transforms.cancel(&mut w).is_err());
+    Transforms.invalidate_history(&mut w);
+    assert_eq!(w.get::<Node>(id).unwrap().local, pose);
+    Ok(())
+}
+#[test]
+fn plugin_drag_replay() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let ctx = Context::new();
+    let _handle = rt
+        .block_on(ctx.spawn(cordis::PreparedPlugin::from_input(TransformPlugin, ())))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let api = ctx.try_service::<Transforms>()?;
+    let mut w = World::new();
+    let root = w.spawn(node(None, Mat4::IDENTITY)).id();
+    let child = w
+        .spawn(node(Some(root), Mat4::from_translation(Vec3::Y)))
+        .id();
+    let sibling = w.spawn(node(None, Mat4::IDENTITY)).id();
+    api.begin(&mut w, root)?;
+    for i in 1..=20 {
+        assert_eq!(
+            api.translate_to(&mut w, Vec3::X * i as f32)?,
+            vec![root, child]
+        );
+    }
+    assert!(api.translate_to(&mut w, Vec3::X * 20.)?.is_empty());
+    api.commit(&mut w)?;
+    api.undo(&mut w)?;
+    assert_eq!(w.get::<Node>(child).unwrap().global.w_axis.y, 1.);
+    assert!(api.undo(&mut w).is_err());
+    api.redo(&mut w)?;
+    assert_eq!(w.get::<Node>(child).unwrap().global.w_axis.x, 20.);
+    assert_eq!(w.get::<Node>(sibling).unwrap().global, Mat4::IDENTITY);
+    Ok(())
+}
+#[test]
+fn cancel_preserves_basis_and_rejects_nan() -> Result<()> {
+    let mut w = World::new();
+    let basis = Mat4::from_scale(Vec3::new(-1., 2., 3.));
+    let id = w.spawn(node(None, basis)).id();
+    Transforms.begin(&mut w, id)?;
+    Transforms.translate_to(&mut w, Vec3::Z)?;
+    assert!(Transforms.translate_to(&mut w, Vec3::NAN).is_err());
+    assert_eq!(
+        w.get::<Node>(id).unwrap().local,
+        Mat4::from_translation(Vec3::Z) * basis
+    );
+    Transforms.cancel(&mut w)?;
+    assert_eq!(w.get::<Node>(id).unwrap().local, basis);
+    Ok(())
+}

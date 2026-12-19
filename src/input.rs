@@ -67,10 +67,6 @@ impl Input {
     pub fn new(bus: Arc<Commands>) -> Self {
         Self::with_settings(bus, Settings::load())
     }
-    #[cfg(test)]
-    pub(crate) fn isolated(bus: Arc<Commands>, path: std::path::PathBuf) -> Self {
-        Self::with_settings(bus, Settings::open(path))
-    }
     fn with_settings(bus: Arc<Commands>, settings: Settings) -> Self {
         let mut s = Self {
             changes: bus.subscribe(),
@@ -301,3 +297,7 @@ impl Input {
         Some((g.drag.clone()?, dx as f32, dy as f32))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/input/probe.rs"]
+mod input_probe;

@@ -1,5 +1,6 @@
 //! 个人配置只保存相对命令默认值的差异。命令卸载时保留个人选择，重装后再次生效。
 #[cfg(test)]
+#[path = "../../tests/unit/input/settings.rs"]
 mod tests;
 use super::*;
 use anyhow::{Context as _, Result, ensure};

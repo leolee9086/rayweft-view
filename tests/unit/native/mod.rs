@@ -1,0 +1,660 @@
+use super::*;
+fn decode(bytes: &[u8]) -> Result<Document> {
+    super::decode(
+        bytes,
+        &crate::texture_plugins::Catalog::discover().snapshot()?,
+    )
+}
+#[test]
+#[ignore = "需要硬件光追"]
+fn photometric_receiver_motion() -> Result<()> {
+    use crate::{
+        camera::Orbit,
+        trace::{Illumination, RigLight, Trace},
+        transforms::Transforms,
+    };
+    use glam::Vec3;
+    let header = serde_json::to_vec(&serde_json::json!({"nodes":[
+            {"name":"scene","matrix":Mat4::IDENTITY.to_cols_array(),"children":[1,2,5]},
+            {"name":"wall","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0},
+            {"name":"fixture","matrix":Mat4::IDENTITY.to_cols_array(),"children":[3,4]},
+            {"name":"shade","matrix":Mat4::from_scale_rotation_translation(Vec3::splat(0.035),glam::Quat::IDENTITY,Vec3::new(-0.5,0.4,0.4)).to_cols_array(),"mesh":0},
+            {"name":"bulb","matrix":Mat4::from_scale_rotation_translation(Vec3::splat(0.02),glam::Quat::IDENTITY,Vec3::new(-0.5,0.4,0.45)).to_cols_array(),"mesh":1},
+            {"name":"empty","matrix":Mat4::IDENTITY.to_cols_array()}],
+            "materials":[{"name":"diffuse","double":true,"color":[0.5,0.5,0.5,1]},{"name":"bulb","double":true,"color":[1,1,1,1]}],"images":0,"meshes":2}))?;
+    let mut buf = b"RWAS0001".to_vec();
+    buf.extend((header.len() as u64).to_le_bytes());
+    buf.extend(header);
+    for material in 0..2u32 {
+        buf.extend(bytemuck::cast_slice::<u32, u8>(&[1, material, 4, 6]));
+        buf.extend(bytemuck::cast_slice::<f32, u8>(&[
+            -2., -2., 0., 2., -2., 0., 2., 2., 0., -2., 2., 0.,
+        ]));
+        buf.extend(bytemuck::cast_slice::<[f32; 3], u8>(&[[0., 0., 1.]; 4]));
+        buf.extend([0u8; 32]);
+        buf.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2, 0, 2, 3]));
+    }
+    let mut doc = decode(&buf)?;
+    let mut native = doc.native_snapshot().unwrap();
+    native.set_surface(
+        1,
+        "bulb",
+        rayweft_material_api::Settings {
+            emission: [1., 0., 0.],
+            intensity: 2.,
+            double: true,
+            ..Default::default()
+        },
+    )?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rig.json");
+    std::fs::write(
+        dir.path().join("wall.ies"),
+        "IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 3 3 1 2 0 0 0\n1 1 10\n0 90 180\n0 90 180\n100 25 0 100 50 0 100 75 0\n",
+    )?;
+    std::fs::write(&path,serde_json::json!({"graph":[{"type":"PhotometricLight","profile":"wall.ies","translation":[-0.5,0,0.35],"intensity":0.01}]}).to_string())?;
+    let rig = crate::light_rig::Rig::open(&path, dir.path())?;
+    let cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.)
+        .look_at(Vec3::Z * 2., Vec3::ZERO)?
+        .with_vertical_fov(53.13)?;
+    let mut trace = Trace::open_lit(
+        crate::device::open(crate::device::Workload::Trace, None, |_| {})?,
+        &dir.path().join("wall.skp"),
+        cam,
+        [128, 128],
+        Some(&native),
+        Illumination::Rig(Arc::new(rig), 0.),
+    )?;
+    trace.attach_lights(&mut doc.world)?;
+    let w = &mut doc.world;
+    let id = w
+        .query_filtered::<bevy_ecs::entity::Entity, bevy_ecs::prelude::With<RigLight>>()
+        .single(w)?;
+    // 与视口命令共用保持世界位姿的挂接事务。
+    let rows = trace.transform_page(w, 0)?;
+    assert!(!rows.iter().any(|n| n.name.as_deref() == Some("empty")));
+    let group = rows
+        .iter()
+        .find(|n| n.name.as_deref() == Some("fixture"))
+        .unwrap();
+    assert_eq!(group.kind, "group");
+    trace.reparent_entity(
+        &Transforms,
+        w,
+        &id.to_bits().to_string(),
+        Some(&group.entity),
+    )?;
+    let children = |w: &mut bevy_ecs::world::World, trace: &Trace| -> Result<Vec<_>> {
+        Ok(trace
+            .transform_page(w, 0)?
+            .into_iter()
+            .filter(|n| n.parent.as_ref() == Some(&group.entity))
+            .collect())
+    };
+    let before = children(w, &trace)?;
+    assert_eq!(before.len(), 3);
+    // 投影视野宽 2m，左右落点分别是第 32 和 96 列。
+    let measure = |trace: &mut Trace| -> Result<[f32; 2]> {
+        for _ in 0..24 {
+            trace.core.render(1, |_, _| {});
+        }
+        let im = trace.snapshot()?;
+        Ok([32, 96].map(|cx| {
+            let mut sum = 0u32;
+            for y in 56..72 {
+                for x in cx - 8..cx + 8 {
+                    sum += im.get_pixel(x, y)[1] as u32;
+                }
+            }
+            sum as f32 / 256.
+        }))
+    };
+    let a = measure(&mut trace)?;
+    // 只滚转镜头，灯光、几何、眼点和目标点均相同；亮区应从左移至右。
+    let rolled = cam.with_pose(
+        cam.eye(),
+        glam::Quat::from_rotation_z(std::f32::consts::PI),
+        cam.distance(),
+    )?;
+    trace.update(rolled, [128, 128])?;
+    let upside = measure(&mut trace)?;
+    println!("camera roll before={a:?} after={upside:?}");
+    assert!(upside[1] > upside[0] * 4. && (a[0] - upside[1]).abs() < 5.);
+    trace.update(cam, [128, 128])?;
+    trace.attach_camera(w, cam)?;
+    let camera = trace
+        .transform_page(w, 0)?
+        .into_iter()
+        .find(|r| r.kind == "camera")
+        .unwrap();
+    let mut live = cam;
+    trace.edit_entity(
+        &Transforms,
+        w,
+        &camera.entity,
+        crate::transforms::PoseEdit {
+            position: None,
+            rotate_deg: Some([0., 0., 180.]),
+            scale_by: None,
+        },
+    )?;
+    assert!(trace.pull_camera(w, &mut live)?);
+    trace.update(live, [128, 128])?;
+    let image = measure(&mut trace)?;
+    assert!(image[1] > 4. * image[0]);
+    let ids = Transforms.undo(w)?;
+    trace.sync_transforms(w, &ids)?;
+    trace.pull_camera(w, &mut live)?;
+    trace.reparent_entity(&Transforms, w, &camera.entity, Some(&group.entity))?;
+    trace.translate_entity(&Transforms, w, &group.entity, [0.4, 0., 0.])?;
+    trace.pull_camera(w, &mut live)?;
+    assert!((live.eye().x - 0.4).abs() < 1e-5);
+    for _ in 0..5 {
+        live.pan(4., 0., 128.);
+        trace.navigation(&Transforms, w, live)?;
+    }
+    let ids = Transforms.undo(w)?;
+    trace.sync_transforms(w, &ids)?;
+    trace.pull_camera(w, &mut live)?;
+    assert!((live.eye().x - 0.4).abs() < 1e-5);
+    for _ in 0..2 {
+        let ids = Transforms.undo(w)?;
+        trace.sync_transforms(w, &ids)?;
+        trace.pull_camera(w, &mut live)?;
+    }
+    assert!(live.eye().abs_diff_eq(cam.eye(), 1e-5));
+    trace.update(live, [128, 128])?;
+    println!("ECS camera roll={image:?} follow + navigation undo ok");
+    let selection = [group.entity.clone(), id.to_bits().to_string()];
+    if std::env::var_os("RAYWEFT_MOTION_COST").is_some() {
+        use std::time::Instant;
+        trace.start_world_drag(&Transforms, w, &selection)?;
+        let mut commit = Vec::new();
+        let mut render = Vec::new();
+        for i in 1..=132 {
+            let x = (i % 60) as f32 / 60.;
+            let start = Instant::now();
+            assert_eq!(
+                trace.drag_world(&Transforms, w, [x, 0., 0.], None)?,
+                (3, false)
+            );
+            let submitted = start.elapsed();
+            trace.core.render(1, |_, _| {});
+            let _ = trace.snapshot()?;
+            if i > 12 {
+                commit.push(submitted.as_micros());
+                render.push((start.elapsed() - submitted).as_micros());
+            }
+        }
+        commit.sort_unstable();
+        render.sort_unstable();
+        println!(
+            "motion commit_us={}/{} render_readback_us={}/{}",
+            commit[60], commit[113], render[60], render[113]
+        );
+        trace.drag_world(&Transforms, w, [0.; 3], Some(false))?;
+    }
+    trace.start_world_drag(&Transforms, w, &selection)?;
+    assert_eq!(
+        trace.drag_world(&Transforms, w, [0.25, 0., 0.], None)?,
+        (3, false)
+    );
+    assert_eq!(
+        trace.drag_world(&Transforms, w, [0.; 3], Some(false))?,
+        (3, false)
+    );
+    trace.start_world_drag(&Transforms, w, &selection)?;
+    assert_eq!(
+        trace.drag_world(&Transforms, w, [0.5, 0., 0.], None)?,
+        (3, false)
+    );
+    let forward = trace.drag_world(&Transforms, w, [1., 0., 0.], Some(true))?;
+    let moved = children(w, &trace)?;
+    for old in &before {
+        let new = moved.iter().find(|n| n.entity == old.entity).unwrap();
+        assert_eq!(old.local_matrix, new.local_matrix);
+        assert_eq!(new.world_position[0], old.world_position[0] + 1.);
+    }
+    let b = measure(&mut trace)?;
+    let ids = Transforms.undo(w)?;
+    let reverse = trace.sync_transforms(w, &ids)?;
+    let restored = measure(&mut trace)?;
+    println!("IES receiver A={a:?} B={b:?} undo={restored:?} commits={forward:?}/{reverse:?}");
+    assert!(a[0] > a[1] + 20. && b[1] > b[0] + 20.);
+    assert!((0..2).all(|i| (a[i] - restored[i]).abs() < 5.));
+    assert_eq!([forward, reverse], [(3, false); 2]);
+    let after = children(w, &trace)?;
+    for old in before {
+        assert_eq!(
+            after
+                .iter()
+                .find(|n| n.entity == old.entity)
+                .unwrap()
+                .world_position,
+            old.world_position
+        );
+    }
+    // 光轴、位置保持原样；旋转半圈应交换 IES 两侧的远端响应。
+    let spin = trace.edit_entity(
+        &Transforms,
+        w,
+        &id.to_bits().to_string(),
+        crate::transforms::PoseEdit {
+            position: None,
+            rotate_deg: Some([0., 0., 180.]),
+            scale_by: Some([2., 3., 4.]),
+        },
+    )?;
+    let rotated = measure(&mut trace)?;
+    println!("IES half-turn={rotated:?} commit={spin:?}");
+    assert_eq!(spin, (1, false));
+    assert!(rotated[1] > a[1] + 8. && (rotated[1] - b[0]).abs() < 5.);
+    assert!((rotated[0] - a[0]).abs() < 5.);
+    // 撤销子灯旋转和初始重挂，确认脱离后可重做。
+    for _ in 0..2 {
+        let ids = Transforms.undo(w)?;
+        trace.sync_transforms(w, &ids)?;
+    }
+    assert_eq!(children(w, &trace)?.len(), 2);
+    let ids = Transforms.redo(w)?;
+    assert_eq!(trace.sync_transforms(w, &ids)?, (0, false));
+    assert_eq!(children(w, &trace)?.len(), 3);
+    // 移走组合仅剩的两个网格，确保单独的灯具仍可支撑祖先索引。
+    for row in children(w, &trace)?
+        .into_iter()
+        .filter(|row| row.kind == "mesh")
+    {
+        trace.reparent_entity(&Transforms, w, &row.entity, None)?;
+    }
+    let visible = |trace: &Trace, w: &mut bevy_ecs::world::World| -> Result<bool> {
+        Ok(trace
+            .transform_page(w, 0)?
+            .iter()
+            .any(|row| row.entity == group.entity))
+    };
+    assert!(visible(&trace, w)?);
+    trace.reparent_entity(&Transforms, w, &id.to_bits().to_string(), None)?;
+    assert!(!visible(&trace, w)?);
+    let ids = Transforms.undo(w)?;
+    trace.sync_transforms(w, &ids)?;
+    assert!(visible(&trace, w)?);
+    Ok(())
+}
+// 左侧斜灯板和右侧漫反射墙分区采样，避免只测到灯板本身。
+fn lamp_scene() -> Result<(
+    Document,
+    Snapshot,
+    crate::camera::Orbit,
+    crate::trace::Trace,
+)> {
+    use crate::{camera::Orbit, trace::Trace};
+    let header = serde_json::to_vec(
+        &serde_json::json!({"nodes":[{"name":"room","matrix":Mat4::IDENTITY.to_cols_array(),"children":[1,2]},{"name":"panel","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0},{"name":"receiver","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":1}],"materials":[{"name":"lamp","double":true,"color":[0.25,0.25,0.25,1]},{"name":"wall","double":true,"color":[0.45,0.45,0.45,1]}],"images":0,"meshes":2}),
+    )?;
+    let mut buf = b"RWAS0001".to_vec();
+    buf.extend((header.len() as u64).to_le_bytes());
+    buf.extend(header);
+    for (id, x, z, end, n) in [
+        (0, -1., 1., -0.4, [0.857, 0., 0.514]),
+        (1, -0.4, 0., 1., [0., 0., 1.]),
+    ] {
+        buf.extend(bytemuck::cast_slice::<u32, u8>(&[1, id, 4, 6]));
+        buf.extend(bytemuck::cast_slice::<f32, u8>(&[
+            x, -1., z, end, -1., 0., end, 1., 0., x, 1., z,
+        ]));
+        buf.extend(bytemuck::cast_slice::<[f32; 3], u8>(&[n; 4]));
+        buf.extend(bytemuck::cast_slice::<f32, u8>(&[
+            0., 0., 1., 0., 1., 1., 0., 1.,
+        ]));
+        buf.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2, 0, 2, 3]));
+    }
+    let mut doc = decode(&buf)?;
+    let mut native = doc.native_snapshot().unwrap();
+    native.set_surface(
+        0,
+        "lamp",
+        rayweft_material_api::Settings {
+            base: [0.25, 0.25, 0.25, 1.],
+            double: true,
+            rough: 0.8,
+            emission: [1., 0., 0.],
+            intensity: 12.,
+            ..Default::default()
+        },
+    )?;
+    let mut camera = Orbit::fit(glam::Vec3::splat(-1.), glam::Vec3::ONE, 1.);
+    camera.orient(0., 0.);
+    let t = Trace::open_lit(
+        crate::device::open(crate::device::Workload::Trace, None, |_| {})?,
+        std::path::Path::new("./corner.skp"),
+        camera,
+        [160, 160],
+        Some(&native),
+        crate::trace::Illumination::UniformSky(0.),
+    )?;
+    Ok((doc, native, camera, t))
+}
+
+// 每次都读同一块接收墙。该区域没有相机直见的发射三角形。
+const WALL_X: usize = 79;
+
+// 按同一顺序保留 10 × 40 个线性红通道样本，便于逐像素比较相邻帧。
+fn region_red(rgb: &[f32], start: usize) -> [f32; 400] {
+    std::array::from_fn(|i| rgb[3 * ((60 + i / 10) * 160 + start + i % 10)])
+}
+
+fn lamp_regions(rgb: &[f32]) -> [f32; 2] {
+    [44, WALL_X].map(|start| region_red(rgb, start).iter().sum::<f32>() / 400.)
+}
+
+mod animated_emission;
+
+#[test]
+#[ignore = "需要硬件光追"]
+fn emission_receiver() -> Result<()> {
+    use crate::{materials::Bridge, trace::Trace};
+    use rayweft_material_api::{Edit, MaterialService};
+    let (mut doc, native, camera, mut t) = lamp_scene()?;
+    // 仅有几何灯板。读曝光前线性 HDR，避开灯板与接收墙的接缝。
+    // 诊断只改变最后一次撤销的历史标志；对照两次运行保持相同帧序。
+    let probe = std::env::var("RAYWEFT_EMISSION_PROBE").ok();
+    let measure = |t: &mut Trace| -> Result<[f32; 2]> {
+        let mut last = [0.; 2];
+        let mut tail = 0.;
+        let mut curve = Vec::new();
+        for frame in 1..=48 {
+            let reuse = t.core.light_reuse;
+            if frame == 1 && probe.as_deref() == Some("one-frame") {
+                t.core.light_reuse = false;
+            }
+            t.core.render(1, |_, _| {});
+            t.core.light_reuse = reuse;
+            let checkpoint = matches!(frame, 1 | 4 | 16 | 32 | 48);
+            if frame != 48 && (probe.is_none() || (!checkpoint && frame <= 32)) {
+                continue;
+            }
+            let rgb = t.core.read_hdr()?;
+            last = lamp_regions(&rgb);
+            if checkpoint {
+                curve.push(last[1]);
+            }
+            if frame > 32 {
+                tail += last[1];
+            }
+        }
+        if probe.is_some() {
+            println!("wall@1/4/16/32/48 {curve:?} mean33-48={:.6}", tail / 16.);
+        }
+        Ok(last)
+    };
+    let initial = measure(&mut t)?;
+    let b = Bridge::default();
+    b.start(1, &mut doc.world, &mut t)?;
+    let mut r = b.snapshot().unwrap().entries[0].recipe.clone();
+    r.settings.emission = [1., 0., 0.];
+    let mut samples = vec![];
+    for power in [0., 6., 12., 0.] {
+        r.settings.intensity = power;
+        b.execute(
+            1,
+            &mut doc.world,
+            &mut t,
+            Edit::Replace(0, Box::new(r.clone())),
+        )?;
+        samples.push(measure(&mut t)?);
+    }
+    let path = std::path::Path::new("./corner.skp");
+    t.reopen_lit(
+        path,
+        camera,
+        [160, 160],
+        Some(&native),
+        crate::trace::Illumination::UniformSky(0.),
+    )?;
+    let reopened = measure(&mut t)?;
+    println!(
+        "linear red [lamp,wall] initial={initial:?} dynamic 0/6/12/0={samples:?} reopened={reopened:?}"
+    );
+    for k in 0..2 {
+        let reference = samples[2][k];
+        assert!(reference > 1e-4);
+        assert!(samples[0][k].abs() < reference * 0.01 && samples[3][k].abs() < reference * 0.01);
+        assert!((samples[1][k] / reference - 0.5).abs() < 0.05);
+        for value in [initial[k], reopened[k]] {
+            assert!((value / reference - 1.).abs() < 0.08);
+        }
+    }
+    // 单独移动灯板，墙与机位不动；沿 Y 压缩，发光面积减为四分之一。
+    use crate::transforms::{PoseEdit, Transforms};
+    let entity = t
+        .transform_page(&mut doc.world, 0)?
+        .into_iter()
+        .find(|v| v.name.as_deref() == Some("panel"))
+        .unwrap()
+        .entity;
+    let mut states = Vec::new();
+    let mut references = Vec::new();
+    for edit in [
+        Some(PoseEdit {
+            position: Some([-1., 0., 0.]),
+            rotate_deg: None,
+            scale_by: None,
+        }),
+        None,
+        Some(PoseEdit {
+            position: None,
+            rotate_deg: None,
+            scale_by: Some([1., 0.25, 1.]),
+        }),
+        None,
+    ] {
+        let status = if let Some(edit) = edit {
+            t.edit_entity(&Transforms, &mut doc.world, &entity, edit)?
+        } else {
+            let ids = Transforms.undo(&mut doc.world)?;
+            t.sync_transforms(&doc.world, &ids)?
+        };
+        if states.len() == 3 && probe.as_deref() == Some("reset") {
+            t.core.reset_history();
+        }
+        if states.len() == 3
+            && let Some(mode @ ("no-reuse" | "no-light" | "no-indirect")) = probe.as_deref()
+        {
+            println!(
+                "before: light_reuse={}, indirect_reuse={}",
+                t.core.light_reuse, t.core.indirect_reuse
+            );
+            if mode != "no-indirect" {
+                t.core.light_reuse = false;
+            }
+            if mode != "no-light" {
+                t.core.indirect_reuse = false;
+            }
+        }
+        let live = measure(&mut t)?;
+        if edit.is_some() {
+            // 保留现场的连贯编辑历史；动态序列结束后才重建参考场景。
+            let mut snapshot = doc.native_snapshot().unwrap();
+            snapshot.surfaces = native.surfaces.clone();
+            references.push(snapshot);
+        }
+        states.push((status, live));
+    }
+    println!("panel move,undo,quarter,undo: {states:?}");
+    // 旧直接光历史跨越面积突变时，撤销后第 48 帧仍偏暗约 4%。
+    assert!((states[3].1[1] / reopened[1] - 1.).abs() < 0.025);
+    for (reference, (_, live)) in references.iter().zip(states.iter().step_by(2)) {
+        t.reopen_lit(
+            path,
+            camera,
+            [160, 160],
+            Some(reference),
+            crate::trace::Illumination::UniformSky(0.),
+        )?;
+        let fresh = measure(&mut t)?;
+        println!(
+            "fresh={fresh:?} wall_delta={:.3}%",
+            100. * (live[1] / fresh[1] - 1.)
+        );
+        assert!((live[1] / fresh[1] - 1.).abs() < 0.08);
+    }
+    for (i, (status, live)) in states.iter().enumerate() {
+        assert_eq!(*status, (1, false));
+        if i % 2 == 0 {
+            assert!(live[1] < reopened[1] * 0.75 && live[1] > 0.);
+        } else {
+            assert!((live[1] / reopened[1] - 1.).abs() < 0.08);
+        }
+    }
+    Ok(())
+}
+fn fixture() -> Vec<u8> {
+    let header=serde_json::to_vec(&serde_json::json!({"nodes":[{"name":"root","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0,"children":[1]},{"name":"child","matrix":Mat4::from_translation(glam::Vec3::X).to_cols_array(),"mesh":0}],"materials":[{"name":"m","double":true,"color":[1,1,1,1]}],"images":0,"meshes":1})).unwrap();
+    let mut bytes = b"RWAS0001".to_vec();
+    bytes.extend((header.len() as u64).to_le_bytes());
+    bytes.extend(header);
+    bytes.extend(bytemuck::cast_slice::<u32, u8>(&[1, 0, 3, 3]));
+    bytes.extend(bytemuck::cast_slice::<f32, u8>(&[
+        0., 0., 0., 1., 0., 0., 0., 1., 0.,
+    ]));
+    bytes.extend([0u8; 60]);
+    bytes.extend(bytemuck::cast_slice::<u32, u8>(&[0, 1, 2]));
+    bytes
+}
+#[test]
+fn plugin_policy_does_not_invalidate_native_cache() -> Result<()> {
+    let mut bytes = fixture();
+    let slot = bytes
+        .windows(10)
+        .position(|s| s == br#""images":0"#)
+        .unwrap();
+    bytes[slot + 9] = b'1';
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png)?;
+    bytes.extend((png.get_ref().len() as u64).to_le_bytes());
+    bytes.extend(png.into_inner());
+    let catalog = crate::texture_plugins::Catalog::from_plugins(
+        inventory::iter::<crate::texture_plugins::Plugin>,
+    )?;
+    let old = catalog.snapshot()?;
+    catalog.set_enabled("image/png", false)?;
+    let err = super::decode(&bytes, &catalog.snapshot()?)
+        .err()
+        .context("禁用开关失效")?;
+    assert!(err.is::<TextureError>() && format!("{err:#}").contains("已禁用"));
+    assert!(!catalog.active("image/png"));
+    assert_eq!(super::decode(&bytes, &old)?.images.len(), 1);
+    assert!(catalog.active("image/png"));
+    Ok(())
+}
+#[test]
+fn standard_roundtrip() -> Result<()> {
+    use crate::{
+        archive::{Contents, Export, Usd, load_material},
+        import::ModelFormat,
+    };
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let path = dir.path().join("材质.mtlx");
+    let mut r = rayweft_material_api::Recipe::default();
+    r.settings.degrees = 27.;
+    r.settings.intensity = 22.;
+    r.settings.repeat = [4., 5.];
+    let image = Arc::new(image::RgbaImage::from_pixel(
+        2,
+        3,
+        image::Rgba([10, 20, 30, 40]),
+    ));
+    r.maps.fill(Some(image.clone()));
+    let contents = Contents {
+        enabled: true,
+        items: vec![(0, "墙面".into(), r.clone())],
+    };
+    let mut doc = decode(&fixture())?;
+    let mat = Export::capture(&mut doc.world, contents.clone(), false)?;
+    mat.save(&path)?;
+    assert!(mat.save(&path).is_err());
+    let restored = load_material(&path)?;
+    assert_eq!(restored.settings, r.settings);
+    assert_eq!(restored.maps[7].as_ref(), Some(&image));
+    assert!(Arc::ptr_eq(
+        restored.maps[0].as_ref().unwrap(),
+        restored.maps[7].as_ref().unwrap()
+    ));
+    let model = Export::capture(&mut doc.world, contents, true)?;
+    for ext in ["usda", "usd", "usdc", "usdz"] {
+        let p = dir.path().join(format!("场景.{ext}"));
+        model.save(&p)?;
+        let mut reopened = Usd.open(&p)?;
+        let data = reopened.extract()?;
+        assert_eq!(data.transforms.len(), 2);
+        assert_eq!(data.vertices.len(), 3);
+        let result = &reopened.world.resource::<Contents>().items[0].2;
+        assert_eq!(result.settings, r.settings);
+        assert_eq!(result.maps, r.maps);
+        assert!(Arc::ptr_eq(
+            reopened.images[&0].pixels(),
+            result.maps[0].as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            result.maps[0].as_ref().unwrap(),
+            result.maps[7].as_ref().unwrap()
+        ));
+    }
+    if let Some(dst) = std::env::var_os("RAYWEFT_TEST_EXPORT_DIR") {
+        std::fs::rename(dir.path(), dst)?;
+    }
+    Ok(())
+}
+#[test]
+fn shared_instances_move_independently() -> Result<()> {
+    let mut doc = decode(&fixture())?;
+    let snap = doc.native_snapshot().unwrap();
+    let mut target = threert_render::world::World::default();
+    crate::trace::populate(&mut target, &snap)?;
+    target.take_changes();
+    let id = *snap
+        .bindings
+        .objects
+        .iter()
+        .find(|(_, i)| **i == 1)
+        .unwrap()
+        .0;
+    let other = target.objects[&4].matrix;
+    let initial = target.objects[&5].matrix;
+    let api = crate::transforms::Transforms;
+    api.begin(&mut doc.world, id)?;
+    let mut changed = api.translate_to(&mut doc.world, glam::Vec3::new(3., 2., 1.))?;
+    api.commit(&mut doc.world)?;
+    changed.push(id);
+    assert_eq!(snap.bindings.stage(&doc.world, &changed, &mut target)?, 1);
+    assert_ne!(target.objects[&5].matrix, initial);
+    assert_eq!(target.objects[&4].matrix, other);
+    assert_eq!(snap.bindings.stage(&doc.world, &changed, &mut target)?, 0);
+    assert!(
+        snap.bindings
+            .stage(&decode(&fixture())?.world, &changed, &mut target)
+            .is_err()
+    );
+    let ids = api.undo(&mut doc.world)?;
+    snap.bindings.stage(&doc.world, &ids, &mut target)?;
+    assert_eq!(target.objects[&5].matrix, initial);
+    Ok(())
+}
+#[test]
+fn shared_mesh_survives_extraction() {
+    let mut doc = decode(&fixture()).unwrap();
+    let snap = doc.native_snapshot().unwrap();
+    let a = &snap.instances;
+    assert_eq!(a.len(), 2);
+    assert!(Arc::ptr_eq(&a[0].0.0, &a[1].0.0));
+    assert_eq!(doc.extract().unwrap().triangles, 2);
+    assert!(doc.render_asset.is_none());
+}
+#[test]
+fn malformed_stream_rejected() {
+    let mut data = fixture();
+    assert!(decode(&data[..data.len() - 1]).is_err());
+    *data.last_mut().unwrap() = 1;
+    assert!(decode(&data).is_err());
+    assert!(decode(b"glTF0000").is_err());
+}

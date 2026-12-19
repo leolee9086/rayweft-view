@@ -40,17 +40,11 @@ pub struct Editor {
     pub deferred_cancel: bool,
     drag: Option<(usize, f32)>,
     last_offset: Option<[f32; 3]>,
-    #[cfg(test)]
-    drag_rect: Option<egui::Rect>,
     marked: std::collections::BTreeSet<String>,
     shift: [f32; 3],
     pivot: [f32; 3],
     turn: [f32; 3],
     factors: Option<[f32; 3]>,
-    #[cfg(test)]
-    apply_rect: Option<egui::Rect>,
-    #[cfg(test)]
-    redo_rect: Option<egui::Rect>,
     pub open: bool,
     pub refresh: bool,
     pub pending: Option<Action>,
@@ -161,10 +155,6 @@ impl Editor {
                                         .sense(egui::Sense::drag()),
                                 )
                                 .on_hover_text("沿世界轴左右拖动，1 点 = 1 cm；松开提交");
-                            #[cfg(test)]
-                            if axis == 0 {
-                                self.drag_rect = Some(r.rect);
-                            }
                             if r.drag_started()
                                 && let Some(origin) = ctx.input(|i| i.pointer.press_origin())
                             {
@@ -297,10 +287,6 @@ impl Editor {
                                 || self.scale != [1.; 3],
                             egui::Button::new("应用变换"),
                         );
-                        #[cfg(test)]
-                        {
-                            self.apply_rect = Some(apply.rect);
-                        }
                         if apply.clicked() {
                             self.pending = Some(Action::Apply(
                                 row.entity.clone(),
@@ -325,10 +311,6 @@ impl Editor {
                         self.pending = Some(Action::History(false));
                     }
                     let redo = ui.button("重做");
-                    #[cfg(test)]
-                    {
-                        self.redo_rect = Some(redo.rect);
-                    }
                     if redo.clicked() {
                         self.pending = Some(Action::History(true));
                     }
@@ -364,153 +346,5 @@ impl Editor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn sampling_preserves_numeric_draft() -> anyhow::Result<()> {
-        use rayweft_view::transforms::{Transforms, modifiers::Modifiers};
-        let mut w = bevy_ecs::world::World::new();
-        let id = Transforms.group(&mut w, None, "书房")?;
-        let mut editor = Editor::default();
-        editor.load(Transforms.transform_row(&w, id));
-        editor.rotation = [0., 45., 0.];
-        editor.scale = [1., 2., 1.];
-        w.get_mut::<rayweft_view::scene::Node>(id).unwrap().global =
-            glam::Mat4::from_translation(glam::Vec3::Y);
-        editor.sync_modifiers(&Modifiers::default(), &w, Some(id));
-        assert_eq!(editor.row.unwrap().world_position, [0., 1., 0.]);
-        assert_eq!(editor.rotation, [0., 45., 0.]);
-        assert_eq!(editor.scale, [1., 2., 1.]);
-        Ok(())
-    }
-
-    #[test]
-    fn empty_selection_redoes_after_forgetting_a_light() {
-        use bevy_ecs::world::World;
-        let id = World::new().spawn_empty().id();
-        let key = id.to_bits().to_string();
-        let mut editor = Editor {
-            open: true,
-            marked: [key.clone(), "other".into()].into(),
-            target: Some((key.clone(), "配光灯".into())),
-            ..Default::default()
-        };
-        editor.load(Some(TransformRow {
-            parent: None,
-            entity: key,
-            name: None,
-            kind: "light",
-            position: [0.; 3],
-            world_position: [0.; 3],
-            local_matrix: glam::Mat4::IDENTITY.to_cols_array(),
-        }));
-        editor.forget(id);
-        assert!(editor.row.is_none() && editor.target.is_none());
-        assert_eq!(editor.marked, ["other".into()].into());
-        let ctx = egui::Context::default();
-        let frame = |editor: &mut Editor, events| {
-            let _ = ctx.run_ui(
-                egui::RawInput {
-                    events,
-                    ..Default::default()
-                },
-                |root| editor.show(root),
-            );
-        };
-        frame(&mut editor, vec![]);
-        frame(&mut editor, vec![]);
-        let pos = editor.redo_rect.unwrap().center();
-        for pressed in [true, false] {
-            frame(
-                &mut editor,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
-        }
-        assert!(matches!(editor.pending, Some(Action::History(true))));
-    }
-    #[test]
-    fn numeric_panel_emits_only_on_apply() {
-        let mut editor = Editor {
-            open: true,
-            ..Default::default()
-        };
-        editor.load(Some(TransformRow {
-            parent: None,
-            entity: "41".into(),
-            name: None,
-            kind: "light",
-            position: [0.; 3],
-            world_position: [0.; 3],
-            local_matrix: glam::Mat4::IDENTITY.to_cols_array(),
-        }));
-        editor.position = [1., 2., 3.];
-        let ctx = egui::Context::default();
-        let frame = |editor: &mut Editor, events| {
-            let _ = ctx.run_ui(
-                egui::RawInput {
-                    events,
-                    ..Default::default()
-                },
-                |root| editor.show(root),
-            );
-        };
-        frame(&mut editor, vec![]);
-        frame(&mut editor, vec![]);
-        assert!(editor.pending.is_none());
-        let pos = editor.apply_rect.unwrap().center();
-        for pressed in [true, false] {
-            frame(
-                &mut editor,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
-        }
-        let Some(Action::Apply(entity, position)) = editor.pending.take() else {
-            panic!("未生成位置命令")
-        };
-        assert_eq!(entity, "41");
-        assert_eq!(position.position, Some([1., 2., 3.]));
-        let start = editor.drag_rect.unwrap().center();
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            pressed,
-            button: egui::PointerButton::Primary,
-            modifiers: Default::default(),
-        };
-        frame(
-            &mut editor,
-            vec![egui::Event::PointerMoved(start), button(start, true)],
-        );
-        frame(
-            &mut editor,
-            vec![egui::Event::PointerMoved(start + egui::vec2(20., 0.))],
-        );
-        assert!(matches!(editor.pending.take(),Some(Action::StartDrag(ids,_,None)) if ids==["41"]));
-        let end = start + egui::vec2(50., 0.);
-        frame(&mut editor, vec![egui::Event::PointerMoved(end)]);
-        assert!(matches!(
-            editor.pending.take(),
-            Some(Action::Drag([0.5, 0., 0.], None))
-        ));
-        frame(&mut editor, vec![button(end, false)]);
-        assert!(matches!(
-            editor.pending.take(),
-            Some(Action::Drag([0.5, 0., 0.], Some(true)))
-        ));
-    }
-}
+#[path = "../tests/unit/transform_panel.rs"]
+mod tests;

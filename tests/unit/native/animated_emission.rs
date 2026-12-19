@@ -1,4 +1,5 @@
 //! 连续移动自发光灯板。读出的是接收墙上的线性红通道，不是灯板本身或显示映射后的截图。
+
 use super::{WALL_X, lamp_regions, lamp_scene, region_red};
 use anyhow::{Context, Result, ensure};
 
