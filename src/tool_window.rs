@@ -13,7 +13,7 @@ impl ToolWindow {
     pub fn new(el: &ActiveEventLoop, v: &Viewport, title: &str) -> Result<Self> {
         let window = Arc::new(
             el.create_window(
-                crate::window_group::attributes(title)
+                crate::window_group::tool_attributes(title)
                     .with_inner_size(winit::dpi::LogicalSize::new(410., 660.)),
             )?,
         );

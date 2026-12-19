@@ -41,6 +41,12 @@ pub fn attributes(title: &str) -> WindowAttributes {
     attrs
 }
 
+/// 只是展开辅助窗口时保持视口焦点，否则同一命令刚开启的吸管、
+/// 正在拖动的手柄都会收到失焦取消。用户主动点入工具窗仍然正常切换焦点。
+pub fn tool_attributes(title: &str) -> WindowAttributes {
+    attributes(title).with_active(false)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/window_group.rs"]
 mod tests;

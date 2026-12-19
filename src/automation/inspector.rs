@@ -2,6 +2,22 @@ use super::*;
 use crate::{MaterialEdit, input::Input};
 use rayweft_material_api::MaterialService;
 use winit::dpi::PhysicalPosition;
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Panel {
+    open: bool,
+    picking: bool,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Pointer {
+    x: u32,
+    y: u32,
+    sample: bool,
+    #[serde(default)]
+    paint: bool,
+}
+
 const BOTH: Scope = Scope::modes("吸管 / 油漆桶", &["material.sample", "material.paint"]);
 const SAMPLE: Scope = Scope::modes("材质吸管", &["material.sample"]);
 const PAINT: Scope = Scope::modes("油漆桶", &["material.paint"]);
@@ -18,6 +34,19 @@ pub(crate) fn mode(input: &Input) -> &'static str {
     }
 }
 impl App {
+    /// 工具窗关掉时保留选材；卸载时还要清掉尚未创建窗口的打开请求。
+    pub(crate) fn sync_material_window(&mut self, mounted: bool) {
+        let Some(v) = &mut self.view else { return };
+        let Some(p) = &mut v.panel else { return };
+        if !mounted && p.material.open {
+            p.material.open = false;
+            p.material.release_textures();
+            v.window.request_redraw();
+        } else if !p.material.open && self.windows.open(PANEL.key) {
+            p.material.release_textures();
+        }
+    }
+
     pub(crate) fn material_at(
         &mut self,
         pos: PhysicalPosition<f64>,
@@ -86,7 +115,45 @@ impl App {
         }
     }
 }
+// 注册项和按键共用检查器的 Cordis 生命周期。关闭窗口只释放界面资源，
+// 卸载贡献者才撤回窗口入口，不影响当前文档上的材质覆盖或编辑历史。
+const PANEL: crate::panel_host::Spec = crate::panel_host::Spec {
+    key: "material",
+    title: "材质调节",
+    visible: |app| {
+        app.view
+            .as_ref()
+            .and_then(|v| v.panel.as_ref())
+            .is_some_and(|p| p.material.open)
+    },
+    toggle: |app, open| {
+        if let Some(p) = app.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            p.material.open = open;
+            if !open {
+                p.material.cancel();
+            }
+        }
+    },
+    show: |a, ui| {
+        if let Some(v) = &mut a.view
+            && let Some(p) = &mut v.panel
+        {
+            let before = p.material.picking;
+            if let Some(client) = a.materials.panel.as_deref().filter(|_| v.trace.is_some()) {
+                p.material.show(ui, client, v.enabled);
+            } else {
+                ui.label("当前场景尚无可用的材质绑定");
+            }
+            if before != p.material.picking || !p.material.open {
+                v.window.request_redraw();
+            }
+        }
+    },
+};
+
 pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    ctx.try_service::<crate::panel_host::Panels>()?
+        .register(ctx, PANEL)?;
     Binding::state(
         "临时切换油漆桶",
         BOTH,
@@ -121,35 +188,6 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         },
     )
     .mount(ctx, bus, CANCEL)?;
-    let h = host.clone();
-    bus.register(
-        ctx,
-        "material_history",
-        "撤销材质编辑，redo=true 重做。返回时已提交到当前文档。",
-        SHARED,
-        move |p: Replay| {
-            let h = h.clone();
-            async move {
-                h.ask(move |app| {
-                    let m = app.active.as_mut().context("等待模型")?;
-                    ensure!(p.document == m.id, "文档已切换");
-                    let v = app.view.as_mut().context("等待窗口")?;
-                    let b = app.materials.bridge.as_ref().context("材质服务未启用")?;
-                    b.execute(
-                        m.id,
-                        &mut m._document.world,
-                        v.trace.as_mut().context("等待材质就绪")?,
-                        if p.redo { Edit::Redo } else { Edit::Undo },
-                    )?;
-                    v.invalidate();
-                    v.window.request_redraw();
-                    app.windows.refresh("material");
-                    Ok(Output::Json(json!({"document":p.document,"redo":p.redo})))
-                })
-                .await
-            }
-        },
-    )?;
     let h = host.clone();
     bus.register(
         ctx,

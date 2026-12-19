@@ -8,13 +8,14 @@ use crate::input::{Binding,Scope,Trigger,key,mouse};
 use winit::{event::MouseButton as M,keyboard::KeyCode as K};
 mod documents;
 mod lights;
+mod material;
 mod modifiers;
 pub(crate) use modifiers::stop as stop_animation;
 use super::{App, Message};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, FiberHandle, Plugin, PreparedPlugin};
 use cordis_commands::{CommandPlugin, Commands, Output, Source};
-use rayweft_material_api::{Edit, Materials};
+use rayweft_material_api::Edit;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -22,21 +23,20 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
 pub(super) type Dispatch = Box<dyn FnOnce(&mut App) + Send>;
+// 组合根提供事件线程投递端。命令只接触一次性的工作项，不依赖原生事件循环。
 #[derive(Clone)]
-struct Main(EventLoopProxy<Message>);
+struct Main(Arc<dyn Fn(Dispatch) -> Result<()> + Send + Sync>);
 impl Main {
     async fn ask<T: Send + 'static>(
         &self,
         run: impl FnOnce(&mut App) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (tx, rx) = oneshot::channel();
-        self.0
-            .send_event(Message::Execute(Box::new(move |app| {
-                if !tx.is_closed() {
-                    let _ = tx.send(run(app));
-                }
-            })))
-            .map_err(|_| anyhow::anyhow!("窗口已关闭"))?;
+        (self.0)(Box::new(move |app| {
+            if !tx.is_closed() {
+                let _ = tx.send(run(app));
+            }
+        }))?;
         tokio::time::timeout(std::time::Duration::from_secs(20), rx)
             .await
             .context("窗口响应超时")??
@@ -56,28 +56,6 @@ struct Capture {
 struct Orbit {
     dx: f32,
     dy: f32,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Panel {
-    open: bool,
-    picking: bool,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Pointer {
-    x: u32,
-    y: u32,
-    sample: bool,
-    #[serde(default)] paint:bool,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Light {
-    document: u64,
-    index: usize,
-    color: [f32; 3],
-    intensity: f32,
 }
 // 相同装配模板，不同 Fiber。任一贡献者卸载都只影响自己的命令。
 pub(super) struct Provider<T>(pub(super) fn(&Context, &Arc<Commands>, &T) -> Result<()>);
@@ -298,7 +276,8 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             async move {
                 h.ask(|app|{
         let view=app.view.as_ref();
-        let panel=view.and_then(|v|v.panel.as_ref());
+        let panel=view.and_then(|v|v.panel.as_ref())
+            .filter(|_|app.windows.registered("material"));
         let size=view.map(|v|v.window.inner_size());
         let state=panel.map(|p|json!({
             "open":p.material.open,"selected":p.material.selected,
@@ -863,10 +842,7 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                             }
                             let ui = Some((
                                 app.lighting.as_ref(),
-                                app.materials
-                                    .panel
-                                    .as_deref()
-                                    .filter(|_| view.trace.is_some()),
+                                app.windows.registered("material"),
                             ));
                             view.capture_frame(&camera, ui)
                         })
@@ -883,65 +859,45 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     }
     Ok(())
 }
-fn material(ctx: &Context, bus: &Arc<Commands>, api: &Arc<Materials>) -> Result<()> {
-    let a = api.clone();
-    bus.register(
-        ctx,
-        "material_list",
-        "列出当前材质和参数",
-        SHARED,
-        move |_: Empty| {
-            let a = a.clone();
-            async move {
-                let layer = a.snapshot().context("等待材质")?;
-                let items = layer
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(index, e)| {
-                        json!({
-                            "index":index,"name":e.name,"settings":e.recipe.settings
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                Ok(Output::Json(
-                    json!({"document":layer.document,"enabled":layer.enabled,"items":items}),
-                ))
-            }
-        },
-    )?;
-    let a = api.clone();
-    bus.register(
-        ctx,
-        "material_emission",
-        "提交线性 RGB 发光颜色和强度，0 关闭",
-        SHARED,
-        move |p: Light| {
-            let a = a.clone();
-            async move {
-                let layer = a.snapshot().context("等待材质")?;
-                ensure!(
-                    layer.document == p.document && layer.enabled,
-                    "文档已变更或覆盖已关闭"
-                );
-                ensure!(
-                    p.color.iter().all(|v| (0.0..=1.).contains(v))
-                        && (0.0..=1e6).contains(&p.intensity),
-                    "发光参数越界"
-                );
-                layer.entries.get(p.index).context("材质不存在")?;
-                a.submit(p.document, Edit::Emission(p.index, p.color, p.intensity))?;
-                Ok(Output::Json(json!({"queued":true})))
-            }
-        },
-    )
+/// 按组合根已经取得的服务装配，不再由各命令重新解释环境变量。
+/// 先装编辑器，再装可选检查器；逆序释放时关闭界面不会撤回编辑命令。
+async fn install_materials(
+    ctx: &Context,
+    bus: &Arc<Commands>,
+    host: &Main,
+    services: &crate::MaterialServices,
+) -> Result<Vec<FiberHandle>> {
+    if services.bridge.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut handles = vec![
+        ctx.spawn(PreparedPlugin::from_input(
+            Provider(material::register),
+            (bus.clone(), host.clone()),
+        ))
+        .await?,
+    ];
+    if services.panel.is_some() {
+        handles.push(
+            ctx.spawn(PreparedPlugin::from_input(
+                Provider(inspector::register),
+                (bus.clone(), host.clone()),
+            ))
+            .await?,
+        );
+    }
+    Ok(handles)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/automation/material.rs"]
+mod material_tests;
+
 pub(super) async fn install(
     ctx: &Context,
     proxy: EventLoopProxy<Message>,
     stdio: bool,
-    materials: bool,
-    panel: bool,
+    materials: &crate::MaterialServices,
 ) -> Result<Vec<FiberHandle>> {
     let mut handles = vec![
         ctx.spawn(PreparedPlugin::from_input(CommandPlugin, ()))
@@ -993,7 +949,13 @@ pub(super) async fn install(
         ))
         .await?,
     );
-    let mut providers = vec![
+    let events = proxy.clone();
+    let main = Main(Arc::new(move |dispatch| {
+        events
+            .send_event(Message::Execute(dispatch))
+            .map_err(|_| anyhow::anyhow!("窗口已关闭"))
+    }));
+    let providers = [
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
         sky::register,
         hierarchy,
@@ -1008,14 +970,11 @@ pub(super) async fn install(
         navigation::register,
         capture,
     ];
-    if panel {
-        providers.push(inspector::register);
-    }
     for register in providers {
         handles.push(
             ctx.spawn(PreparedPlugin::from_input(
                 Provider(register),
-                (bus.clone(), Main(proxy.clone())),
+                (bus.clone(), main.clone()),
             ))
             .await?,
         );
@@ -1023,19 +982,11 @@ pub(super) async fn install(
     handles.push(
         ctx.spawn(PreparedPlugin::from_input(
             Provider(lights::register),
-            (bus.clone(), documents::Documents::new(Main(proxy.clone()))),
+            (bus.clone(), documents::Documents::new(main.clone())),
         ))
         .await?,
     );
-    if materials {
-        handles.push(
-            ctx.spawn(PreparedPlugin::from_input(
-                Provider(material),
-                (bus.clone(), ctx.try_service::<Materials>()?),
-            ))
-            .await?,
-        );
-    }
+    handles.extend(install_materials(ctx, &bus, &main, materials).await?);
     if stdio {
         handles.push(
             ctx.spawn(PreparedPlugin::from_input(

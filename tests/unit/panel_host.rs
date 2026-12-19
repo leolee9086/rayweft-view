@@ -20,7 +20,6 @@ fn panels_follow_cordis_lifetime() -> Result<()> {
     let expected = [
         "browser",
         "environment",
-        "material",
         "photo",
         "plugins",
         "properties",

@@ -2,7 +2,33 @@
 
 界面：在视口或实体树选中节点后，可在独立原生窗口「实体属性」编辑属性，填写局部绝对位置（米）、旋转增量（度）和缩放倍率，点击「应用变换」。一次撤销恢复整组参数。面板和 MCP 共用文档历史。
 
-窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境、`shortcuts` 快捷键与鼠标。主窗口仍负责视口操纵器和材质吸管。
+窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。默认键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境、`shortcuts` 快捷键与鼠标。主窗口仍负责视口操纵器和材质吸管。
+
+## Alpha 93：无检查器时回放材质历史
+
+`viewer_panels {}` 只列出已挂载的窗口。运行前设置环境变量即可选择组件；恢复默认请移除变量。
+
+| 启动配置 | 材质操作 | 检查器 |
+| --- | --- | --- |
+| 默认 | `material_list`、`material_emission`、`material_history` | `material` 窗口、`material_panel`、`material_pointer` 和本地吸管、涂刷操作 |
+| `RAYWEFT_NO_MATERIAL_PANEL=1` | 三个编辑命令和图片拖放保留 | 不注册窗口、取材或涂刷；`viewer_snapshot.panel` 为 `null` |
+| `RAYWEFT_NO_MATERIALS=1` | 全部 `material_*` 命令及图片拖放停用 | 不注册检查器，其他工具窗仍可使用 |
+
+`material_panel {"open":true,"picking":true}` 可从关窗状态直接进入吸管。辅助窗口首次显示不抢视口焦点。关闭材质窗会退出吸管，保留材质和历史，仍可通过清单重新打开。
+
+禁用检查器后，请求 `viewer_panels {"key":"material","open":true}` 会返回“面板未注册”。单独禁用图片拖放用 `RAYWEFT_NO_ALBEDO_DROP=1`。
+
+示例：在窗口 MCP 中改发光并撤销、重做，无需打开检查器。等待 `viewer_snapshot.rt` 为 `true`，从 `material_list` 读取当前 `document` 和目标材质 `index`，替换示例中的 1 与 0。
+
+```text
+material_list     {}
+material_emission {"document":1,"index":0,"color":[0,1,0],"intensity":6}
+material_list     {}
+material_history  {"document":1,"redo":false}
+material_history  {"document":1,"redo":true}
+```
+
+`material_emission` 返回 `queued:true` 只表示已入队。等 `material_list` 读回目标色和强度后再撤销。`material_history` 成功返回时文档已更新，画面在后续帧重绘。旧文档编号或没有更多记录时返回错误。该历史与实体变换、灯光历史分开。
 
 ## Alpha 92：相对调光
 

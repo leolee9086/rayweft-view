@@ -569,10 +569,7 @@ impl Viewport {
     pub fn capture_frame(
         &mut self,
         camera: &Orbit,
-        ui: Option<(
-            Option<&rayweft_view::environment::Lighting>,
-            Option<&rayweft_material_panel::PanelClient>,
-        )>,
+        ui: Option<(Option<&rayweft_view::environment::Lighting>, bool)>,
     ) -> Result<image::RgbaImage> {
         let size = extent(&self.config);
         let target = self.device.create_texture(&w::TextureDescriptor {
@@ -607,7 +604,7 @@ impl Viewport {
             self.preview
                 .draw_all(&mut encoder, &color, &self.depth, &self.meshes);
         }
-        if let Some((sky, materials)) = ui
+        if let Some((sky, inspector)) = ui
             && let Some(panel) = &mut self.panel
         {
             self.queue.submit([encoder.finish()]);
@@ -617,7 +614,7 @@ impl Viewport {
                 &self.queue,
                 &color,
                 sky,
-                materials.map(|m| (m, self.enabled)),
+                inspector && self.trace.is_some(),
             );
             encoder = self.device.create_command_encoder(&Default::default());
         }
@@ -675,7 +672,7 @@ impl Viewport {
         }
         self.queue.submit([encoder.finish()]);
         if let Some(panel) = &mut self.panel {
-            panel.paint(&self.window, &self.device, &self.queue, &color, None, None);
+            panel.paint(&self.window, &self.device, &self.queue, &color, None, false);
         }
         self.window.pre_present_notify();
         self.queue.present(frame);
@@ -685,7 +682,7 @@ impl Viewport {
         &mut self,
         camera: &Orbit,
         sky: Option<&rayweft_view::environment::Lighting>,
-        materials: Option<&rayweft_material_panel::PanelClient>,
+        inspector: bool,
     ) -> Result<bool> {
         if self
             .shot
@@ -904,7 +901,7 @@ impl Viewport {
                 &self.queue,
                 &color,
                 sky,
-                materials.map(|m| (m, self.enabled && self.trace.is_some())),
+                inspector && self.trace.is_some(),
             );
         }
         self.window.pre_present_notify();

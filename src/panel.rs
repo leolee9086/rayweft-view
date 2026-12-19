@@ -273,7 +273,7 @@ impl Panel {
         queue: &wgpu::Queue,
         color: &wgpu::TextureView,
         _sky: Option<&Lighting>,
-        materials: Option<(&rayweft_material_panel::PanelClient, bool)>,
+        material_ready: bool,
     ) {
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();
@@ -343,7 +343,7 @@ impl Panel {
                                 self.photo.open = !self.photo.open;
                             }
                             self.browser.button(ui);
-                            if materials.is_some()
+                            if material_ready
                                 && ui
                                     .selectable_label(self.material.open, "材质调节")
                                     .clicked()
@@ -398,7 +398,7 @@ impl Panel {
                     .frame_args
                     .filter(|_| !self.material.picking && self.photo.progress.is_none()),
             );
-            if materials.is_some() && self.material.open {
+            if material_ready && self.material.open {
                 self.material.overlay(root.ctx());
             } else {
                 self.material.cancel();

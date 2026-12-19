@@ -1034,10 +1034,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                 match view.present(
                     &model.camera,
                     self.lighting.as_ref(),
-                    self.materials
-                        .panel
-                        .as_deref()
-                        .filter(|_| view.trace.is_some()),
+                    self.windows.registered("material"),
                 ) {
                     Err(e) => self.fail(el, e),
                     Ok(false) => {}
@@ -1867,8 +1864,7 @@ fn run(
         ctx,
         events.create_proxy(),
         stdio,
-        materials.bridge.is_some(),
-        materials.panel.is_some(),
+        &materials,
     ))?;
     if let Some(b) = &materials.bridge {
         let proxy = events.create_proxy();

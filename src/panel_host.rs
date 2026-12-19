@@ -116,6 +116,9 @@ impl Panels {
         Arc::make_mut(&mut all).insert(s.key, s);
         Ok(())
     }
+    fn contains(&self, key: &str) -> bool {
+        self.0.read().unwrap().contains_key(key)
+    }
     fn snapshot(&self) -> Arc<BTreeMap<Key, Spec>> {
         self.0.read().unwrap().clone()
     }
@@ -251,21 +254,6 @@ fn specs() -> Vec<Spec> {
                 }
             }
         ),
-        panel!("material", "材质调节", material.open, |a, ui| {
-            if let Some(v) = &mut a.view
-                && let Some(p) = &mut v.panel
-            {
-                let before = p.material.picking;
-                if let Some(client) = a.materials.panel.as_deref().filter(|_| v.trace.is_some()) {
-                    p.material.show(ui, client, v.enabled);
-                } else {
-                    ui.label("当前场景尚无可用的材质绑定");
-                }
-                if before != p.material.picking || !p.material.open {
-                    v.window.request_redraw();
-                }
-            }
-        }),
         panel!("shortcuts", "快捷键与鼠标", shortcuts, |a, ui| {
             if a.input.settings_ui(ui) {
                 a.reset_input();
@@ -338,6 +326,9 @@ impl Host {
     pub fn clear(&mut self) {
         self.live.clear();
     }
+    pub fn registered(&self, key: &str) -> bool {
+        self.api.contains(key)
+    }
     pub fn open(&self, key: &str) -> bool {
         self.live.contains_key(key)
     }
@@ -371,6 +362,8 @@ impl App {
         Ok(serde_json::Value::Array(specs.values().map(|s|serde_json::json!({"key":s.key,"title":s.title,"requested":(s.visible)(self),"open":self.windows.open(s.key),"frames":self.windows.frames(s.key)})).collect()))
     }
     pub fn sync_windows(&mut self, el: &ActiveEventLoop) {
+        let specs = self.windows.api.snapshot();
+        self.sync_material_window(specs.contains_key("material"));
         // 仅比较可见窗口实际依赖的轻量数据，避免将主视口累积帧率传递给工具窗。
         if let Some(v) = &self.view
             && let Some(p) = &v.panel
@@ -396,12 +389,6 @@ impl App {
                 self.windows.photo = Some(stamp);
                 self.windows.refresh("photo");
             }
-            if !p.material.open
-                && self.windows.open("material")
-                && let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut())
-            {
-                p.material.release_textures();
-            }
             if self.windows.open("browser")
                 && let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut())
                 && !p.browser.open
@@ -409,7 +396,6 @@ impl App {
                 p.browser.release_textures();
             }
         }
-        let specs = self.windows.api.snapshot();
         self.windows.live.retain(|k, _| specs.contains_key(k));
         for s in specs.values() {
             if !(s.visible)(self) {
