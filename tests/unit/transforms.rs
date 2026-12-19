@@ -225,6 +225,146 @@ fn center_uses_world_roots_and_preserves_history() -> Result<()> {
     Ok(())
 }
 
+/// 对照独立根、共用一串未选祖先的兄弟，以及祖孙全部入选的单链。
+/// 分开计时：属性窗从句柄回读、手势从已解析实体取得快照，两项不包含绘制。
+#[test]
+#[ignore = "手动 Release 深层装配多选计时"]
+fn nested_selection_cost() -> Result<()> {
+    use std::time::Instant;
+    const COUNT: usize = 4096;
+    for (depth, chain) in [(0, false), (512, false), (0, true)] {
+        let mut w = World::new();
+        let mut parent = None;
+        for _ in 0..depth {
+            parent = Some(w.spawn(node(parent, Mat4::IDENTITY)).id());
+        }
+        let mut ids = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let global = Mat4::from_translation(Vec3::X * i as f32);
+            let mut n = node(parent, global);
+            if chain && i > 0 {
+                n.local = Mat4::from_translation(Vec3::X);
+            }
+            let id = w.spawn(n).id();
+            ids.push(id);
+            if chain {
+                parent = Some(id);
+            }
+        }
+        ids.reverse();
+        let handles: Vec<_> = ids.iter().map(|id| id.to_bits().to_string()).collect();
+        let x = if chain { 0. } else { (COUNT - 1) as f32 * 0.5 };
+        let mut query = Vec::new();
+        let mut begin = Vec::new();
+        for sample in 0..8 {
+            let start = Instant::now();
+            let center = Transforms.selection_center_handles(&w, &handles)?;
+            let query_us = start.elapsed().as_micros();
+            assert_eq!(center, [x, 0., 0.]);
+            let start = Instant::now();
+            let pivot = Transforms.begin_centered(&mut w, &ids)?;
+            let begin_us = start.elapsed().as_micros();
+            assert_eq!(pivot, center);
+            Transforms.finish_world(&mut w, false)?;
+            if sample > 0 {
+                query.push(query_us);
+                begin.push(begin_us);
+            }
+        }
+        query.sort_unstable();
+        begin.sort_unstable();
+        println!(
+            "nested n={COUNT} ancestors={depth} chain={chain} query_us={} begin_us={}",
+            query[3], begin[3]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn selection_roots_share_paths_without_leaking_across_edits() -> Result<()> {
+    let mut w = World::new();
+    let mut add = |parent| w.spawn(node(parent, Mat4::IDENTITY)).id();
+    let top = add(None);
+    let trunk = add(Some(top));
+    let left = add(Some(trunk));
+    let right = add(Some(trunk));
+    let leaf = add(Some(left));
+    let other = add(None);
+    // 同一棵树全部非空子集，两种方向和重复句柄。按独立的祖先表取期望根。
+    let entities = [top, trunk, left, right, leaf, other];
+    let lineage = [0, 1, 3, 3, 7, 0];
+    let check = |w: &World, ids: &[Entity], expected: &[Entity]| -> Result<()> {
+        let mut actual = Vec::new();
+        for_each_root(w, ids, |id, _| {
+            actual.push(id);
+            Ok(())
+        })?;
+        assert_eq!(actual.len(), expected.len());
+        assert!(expected.iter().all(|id| actual.contains(id)));
+        Ok(())
+    };
+    for mask in 1..64 {
+        let mut ids = Vec::new();
+        let mut expected = Vec::new();
+        for (i, id) in entities.iter().copied().enumerate() {
+            if mask & (1 << i) != 0 {
+                ids.push(id);
+                if mask & lineage[i] == 0 {
+                    expected.push(id);
+                }
+            }
+        }
+        check(&w, &ids, &expected)?;
+        ids.reverse();
+        ids.extend_from_within(..);
+        check(&w, &ids, &expected)?;
+    }
+    let mixed = [left, leaf, right, leaf];
+    Transforms.reparent(&mut w, leaf, Some(trunk))?;
+    check(&w, &mixed, &[left, right, leaf])?;
+    Transforms.undo(&mut w)?;
+    check(&w, &mixed, &[left, right])?;
+    let sync = |_: &World, changed: &[Entity]| {
+        assert_eq!(changed.len(), 3);
+        assert!([left, right, leaf].iter().all(|id| changed.contains(id)));
+        Ok(())
+    };
+    Transforms.world_batch(&mut w, &mixed, Mat4::from_translation(Vec3::Y), sync)?;
+    assert_eq!(w.get::<Node>(leaf).unwrap().global.w_axis.truncate(), Vec3::Y);
+    assert_eq!(w.get::<Node>(leaf).unwrap().local, Mat4::IDENTITY);
+    Transforms.undo(&mut w)?;
+    assert_eq!(w.get::<Node>(leaf).unwrap().global, Mat4::IDENTITY);
+    Ok(())
+}
+
+#[test]
+fn covered_cycles_and_missing_ancestors_abort_before_publish() -> Result<()> {
+    let mut w = World::new();
+    let ok = w.spawn(node(None, Mat4::IDENTITY)).id();
+    let a = w.spawn(node(None, Mat4::IDENTITY)).id();
+    let b = w.spawn(node(Some(a), Mat4::IDENTITY)).id();
+    let leaf = w.spawn(node(Some(b), Mat4::IDENTITY)).id();
+    let reject = |w: &mut World, ids: &[Entity]| {
+        assert!(Transforms.selection_center(w, ids).is_err());
+        assert!(Transforms.begin_centered(w, ids).is_err());
+        assert!(Transforms.editing_idle(w));
+        assert!(Transforms.world_batch(w, ids, Mat4::IDENTITY, |_, _| -> Result<()> {
+            panic!("异常层级不能发布到渲染器")
+        }).is_err());
+    };
+    w.get_mut::<Node>(a).unwrap().parent = Some(b);
+    reject(&mut w, &[ok, a, b, leaf]);
+    reject(&mut w, &[leaf, b, a, ok]);
+    reject(&mut w, &[leaf, leaf]);
+    w.get_mut::<Node>(a).unwrap().parent = Some(a);
+    reject(&mut w, &[a]);
+    w.despawn(a);
+    reject(&mut w, &[ok, leaf, b]);
+    assert_eq!(Transforms.selection_center(&w, &[ok])?, [0.; 3]);
+    Ok(())
+}
+
 #[test]
 fn center_handles_extremes_and_rejects_invalid_selection() -> Result<()> {
     let mut w = World::new();

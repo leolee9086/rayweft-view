@@ -337,20 +337,35 @@ fn for_each_root(
 ) -> Result<()> {
     ensure!(!ids.is_empty(), "需要选择实体");
     let selected: HashSet<_> = ids.iter().copied().collect();
-    let mut seen = HashSet::new();
+    // 只记本次扫描的祖先路径。None 表示当前还在向上走，Some 表示从该节点
+    // （含自身）到树顶是否有选中项。遇到已完成的路径就能复用整段结果。
+    let mut covered = HashMap::<Entity, Option<bool>>::new();
+    let mut path = Vec::new();
     for &id in &selected {
-        let n = w.get::<Node>(id).context("节点已删除")?;
-        let mut cursor = n.parent;
-        seen.clear();
-        seen.insert(id);
-        let mut covered = false;
+        let node = w.get::<Node>(id).context("节点已删除")?;
+        let mut cursor = node.parent;
+        let mut inherited = false;
         while let Some(p) = cursor {
-            ensure!(seen.insert(p), "层级循环");
-            covered |= selected.contains(&p);
-            cursor = w.get::<Node>(p).context("父节点已删除")?.parent;
+            use std::collections::hash_map::Entry;
+            match covered.entry(p) {
+                Entry::Occupied(state) => {
+                    inherited = state.get().context("层级循环")?;
+                    break;
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(None);
+                    path.push(p);
+                    cursor = w.get::<Node>(p).context("父节点已删除")?.parent;
+                }
+            }
         }
-        if !covered {
-            visit(id, n)?;
+        // 先算高层，再向下回填。节点自身入选只覆盖它的后代，不排除自身。
+        while let Some(p) = path.pop() {
+            inherited |= selected.contains(&p);
+            covered.insert(p, Some(inherited));
+        }
+        if !inherited {
+            visit(id, node)?;
         }
     }
     Ok(())

@@ -94,8 +94,20 @@ fn photometric_receiver_motion() -> Result<()> {
     let before = children(w, &trace)?;
     assert_eq!(before.len(), 3);
     // 投影视野宽 2m，左右落点分别是第 32 和 96 列。
-    let measure = |trace: &mut Trace| -> Result<[f32; 2]> {
-        for _ in 0..24 {
+    // 在光追提交的第一帧检查历史，避免等数十帧以后旧光斑自然褪去而误判。
+    let render_reset = |trace: &mut Trace| {
+        let mut reset = false;
+        trace
+            .core
+            .render_with_inputs(1, None, |_, frame| reset = frame.reset);
+        reset
+    };
+    let measure = |trace: &mut Trace, light_changed: bool| -> Result<[f32; 2]> {
+        let reset = render_reset(trace);
+        if light_changed {
+            assert!(reset, "灯具变换后第一帧仍在复用旧照明");
+        }
+        for _ in 1..24 {
             trace.core.render(1, |_, _| {});
         }
         let im = trace.snapshot()?;
@@ -109,7 +121,7 @@ fn photometric_receiver_motion() -> Result<()> {
             sum as f32 / 256.
         }))
     };
-    let a = measure(&mut trace)?;
+    let a = measure(&mut trace, false)?;
     // 只滚转镜头，灯光、几何、眼点和目标点均相同；亮区应从左移至右。
     let rolled = cam.with_pose(
         cam.eye(),
@@ -117,7 +129,7 @@ fn photometric_receiver_motion() -> Result<()> {
         cam.distance(),
     )?;
     trace.update(rolled, [128, 128])?;
-    let upside = measure(&mut trace)?;
+    let upside = measure(&mut trace, false)?;
     println!("camera roll before={a:?} after={upside:?}");
     assert!(upside[1] > upside[0] * 4. && (a[0] - upside[1]).abs() < 5.);
     trace.update(cam, [128, 128])?;
@@ -140,7 +152,7 @@ fn photometric_receiver_motion() -> Result<()> {
     )?;
     assert!(trace.pull_camera(w, &mut live)?);
     trace.update(live, [128, 128])?;
-    let image = measure(&mut trace)?;
+    let image = measure(&mut trace, false)?;
     assert!(image[1] > 4. * image[0]);
     let ids = Transforms.undo(w)?;
     trace.sync_transforms(w, &ids)?;
@@ -215,10 +227,10 @@ fn photometric_receiver_motion() -> Result<()> {
         assert_eq!(old.local_matrix, new.local_matrix);
         assert_eq!(new.world_position[0], old.world_position[0] + 1.);
     }
-    let b = measure(&mut trace)?;
+    let b = measure(&mut trace, true)?;
     let ids = Transforms.undo(w)?;
     let reverse = trace.sync_transforms(w, &ids)?;
-    let restored = measure(&mut trace)?;
+    let restored = measure(&mut trace, true)?;
     println!("IES receiver A={a:?} B={b:?} undo={restored:?} commits={forward:?}/{reverse:?}");
     assert!(a[0] > a[1] + 20. && b[1] > b[0] + 20.);
     assert!((0..2).all(|i| (a[i] - restored[i]).abs() < 5.));
@@ -245,7 +257,7 @@ fn photometric_receiver_motion() -> Result<()> {
             scale_by: Some([2., 3., 4.]),
         },
     )?;
-    let rotated = measure(&mut trace)?;
+    let rotated = measure(&mut trace, true)?;
     println!("IES half-turn={rotated:?} commit={spin:?}");
     assert_eq!(spin, (1, false));
     assert!(rotated[1] > a[1] + 8. && (rotated[1] - b[0]).abs() < 5.);
@@ -278,6 +290,20 @@ fn photometric_receiver_motion() -> Result<()> {
     let ids = Transforms.undo(w)?;
     trace.sync_transforms(w, &ids)?;
     assert!(visible(&trace, w)?);
+
+    // 再次提交同一盏灯、仅移动灯罩，都不能丢掉已积累的画面。
+    render_reset(&mut trace);
+    assert_eq!(trace.sync_transforms(w, &[id, id])?, (0, false));
+    assert!(!render_reset(&mut trace));
+    let shade = rows
+        .iter()
+        .find(|n| n.name.as_deref() == Some("shade"))
+        .unwrap();
+    assert_eq!(
+        trace.translate_entity(&Transforms, w, &shade.entity, [0., 0.4, 0.4])?,
+        (1, false)
+    );
+    assert!(!render_reset(&mut trace));
     Ok(())
 }
 // 左侧斜灯板和右侧漫反射墙分区采样，避免只测到灯板本身。
@@ -626,10 +652,14 @@ fn shared_instances_move_independently() -> Result<()> {
     let mut changed = api.translate_to(&mut doc.world, glam::Vec3::new(3., 2., 1.))?;
     api.commit(&mut doc.world)?;
     changed.push(id);
-    assert_eq!(snap.bindings.stage(&doc.world, &changed, &mut target)?, 1);
+    let staged = snap.bindings.stage(&doc.world, &changed, &mut target)?;
+    assert_eq!(staged.updated, 1);
+    assert!(!staged.light_moved);
     assert_ne!(target.objects[&5].matrix, initial);
     assert_eq!(target.objects[&4].matrix, other);
-    assert_eq!(snap.bindings.stage(&doc.world, &changed, &mut target)?, 0);
+    let repeated = snap.bindings.stage(&doc.world, &changed, &mut target)?;
+    assert_eq!(repeated.updated, 0);
+    assert!(!repeated.light_moved);
     assert!(
         snap.bindings
             .stage(&decode(&fixture())?.world, &changed, &mut target)

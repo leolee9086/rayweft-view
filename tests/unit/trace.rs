@@ -29,12 +29,20 @@ fn photometric_node_motion() -> Result<()> {
         ancestors: Default::default(),
         objects: Default::default(),
     };
+    // 初始灯具还没有显式矩阵，原样重放不能打断采样。
+    assert_eq!(bindings.stage(&w, &[e], &mut render)?, StagedTransforms::default());
     let t = Transforms;
     t.begin(&mut w, e)?;
     let m = Mat4::from_rotation_translation(Quat::from_rotation_y(1.), Vec3::X);
     let changed = t.preview(&mut w, m)?;
     t.commit(&mut w)?;
-    assert_eq!(bindings.stage(&w, &changed, &mut render)?, 1);
+    let moved = bindings.stage(&w, &changed, &mut render)?;
+    assert_eq!(moved.updated, 1);
+    assert!(moved.light_moved);
+    assert_eq!(
+        bindings.stage(&w, &[e, e], &mut render)?,
+        StagedTransforms::default()
+    );
     let obj = &render.objects[&ids[0].0];
     assert!(matches!(
         &obj.kind,
@@ -45,11 +53,11 @@ fn photometric_node_motion() -> Result<()> {
     let fresh_ids = rig.install_with_ids(&mut fresh)?;
     let restore = bind_lights(&mut w, &fresh, &fresh_ids)?;
     assert_eq!(restore, vec![e]);
-    bindings.stage(&w, &restore, &mut fresh)?;
+    assert!(bindings.stage(&w, &restore, &mut fresh)?.light_moved);
     assert_eq!(fresh.objects[&ids[0].0].matrix, Some(m));
     assert!(bind_lights(&mut w, &fresh, &fresh_ids)?.is_empty());
     let changed = t.undo(&mut w)?;
-    bindings.stage(&w, &changed, &mut render)?;
+    assert!(bindings.stage(&w, &changed, &mut render)?.light_moved);
     assert_eq!(render.objects[&ids[0].0].position, Vec3::new(1., 2., 3.));
     Ok(())
 }

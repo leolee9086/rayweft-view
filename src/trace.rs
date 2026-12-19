@@ -218,6 +218,14 @@ pub fn light_frame(m: glam::Mat4) -> Result<glam::Mat4> {
         m.w_axis,
     ))
 }
+
+/// 只反映实际提交的渲染矩阵，不按选区或包含的灯具数量猜测历史是否失效。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StagedTransforms {
+    pub(crate) updated: usize,
+    pub(crate) light_moved: bool,
+}
+
 impl crate::native::InstanceBindings {
     fn transform_kind(
         &self,
@@ -247,9 +255,10 @@ impl crate::native::InstanceBindings {
         source: &bevy_ecs::world::World,
         changed: &[bevy_ecs::entity::Entity],
         target: &mut threert_render::world::World,
-    ) -> Result<usize> {
+    ) -> Result<StagedTransforms> {
         ensure!(source.id() == self.world, "变换来自另一份文档");
         let mut pending = std::collections::HashMap::with_capacity(changed.len());
+        let mut light_moved = false;
         for entity in changed {
             let node = source
                 .get::<crate::scene::Node>(*entity)
@@ -278,13 +287,16 @@ impl crate::native::InstanceBindings {
                 continue;
             };
             let object = target.objects.get(&id).context("渲染对象已移除")?;
-            let m = if matches!(object.kind, Kind::Light(_)) {
+            let light = matches!(object.kind, Kind::Light(_));
+            let m = if light {
                 light_frame(node.global)?
             } else {
                 node.global
             };
-            if object.matrix != Some(m) {
+            // 导入的灯具可能仍以平移、旋转和缩放表示，第一次收到等价矩阵也无需提交。
+            if object.matrix.unwrap_or_else(|| object.local()) != m {
                 ensure!(m.is_finite() && m.inverse().is_finite(), "实例变换不可逆");
+                light_moved |= light;
                 pending.insert(id, m);
             }
         }
@@ -292,7 +304,10 @@ impl crate::native::InstanceBindings {
         for (&id, &m) in &pending {
             target.set_matrix(id, m)?;
         }
-        Ok(pending.len())
+        Ok(StagedTransforms {
+            updated: pending.len(),
+            light_moved,
+        })
     }
 }
 pub(crate) fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
@@ -1001,9 +1016,17 @@ impl Trace {
     ) -> Result<(usize, bool)> {
         self.refresh_tree(source);
         let bindings = self.bindings.as_ref().context("当前资产缺少原生实体映射")?;
-        let count = bindings.stage(source, changed, &mut self.world)?;
-        let rebuilt = count > 0 && self.core.commit(&mut self.world)?;
-        Ok((count, rebuilt))
+        let staged = bindings.stage(source, changed, &mut self.world)?;
+        if staged.updated == 0 {
+            return Ok((0, false));
+        }
+        let rebuilt = self.core.commit(&mut self.world)?;
+        // 灯具移动时，静止受光面的深度和法线不变，几何重投影不能识别旧光斑。
+        // 与调光共用历史失效语义；普通网格继续利用运动矢量，不重建场景。
+        if staged.light_moved {
+            self.core.reset_history();
+        }
+        Ok((staged.updated, rebuilt))
     }
     pub fn update(&mut self, camera: Orbit, size: [u32; 2]) -> Result<()> {
         if self.size != size {

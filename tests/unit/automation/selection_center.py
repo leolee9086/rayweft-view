@@ -38,14 +38,22 @@ def fixture(root):
         "1 1 10\n0 10 30 90 180\n0\n5 5 0 0 0\n", encoding="ascii")
 
 
-def check(v, root, captures):
+def check(v, root, captures, depth, diagnose):
     doc = v.wait(lambda s: s["document"] is not None and s["rt"] and not s["loading"], timeout=120)["document"]
 
     def call(name, **args):
         return v.call(name, document=doc, **args)
 
     def rows():
-        return {n["entity"]: n for n in v.call("transform_list")["nodes"]}
+        nodes = {}
+        offset = 0
+        while True:
+            page = v.call("transform_list", offset=offset)
+            assert page["document"] == doc
+            nodes.update((n["entity"], n) for n in page["nodes"])
+            offset = page["next"]
+            if offset is None:
+                return nodes
 
     def add(x, color):
         lamp = call("ies_add", position=[x, 0, .55], path=str((root / "spot.ies").resolve()))
@@ -60,16 +68,35 @@ def check(v, root, captures):
     shade = next(e for e, n in rows().items() if n["name"] == "shade")
     red = add(-.75, [1, 0, 0])
     blue = add(1, [0, 0, 1])
-    group = call("entity_edit", edit=dict(action="create", name="灯组"))["entity"]
+
+    def group_at(name, parent):
+        return call("entity_edit", edit=dict(action="create", name=name, parent=parent))["entity"]
+
+    # 共享的外层不入选，灯组下的内层与红灯、灯罩一起入选。
+    # 内外两条父链分别检查“共祖但互不覆盖”和“有祖先覆盖”。
+    outer = None
+    for i in range(depth):
+        outer = group_at(f"外层{i}", outer)
+    if outer is not None:
+        call("entity_edit", edit=dict(action="reparent", entity=blue, parent=outer))
+    group = group_at("灯组", outer)
     call("transform_translate", entity=group, position=[-.5, 0, .55])
+    inner = []
+    mount = group
+    for i in range(depth):
+        mount = group_at(f"内层{i}", mount)
+        inner.append(mount)
     for e in (red, shade):
-        call("entity_edit", edit=dict(action="reparent", entity=e, parent=group))
-    # 首项是会被祖先覆盖的红灯；独立蓝灯重复列出。有效原点只有灯组和蓝灯。
-    ids = [red, group, blue, blue]
+        call("entity_edit", edit=dict(action="reparent", entity=e, parent=mount))
+    # 首项被祖先覆盖，蓝灯重复列出。有效原点只有灯组和蓝灯。
+    ids = [red, *reversed(inner), group, blue, blue]
+    if inner:
+        ids.append(shade)
     answer = call("transform_selection_center", entities=ids)
     pivot = answer["pivot"]
     assert answer["document"] == doc and math.dist(pivot, [.25, 0, .55]) < 1e-5, answer
     assert call("transform_selection_center", entities=[blue, group]) == answer
+    assert call("transform_selection_center", entities=ids[::-1]) == answer
     assert call("transform_selection_center", entities=[group, shade, red])["pivot"] == rows()[group]["world_position"]
 
     def changed(result, count=3):
@@ -86,27 +113,43 @@ def check(v, root, captures):
                              (shade, -1, .16, .62), (blue, .75, 0, .55)]:
             expected = [x0 + dx * c - dy * s, dx * s + dy * c, z]
             assert math.dist(nodes[e]["world_position"], expected) < 1e-5, (tag, nodes[e], expected)
-        assert nodes[red]["parent"] == group and nodes[shade]["parent"] == group
-        image = v.frame(samples=24)
-        if captures is not None:
-            image.save(captures / f"{tag}.png")
+        assert nodes[red]["parent"] == mount and nodes[shade]["parent"] == mount
+        assert nodes[blue]["parent"] == outer and nodes[group]["parent"] == outer
+        for child in inner:
+            assert math.dist(nodes[child]["world_position"], nodes[group]["world_position"]) < 1e-5
+            assert nodes[child]["position"] == [0, 0, 0]
 
-        def sample(x, y):
+        def sample(image, x, y):
             # 白板上竖向视野宽 3 米。采样方块约 0.08 米见方。
             cx, cy = round(image.width / 2 + x * image.height / 3), round(image.height * (.5 - y / 3))
             r = max(1, round(image.height / 75))
             return [round(c, 2) for c in ImageStat.Stat(image.crop((cx - r, cy - r, cx + r, cy + r))).mean]
 
-        left = sample(x0 - c, -s)
-        right = sample(x0 + .75 * c, .75 * s)
-        # 正交位置和移动前同角度的旧灯位都要暗，避免残灯或绕旧枢轴转动。
-        dark = ([sample(x0 + 1, 0), sample(x0 - .75, 0)] if angle == 90
-                else [sample(x0, -1), sample(x0, .75)])
-        if shift:
-            dark.extend([sample(.25 - c, -s), sample(.25 + .75 * c, .75 * s)])
-        print(tag, "red", left, "blue", right, "off", dark)
-        assert left[0] > max(80, 2 * left[2]) and right[2] > max(80, 1.5 * right[0])
-        assert max(map(max, dark)) < min(left[0], right[2]) * .1
+        # 截图与查询是两个请求，记录采样范围，不把目标帧数误写成实际帧数。
+        probe = tag == "shift" and diagnose is not None
+        failed = []
+        for budget in ((4, 12, 24, 48, 96, 128) if probe else (24,)):
+            before = v.wait(lambda s: s["rt"] and s["samples"] >= budget)["samples"]
+            image = v.capture()
+            after = v.call("viewer_snapshot")["samples"] if probe else before
+            if captures is not None:
+                name = tag if budget == 24 else f"{tag}_{budget}"
+                image.save(captures / f"{name}.png")
+
+            left = sample(image, x0 - c, -s)
+            right = sample(image, x0 + .75 * c, .75 * s)
+            # 正交位置和移动前同角度的旧灯位都要暗，避免残灯或绕旧枢轴转动。
+            dark = ([sample(image, x0 + 1, 0), sample(image, x0 - .75, 0)] if angle == 90
+                    else [sample(image, x0, -1), sample(image, x0, .75)])
+            if shift:
+                dark.extend([sample(image, .25 - c, -s), sample(image, .25 + .75 * c, .75 * s)])
+            print(tag, "budget", budget, "samples", (before, after) if probe else before,
+                  "red", left, "blue", right, "off", dark)
+            if budget >= 24:
+                assert left[0] > max(80, 2 * left[2]) and right[2] > max(80, 1.5 * right[0])
+                if max(map(max, dark)) >= min(left[0], right[2]) * .1:
+                    failed.append((budget, before, dark))
+        assert not failed, (tag, failed)
 
     def reject(d, entities, name="transform_selection_center", **args):
         try:
@@ -152,6 +195,8 @@ def check(v, root, captures):
     moved = [pivot[0] + shift, 0, .55]
     auto = dict(entities=ids, pivot_mode="selection_center")
     turn = dict(rotate_deg=[0, 0, -90])
+    if diagnose == "settled":
+        v.wait(lambda s: s["rt"] and s["samples"] >= 128)
     changed(call("transform_world", **auto, edit=dict(translation=[shift, 0, 0])))
     measure(180, "shift", shift)
     drag = call("transform_drag_begin", **auto, constraint="rotate_z")
@@ -187,14 +232,19 @@ def check(v, root, captures):
     assert math.dist(drag["pivot"], moved) < 1e-5, drag
     call("transform_drag_cancel", session=drag["session"])
     measure(90, "after_animation", shift)
-    print("selection_center_ok", pivot, "moved", moved, "preview", preview)
+    print("selection_center_ok", pivot, "moved", moved, "preview", preview, "depth", depth)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", default="target/release/rayweft-view.exe")
     parser.add_argument("--captures", type=Path, help="另存无界面光追原帧，需要新目录")
+    parser.add_argument("--depth", type=int, default=0, help="灯组外、内各加多少层组合，默认不加")
+    parser.add_argument("--diagnose", choices=("rapid", "settled"),
+                        help="连续操作或等旧画面稳定后平移，逐档检查旧光斑")
     args = parser.parse_args()
+    if args.depth < 0:
+        parser.error("层数不能为负")
     if args.captures is not None:
         args.captures.mkdir(parents=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -202,4 +252,4 @@ if __name__ == "__main__":
         fixture(root)
         with Viewer(str(root / "scene.gltf"), exe=args.exe, timeout=180,
                     startup=("--light-rig", str(root / "rig.json"), str(root))) as viewer:
-            check(viewer, root, args.captures)
+            check(viewer, root, args.captures, args.depth, args.diagnose)
