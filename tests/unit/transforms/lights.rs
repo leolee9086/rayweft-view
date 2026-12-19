@@ -88,6 +88,63 @@ fn lamp_history_and_failure() -> Result<()> {
 }
 
 #[test]
+fn continuous_adjustment_merges_only_adjacent_successful_samples() -> Result<()> {
+    use crate::transforms::operation::Target;
+    let (mut w, id, src) = point_lamp()?;
+    let other = Transforms.group(&mut w, None, "另一盏灯")?;
+    w.entity_mut(other).insert(Lamp::new(&src));
+    Transforms.invalidate_history(&mut w);
+    let gesture = Adjustment::default();
+    let world = w.id();
+    let set = |g: &Adjustment, e, value| {
+        g.set(
+            Target::Local(world, e),
+            Patch {
+                intensity: Some(value),
+                ..Default::default()
+            },
+        )
+    };
+    let state = |w: &World| [id, other].map(|e| w.get::<Lamp>(e).unwrap().values().intensity);
+    let mut publish = |_: &mut World, change| {
+        assert!(matches!(change, SceneChange::Light(_)));
+        Ok((1, false))
+    };
+    // 拖回起点不能在历史中留下空记录。
+    for v in [120., 110., 100.] {
+        set(&gesture, id, v).run(&Transforms, &mut w, &mut publish)?;
+    }
+    assert!(w.resource::<History>().undo.is_empty());
+    set(&gesture, id, 101.).run(&Transforms, &mut w, &mut publish)?;
+    assert!(
+        set(&gesture, id, 110.)
+            .run(&Transforms, &mut w, &mut |w, _| {
+                assert_eq!(state(w), [110., 100.]);
+                anyhow::bail!("拒绝中间帧")
+            })
+            .is_err()
+    );
+    assert_eq!(state(&w), [101., 100.]);
+    set(&gesture, id, 102.).run(&Transforms, &mut w, &mut publish)?;
+    set(&gesture, other, 210.).run(&Transforms, &mut w, &mut publish)?;
+    set(&gesture, id, 103.).run(&Transforms, &mut w, &mut publish)?;
+    set(&Adjustment::default(), id, 104.).run(&Transforms, &mut w, &mut publish)?;
+    for expected in [[103., 210.], [102., 210.], [102., 100.], [100., 100.]] {
+        Transforms.replay_with(&mut w, false, &mut publish)?;
+        assert_eq!(state(&w), expected);
+    }
+    assert!(w.resource::<History>().undo.is_empty());
+    Transforms.replay_with(&mut w, true, &mut publish)?;
+    assert_eq!(state(&w), [102., 100.]);
+    // 剩余重做分支挡住旧手势，第一次成功的新编辑才截断它。
+    set(&gesture, id, 111.).run(&Transforms, &mut w, &mut publish)?;
+    assert!(w.resource::<History>().redo.is_empty());
+    Transforms.replay_with(&mut w, false, &mut publish)?;
+    assert_eq!(state(&w), [102., 100.]);
+    Ok(())
+}
+
+#[test]
 fn exposure_interleaves_with_poses_and_preserves_redo_on_failure() -> Result<()> {
     use crate::transforms::operation::Target;
     let (mut w, id, _) = point_lamp()?;

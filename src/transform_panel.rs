@@ -64,7 +64,7 @@ impl Editor {
         api: &rayweft_view::transforms::modifiers::Modifiers,
         w: &bevy_ecs::world::World,
         id: Option<bevy_ecs::entity::Entity>,
-    ) {
+    ) -> bool {
         // 预览只移动世界姿态，避免逐帧重载局部输入框，保留未提交的旋转和缩放草稿。
         if let (Some(row), Some(id)) = (&mut self.row, id)
             && row.entity.parse::<u64>().ok() == Some(id.to_bits())
@@ -72,8 +72,9 @@ impl Editor {
         {
             row.world_position = node.global.w_axis.truncate().to_array();
         }
-        lights::Controls::sync(&mut self.lamp, w, id);
+        let lamp_changed = lights::Controls::sync(&mut self.lamp, w, id);
         self.modifiers.sync(api, w, id);
+        lamp_changed
     }
     /// 撤销创建时清除引用该实体的草稿，保留其余多选。
     pub fn forget(&mut self, id: bevy_ecs::entity::Entity) {
@@ -156,11 +157,17 @@ impl Editor {
             self.scale = [1.; 3];
         }
     }
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    /// 文档编辑和仅改变光域网显示都需要唤醒主视口。
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        let web_visible = |e: &Self| e.lamp.as_ref().is_some_and(|c| c.show_web);
+        let previous_web = web_visible(self);
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if let Some(error) = &self.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
                 if let Some(warning) = &self.warning {
                     ui.colored_label(egui::Color32::YELLOW, warning);
                 }
@@ -325,12 +332,9 @@ impl Editor {
                         self.pending = Some(Action::History(true));
                     }
                 });
-                if let Some(error) = &self.error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, error);
-                }
             });
         self.poll_scrub(&ctx);
-        // 主视口消费事务后显式通知属性窗，不能在等待期间自旋。
+        self.pending.is_some() || previous_web != web_visible(self)
     }
 }
 

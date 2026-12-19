@@ -1,4 +1,4 @@
-//! 草稿与文档参数分开。切换实体或外部编辑后按文档重新加载；动画只刷新空间坐标。
+//! 面板只保留文档快照。每次控件改值立即交给实体事务，拖动期间共用一次撤销。
 use super::Action;
 use bevy_ecs::{
     entity::Entity,
@@ -7,7 +7,7 @@ use bevy_ecs::{
 use rayweft_view::{
     light_rig::Distribution,
     transforms::{
-        lights::{Edit, Kind, Patch, Snapshot, Values},
+        lights::{Adjustment, Edit, Kind, Patch, Snapshot, Values},
         operation::Target,
     },
 };
@@ -16,14 +16,14 @@ pub(super) struct Controls {
     id: (WorldId, Entity),
     kind: Kind,
     saved: Values,
-    draft: Values,
-    initial: Values,
+    adjustment: Option<Adjustment>,
     pub(super) drawing: Option<(glam::Mat4, Distribution)>,
     pub(super) show_web: bool,
 }
 
 impl Controls {
-    pub(super) fn sync(slot: &mut Option<Self>, w: &World, selected: Option<Entity>) {
+    /// 返回灯光控件是否需要重绘。只有位姿改变时，视口更新光域网即可。
+    pub(super) fn sync(slot: &mut Option<Self>, w: &World, selected: Option<Entity>) -> bool {
         let Some((id, lamp, node)) = selected.and_then(|id| {
             Some((
                 id,
@@ -31,29 +31,28 @@ impl Controls {
                 w.get::<rayweft_view::scene::Node>(id)?,
             ))
         }) else {
-            *slot = None;
-            return;
+            return slot.take().is_some();
         };
         let target = (w.id(), id);
+        let changed = slot
+            .as_ref()
+            .is_none_or(|old| old.id != target || old.saved != lamp.values);
         if slot.as_ref().is_none_or(|old| old.id != target) {
             *slot = Some(Self {
                 id: target,
                 kind: lamp.kind,
                 saved: lamp.values,
-                draft: lamp.values,
-                initial: lamp.initial,
+                adjustment: None,
                 drawing: None,
                 show_web: true,
             });
         }
         let c = slot.as_mut().unwrap();
-        if c.saved != lamp.values {
-            c.saved = lamp.values;
-            c.draft = c.saved;
-        }
+        c.saved = lamp.values;
         c.drawing = rayweft_view::trace::light_frame(node.global)
             .ok()
             .map(|pose| (pose, w.get::<Distribution>(id).cloned().unwrap_or_default()));
+        changed
     }
     pub(super) fn color(&self) -> egui::Color32 {
         if !self.saved.enabled || self.saved.intensity == 0. {
@@ -64,8 +63,8 @@ impl Controls {
         let [r, g, b] = rgb.map(|c| 0.09 + 0.91 * c / peak);
         egui::Rgba::from_rgb(r, g, b).into()
     }
-    fn change(&self) -> Patch {
-        let (d, s) = (self.draft, self.saved);
+    fn change(&self, d: Values) -> Patch {
+        let s = self.saved;
         Patch {
             intensity: (d.intensity != s.intensity).then_some(d.intensity),
             enabled: (d.enabled != s.enabled).then_some(d.enabled),
@@ -87,7 +86,18 @@ impl Controls {
         let (world, entity) = self.id;
         let action = |edit: Edit| Action::Operation(edit.on(Target::Local(world, entity)));
         ui.push_id(self.id, |ui| {
-            let d = &mut self.draft;
+            let (pressed, down, focused) = ui.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.focused,
+                )
+            });
+            if pressed || !focused {
+                self.adjustment = None;
+            }
+            let mut value = self.saved;
+            let d = &mut value;
             let name = match self.kind {
                 Kind::Directional => "方向光",
                 Kind::Point => "点光源",
@@ -119,12 +129,10 @@ impl Controls {
                         .speed(speed)
                         .suffix(format!(" {}", self.kind.unit())),
                 );
-                let dirty = *d != self.saved;
                 for (label, stops) in [("−1 档", -1.0), ("+1 档", 1.0)] {
                     if ui
-                        .add_enabled(!dirty, egui::Button::new(label).small())
+                        .small_button(label)
                         .on_hover_text("立即减半或加倍，只改灯光强度，可撤销")
-                        .on_disabled_hover_text("请先应用灯光草稿，再调整档位")
                         .clicked()
                     {
                         *pending = Some(action(Edit::Exposure { stops }));
@@ -141,7 +149,7 @@ impl Controls {
                 }
                 if d.kelvin.is_none() {
                     // egui 即使没有输入，也会把 RGB 经 HSV 往返一次。浮点尾差
-                    // 不能算未提交改色，否则彩灯刚打开就会禁用调档。
+                    // 不能算作用户调色，否则仅重绘窗口就会污染历史。
                     let mut color = d.color;
                     if ui.color_edit_button_rgb(&mut color).changed() {
                         d.color = color;
@@ -161,6 +169,8 @@ impl Controls {
             if let Some(k) = &mut d.kelvin {
                 ui.add(
                     egui::Slider::new(k, 1000.0..=15000.0)
+                        // 只对交互输入取步进，不把脚本给的 4321 K 在重绘时改成 4320 K。
+                        .clamping(egui::SliderClamping::Edits)
                         .step_by(10.)
                         .suffix(" K"),
                 );
@@ -207,12 +217,7 @@ impl Controls {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                let apply = ui.add_enabled(self.draft != self.saved, egui::Button::new("应用灯光"));
-                if apply.clicked() {
-                    *pending = Some(action(Edit::Set(self.change())));
-                }
                 if ui.button("还原初始").clicked() {
-                    self.draft = self.initial;
                     *pending = Some(action(Edit::Reset));
                 }
                 if ui.button("撤销").clicked() {
@@ -222,7 +227,23 @@ impl Controls {
                     *pending = Some(Action::History(true));
                 }
             });
-            ui.weak("光追模式查看实际照明，配光表保持不变。");
+            // 只从本帧控件改动生成差量。回读的是已提交值，失败后不会循环重发。
+            if *d != self.saved && pending.is_none() {
+                let patch = self.change(*d);
+                let target = Target::Local(world, entity);
+                let op = if down || self.adjustment.is_some() {
+                    self.adjustment
+                        .get_or_insert_with(Adjustment::default)
+                        .set(target, patch)
+                } else {
+                    Edit::Set(patch).on(target)
+                };
+                *pending = Some(Action::Operation(op));
+            }
+            if !down || !focused {
+                self.adjustment = None;
+            }
+            ui.weak("调节立即生效，拖动一次可一步撤销。实际照明请看光追画面。");
             ui.separator();
         });
     }

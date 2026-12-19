@@ -329,12 +329,52 @@ impl Lamp {
     }
 }
 
+/// 一次连续调节的身份。面板松手即丢弃，脚本和单击操作不共享此身份。
+/// 它不是文档锁：每次采样都独立发布，失焦、关窗无需补发结束命令。
+#[derive(Clone, Default)]
+pub struct Adjustment(Arc<()>);
+
+impl Adjustment {
+    pub fn set(
+        &self,
+        target: super::operation::Target,
+        patch: Patch,
+    ) -> super::operation::Operation {
+        Edit::Set(patch).operation(target, Some(self.clone()))
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Change {
+    gesture: Option<Adjustment>,
     id: Entity,
     before: Values,
     after: Values,
 }
 impl Change {
+    // 只有已经成功同步到渲染器的相邻采样才能合并。其他编辑或切灯自然断开。
+    fn record(self, w: &mut World) {
+        let mut h = w.resource_mut::<History>();
+        if h.redo.is_empty()
+            && let Some(gesture) = &self.gesture
+            && let Some(Entry::Light(last)) = h.undo.last_mut()
+            && last.id == self.id
+            && last.after == self.before
+            && last
+                .gesture
+                .as_ref()
+                .is_some_and(|g| Arc::ptr_eq(&g.0, &gesture.0))
+        {
+            if last.before == self.after {
+                h.undo.pop();
+            } else {
+                Arc::make_mut(last).after = self.after;
+            }
+            return;
+        }
+        History::push(w, Entry::Light(Arc::new(self)));
+    }
+
     pub(super) fn apply(&self, w: &mut World, forward: bool) -> Result<Entity> {
         let (from, to) = if forward {
             (self.before, self.after)
@@ -356,6 +396,17 @@ impl Transforms {
         w: &mut World,
         id: Entity,
         edit: Edit,
+        sync: impl FnOnce(&mut World, Entity) -> Result<(usize, bool)>,
+    ) -> Result<(usize, bool)> {
+        self.apply_light(w, id, edit, None, sync)
+    }
+
+    fn apply_light(
+        &self,
+        w: &mut World,
+        id: Entity,
+        edit: Edit,
+        gesture: Option<Adjustment>,
         sync: impl FnOnce(&mut World, Entity) -> Result<(usize, bool)>,
     ) -> Result<(usize, bool)> {
         w.init_resource::<History>();
@@ -387,11 +438,16 @@ impl Transforms {
         if before == after {
             return Ok((0, false));
         }
-        let edit = Arc::new(Change { id, before, after });
+        let edit = Change {
+            id,
+            before,
+            after,
+            gesture,
+        };
         edit.apply(w, true)?;
         match sync(w, id) {
             Ok(status) => {
-                History::push(w, Entry::Light(edit));
+                edit.record(w);
                 Ok(status)
             }
             Err(e) => {
@@ -432,8 +488,16 @@ impl Snapshot {
 
 impl Edit {
     pub fn on(self, target: super::operation::Target) -> super::operation::Operation {
+        self.operation(target, None)
+    }
+
+    fn operation(
+        self,
+        target: super::operation::Target,
+        gesture: Option<Adjustment>,
+    ) -> super::operation::Operation {
         super::operation::Operation::new(target, move |api, w, id, publish| {
-            api.edit_light(w, id, self, |w, id| {
+            api.apply_light(w, id, self, gesture, |w, id| {
                 publish(w, super::SceneChange::Light(id))
             })
         })

@@ -2,20 +2,23 @@ use super::*;
 
 // 从实际绘制的文本定位操作点。没有渲染出按钮时测试应失败，不能从编辑器内取测试矩形。
 fn label_center(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
-    fn locate(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+    label_position(frame, |text| text == label).unwrap_or_else(|| panic!("未找到可见控件：{label}"))
+}
+
+fn label_position(frame: &egui::FullOutput, matches: impl Fn(&str) -> bool) -> Option<egui::Pos2> {
+    fn locate(shape: &egui::Shape, matches: &dyn Fn(&str) -> bool) -> Option<egui::Pos2> {
         match shape {
-            egui::Shape::Text(t) if t.galley.text() == label => {
+            egui::Shape::Text(t) if matches(t.galley.text()) => {
                 Some(t.visual_bounding_rect().center())
             }
-            egui::Shape::Vec(items) => items.iter().find_map(|s| locate(s, label)),
+            egui::Shape::Vec(items) => items.iter().find_map(|s| locate(s, matches)),
             _ => None,
         }
     }
     frame
         .shapes
         .iter()
-        .find_map(|s| locate(&s.shape, label).filter(|p| s.clip_rect.contains(*p)))
-        .unwrap_or_else(|| panic!("未找到可见控件：{label}"))
+        .find_map(|s| locate(&s.shape, &matches).filter(|p| s.clip_rect.contains(*p)))
 }
 
 fn frames() -> impl Fn(&mut Editor, Vec<egui::Event>) -> egui::FullOutput {
@@ -26,7 +29,9 @@ fn frames() -> impl Fn(&mut Editor, Vec<egui::Event>) -> egui::FullOutput {
                 events,
                 ..Default::default()
             },
-            |root| editor.show(root),
+            |root| {
+                editor.show(root);
+            },
         )
     }
 }
@@ -172,7 +177,7 @@ fn numeric_panel_emits_only_on_apply() {
 }
 
 #[test]
-fn light_stop_buttons_commit_once_and_protect_pending_color() -> anyhow::Result<()> {
+fn light_controls_apply_immediately_and_keep_other_fields() -> anyhow::Result<()> {
     use bevy_ecs::world::World;
     use rayweft_view::transforms::{
         SceneChange, Transforms,
@@ -217,12 +222,10 @@ fn light_stop_buttons_commit_once_and_protect_pending_color() -> anyhow::Result<
                 ],
             );
         }
-        if matches!(label, "+1 档" | "应用灯光" | "还原初始") {
-            assert!(
-                matches!(editor.pending, Some(Action::Operation(_))),
-                "{label} 未响应"
-            );
-        }
+        assert!(
+            matches!(editor.pending, Some(Action::Operation(_))),
+            "{label} 未响应"
+        );
     };
     let commit = |editor: &mut Editor, w: &mut World| -> anyhow::Result<_> {
         let Some(Action::Operation(op)) = editor.pending.take() else {
@@ -243,19 +246,44 @@ fn light_stop_buttons_commit_once_and_protect_pending_color() -> anyhow::Result<
     assert_eq!(brighter.intensity, 200.);
     assert_eq!(brighter.color, [0.8, 0.5, 0.2]);
     click(&mut editor, "暖白 2700 K");
-    click(&mut editor, "−1 档");
-    assert!(editor.pending.is_none(), "不能丢弃或顺带提交色温草稿");
-    click(&mut editor, "应用灯光");
     let warm = commit(&mut editor, &mut w)?;
     assert_eq!((warm.intensity, warm.kelvin), (200., Some(2700.)));
     click(&mut editor, "−1 档");
     let dimmed = commit(&mut editor, &mut w)?;
     assert_eq!((dimmed.intensity, dimmed.kelvin), (100., Some(2700.)));
+    click(&mut editor, "颜色");
+    let rgb = commit(&mut editor, &mut w)?;
+    assert_eq!((rgb.color, rgb.kelvin), ([0.8, 0.5, 0.2], None));
+    click(&mut editor, "开灯");
+    assert!(!commit(&mut editor, &mut w)?.enabled);
+    click(&mut editor, "投射阴影");
+    let off = commit(&mut editor, &mut w)?;
+    assert!(!off.enabled && !off.cast_shadow);
     click(&mut editor, "还原初始");
     let original = commit(&mut editor, &mut w)?;
     assert_eq!(original, Snapshot::read(&w, id).unwrap().initial);
+    // 脚本可指定非 10 K 整数倍，观察面板不能偷偷改写数据。
+    use rayweft_view::transforms::lights::{Edit, Patch};
+    Transforms.edit_light(
+        &mut w,
+        id,
+        Edit::Set(Patch {
+            kelvin: Some(4321.),
+            ..Default::default()
+        }),
+        |_, _| Ok((1, false)),
+    )?;
+    assert!(sync(&mut editor, &w));
+    for _ in 0..3 {
+        frame(&mut editor, vec![]);
+        assert!(editor.pending.is_none());
+        assert!(!sync(&mut editor, &w));
+    }
     Ok(())
 }
+
+#[path = "transform_panel/lights.rs"]
+mod light_input;
 
 #[path = "transform_panel/scrub.rs"]
 mod scrub;

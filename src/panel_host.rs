@@ -216,11 +216,9 @@ fn specs() -> Vec<Spec> {
             show: |a, ui| {
                 if let Some(v) = &mut a.view
                     && let Some(p) = &mut v.panel
+                    && p.transform.show(ui)
                 {
-                    p.transform.show(ui);
-                    if p.transform.pending.is_some() {
-                        v.window.request_redraw();
-                    }
+                    v.window.request_redraw();
                 }
             },
         },
@@ -469,6 +467,14 @@ impl App {
             l.frames += 1;
         }
         self.windows.live.insert(key, l);
+        // 等 egui 完成整帧（可能有多次布局）并归还窗口，再消费属性操作。
+        // 不等待主视口下一帧，避免快速调节覆盖上一个值，也能立即回显提交错误。
+        if key == "properties" && matches!(result, Ok(true))
+            && self.view.as_ref().and_then(|v| v.panel.as_ref())
+                .is_some_and(|p| p.transform.pending.is_some())
+        {
+            crate::automation::sync_properties(self);
+        }
         result.map(|_| ())
     }
 }

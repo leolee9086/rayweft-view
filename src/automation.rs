@@ -586,6 +586,11 @@ pub(super) fn panel_tick(app: &mut App) {
             }
         }
     }
+    sync_properties(app);
+}
+
+/// 主窗和属性窗共用这一步。只提交输入、回读文档，不在工具窗推进动画时钟。
+pub(super) fn sync_properties(app: &mut App) {
     let ready = !app.loading && app.view.as_ref().is_some_and(|v| v.shot.is_none());
     let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) else {
         return;
@@ -631,17 +636,14 @@ pub(super) fn panel_tick(app: &mut App) {
         return;
     };
     let editor = &mut panel.transform;
-    if editor.open {
-        let w=&model._document.world;
-        editor.sync_modifiers(&app.modifiers,w,app.trees.selected(w));
+    let w = &model._document.world;
+    let selected = app.trees.selected(w);
+    let lamp_changed = editor.open && editor.sync_modifiers(&app.modifiers, w, selected);
+    let reload = std::mem::take(&mut editor.refresh);
+    if reload {
+        editor.load(selected.and_then(|id| app.transforms.transform_row(w, id)));
     }
-    if std::mem::take(&mut editor.refresh) {
-        let w = &model._document.world;
-        editor.load(
-            app.trees
-                .selected(w)
-                .and_then(|id| app.transforms.transform_row(w, id)),
-        );
+    if reload || lamp_changed {
         app.windows.refresh("properties");
     }
 }
@@ -689,6 +691,9 @@ pub(super) fn execute_transform(
     let mut created=None;
     let old_revision=app.trees.revision(w);
     let mut warning = None;
+    // 插件操作和历史回放由实际发布的变更决定是否需要重载位姿。
+    // 调灯和空操作都不能清掉尚未应用的旋转、缩放输入。
+    let mut refresh_pose = !matches!(action, Action::Operation(_) | Action::History(_));
     let (updated, rebuilt) = match action {
         Action::Playback(_)=>unreachable!(),
         Action::Camera(edit) => {
@@ -746,31 +751,34 @@ pub(super) fn execute_transform(
         }
         Action::Delete(_) | Action::History(_) | Action::Operation(_) => {
             use rayweft_view::transforms::SceneChange;
-            let mut publish = |w: &mut bevy_ecs::world::World, change| match change {
-                SceneChange::Renamed(_)=>Ok((0,false)),
-                SceneChange::Light(id) => {
-                    let (rebuilt, caution) = view.sync_light(w, id)?;
-                    warning = caution;
-                    Ok((1, rebuilt))
-                }
-                SceneChange::Branch(ids,present)=>{
-                    let status=view.sync_branch(w,&ids,present,native)?;
-                    if !present && let Some(panel)=&mut view.panel{for &id in ids.iter(){panel.transform.forget(id);}}
-                    app.windows.refresh("material");
-                    Ok(status)
-                }
-                SceneChange::Poses(ids) if ids.is_empty() => Ok((0, false)),
-                SceneChange::Poses(ids) => view.sync_nodes(w, &ids, native),
-                SceneChange::Inserted(id) | SceneChange::Removed(id) => {
-                    let present = matches!(change, SceneChange::Inserted(_));
-                    let (rebuilt, caution) = view.sync_ies(w, id, present)?;
-                    warning = caution;
-                    if !present && let Some(panel) = &mut view.panel {
-                        panel.transform.forget(id);
+            let mut publish = |w: &mut bevy_ecs::world::World, change| {
+                refresh_pose |= !matches!(change, SceneChange::Light(_));
+                match change {
+                    SceneChange::Renamed(_)=>Ok((0,false)),
+                    SceneChange::Light(id) => {
+                        let (rebuilt, caution) = view.sync_light(w, id)?;
+                        warning = caution;
+                        Ok((1, rebuilt))
                     }
-                    app.windows.refresh("tree");
-                    app.windows.refresh("material");
-                    Ok((1, rebuilt))
+                    SceneChange::Branch(ids,present)=>{
+                        let status=view.sync_branch(w,&ids,present,native)?;
+                        if !present && let Some(panel)=&mut view.panel{for &id in ids.iter(){panel.transform.forget(id);}}
+                        app.windows.refresh("material");
+                        Ok(status)
+                    }
+                    SceneChange::Poses(ids) if ids.is_empty() => Ok((0, false)),
+                    SceneChange::Poses(ids) => view.sync_nodes(w, &ids, native),
+                    SceneChange::Inserted(id) | SceneChange::Removed(id) => {
+                        let present = matches!(change, SceneChange::Inserted(_));
+                        let (rebuilt, caution) = view.sync_ies(w, id, present)?;
+                        warning = caution;
+                        if !present && let Some(panel) = &mut view.panel {
+                            panel.transform.forget(id);
+                        }
+                        app.windows.refresh("tree");
+                        app.windows.refresh("material");
+                        Ok((1, rebuilt))
+                    }
                 }
             };
             match action{
@@ -800,7 +808,7 @@ pub(super) fn execute_transform(
         && panel.transform.open
         && !preview
     {
-        panel.transform.refresh = true;
+        panel.transform.refresh |= refresh_pose;
         view.window.request_redraw();
     }
     if updated > 0 {
