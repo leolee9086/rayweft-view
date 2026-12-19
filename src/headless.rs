@@ -410,6 +410,9 @@ impl Host {
                 clock.mark("cache_pilot");
             }
             let trained = clock.last - started;
+            // 同一任务的正逆序共用一份工作区，尺寸对照也不需要第二条管线。
+            let mut film = crate::sample_film::SampleFilm::mean(&core.g, [primary.side(); 2])?;
+            clock.mark("film_prepare");
             for second in
                 [false, true]
                     .into_iter()
@@ -435,13 +438,12 @@ impl Host {
                 let count = layout.count();
                 let side = layout.side();
                 core.resize(side, side)?;
+                film.resize(&d, [side; 2])?;
                 d.poll(wgpu::PollType::wait_indefinitely())?;
                 pass.mark("resize_sync");
                 let temp = dir.join("partial.exr");
                 let writer = crate::tiled_exr::TiledExr::new(&temp, layout)?;
                 pass.mark("exr_open");
-                // 尺寸在整个遍历中固定；清零和下一块首帧在同一队列有序执行。
-                let film = crate::sample_film::SampleFilm::mean(&core.g, [side; 2])?;
                 writer.pipeline(|send| {
                     for j in 0..count {
                         let i = if r.reverse_tiles ^ (second && r.verify_order) {
@@ -457,11 +459,8 @@ impl Host {
                             let mut native = false;
                             core.render_with_inputs(1, None, |e, frame| {
                                 if let Some((px, direct)) = frame.film {
-                                    if sample == 0 && j > 0 {
-                                        film.clear(e);
-                                    }
                                     native = true;
-                                    film.encode(&d, e, px, direct);
+                                    film.encode(&d, e, sample, px, direct);
                                 }
                             });
                             ensure!(native, "不支持非原生瓦片");
@@ -542,7 +541,7 @@ impl Host {
                 core.render_with_inputs(1, None, |e, frame| {
                     if let Some((px, direct)) = frame.film {
                         native = true;
-                        film.encode(&d, e, px, direct);
+                        film.encode(&d, e, frames, px, direct);
                     }
                 });
                 ensure!(native, "样本统计不接受低分辨率重复采样");
@@ -569,7 +568,7 @@ impl Host {
         clock.mark("render");
         std::fs::create_dir(&dir)?;
         clock.mark("output_prepare");
-        if let Some(film) = film {
+        if let Some(mut film) = film {
             let layers = film.read(&d, &core.g.queue, frames)?;
             clock.mark("readback");
             for (channel, rgb) in layers {

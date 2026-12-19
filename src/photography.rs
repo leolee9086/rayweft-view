@@ -362,7 +362,8 @@ impl Photography {
             .transpose()?;
         let size = tiles.as_ref().map_or(full, |t| [t.side; 2]);
         ensure!(trace.core.g.view_fits(size[0], size[1]), "设备不支持工作块");
-        let film = (!settings.enhanced && tiles.is_none())
+        // 一个任务的全部机位使用同一工作尺寸。只复用 GPU 工作区，不复用样本。
+        let film = (!settings.enhanced)
             .then(|| SampleFilm::mean(&trace.core.g, size))
             .transpose()?;
         let core = &mut trace.core;
@@ -517,9 +518,6 @@ impl Shot {
                 self.settings,
                 trace.core.has_film_cache(),
             )?);
-            self.film = None;
-        } else if self.film.is_some() {
-            self.film = Some(SampleFilm::mean(&trace.core.g, self.size)?);
         }
         self.done = 0;
         self.clock = ShotClock::default();
@@ -565,11 +563,7 @@ impl Shot {
                 return Ok(Preparation::Training);
             }
         }
-        if t.begin_once(|origin, full| core.begin_film_window(origin, full))?
-            && !self.settings.enhanced
-        {
-            self.film = Some(SampleFilm::mean(&core.g, self.size)?);
-        }
+        t.begin_once(|origin, full| core.begin_film_window(origin, full))?;
         Ok(Preparation::Ready)
     }
     pub fn save(
@@ -586,7 +580,7 @@ impl Shot {
                 self.size,
             )?
         } else {
-            let mut layers = self.film.as_ref().context("未准备路径统计缓冲")?.read(
+            let mut layers = self.film.as_mut().context("未准备路径统计缓冲")?.read(
                 &trace.core.g.device,
                 &trace.core.g.queue,
                 self.done,
@@ -615,7 +609,6 @@ impl Shot {
         if let Some(t) = self.tiles.as_mut() {
             if !t.push(&mut pixels, &self.path)? {
                 self.done = 0;
-                self.film = None;
                 return Ok(None);
             }
             println!("film_window_starts={}", t.window_starts());

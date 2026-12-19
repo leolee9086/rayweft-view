@@ -7,6 +7,9 @@ use wgpu as w;
 pub struct SampleFilm {
     pipeline: w::ComputePipeline,
     moments: w::Buffer,
+    // 首次读回时才申请。只有 GPU 已完成复制、CPU 已解除映射后才能再次使用。
+    readback: Option<w::Buffer>,
+    bytes_per_pixel: u64,
     size: [u32; 2],
     output: FilmOutput,
 }
@@ -41,18 +44,8 @@ impl SampleFilm {
             ]);
         }
         let n = layers.len();
-        let bytes =
-            u64::from(size[0]) * u64::from(size[1]) * 16 * (1 + u64::from(variance) + n as u64);
-        ensure!(
-            bytes <= d.limits().max_storage_buffer_binding_size,
-            "样本统计超出设备绑定限制"
-        );
-        let moments = d.create_buffer(&w::BufferDescriptor {
-            label: Some("film mean/m2"),
-            size: bytes,
-            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let bytes_per_pixel = 16 * (1 + u64::from(variance) + n as u64);
+        let moments = Self::storage(d, size, bytes_per_pixel)?;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Welford RGB"),
             source: w::ShaderSource::Wgsl(
@@ -110,20 +103,50 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
         Ok(Self {
             pipeline,
             moments,
+            readback: None,
+            bytes_per_pixel,
             size,
             output,
         })
     }
-    pub fn clear(&self, encoder: &mut w::CommandEncoder) {
-        encoder.clear_buffer(&self.moments, 0, None);
+
+    fn storage(d: &w::Device, [w, h]: [u32; 2], bytes_per_pixel: u64) -> Result<w::Buffer> {
+        let pixels = u64::from(w) * u64::from(h);
+        ensure!(
+            pixels != 0 && pixels <= d.limits().max_storage_buffer_binding_size / bytes_per_pixel,
+            "样本统计尺寸为空或超出设备绑定限制"
+        );
+        Ok(d.create_buffer(&w::BufferDescriptor {
+            label: Some("film mean/m2"),
+            size: pixels * bytes_per_pixel,
+            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }))
     }
+
+    /// 分块尺寸对照只改变缓冲。着色器从绑定长度取得像素数，管线只取决于统计通道。
+    pub fn resize(&mut self, d: &w::Device, size: [u32; 2]) -> Result<()> {
+        if self.size != size {
+            self.moments = Self::storage(d, size, self.bytes_per_pixel)?;
+            self.readback = None;
+            self.size = size;
+        }
+        Ok(())
+    }
+
+    /// previous 是当前块或机位已经提交的有效样本数，不是交互帧号或训练帧数。
     pub fn encode(
         &self,
         d: &w::Device,
         e: &mut w::CommandEncoder,
+        previous: u32,
         source: w::BindingResource<'_>,
         direct: w::BindingResource<'_>,
     ) {
+        // 清空与新序列首样本写在同一个编码器里；暂停、先导和未取得输入都不会清空。
+        if previous == 0 {
+            e.clear_buffer(&self.moments, 0, None);
+        }
         let group = d.create_bind_group(&w::BindGroupDescriptor {
             label: None,
             layout: &self.pipeline.get_bind_group_layout(0),
@@ -148,17 +171,19 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
         pass.dispatch_workgroups((self.size[0] * self.size[1]).div_ceil(128), 1, 1);
     }
     pub fn read(
-        &self,
+        &mut self,
         d: &w::Device,
         q: &w::Queue,
         n: u32,
     ) -> Result<Vec<(&'static str, Vec<f32>)>> {
         let bytes = self.moments.size();
-        let dst = d.create_buffer(&w::BufferDescriptor {
-            label: None,
-            size: bytes,
-            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        let dst = self.readback.take().unwrap_or_else(|| {
+            d.create_buffer(&w::BufferDescriptor {
+                label: Some("film readback"),
+                size: bytes,
+                usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
         });
         let mut e = d.create_command_encoder(&Default::default());
         e.copy_buffer_to_buffer(&self.moments, 0, &dst, 0, bytes);
@@ -169,7 +194,17 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
         });
         d.poll(w::PollType::wait_indefinitely())?;
         rx.recv()??;
-        let view = dst.slice(..).get_mapped_range()?;
+        // 解码校验也可能失败。先让视图离开作用域并解除映射，再把结果交给调用方。
+        let result = {
+            let view = dst.slice(..).get_mapped_range()?;
+            self.decode(&view, n)
+        };
+        dst.unmap();
+        self.readback = Some(dst);
+        result
+    }
+
+    fn decode(&self, data: &[u8], n: u32) -> Result<Vec<(&'static str, Vec<f32>)>> {
         let mut names = vec!["sample-mean"];
         let (signals, guides) = match self.output {
             FilmOutput::Mean => (false, false),
@@ -192,7 +227,7 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
                 continue;
             }
             let mut values = Vec::with_capacity((self.size[0] * self.size[1] * 3) as usize);
-            for px in bytemuck::cast_slice::<u8, f32>(&view).chunks_exact(stride) {
+            for px in bytemuck::cast_slice::<u8, f32>(data).chunks_exact(stride) {
                 ensure!(px[3] == n as f32, "采样计数不一致");
                 let rgb = &px[channel * 4..channel * 4 + 3];
                 ensure!(rgb.iter().all(|v| v.is_finite()), "非有限光照分量");
@@ -208,7 +243,7 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
             // 沿用各 vec4 的 w，不额外占用 GPU 统计缓冲。两个浮点 RGB 容器不是颜色。
             let mut dse = Vec::new();
             let mut total = Vec::new();
-            for px in bytemuck::cast_slice::<u8, f32>(&view).chunks_exact(stride) {
+            for px in bytemuck::cast_slice::<u8, f32>(data).chunks_exact(stride) {
                 let [d, s, e, l, v] = [11, 15, 19, 23, 7].map(|i| px[i] / (n - 1) as f32);
                 let residual = v - (d + s + e + l);
                 ensure!(
@@ -224,3 +259,7 @@ fn accumulate(@builtin(global_invocation_id) gid:vec3<u32>) {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/sample_film.rs"]
+mod tests;

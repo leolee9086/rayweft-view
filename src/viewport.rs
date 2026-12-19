@@ -752,7 +752,7 @@ impl Viewport {
                         && frame.trace_size == frame.size
                         && let Some((px, direct)) = frame.film
                     {
-                        film.encode(&self.device, encoder, px, direct);
+                        film.encode(&self.device, encoder, job.done, px, direct);
                         sampled = true;
                     }
                     if !preparing
