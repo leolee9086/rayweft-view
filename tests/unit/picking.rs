@@ -55,3 +55,49 @@ fn shared_mesh_nearest_and_move() -> anyhow::Result<()> {
     assert!(Picking.pixel(&mut w, cam, [800, 600], [800., 0.]).is_err());
     Ok(())
 }
+
+#[test]
+fn offset_camera_preserves_off_axis_pixel_and_bounds() -> anyhow::Result<()> {
+    let mut w = World::new();
+    let size = [1100, 720];
+    let pixel = [831., 273.];
+    let cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1100. / 720.).with_vertical_fov(60.)?;
+    // 镜头距平面 2 米，近裁面只有约 0.17 毫米。投影到近裁面再减眼位会丢掉横向分量。
+    let entity = w
+        .spawn((
+            Node {
+                source_index: 0,
+                parent: None,
+                local: Mat4::IDENTITY,
+                global: Mat4::IDENTITY,
+            },
+            Geometry(
+                vec![Primitive {
+                    positions: vec![[-0.2, -0.2, 0.], [0.2, -0.2, 0.], [0., 0.2, 0.]],
+                    indices: vec![0, 1, 2],
+                    material: Some(9),
+                    color: [1.; 4],
+                    image: None,
+                    normals: vec![],
+                    uv: vec![],
+                }]
+                .into(),
+            ),
+        ))
+        .id();
+    for x in [0., 1024., 2048., -2048.] {
+        let target = Vec3::X * x;
+        let camera = cam.look_at(target + Vec3::Z * 2., target)?;
+        let point = target + Vec3::new(0.9, 0.28, 0.);
+        w.get_mut::<Node>(entity).unwrap().global = Mat4::from_translation(point);
+        let hit = Picking.pixel(&mut w, camera, size, pixel)?.unwrap();
+        assert_eq!((hit.entity, hit.material), (entity, Some(9)));
+        assert!(hit.position.abs_diff_eq(point, 0.002));
+        assert!(Picking.pixel(&mut w, camera, size, [550., 360.])?.is_none());
+    }
+    for p in [[-1., 0.], [0., 720.], [f32::NAN, 1.], [1., f32::INFINITY]] {
+        assert!(Picking.pixel(&mut w, cam, size, p).is_err());
+    }
+    assert!(Picking.pixel(&mut w, cam, [0, 720], [0., 0.]).is_err());
+    Ok(())
+}

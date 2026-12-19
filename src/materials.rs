@@ -3,7 +3,6 @@ mod document;
 pub(crate) use document::Originals;
 use bevy_ecs::prelude::{Resource, World};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
-use glam::Vec3;
 use std::{convert::Infallible, sync::Arc};
 use threert_render::live::{SurfaceFactors, SurfaceId};
 
@@ -600,12 +599,11 @@ impl Layer {
         Ok(())
     }
 }
-// 只在点击时查询 ECS。将射线变换到局部空间，不归一化方向，保证不同缩放实例的距离可比较。
-pub fn pick(world: &mut World, origin: Vec3, dir: Vec3) -> Option<usize> {
-    let i = crate::picking::Picking
-        .ray(world, origin, dir)?
-        .material
-        .unwrap_or(usize::MAX);
+
+/// 只解释已经命中的表面。文档材质编号可以稀疏，不能直接用作面板行号。
+/// 未指定材质的旧几何沿用默认键；导入时已分配的默认槽仍用其实际编号。
+pub fn row_for_hit(world: &World, hit: &crate::picking::Hit) -> Option<usize> {
+    let i = hit.material.unwrap_or(usize::MAX);
     world
         .get_resource::<Layer>()?
         .entries

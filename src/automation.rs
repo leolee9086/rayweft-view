@@ -104,16 +104,20 @@ fn pick_node(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         },
     );
     bus.register_local(
-        ctx, "transform_pick", "左上原点物理像素 pixel [x,y] 查询最近几何，select=true 联动实体树",
+        ctx, "transform_pick", "按左上原点物理像素 [x,y] 查询最近几何与可选材质行 material_row，select=true 联动实体树",
         SHARED, pick, move |p: PickNode| {
             let h = h.clone();
             async move {
                 h.ask(move |app| {
                     let hit = app.pick_node(p.document, p.pixel, p.select.unwrap_or(false))?
-                        .map(|(hit, editable)| json!({
-                            "entity": hit.entity.to_bits().to_string(), "position": hit.position.to_array(),
-                            "distance": hit.distance, "editable": editable,
-                        }));
+                        .map(|(surface, editable)| {
+                            let hit = surface.geometry;
+                            json!({
+                                "entity": hit.entity.to_bits().to_string(), "position": hit.position.to_array(),
+                                "distance": hit.distance, "editable": editable,
+                                "material_row": surface.material_row,
+                            })
+                        });
                     Ok(Output::Json(json!({"document":p.document,"hit":hit})))
                 }).await
             }

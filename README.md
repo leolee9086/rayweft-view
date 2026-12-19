@@ -10,6 +10,10 @@
 
 将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入静态模型，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG，以及通过扩展声明的 DDS、WebP。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
 
+### Alpha 94 · 离原点较远时也能吸到正确材质
+
+近距离查看远离世界原点的模型时，旧版有时能点选实体，吸管却取不到材质。现在选实体、吸管、油漆桶和拖放底色图都以同一像素下最近的几何面为准。脚本可从 `transform_pick` 的 `hit.material_row` 直接取得[材质清单行号](docs/transform-commands.md#alpha-94同一像素的实体和材质)。
+
 ### Alpha 93 · 禁用材质面板也能撤销
 
 如果只想通过脚本改材质，启动前设置 `RAYWEFT_NO_MATERIAL_PANEL=1`。工具栏和窗口清单会隐藏「材质调节」，仍可拖图、修改自发光、撤销和重做。正常启动时，直接关闭材质窗不会丢掉当前材质或历史。[命令示例与开关说明](docs/transform-commands.md#alpha-93无检查器时回放材质历史)。

@@ -56,7 +56,9 @@ impl App {
         let p = v.panel.as_mut().context("请打开材质面板")?;
         let m = self.active.as_mut().context("等待模型")?;
         ensure!(p.material.picking && !self.loading, "请先启用吸管");
-        let hit = m.sample_material(pos, v.window.inner_size());
+        let hit = m
+            .pick_surface(&self.picking, v.window.inner_size(), [pos.x as f32, pos.y as f32])?
+            .and_then(|surface| surface.material_row);
         self.windows.refresh("material");
         v.window.request_redraw();
         if !paint {

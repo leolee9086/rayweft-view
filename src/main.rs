@@ -4,6 +4,7 @@ mod input;
 mod window_input;
 mod model_queue;
 mod placement;
+mod surface_pick;
 mod automation;
 mod benchmark;
 mod final_denoise;
@@ -108,31 +109,6 @@ struct ActiveModel {
     min: glam::Vec3,
     max: glam::Vec3,
 }
-impl ActiveModel {
-    fn sample_material(
-        &mut self,
-        p: PhysicalPosition<f64>,
-        size: winit::dpi::PhysicalSize<u32>,
-    ) -> Option<usize> {
-        let width = size.width.max(1) as f32;
-        let height = size.height.max(1) as f32;
-        let point = self
-            .camera
-            .matrix(width / height)
-            .inverse()
-            .project_point3(glam::Vec3::new(
-                2. * p.x as f32 / width - 1.,
-                1. - 2. * p.y as f32 / height,
-                0.,
-            ));
-        let origin = self.camera.eye();
-        rayweft_view::materials::pick(
-            &mut self._document.world,
-            origin,
-            (point - origin).normalize(),
-        )
-    }
-}
 #[derive(Default)]
 struct Pointer {
     last: Option<PhysicalPosition<f64>>,
@@ -154,7 +130,7 @@ fn select_node(&mut self,id:bevy_ecs::entity::Entity)->anyhow::Result<bool>{
 let (Some(v),Some(m))=(&mut self.view,&mut self.active)else{return Ok(false)};let w=&mut m._document.world;anyhow::ensure!(!w.contains_resource::<gizmos::Gesture>(),"请先结束拖动");
 self.trees.select(w,id)?;let tree=self.trees.get(w);let o=&mut self.outliner;if o.stamp!=Some((m.id,tree.revision)){o.model.invalidate();o.stamp=Some((m.id,tree.revision));}o.model.reveal(tree,id);self.windows.refresh("tree");
 let row=self.transforms.transform_row(w,id);let editable=row.is_some();if let Some(p)=&mut v.panel{p.transform.focus_entity(row);self.windows.refresh("properties");v.window.request_redraw();}Ok(editable)}
-fn pick_node(&mut self,document:u64,pixel:[f32;2],select:bool)->anyhow::Result<Option<(rayweft_view::picking::Hit,bool)>>{let m=self.active.as_mut().ok_or_else(||anyhow::anyhow!("等待场景"))?;anyhow::ensure!(m.id==document&&!self.loading,"文档已切换");let v=self.view.as_ref().ok_or_else(||anyhow::anyhow!("等待视口"))?;let s=v.window.inner_size();let w=&mut m._document.world;let Some(hit)=self.picking.pixel(w,m.camera,[s.width,s.height],pixel)?else{return Ok(None)};let editable=if select{self.select_node(hit.entity)?}else{self.transforms.transform_row(w,hit.entity).is_some()};Ok(Some((hit,editable)))}}
+}
 struct App {
     picking:Arc<rayweft_view::picking::Picking>,
     trees:Arc<rayweft_view::hierarchy::Trees>,outliner:outliner::Outliner,
@@ -937,28 +913,23 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                             return;
                         }
                         let size = view.window.inner_size();
-                        let width = size.width.max(1) as f32;
-                        let height = size.height.max(1) as f32;
                         let Some((x, y)) = drop_position(&view.window, self.pointer.last) else {
                             view.window.set_instance_title("无法获取拖放位置");
                             return;
                         };
-                        let point = model
-                            .camera
-                            .matrix(width / height)
-                            .inverse()
-                            .project_point3(glam::Vec3::new(
-                                2. * x / width - 1.,
-                                1. - 2. * y / height,
-                                0.,
-                            ));
-                        let origin = model.camera.eye();
-                        let Some(index) = rayweft_view::materials::pick(
-                            &mut model._document.world,
-                            origin,
-                            (point - origin).normalize(),
-                        ) else {
-                            view.window.set_instance_title("请将图片拖到模型表面");
+                        let hit = match model.pick_surface(&self.picking, size, [x, y]) {
+                            Ok(Some(hit)) => hit,
+                            Ok(None) => {
+                                view.window.set_instance_title("请将图片拖到模型表面");
+                                return;
+                            }
+                            Err(e) => {
+                                view.window.set_instance_title(&format!("图片拖放：{e:#}"));
+                                return;
+                            }
+                        };
+                        let Some(index) = hit.material_row else {
+                            view.window.set_instance_title("目标表面的材质槽尚未就绪");
                             return;
                         };
                         let id = model.id;

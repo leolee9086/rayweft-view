@@ -1,10 +1,6 @@
 use bevy_ecs::world::World;
 use cordis::{Context, PreparedPlugin};
-use glam::{Mat4, Vec3};
-use rayweft_view::{
-    materials::{Edit, Editor, Layer, MaterialPlugin, pick},
-    scene::{Geometry, Node, Primitive},
-};
+use rayweft_view::materials::{Edit, Editor, Layer, MaterialPlugin};
 use threert_render::live::{SurfaceFactors, SurfaceId};
 const BASE: SurfaceFactors = SurfaceFactors {
     color: [1.; 3],
@@ -77,36 +73,6 @@ fn toggle_reset_and_rollback() -> anyhow::Result<()> {
     assert!(layer.overrides().is_empty());
     Ok(())
 }
-#[test]
-fn nearest_scaled_surface() {
-    let mut w = World::new();
-    Editor.attach(
-        &mut w,
-        vec![(SurfaceId::World(9), BASE), (SurfaceId::World(1), BASE)],
-    );
-    for (i, z, scale) in [(1, 0., 10.), (9, 1., 0.1)] {
-        let m = Mat4::from_translation(Vec3::Z * z) * Mat4::from_scale(Vec3::splat(scale));
-        w.spawn((
-            Node {
-                source_index: i,
-                parent: None,
-                local: m,
-                global: m,
-            },
-            Geometry(
-                vec![Primitive {
-                    positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
-                    indices: vec![0, 1, 2],
-                    normals: vec![],
-                    uv: vec![],
-                    image: None,
-                    color: [1.; 4],
-                    material: Some(i),
-                }]
-                .into(),
-            ),
-        ));
-    }
-    assert_eq!(pick(&mut w, Vec3::Z * 3., -Vec3::Z), Some(1));
-    assert_eq!(pick(&mut w, Vec3::Z * 3., Vec3::Z), None);
-}
+
+#[path = "unit/material_hit.rs"]
+mod material_hit;

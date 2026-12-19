@@ -4,6 +4,26 @@
 
 窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。默认键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境、`shortcuts` 快捷键与鼠标。主窗口仍负责视口操纵器和材质吸管。
 
+## Alpha 94：同一像素的实体和材质
+
+`transform_pick` 查询当前文档最近的几何面，不必打开材质窗。`hit.material_row` 对应 `material_list.items[].index`，从 0 开始，不是模型文件里的材质编号。两个实例可以有不同的 `entity`，但共用同一行。
+
+```text
+transform_pick   {"document":1,"pixel":[831,273]}
+material_panel   {"open":true,"picking":true}
+material_pointer {"x":831,"y":273,"sample":true}
+```
+
+用当前文档号和主视口截图上的物理像素替换示例值。相机、视口和场景不变时，`material_pointer.target` 与上面的 `hit.material_row` 一致。
+
+- 画面内未命中：`hit` 为 `null`。超出画面：返回错误，右边界和下边界不属于视口。
+- 命中几何但没有对应行（例如禁用材质服务）：保留实体信息，`material_row` 为 `null`。不会越过它去修改后面的材质。
+- 吸管、涂刷和图片拖放都按几何最近交点取材，不按合成后的颜色选面。透明贴图的空洞也可能选到前景。
+
+实现：主窗把物理像素交给 Cordis 注入的 `Picking.pixel`，由镜头旋转和垂直视场构造射线。材质层只把这次命中的文档槽号映射到清单行，避免将像素反投影到近裁面再减去相机世界坐标。
+
+实窗复现：从仓库根目录运行 `python tests/unit/automation/surface_pick.py`，让 `PYTHONPATH` 包含 `tools`，依赖 Pillow、NumPy 和 OpenEXR。用双材质三实例、60° 垂直视场、相机距面 2 米，同步横移模型与相机。在 1100 × 720 视口中，旧版每组 6 个表面点，在 1024 米和 2048 米处分别漏取 4 个和 6 个；修复后两组都能取到对应行。脚本还检查空白、遮挡、撤销重做、共用槽涂刷及禁用材质时的几何选择。
+
 ## Alpha 93：无检查器时回放材质历史
 
 `viewer_panels {}` 只列出已挂载的窗口。运行前设置环境变量即可选择组件；恢复默认请移除变量。
@@ -343,7 +363,7 @@ ctx.try_service::<Gizmos>()?.register_handle(&ctx, spec, move |raw| {
 
 - `entity_tree {"document":1,"open":true}` 申请打开并返回根节点。`open` 回传当前实际状态，下一次事件循环创建窗口；后续查询 `frames` 查看已提交的树窗帧数。
 - `entity_tree {"document":1,"parent":"4294967287","offset":0}` 查询直接子节点，每次最多 128 项，`total` 为同级总数。`select` 用句柄定位节点，`open:false` 请求关闭。
-- `transform_pick {"document":1,"pixel":[550,360],"select":true}` 使用主窗左上原点物理像素。默认只查询；返回 `hit` 为空或含实体、世界位置、距离和 `editable`。
+- `transform_pick {"document":1,"pixel":[550,360],"select":true}` 使用主窗左上原点物理像素。默认只查询；返回 `hit` 为空或含实体、世界位置、距离、`editable` 和可为空的 `material_row`。
 
 层级快照以 World 的拓扑版本失效；折叠和选中保存在实例侧。两窗共用事件循环和 GPU 设备，独立表面按需呈现。首次射线建立局部包围盒，后续按实例包围盒剔除，命中候选仍逐三角形求交。当前版本未测十万实体延迟和多实例并行开销。
 
