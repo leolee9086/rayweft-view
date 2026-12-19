@@ -29,21 +29,47 @@ impl ActiveModel {
     }
 }
 
+/// 标记是编辑器选择目标，不伪造表面交点、距离或材质行。
+pub(crate) enum NodeHit {
+    Surface(SurfaceHit),
+    Marker(bevy_ecs::entity::Entity),
+}
+
 impl App {
     pub(crate) fn pick_node(
         &mut self,
         document: u64,
         pixel: [f32; 2],
         select: bool,
-    ) -> Result<Option<(SurfaceHit, bool)>> {
+        markers: bool,
+    ) -> Result<Option<(NodeHit, bool)>> {
         let model = self.active.as_mut().context("等待场景")?;
         ensure!(model.id == document && !self.loading, "文档已切换");
         let view = self.view.as_ref().context("等待视口")?;
         let size = view.window.inner_size();
-        let Some(hit) = model.pick_surface(&self.picking, size, pixel)? else {
+        let marker = if markers
+            && view.shot.is_none()
+            && let Some(panel) = &view.panel
+            && !panel.material.picking
+            && panel.photo.progress.is_none()
+            && panel.prompt.is_none()
+        {
+            panel.transform.marker_at(
+                &model._document.world,
+                model.camera,
+                [size.width, size.height],
+                pixel,
+            )
+        } else {
+            None
+        };
+        let (entity, hit) = if let Some(id) = marker {
+            (id, NodeHit::Marker(id))
+        } else if let Some(surface) = model.pick_surface(&self.picking, size, pixel)? {
+            (surface.geometry.entity, NodeHit::Surface(surface))
+        } else {
             return Ok(None);
         };
-        let entity = hit.geometry.entity;
         let editable = if select {
             self.select_node(entity)?
         } else {

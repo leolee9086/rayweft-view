@@ -608,6 +608,7 @@ impl Viewport {
             && let Some(panel) = &mut self.panel
         {
             self.queue.submit([encoder.finish()]);
+            panel.tools.frame_args = Some((*camera, [size.width, size.height]));
             panel.paint(
                 &self.window,
                 &self.device,

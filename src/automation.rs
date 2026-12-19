@@ -91,6 +91,7 @@ struct PickNode {
     document: u64,
     pixel: [f32; 2],
     select: Option<bool>,
+    markers: Option<bool>,
 }
 fn pick_node(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
@@ -98,25 +99,31 @@ fn pick_node(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         "选择场景实体", navigation::SCENE, Trigger::Click, [mouse(M::Left)],
         |app: &mut App, _| {
             if let (Some(pos), Some(m)) = (app.pointer.last, &app.active) {
-                app.pick_node(m.id, [pos.x as f32, pos.y as f32], true)?;
+                app.pick_node(m.id, [pos.x as f32, pos.y as f32], true, true)?;
             }
             Ok(())
         },
     );
     bus.register_local(
-        ctx, "transform_pick", "按左上原点物理像素 [x,y] 查询最近几何与可选材质行 material_row，select=true 联动实体树",
+        ctx, "transform_pick", "按左上原点物理像素 [x,y] 查询最近几何与材质行，markers=true 优先选择视口图标，select=true 联动实体树",
         SHARED, pick, move |p: PickNode| {
             let h = h.clone();
             async move {
                 h.ask(move |app| {
-                    let hit = app.pick_node(p.document, p.pixel, p.select.unwrap_or(false))?
-                        .map(|(surface, editable)| {
-                            let hit = surface.geometry;
-                            json!({
-                                "entity": hit.entity.to_bits().to_string(), "position": hit.position.to_array(),
-                                "distance": hit.distance, "editable": editable,
-                                "material_row": surface.material_row,
-                            })
+                    use crate::surface_pick::NodeHit;
+                    let hit = app.pick_node(p.document, p.pixel, p.select.unwrap_or(false), p.markers.unwrap_or(false))?
+                        .map(|(hit, editable)| match hit {
+                            NodeHit::Marker(entity) => json!({
+                                "entity": entity.to_bits().to_string(), "marker": true, "editable": editable,
+                            }),
+                            NodeHit::Surface(surface) => {
+                                let hit = surface.geometry;
+                                json!({
+                                    "entity": hit.entity.to_bits().to_string(), "position": hit.position.to_array(),
+                                    "distance": hit.distance, "editable": editable,
+                                    "material_row": surface.material_row,
+                                })
+                            }
                         });
                     Ok(Output::Json(json!({"document":p.document,"hit":hit})))
                 }).await
@@ -639,6 +646,17 @@ pub(super) fn panel_tick(app: &mut App) {
         }
     }
     sync_properties(app);
+    sync_markers(app);
+}
+
+// 视口标记属于文档；即使没打开检查器，也要在预览或撤销改变全局矩阵后取新快照。
+fn sync_markers(app: &mut App) {
+    if let Some(model) = &app.active
+        && let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut())
+    {
+        let world = &model._document.world;
+        panel.transform.sync_markers(&app.gizmos, world, app.trees.selected(world));
+    }
 }
 
 /// 主窗和属性窗共用这一步。只提交输入、回读文档，不在工具窗推进动画时钟。
@@ -919,6 +937,9 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                 async move {
                     let image = h
                         .ask(move |app| {
+                            if include_ui {
+                                sync_markers(app);
+                            }
                             let view = app.view.as_mut().context("等待窗口")?;
                             let camera = app.active.as_ref().context("等待模型")?.camera;
                             if !include_ui {
@@ -1018,6 +1039,9 @@ pub(super) async fn install(
         .await?,
     );
     handles.push(ctx.spawn(PreparedPlugin::from_input(crate::gizmos::AffineHandles, ())).await?);
+    handles.push(ctx.spawn(PreparedPlugin::from_input(
+        crate::transform_panel::lamp_markers::LampMarkers, (),
+    )).await?);
     handles.push(ctx.spawn(PreparedPlugin::from_input(rayweft_view::animation::Oscillation, ())).await?);
     handles.push(
         ctx.spawn(PreparedPlugin::from_input(

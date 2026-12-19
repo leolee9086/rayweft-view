@@ -1,3 +1,4 @@
+use super::super::lamp_markers::KEY;
 use super::{Action, Editor, label_center, label_position};
 use anyhow::Result;
 use bevy_ecs::prelude::{Entity, World};
@@ -98,7 +99,7 @@ fn ies_web_redraws_without_edit_and_drag_publishes_before_release() -> Result<()
         vec![Event::PointerMoved(web), button(web, true)],
     );
     assert!(render(&mut editor, vec![button(web, false)]).1);
-    assert!(editor.pending.is_none() && !editor.lamp.as_ref().unwrap().show_web);
+    assert!(editor.pending.is_none() && !editor.marker_view.details(KEY));
     let (shown, redraw) = render(&mut editor, vec![]);
     assert!(!redraw);
     let start = label_position(&shown, |t| t.ends_with('×')).expect("强度倍率输入框");
@@ -125,7 +126,7 @@ fn ies_web_redraws_without_edit_and_drag_publishes_before_release() -> Result<()
     );
     assert!(editor.pending.is_none());
     assert_eq!(editor.rotation, [0., 15., 0.]);
-    assert!(!editor.lamp.as_ref().unwrap().show_web);
+    assert!(!editor.marker_view.details(KEY));
     for (redo, expected) in [(false, 1.), (true, value)] {
         Transforms.replay_with(&mut w, redo, |w, change| {
             assert!(matches!(change, SceneChange::Light(e) if e == id));
@@ -134,7 +135,7 @@ fn ies_web_redraws_without_edit_and_drag_publishes_before_release() -> Result<()
         })?;
     }
     focus(&mut editor, &w, other);
-    assert!(editor.lamp.as_ref().unwrap().show_web);
+    assert!(editor.marker_view.details(KEY));
     assert!(!render(&mut editor, vec![]).1);
     assert_eq!(intensity(&w, other), 1.);
     Ok(())
@@ -176,5 +177,52 @@ fn typed_intensity_is_live_and_a_failed_edit_does_not_retry() -> Result<()> {
     assert!(!render(&mut editor, vec![Event::Text("8".into())]).1);
     assert!(editor.pending.is_none());
     assert_eq!(intensity(&w, other), 1.);
+    Ok(())
+}
+
+#[test]
+fn lamp_details_are_per_provider_and_reuse_the_profile_under_parent_transforms() -> Result<()> {
+    use glam::{Mat4, Quat, Vec3};
+    use rayweft_view::{
+        gizmos::markers::{MarkerView, Markers},
+        light_rig::Distribution,
+        scene::Node,
+    };
+    let (mut w, id, other) = fixture()?;
+    let mut view = MarkerView::default();
+    let mut batch = Markers::default();
+    // 模拟上层旋转、非均匀缩放后已传播的世界矩阵，光轴不应被拉长。
+    let pos = Vec3::new(2., 3., 4.);
+    let local = w.get::<Node>(id).unwrap().local;
+    w.get_mut::<Node>(id).unwrap().global = Mat4::from_scale_rotation_translation(
+        Vec3::new(2., 4., 3.),
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        pos,
+    ) * local;
+    view.focus(Some(id));
+    view.set_details("emitter", false);
+    super::super::lamp_markers::collect(&w, &view, &mut batch);
+    assert_eq!(batch.icons.len(), 2);
+    assert!(
+        batch
+            .icons
+            .iter()
+            .any(|i| i.entity == other && i.hit_radius > 0.)
+    );
+    let web = &batch.wires[0];
+    assert!(std::sync::Arc::ptr_eq(
+        &web.paths,
+        &w.get::<Distribution>(id).unwrap().curves
+    ));
+    assert!(
+        web.transform
+            .transform_point3(Vec3::NEG_Z)
+            .abs_diff_eq(pos + Vec3::X * 0.5, 1e-5)
+    );
+    view.set_details(KEY, false);
+    let mut hidden = Markers::default();
+    super::super::lamp_markers::collect(&w, &view, &mut hidden);
+    assert!(hidden.wires.is_empty());
+    assert_eq!(hidden.icons.len(), 2);
     Ok(())
 }

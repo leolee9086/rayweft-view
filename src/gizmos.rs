@@ -1,4 +1,5 @@
-//! 插件贡献三维手柄与输入约束。以按下时的世界枢轴和基姿对总量求值。
+//! 插件贡献场景标记、三维手柄与输入约束。以按下时的世界枢轴和基姿对总量求值。
+pub mod markers;
 use crate::transforms::{PivotMode, Transforms};
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::prelude::{Resource, World};
@@ -14,6 +15,7 @@ type Rule = Arc<dyn Fn([f32; 3]) -> Result<[f32; 3]> + Send + Sync>;
 pub struct Gizmos {
     api: Arc<Transforms>,
     rules: RwLock<Registry>,
+    markers: RwLock<markers::Providers>,
     next: AtomicU64,
 }
 impl Service for Gizmos {
@@ -36,6 +38,7 @@ impl Plugin for GizmoPlugin {
             .provide(Arc::new(Gizmos {
                 api,
                 rules: Default::default(),
+                markers: Default::default(),
                 next: AtomicU64::new(1),
             }))
             .map_err(std::io::Error::other)?;

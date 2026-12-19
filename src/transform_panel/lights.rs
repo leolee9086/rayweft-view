@@ -4,12 +4,9 @@ use bevy_ecs::{
     entity::Entity,
     world::{World, WorldId},
 };
-use rayweft_view::{
-    light_rig::Distribution,
-    transforms::{
-        lights::{Adjustment, Edit, Kind, Patch, Snapshot, Values},
-        operation::Target,
-    },
+use rayweft_view::transforms::{
+    lights::{Adjustment, Edit, Kind, Patch, Snapshot, Values},
+    operation::Target,
 };
 
 pub(super) struct Controls {
@@ -17,20 +14,12 @@ pub(super) struct Controls {
     kind: Kind,
     saved: Values,
     adjustment: Option<Adjustment>,
-    pub(super) drawing: Option<(glam::Mat4, Distribution)>,
-    pub(super) show_web: bool,
 }
 
 impl Controls {
-    /// 返回灯光控件是否需要重绘。只有位姿改变时，视口更新光域网即可。
+    /// 属性窗只追踪正在编辑的值，视口标记单独从场景读取。
     pub(super) fn sync(slot: &mut Option<Self>, w: &World, selected: Option<Entity>) -> bool {
-        let Some((id, lamp, node)) = selected.and_then(|id| {
-            Some((
-                id,
-                Snapshot::read(w, id)?,
-                w.get::<rayweft_view::scene::Node>(id)?,
-            ))
-        }) else {
+        let Some((id, lamp)) = selected.and_then(|id| Some((id, Snapshot::read(w, id)?))) else {
             return slot.take().is_some();
         };
         let target = (w.id(), id);
@@ -43,25 +32,11 @@ impl Controls {
                 kind: lamp.kind,
                 saved: lamp.values,
                 adjustment: None,
-                drawing: None,
-                show_web: true,
             });
         }
         let c = slot.as_mut().unwrap();
         c.saved = lamp.values;
-        c.drawing = rayweft_view::trace::light_frame(node.global)
-            .ok()
-            .map(|pose| (pose, w.get::<Distribution>(id).cloned().unwrap_or_default()));
         changed
-    }
-    pub(super) fn color(&self) -> egui::Color32 {
-        if !self.saved.enabled || self.saved.intensity == 0. {
-            return egui::Color32::GRAY;
-        }
-        let rgb = self.saved.emission_color();
-        let peak = rgb.into_iter().fold(0.001, f32::max);
-        let [r, g, b] = rgb.map(|c| 0.09 + 0.91 * c / peak);
-        egui::Rgba::from_rgb(r, g, b).into()
     }
     fn change(&self, d: Values) -> Patch {
         let s = self.saved;
@@ -79,9 +54,16 @@ impl Controls {
                 .filter(|_| d.angular_diameter != s.angular_diameter),
         }
     }
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, handle: &str, pending: &mut Option<Action>) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        handle: &str,
+        pending: &mut Option<Action>,
+        view: &mut rayweft_view::gizmos::markers::MarkerView,
+    ) -> bool {
+        let mut details_changed = false;
         if handle.parse::<u64>().ok() != Some(self.id.1.to_bits()) {
-            return;
+            return false;
         }
         let (world, entity) = self.id;
         let action = |edit: Edit| Action::Operation(edit.on(Target::Local(world, entity)));
@@ -110,8 +92,17 @@ impl Controls {
                 ui.checkbox(&mut d.enabled, "开灯");
                 ui.checkbox(&mut d.cast_shadow, "投射阴影");
                 if self.kind == Kind::Photometric {
-                    ui.checkbox(&mut self.show_web, "显示光域网")
-                        .on_hover_text("线框半径按各方向的光强归一化，表示配光形状，不是照明距离");
+                    let key = super::lamp_markers::KEY;
+                    let mut show_web = view.details(key);
+                    details_changed = ui
+                        .checkbox(&mut show_web, "显示光域网")
+                        .on_hover_text(
+                            "光强峰值对应 0.5 米图示半径，随镜头远近缩放，表示配光形状而非照明距离",
+                        )
+                        .changed();
+                    if details_changed {
+                        view.set_details(key, show_web);
+                    }
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -246,5 +237,6 @@ impl Controls {
             ui.weak("调节立即生效，拖动一次可一步撤销。实际照明请看光追画面。");
             ui.separator();
         });
+        details_changed
     }
 }

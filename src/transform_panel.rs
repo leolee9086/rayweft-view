@@ -1,5 +1,6 @@
 //! 检查器只保留当前实体的属性快照与编辑草稿。
 mod gizmo;
+pub(crate) mod lamp_markers;
 mod scrub;
 mod lights;
 mod modifiers;
@@ -42,6 +43,7 @@ pub struct Editor {
     gizmo: gizmo::Gizmo,
     modifiers: modifiers::Controls,
     lamp: Option<lights::Controls>,
+    marker_view: rayweft_view::gizmos::markers::MarkerView,
     pub deferred_cancel: bool,
     drag: Option<scrub::Scrub>,
     last_offset: Option<[f32; 3]>,
@@ -80,6 +82,7 @@ impl Editor {
         {
             row.world_position = node.global.w_axis.truncate().to_array();
         }
+        self.marker_view.focus(id);
         let lamp_changed = lights::Controls::sync(&mut self.lamp, w, id);
         self.modifiers.sync(api, w, id);
         lamp_changed
@@ -363,8 +366,7 @@ impl Editor {
     ) -> bool {
         let previous_selection = (self.marked.len(), self.pivot, self.pivot_mode);
         let mut mode_changed = false;
-        let web_visible = |e: &Self| e.lamp.as_ref().is_some_and(|c| c.show_web);
-        let previous_web = web_visible(self);
+        let mut details_changed = false;
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -387,7 +389,7 @@ impl Editor {
                     if let Some(lamp) = &mut self.lamp
                         && row.kind == "light"
                     {
-                        lamp.show(ui, &row.entity, &mut self.pending);
+                        details_changed = lamp.show(ui, &row.entity, &mut self.pending, &mut self.marker_view);
                     }
                 } else {
                     ui.weak("请从实体树或视口选取可编辑的对象。");
@@ -491,7 +493,7 @@ impl Editor {
             ctx.request_repaint();
         }
         self.pending.is_some()
-            || previous_web != web_visible(self)
+            || details_changed
             || mode_changed
             || selection_changed
     }

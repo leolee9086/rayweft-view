@@ -1,4 +1,5 @@
 //! 三维世界轴和双轴平面。按下后固定投影与约束，鼠标采样始终相对按下点。
+mod markers;
 use super::{Action, Editor};
 use crate::input::Gesture;
 use egui::{Color32 as C, Pos2, Shape, Stroke, Vec2};
@@ -21,42 +22,23 @@ struct Frame {
     origin: Vec3,
 }
 impl Frame {
-    /// 先画指示图，后画可拖动手柄；只有手柄参与命中测试。
-    fn light(self, g: &egui::Painter, c: &super::lights::Controls) {
-        let Some((pose, web)) = &c.drawing else {
-            return;
-        };
-        let point = pose.w_axis.truncate();
-        let Some(center) = self.project(point) else {
-            return;
-        };
-        let z = -(self.cam.rotation().conjugate() * (point - self.cam.eye())).z;
-        let unit = z / self.f;
-        let color = c.color();
-        g.circle_stroke(center, 8., Stroke::new(3., C::BLACK));
-        g.circle_stroke(center, 8., Stroke::new(1.7, color));
-        if !c.show_web || web.curves.is_empty() {
-            return;
-        }
-        // 距离随投影比例变化，远处仍能辨认形状，近处也不会跨过相机平面。
-        let radius = (unit * 156.).min(z * 0.75);
-        let project = |v| self.project(point + pose.transform_vector3(v) * radius);
-        for (i, line) in web.curves.iter().enumerate() {
-            let points: Vec<_> = line.iter().filter_map(|&v| project(v)).collect();
-            let stroke = if i == 0 {
-                Stroke::new(1.8, color)
-            } else {
-                Stroke::new(0.9, C::from_rgba_unmultiplied(139, 215, 244, 176))
-            };
-            g.add(Shape::line(points, stroke));
-        }
-        if let Some(tip) = project(Vec3::NEG_Z) {
-            g.line_segment([center, tip], Stroke::new(1., color));
-            g.circle_filled(tip, 2.5, color);
+    fn new(cam: Orbit, [w, h]: [u32; 2], scale: f32, origin: Vec3) -> Self {
+        let center = egui::pos2(w as f32 / (2. * scale), h as f32 / (2. * scale));
+        let f = center.y / (cam.vertical_fov().to_radians() * 0.5).tan();
+        Self {
+            cam,
+            center,
+            f,
+            origin,
         }
     }
+    fn to_eye(self, p: Vec3) -> Vec3 {
+        self.cam.rotation().conjugate() * (p - self.cam.eye())
+    }
     fn project(self, p: Vec3) -> Option<Pos2> {
-        let v = self.cam.rotation().conjugate() * (p - self.cam.eye());
+        self.screen(self.to_eye(p))
+    }
+    fn screen(self, v: Vec3) -> Option<Pos2> {
         if v.z >= -1e-6 {
             return None;
         }
@@ -275,6 +257,7 @@ struct Grab {
 }
 #[derive(Default)]
 pub(super) struct Gizmo {
+    markers: markers::Layer,
     all: Arc<[HandleSpec]>,
     mode: Mode,
     specs: Arc<[HandleSpec]>,
@@ -425,14 +408,16 @@ impl Editor {
     }
     pub fn overlay(&mut self, ctx: &egui::Context, view: Option<(Orbit, [u32; 2])>) {
         self.gizmo.frame = None;
-        let Some((cam, [w, h])) = view.filter(|_| self.open) else {
+        let view = view.filter(|(_, [w, h])| *w > 0 && *h > 0);
+        let g = ctx.layer_painter(egui::LayerId::background());
+        self.gizmo.markers.paint(&g, view);
+        let Some((cam, size)) = view.filter(|_| self.open) else {
             if self.gizmo.grab.is_some() {
                 self.cancel_drag();
             }
             return;
         };
         let pointer = self.gizmo.cursor;
-        let g = ctx.layer_painter(egui::LayerId::background());
         if let Some(a) = &mut self.gizmo.grab {
             if let Some(p) = pointer
                 && let Some(value) = a.frame.sample(&a.specs[a.h], a.start, p)
@@ -457,9 +442,6 @@ impl Editor {
                 );
             }
             draw.layout(&a.specs, Some(&g), None, Some(a.h));
-            if let Some(lamp) = &self.lamp {
-                draw.light(&g, lamp);
-            }
             if !matches!(self.pending, Some(Action::StartDrag(..))) {
                 let released = a.released;
                 let delta = a.offset.to_array();
@@ -476,23 +458,15 @@ impl Editor {
         let Some(row) = &self.row else {
             return;
         };
-        if row.kind == "camera" || self.drag.is_some() || self.refresh || h == 0 {
+        if row.kind == "camera" || self.drag.is_some() || self.refresh {
             return;
         }
-        let scale = ctx.pixels_per_point();
-        let center = egui::pos2(w as f32 / (2. * scale), h as f32 / (2. * scale));
-        let f = center.y / (cam.vertical_fov().to_radians() * 0.5).tan();
-        let frame = Frame {
+        let frame = Frame::new(
             cam,
-            center,
-            f,
-            origin: self.world_pivot(row).into(),
-        };
-        if row.kind == "light"
-            && let Some(lamp) = &self.lamp
-        {
-            frame.light(&g, lamp);
-        }
+            size,
+            ctx.pixels_per_point(),
+            self.world_pivot(row).into(),
+        );
         let hot = frame.layout(&self.gizmo.specs, None, pointer, None);
         frame.layout(&self.gizmo.specs, Some(&g), None, hot);
         self.gizmo.frame = Some(frame);

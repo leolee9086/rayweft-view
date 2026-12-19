@@ -1,4 +1,6 @@
 use super::*;
+#[derive(bevy_ecs::component::Component)]
+struct Emitter;
 struct Grid;
 impl Plugin for Grid {
     type Config = ();
@@ -9,6 +11,26 @@ impl Plugin for Grid {
         Ok(())
     }
     async fn apply(&self, c: Context, _: &()) -> Result<(), Self::ApplyError> {
+        use crate::scene::Node;
+        use bevy_ecs::entity::Entity;
+        // 同一插件可以同时贡献约束和非灯光标记，无需在宿主增加实体枚举。
+        c.try_service::<Gizmos>()
+            .map_err(std::io::Error::other)?
+            .register_markers(&c, "grid", |world, _, out| {
+                let Some(mut nodes) = world.try_query::<(Entity, &Node, &Emitter)>() else {
+                    return;
+                };
+                for (entity, node, _) in nodes.iter(world) {
+                    out.icons.push(markers::Icon {
+                        entity,
+                        anchor: node.global.w_axis.truncate(),
+                        paths: &[&[[-4., 0.], [0., 4.], [4., 0.], [0., -4.], [-4., 0.]]],
+                        rgb: [255, 170, 10],
+                        hit_radius: 6.,
+                    });
+                }
+            })
+            .map_err(std::io::Error::other)?;
         c.try_service::<Gizmos>()
             .map_err(std::io::Error::other)?
             .register_handle(
@@ -124,7 +146,17 @@ fn gizmo_extension_lifecycle() -> Result<()> {
     assert!(before.iter().any(|h| h.name == "grid"));
     let pinned = api.snapshot("grid")?.0;
     assert_eq!(pinned([1.2, 2.7, 0.])?, [1., 3., 0.]);
+    w.entity_mut(id).insert(Emitter);
+    let mut markers = markers::Markers::default();
+    let collect = |out: &mut markers::Markers| api.collect_markers(&w, &Default::default(), out);
+    collect(&mut markers);
+    assert_eq!(markers.icons.len(), 1);
+    assert_eq!(markers.icons[0].entity, id);
+    assert_eq!(markers.icons[0].anchor, read(&w));
+    assert!(api.register_markers(&ctx, "grid", |_, _, _| {}).is_err());
     rt.block_on(grid.dispose())?;
+    collect(&mut markers);
+    assert!(markers.icons.is_empty());
     assert!(!api.handles().iter().any(|h| h.name == "grid"));
     assert_eq!(before.len(), 8);
     assert!(api.snapshot("grid").is_err());
