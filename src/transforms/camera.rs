@@ -13,7 +13,8 @@ struct ViewCamera {
     last_world: Mat4,
 }
 
-pub(crate) fn active_camera(w: &World) -> Option<Entity> {
+/// 当前文档实际驱动视口的实体；界面不能用名称或选中状态推断。
+pub fn active_camera(w: &World) -> Option<Entity> {
     w.get_resource::<ViewCamera>().map(|c| c.entity)
 }
 

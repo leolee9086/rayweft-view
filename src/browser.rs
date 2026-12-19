@@ -76,6 +76,8 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut self.query)
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(8, 6))
                             .hint_text("搜索英文名称 / 标签，例如 studio"),
                     )
                     .changed()

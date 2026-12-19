@@ -14,6 +14,7 @@ impl ToolWindow {
         let window = Arc::new(
             el.create_window(
                 crate::window_group::tool_attributes(title)
+                    .with_min_inner_size(winit::dpi::LogicalSize::new(320., 360.))
                     .with_inner_size(winit::dpi::LogicalSize::new(410., 660.)),
             )?,
         );
@@ -52,7 +53,7 @@ impl ToolWindow {
     pub fn draw(
         &mut self,
         gpu: &(wgpu::Instance, wgpu::Device, wgpu::Queue),
-        show: impl FnMut(&mut egui::Ui),
+        mut show: impl FnMut(&mut egui::Ui),
     ) -> Result<bool> {
         use wgpu::CurrentSurfaceTexture as Frame;
         let window = &self.window;
@@ -82,7 +83,7 @@ impl ToolWindow {
         };
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();
-        let mut output = ctx.run_ui(raw, show);
+        let mut output = ctx.run_ui(raw, |root| crate::panel::tool_panel(root, &mut show));
         self.state
             .handle_platform_output(window, std::mem::take(&mut output.platform_output));
         if ctx.has_requested_repaint() {
@@ -91,7 +92,7 @@ impl ToolWindow {
         let color = t.texture.create_view(&Default::default());
         crate::panel::submit(
             &mut self.renderer,
-            window,
+            s,
             &ctx,
             output,
             &gpu.1,

@@ -122,7 +122,7 @@ impl Controls {
                 );
                 for (label, stops) in [("−1 档", -1.0), ("+1 档", 1.0)] {
                     if ui
-                        .small_button(label)
+                        .button(label)
                         .on_hover_text("立即减半或加倍，只改灯光强度，可撤销")
                         .clicked()
                     {
@@ -158,13 +158,15 @@ impl Controls {
                 }
             });
             if let Some(k) = &mut d.kelvin {
-                ui.add(
+                ui.add(rayweft_ui::parameter(
+                    "色温",
                     egui::Slider::new(k, 1000.0..=15000.0)
                         // 只对交互输入取步进，不把脚本给的 4321 K 在重绘时改成 4320 K。
                         .clamping(egui::SliderClamping::Edits)
                         .step_by(10.)
                         .suffix(" K"),
-                );
+                    rayweft_ui::Ramp::Temperature,
+                ));
             }
             ui.horizontal_wrapped(|ui| {
                 for (title, temp) in [

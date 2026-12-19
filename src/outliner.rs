@@ -1,3 +1,4 @@
+use crate::transform_panel::Action;
 use bevy_ecs::entity::Entity;
 use rayweft_view::hierarchy::Forest;
 use std::collections::HashSet;
@@ -20,7 +21,7 @@ pub struct Outline {
     editing: Option<(Entity, std::sync::Arc<str>)>,
     moving: Option<Entity>,
     confirm: Option<Entity>,
-    pub action: Option<crate::transform_panel::Action>,
+    pub action: Option<Action>,
     pub error: Option<String>,
 }
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -43,8 +44,7 @@ pub enum TreeEdit {
     },
 }
 impl TreeEdit {
-    pub fn action(self) -> crate::transform_panel::Action {
-        use crate::transform_panel::Action;
+    pub fn action(self) -> Action {
         match self {
             Self::Create { name, parent } => Action::Group(name, parent),
             Self::Rename { entity, name } => Action::Rename(entity, name),
@@ -57,9 +57,85 @@ impl TreeEdit {
 fn handle(id: Entity) -> String {
     id.to_bits().to_string()
 }
+// 先给右侧状态留位置，再省略过长的名称。折叠按钮与名称的点击区域分离，
+// 徽标留在行内，选中灯具时也能看清实际驱动视口的相机。
+fn node_row(
+    ui: &mut egui::Ui,
+    node: &rayweft_view::hierarchy::Branch,
+    current: bool,
+    selected: bool,
+    height: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    let v = ui.visuals();
+    let mut name = rect.shrink2(egui::vec2(9., 0.));
+    if selected || response.hovered() || response.has_focus() {
+        let fill = if selected {
+            v.selection.bg_fill
+        } else {
+            v.widgets.inactive.weak_bg_fill
+        };
+        ui.painter().rect_filled(rect, 6., fill);
+    }
+    if current {
+        let badge = egui::Rect::from_center_size(
+            name.right_center() - egui::vec2(38., 0.),
+            egui::vec2(76., 25.),
+        );
+        ui.painter().rect_filled(badge, 6., v.hyperlink_color);
+        ui.painter().text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            "当前相机",
+            egui::TextStyle::Small.resolve(ui.style()),
+            v.extreme_bg_color,
+        );
+        name.max.x = badge.left() - 8.;
+    } else if node.mesh || !node.children.is_empty() {
+        let hint = if node.mesh {
+            "网格".to_owned()
+        } else {
+            format!("{} 项", node.children.len())
+        };
+        let color = if selected {
+            v.selection.stroke.color
+        } else {
+            v.weak_text_color()
+        };
+        let tag = ui.painter().text(
+            name.right_center(),
+            egui::Align2::RIGHT_CENTER,
+            hint,
+            egui::TextStyle::Small.resolve(ui.style()),
+            color,
+        );
+        name.max.x = tag.left() - 8.;
+    }
+    let title = ui
+        .new_child(
+            egui::UiBuilder::new()
+                .max_rect(name)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        )
+        .add(
+            egui::Label::new(node.name.as_ref())
+                .selectable(false)
+                .truncate()
+                .show_tooltip_when_elided(false),
+        );
+    response.labelled_by(title.id).on_hover_text(format!(
+        "{}\n实体 {} · {} 个子节点",
+        node.name,
+        node.id.to_bits(),
+        node.children.len()
+    ))
+}
+
 impl Outline {
     fn toolbar(&mut self, ui: &mut egui::Ui, t: &Forest) {
-        use crate::transform_panel::Action;
         let selected = self.selected.filter(|e| t.nodes.contains_key(e));
         // 保存上一次从文档读到的名称。名称框还用作新建组合的草稿，
         // 选择未变时，只替换已提交的值，避免覆盖输入法正在合成的文字。
@@ -78,19 +154,29 @@ impl Outline {
             }
             self.editing = selected.zip(label.cloned());
         }
+        let action_width = 58.;
         ui.horizontal(|ui| {
             ui.label("查找");
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.filter)
                         .hint_text("名称或实体编号")
-                        .desired_width(175.),
+                        .margin(egui::Margin::symmetric(8, 6))
+                        .desired_width(
+                            ui.available_width() - action_width - ui.spacing().item_spacing.x,
+                        ),
                 )
                 .changed()
             {
                 self.dirty = true;
             }
-            if ui.button("清除").clicked() {
+            if ui
+                .add_enabled(
+                    !self.filter.is_empty(),
+                    egui::Button::new("清除").min_size(egui::vec2(action_width, 0.)),
+                )
+                .clicked()
+            {
                 self.filter.clear();
                 self.dirty = true;
             }
@@ -101,10 +187,16 @@ impl Outline {
                 egui::TextEdit::singleline(&mut self.name)
                     .id(egui::Id::new(("tree-name", selected)))
                     .hint_text("输入组合或节点名称")
-                    .desired_width(175.),
+                    .margin(egui::Margin::symmetric(8, 6))
+                    .desired_width(
+                        ui.available_width() - action_width - ui.spacing().item_spacing.x,
+                    ),
             );
             if ui
-                .add_enabled(selected.is_some(), egui::Button::new("改名"))
+                .add_enabled(
+                    selected.is_some(),
+                    egui::Button::new("改名").min_size(egui::vec2(action_width, 0.)),
+                )
                 .clicked()
                 && let Some(id) = selected
             {
@@ -112,6 +204,10 @@ impl Outline {
             }
         });
         ui.horizontal_wrapped(|ui| {
+            // 保留完整的操作文字和行高，窄窗优先收紧横向留白。
+            if ui.available_width() < 300. {
+                ui.spacing_mut().button_padding.x = 5.;
+            }
             let name = if self.name.trim().is_empty()
                 || selected.is_some_and(|id| t.nodes[&id].name.as_ref() == self.name)
             {
@@ -126,18 +222,15 @@ impl Outline {
                 if ui.button("添加子组").clicked() {
                     self.action = Some(Action::Group(name, Some(handle(id))));
                 }
-                if ui.button("移动此项").clicked() {
+                if ui.button("移动").clicked() {
                     self.moving = Some(id);
                 }
-                if ui.button("删除…").clicked() {
+                if ui
+                    .button(egui::RichText::new("删除…").color(ui.visuals().error_fg_color))
+                    .clicked()
+                {
                     self.confirm = Some(id);
                 }
-            }
-            if ui.button("撤销").clicked() {
-                self.action = Some(Action::History(false));
-            }
-            if ui.button("重做").clicked() {
-                self.action = Some(Action::History(true));
             }
         });
         if let Some(id) = self.moving.filter(|id| t.nodes.contains_key(id)) {
@@ -214,11 +307,38 @@ impl Outline {
         self.selected = Some(id);
         self.scroll = true;
     }
-    pub fn show(&mut self, ui: &mut egui::Ui, t: &Forest) -> Option<Entity> {
-        self.toolbar(ui, t);
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Forest,
+        camera: Option<Entity>,
+    ) -> Option<Entity> {
         let mut clicked = None;
-        ui.horizontal(|ui| {
-            ui.strong(format!("场景 · {} 个节点", t.nodes.len()));
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("场景");
+            ui.weak(format!("{} 个节点", t.nodes.len()));
+            if ui.button("撤销").clicked() {
+                self.action = Some(Action::History(false));
+            }
+            if ui.button("重做").clicked() {
+                self.action = Some(Action::History(true));
+            }
+        });
+        rayweft_ui::card(ui, |ui| self.toolbar(ui, t));
+        ui.horizontal_wrapped(|ui| {
+            if let Some(id) = camera.filter(|id| t.nodes.contains_key(id))
+                && ui
+                    .button("定位相机")
+                    .on_hover_text(format!("清除筛选并选中当前相机：{}", t.nodes[&id].name))
+                    .clicked()
+            {
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.dirty = true;
+                }
+                // 与普通行点击共用文档选择、展开祖先和滚动路径。
+                clicked = Some(id);
+            }
             if ui.button("全部展开").clicked() {
                 self.collapsed.clear();
                 self.dirty = true;
@@ -240,7 +360,12 @@ impl Outline {
         if !self.filter.trim().is_empty() {
             ui.weak(format!("找到 {} 个节点", self.visible.len()));
         }
-        let mut area = egui::ScrollArea::both();
+        // show_rows、真实控件和定位计算必须共用同一行距。
+        let row = ui.spacing().interact_size.y.max(34.);
+        ui.spacing_mut().item_spacing.y = 3.;
+        let mut area = egui::ScrollArea::vertical()
+            .min_scrolled_height(row)
+            .auto_shrink([false, false]);
         if self.scroll {
             self.scroll = false;
             if let Some(i) = self
@@ -248,24 +373,26 @@ impl Outline {
                 .and_then(|id| self.positions.get(&id).copied())
             {
                 area = area.vertical_scroll_offset(
-                    (i as f32 * (22. + ui.spacing().item_spacing.y) - ui.available_height() * 0.4)
+                    (i as f32 * (row + ui.spacing().item_spacing.y) - ui.available_height() * 0.4)
                         .max(0.),
                 );
             }
         }
-        area.show_rows(ui, 22., self.visible.len(), |ui, range| {
+        area.show_rows(ui, row, self.visible.len(), |ui, range| {
             for i in range {
                 let (id, depth) = self.visible[i];
                 let n = &t.nodes[&id];
                 ui.push_id(id.to_bits(), |ui| {
                     ui.horizontal(|ui| {
-                        ui.set_height(22.);
-                        ui.add_space(depth as f32 * 16.);
+                        ui.set_height(row);
+                        let indent =
+                            (depth as f32 * 17.).min((ui.available_width() - 210.).max(0.));
+                        ui.add_space(indent);
                         if n.children.is_empty() || !self.filter.trim().is_empty() {
-                            ui.add_space(22.);
+                            ui.add_space(26. + ui.spacing().item_spacing.x);
                         } else if ui
                             .add_sized(
-                                [22., 20.],
+                                [26., row],
                                 egui::Button::new(if self.collapsed.contains(&id) {
                                     "▶"
                                 } else {
@@ -281,21 +408,10 @@ impl Outline {
                             self.dirty = true;
                             ui.ctx().request_repaint();
                         }
-                        if ui
-                            .selectable_label(self.selected == Some(id), n.name.as_ref())
-                            .on_hover_text(format!(
-                                "实体 {} · {} 个子节点",
-                                id.to_bits(),
-                                n.children.len()
-                            ))
+                        if node_row(ui, n, Some(id) == camera, self.selected == Some(id), row)
                             .clicked()
                         {
                             clicked = Some(id);
-                        }
-                        if n.mesh {
-                            ui.weak("网格");
-                        } else if !n.children.is_empty() {
-                            ui.weak(n.children.len().to_string());
                         }
                     });
                 });

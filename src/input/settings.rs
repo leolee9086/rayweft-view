@@ -233,9 +233,10 @@ impl Settings {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("搜索动作、模式、按键或命令名")
-                    .desired_width(230.),
+                    .margin(egui::Margin::symmetric(8, 6))
+                    .desired_width((ui.available_width() - 96.).max(140.)),
             );
-            if ui.small_button("清空搜索").clicked() {
+            if ui.button("清空搜索").clicked() {
                 self.filter.clear();
             }
             if self.confirm_reset {
@@ -316,7 +317,7 @@ impl Settings {
                             if b.trigger.editable() {
                                 ui.horizontal_wrapped(|ui| {
                                     for (text, add) in [("改键", false), ("添加", true)] {
-                                        if ui.small_button(text).clicked() {
+                                        if ui.button(text).clicked() {
                                             self.message.clear();
                                             self.record = Some(Recorder {
                                                 name: name.into(),
@@ -325,12 +326,12 @@ impl Settings {
                                             });
                                         }
                                     }
-                                    if ui.small_button("清除").clicked() {
+                                    if ui.button("清除").clicked() {
                                         let mut v = self.overrides.clone();
                                         v.insert(name.into(), vec![]);
                                         save = Some(v);
                                     }
-                                    if ui.small_button("恢复").clicked() {
+                                    if ui.button("恢复").clicked() {
                                         let mut v = self.overrides.clone();
                                         v.remove(name);
                                         save = Some(v);

@@ -25,9 +25,9 @@ pub struct MaterialPanel {
     pub open: bool,
     pub status: Option<String>,
     pub picking: bool,
-    pub bucket:bool,
-    pub hint:String,
-    pub paint_hint:String,
+    pub bucket: bool,
+    pub hint: String,
+    pub paint_hint: String,
     pub selected: usize,
     pending: Option<Edit>,
     pub error: Option<String>,
@@ -42,40 +42,32 @@ pub struct MaterialPanel {
     miss: bool,
     powers: std::collections::HashMap<usize, f32>,
 }
-use egui::{Color32 as C, Frame, Pos2, RichText as Text, Stroke, Ui, vec2};
+use egui::{Color32 as C, Pos2, RichText as Text, Stroke, Ui, vec2};
+use rayweft_ui::{Ramp, card, parameter};
 const ACCENT: C = C::from_rgb(103, 220, 199);
-const MUTED: C = C::from_rgb(158, 172, 189);
-const CARD: C = C::from_rgb(39, 45, 55);
 const INK: C = C::from_rgb(22, 26, 33);
-fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(CARD)
-        .corner_radius(9)
-        .inner_margin(10)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            body(ui);
-        });
-}
 fn title(ui: &mut Ui, text: &str) {
-    ui.label(Text::new(text).size(14.).strong().color(ACCENT));
+    ui.label(Text::new(text).strong().color(ui.visuals().hyperlink_color));
 }
-fn theme(ui: &mut Ui) {
-    let v = ui.visuals_mut();
-    *v = egui::Visuals::dark();
-    v.override_text_color = Some(C::from_rgb(228, 234, 242));
-    v.extreme_bg_color = INK;
-    v.selection.bg_fill = C::from_rgb(36, 95, 94);
-    v.selection.stroke = Stroke::new(1., ACCENT);
-    v.hyperlink_color = ACCENT;
-    v.widgets.inactive.weak_bg_fill = C::from_rgb(54, 62, 74);
-    v.widgets.hovered.weak_bg_fill = C::from_rgb(67, 83, 96);
-    v.widgets.hovered.bg_stroke = Stroke::new(1., ACCENT);
-    v.widgets.active.bg_stroke = Stroke::new(1., ACCENT);
-    ui.spacing_mut().interact_size = vec2(40., 25.);
-    ui.spacing_mut().item_spacing = vec2(6., 7.);
-    ui.spacing_mut().button_padding = vec2(7., 4.);
+
+// 不把共享影响藏在滚动区底部：调参数前就能看到这个材质的修改范围。
+fn editor_title(ui: &mut Ui, text: &str) {
+    let size = vec2(
+        ui.available_width(),
+        ui.text_style_height(&egui::TextStyle::Body),
+    );
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            title(ui, text);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(Text::new("共用此材质的面会同步更新").small().weak());
+            });
+        },
+    );
 }
+
 // 鼠标热点在取样尖端；直接绘制在最上层，不能创建会吞掉下一次点击的交互区。
 // 矢量轮廓的原点就是拾取热点。深色包边在高光与暗场上都清楚。
 fn pipette(p: &egui::Painter, tip: Pos2, c: C) {
@@ -166,7 +158,7 @@ fn cursor(ctx: &egui::Context, miss: bool, paint: bool, hint: &str) {
     };
     let galley = p.layout(
         text,
-        egui::FontId::proportional(13.),
+        egui::FontId::proportional(15.),
         c,
         (area.width() - 28.).max(60.),
     );
@@ -252,422 +244,7 @@ impl MaterialPanel {
         if ctx.input(|i| i.pointer.any_pressed()) {
             self.gesture = self.gesture.wrapping_add(1);
         }
-let height=(ui.available_height()-54.).max(150.);
-egui::ScrollArea::horizontal().show(ui,|ui|{
-                theme(ui);
-                Frame::new()
-                    .fill(INK)
-                    .corner_radius(13)
-                    .inner_margin(12)
-                    .stroke(Stroke::new(1., C::from_rgb(66, 76, 90)))
-                    .show(ui, |ui| {
-                        ui.set_width(340.);
-                        ui.spacing_mut().slider_width = 130.;
-                        ui.horizontal(|ui| {
-                            ui.label(Text::new("材质").size(19.).strong());
-                            ui.colored_label(MUTED, format!("/  {}", layer.entries.len()));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("×").on_hover_text("关闭检查器").clicked() {
-                                        self.open = false;
-                                        self.cancel();
-                                    }
-                                    ui.menu_button("保存与导入", |ui| {
-                                        ui.set_min_width(175.);
-                                        title(ui, "保存模型及材质");
-                                        for (label, cmd) in [
-                                            ("USDC  ·  二进制工程", Edit::SaveModel),
-                                            ("USDZ  ·  单文件交付", Edit::ExportBundle),
-                                            ("USDA  ·  文本场景", Edit::ExportText),
-                                            (
-                                                "保存材质  ·  MaterialX",
-                                                Edit::SaveMaterial(self.selected),
-                                            ),
-                                            (
-                                                "载入材质  ·  MaterialX",
-                                                Edit::LoadMaterial(self.selected),
-                                            ),
-                                        ] {
-                                            if ui.button(label).clicked() {
-                                                self.pending = Some(cmd);
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                                    let mut on = layer.enabled;
-                                    if ui
-                                        .checkbox(&mut on, "覆盖")
-                                        .on_hover_text("关闭以对比原始材质")
-                                        .changed()
-                                    {
-                                        self.pending = Some(Edit::Enable(on));
-                                    }
-                                },
-                            );
-                        });
-                        if layer.entries.is_empty() {
-                            ui.label("没有可编辑材质");
-                            return;
-                        }
-                        let i = self.selected.min(layer.entries.len() - 1);
-                        let e = &layer.entries[i];
-                        ui.horizontal(|ui| {
-                            let btn = ui.add_sized(
-                                [106., 34.],
-                                egui::Button::new(if self.picking {
-                                    "       取材中"
-                                } else {
-                                    "       吸取材质"
-                                })
-                                .selected(self.picking),
-                            );
-                            let btn=btn.on_hover_text("吸取表面材质。临时切换到油漆桶后，当前材质会覆盖命中的材质槽，共享该槽的面同步变化，可撤销。");
-                            pipette(ui.painter(), btn.rect.left_center() + vec2(9., 9.), ACCENT);
-                            if btn.clicked() {
-                                if self.picking { self.cancel(); } else { self.picking = true; }
-                                self.miss = false;
-                                self.browse = false;
-                            }
-                            let [r, g, b] = e.value.color;
-                            let color = C::from(egui::Rgba::from_rgb(r, g, b));
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(26., 26.), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 6., color);
-                            if ui
-                                .add_sized(
-                                    [190., 34.],
-                                    egui::Button::new(format!(
-                                        "{}{}  +",
-                                        if e.changed { "•  " } else { "" },
-                                        e.name
-                                    ))
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!("#{}  {} · 切换材质", i + 1, e.name))
-                                .clicked()
-                            {
-                                self.browse = !self.browse;
-                                self.cancel();
-                            }
-                        });
-                        let top = ui.cursor().top();
-                        let remaining = (height - (top - ui.min_rect().top())).max(64.);
-                        if self.browse {
-                            card(ui, |ui| {
-                                let input = ui.add(
-                                    egui::TextEdit::singleline(&mut self.filter)
-                                        .hint_text("搜索名称或编号")
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if input.gained_focus() {
-                                    self.cancel();
-                                }
-                                let q = self.filter.trim().to_lowercase();
-                                let choices: Vec<_> = layer
-                                    .entries
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(j, v)| {
-                                        q.is_empty()
-                                            || v.name.to_lowercase().contains(&q)
-                                            || (j + 1).to_string() == q
-                                    })
-                                    .collect();
-                                if choices.is_empty() {
-                                    ui.label("未找到匹配材质");
-                                }
-                                egui::ScrollArea::vertical()
-                                    .max_height((remaining - 75.).max(44.))
-                                    .show_rows(ui, 27., choices.len(), |ui, range| {
-                                        for n in range {
-                                            let (j, v) = choices[n];
-                                            ui.horizontal(|ui| {
-                                                let [r, g, b] = v.value.color;
-                                                let (rect, _) = ui.allocate_exact_size(
-                                                    vec2(20., 20.),
-                                                    egui::Sense::hover(),
-                                                );
-                                                ui.painter().rect_filled(
-                                                    rect,
-                                                    4.,
-                                                    C::from(egui::Rgba::from_rgb(r, g, b)),
-                                                );
-                                                if ui
-                                                    .add_sized(
-                                                        [278., 27.],
-                                                        egui::Button::new(format!(
-                                                            "{:02}    {}{}",
-                                                            j + 1,
-                                                            v.name,
-                                                            if v.changed { "  •" } else { "" }
-                                                        ))
-                                                        .selected(i == j)
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(&v.name)
-                                                    .clicked()
-                                                {
-                                                    self.select(Some(j));
-                                                }
-                                            });
-                                        }
-                                    });
-                            });
-                            return;
-                        }
-                        egui::ScrollArea::vertical()
-                            .id_salt(("editor", self.tab))
-                            .max_height(remaining)
-                            .show(ui, |ui| {
-                                ui.set_width(326.);
-                                if let Some(msg) = &self.error {
-                                    ui.colored_label(C::LIGHT_RED, msg);
-                                } else if let Some(msg) = &self.status {
-                                    ui.add(egui::Label::new(msg).truncate()).on_hover_text(msg);
-                                }
-                                if !rt {
-                                    ui.colored_label(C::LIGHT_YELLOW, "预览模式 · 按 R 切换至光追");
-                                } else if !layer.enabled {
-                                    ui.colored_label(
-                                        C::LIGHT_YELLOW,
-                                        "正在对比原始材质 · 打开覆盖继续编辑",
-                                    );
-                                }
-                                ui.horizontal(|ui| {
-                                    if ui.button("撤销").clicked() {
-                                        self.pending = Some(Edit::Undo);
-                                    }
-                                    if ui.button("重做").clicked() {
-                                        self.pending = Some(Edit::Redo);
-                                    }
-                                    if ui.button("复制").clicked() {
-                                        self.clipboard = Some(e.recipe.clone());
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            self.clipboard.is_some(),
-                                            egui::Button::new("粘贴"),
-                                        )
-                                        .clicked()
-                                        && let Some(v) = &self.clipboard
-                                    {
-                                        self.pending = Some(Edit::Replace(i, Box::new(v.clone())));
-                                    }
-                                    ui.menu_button("还原", |ui| {
-                                        if ui.button("还原当前").clicked() {
-                                            self.pending = Some(Edit::Reset(i));
-                                            ui.close();
-                                        }
-                                        ui.menu_button("全部还原…", |ui| {
-                                            if ui.button("确认还原全部材质").clicked() {
-                                                self.pending = Some(Edit::ResetAll);
-                                                ui.close();
-                                            }
-                                        });
-                                    });
-                                });
-                                ui.horizontal(|ui| {
-                                    for (j, label) in
-                                        ["表面", "透射与涂层", "UV 映射"].iter().enumerate()
-                                    {
-                                        if ui
-                                            .add_sized(
-                                                [103., 28.],
-                                                egui::Button::new(*label).selected(self.tab == j),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.tab = j;
-                                        }
-                                    }
-                                });
-                                ui.add_enabled_ui(layer.enabled && rt, |ui| {
-                                    let mut next = e.recipe.clone();
-                                    let s = &mut next.settings;
-                                    let mut dirty = false;
-                                    ui.horizontal(|ui| {
-                                        ui.colored_label(MUTED, "预设");
-                                        for name in ["哑光", "金属", "玻璃", "清漆", "灯带"]
-                                        {
-                                            if ui.button(name).clicked() {
-                                                let base = s.base;
-                                                *s = Default::default();
-                                                s.base = base;
-                                                match name {
-                                                    "金属" => {
-                                                        s.metal = 1.;
-                                                        s.rough = 0.2
-                                                    }
-                                                    "玻璃" => {
-                                                        s.transmission = 1.;
-                                                        s.thin = true;
-                                                        s.rough = 0.03;
-                                                    }
-                                                    "清漆" => {
-                                                        s.coat = 1.;
-                                                        s.coat_rough = 0.09;
-                                                    }
-                                                    "灯带" => {
-                                                        s.intensity = 12.;
-                                                        s.emission = [1., 0.8, 0.55];
-                                                    }
-                                                    _ => s.rough = 0.88,
-                                                }
-                                            }
-                                        }
-                                    });
-                                    if self.tab == 0 {
-                                        card(ui, |ui| {
-                                            title(ui, "表面属性");
-                                            for k in [0, 1, 2, 3, 7, 5] {
-                                                self.channel(
-                                                    ui,
-                                                    k,
-                                                    &mut next.maps[k],
-                                                    s,
-                                                    &mut dirty,
-                                                );
-                                            }
-                                        });
-                                    }
-
-                                    if self.tab == 0 {
-                                        card(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                title(ui, "自发光");
-                                                let mut lit = s.intensity > 0.;
-                                                if ui
-                                                    .checkbox(
-                                                        &mut lit,
-                                                        if s.intensity > 0. {
-                                                            "已开启"
-                                                        } else {
-                                                            "已关闭"
-                                                        },
-                                                    )
-                                                    .changed()
-                                                {
-                                                    if lit {
-                                                        s.light_up(
-                                                            *self.powers.get(&i).unwrap_or(&4.),
-                                                        );
-                                                    } else {
-                                                        self.powers.insert(i, s.intensity);
-                                                        s.intensity = 0.;
-                                                    }
-                                                }
-                                            });
-                                            self.channel(ui, 4, &mut next.maps[4], s, &mut dirty);
-                                            ui.horizontal(|ui| {
-                                                ui.label("强度");
-                                                ui.spacing_mut().slider_width = 175.;
-                                                ui.add(
-                                                    egui::Slider::new(&mut s.intensity, 0.0..=1e6)
-                                                        .logarithmic(true)
-                                                        .smallest_positive(0.01)
-                                                        .max_decimals(3),
-                                                );
-                                            });
-                                            if s.intensity > 0. && s.emission == [0.; 3] {
-                                                ui.colored_label(C::LIGHT_YELLOW, "黑色不会发光");
-                                            }
-                                        });
-                                    }
-                                    if self.tab == 1 {
-                                        card(ui, |ui| {
-                                            title(ui, "透射与涂层");
-                                            self.channel(ui, 6, &mut next.maps[6], s, &mut dirty);
-                                            ui.add(
-                                                egui::Slider::new(&mut s.ior, 1.0..=5.0)
-                                                    .text("折射率 IOR"),
-                                            );
-                                            ui.horizontal(|ui| {
-                                                ui.checkbox(&mut s.thin, "薄壁玻璃");
-                                                ui.checkbox(&mut s.double, "双面");
-                                            });
-                                            ui.add(
-                                                egui::Slider::new(&mut s.coat, 0.0..=1.0)
-                                                    .text("清漆"),
-                                            );
-                                            ui.add(
-                                                egui::Slider::new(&mut s.coat_rough, 0.0..=1.0)
-                                                    .text("清漆粗糙度"),
-                                            );
-                                            ui.add(
-                                                egui::Slider::new(&mut s.base[3], 0.0..=1.0)
-                                                    .text("Alpha 乘数"),
-                                            );
-                                            ui.add(
-                                                egui::Slider::new(&mut s.cutoff, 0.0..=1.0)
-                                                    .text("镂空阈值"),
-                                            );
-                                            ui.small("阈值 0 关闭裁切；透明玻璃请使用透射。");
-                                        });
-                                    }
-                                    if self.tab == 2 {
-                                        card(ui, |ui| {
-                                            title(ui, "UV 与投影");
-                                            ui.horizontal(|ui| {
-                                                ui.checkbox(&mut self.linked, "锁定比例");
-                                                ui.checkbox(&mut s.planar, "世界盒式投影");
-                                            });
-                                            ui.horizontal(|ui| {
-                                                ui.label("平铺");
-                                                for axis in 0..2 {
-                                                    let old = s.repeat[axis];
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut s.repeat[axis],
-                                                            )
-                                                            .speed(0.02)
-                                                            .range(-10000.0..=10000.)
-                                                            .prefix(["U ", "V "][axis]),
-                                                        )
-                                                        .changed()
-                                                        && self.linked
-                                                        && old.abs() > 1e-6
-                                                    {
-                                                        s.repeat[1 - axis] *= s.repeat[axis] / old;
-                                                    }
-                                                }
-                                            });
-                                            ui.horizontal(|ui| {
-                                                ui.label("偏移");
-                                                for axis in 0..2 {
-                                                    ui.add(
-                                                        egui::DragValue::new(&mut s.offset[axis])
-                                                            .speed(0.005)
-                                                            .prefix(["U ", "V "][axis]),
-                                                    );
-                                                }
-                                            });
-                                            ui.add(
-                                                egui::Slider::new(&mut s.degrees, -180.0..=180.)
-                                                    .text("旋转 °"),
-                                            );
-                                            if ui.button("重置 UV").clicked() {
-                                                s.degrees = 0.;
-                                                s.offset = [0.; 2];
-                                                s.repeat = [1.; 2];
-                                                s.planar = false;
-                                            }
-                                        });
-                                    }
-                                    if dirty || *s != e.recipe.settings {
-                                        self.pending =
-                                            Some(if ctx.input(|v| v.pointer.primary_down()) {
-                                                Edit::Drag(i, self.gesture, Box::new(next))
-                                            } else {
-                                                Edit::Replace(i, Box::new(next))
-                                            });
-                                    }
-                                });
-                                ui.colored_label(MUTED, "共享材质 · 修改应用于全部关联实例");
-                            });
-                    });
-            });
+        self.contents(ui, &layer, rt);
         if let Some(edit) = self.pending.take() {
             self.error = client
                 .0
@@ -675,6 +252,399 @@ egui::ScrollArea::horizontal().show(ui,|ui|{
                 .err()
                 .map(|e| e.to_string());
         }
+    }
+
+    // 原生宿主已提供标题栏、关闭按钮、底板和边距。这里只保留常驻的材质选择器，
+    // 编辑区和材质列表二选一，各自使用余下的整个客户区，避免双层滚动。
+    fn contents(&mut self, ui: &mut Ui, layer: &rayweft_material_api::Snapshot, rt: bool) {
+        ui.horizontal(|ui| {
+            ui.heading("材质");
+            ui.weak(format!("/ {}", layer.entries.len()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("保存与导入", |ui| {
+                    ui.set_min_width(175.);
+                    title(ui, "保存模型及材质");
+                    for (label, cmd) in [
+                        ("USDC  ·  二进制工程", Edit::SaveModel),
+                        ("USDZ  ·  单文件交付", Edit::ExportBundle),
+                        ("USDA  ·  文本场景", Edit::ExportText),
+                        ("保存材质  ·  MaterialX", Edit::SaveMaterial(self.selected)),
+                        ("载入材质  ·  MaterialX", Edit::LoadMaterial(self.selected)),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.pending = Some(cmd);
+                            ui.close();
+                        }
+                    }
+                });
+                let mut on = layer.enabled;
+                if ui
+                    .checkbox(&mut on, "覆盖")
+                    .on_hover_text("关闭以对比原始材质")
+                    .changed()
+                {
+                    self.pending = Some(Edit::Enable(on));
+                }
+            });
+        });
+        if layer.entries.is_empty() {
+            ui.label("没有可编辑材质");
+            return;
+        }
+        self.selected = self.selected.min(layer.entries.len() - 1);
+        let i = self.selected;
+        let e = &layer.entries[i];
+        ui.horizontal(|ui| {
+            let compact = ui.available_width() < 340.;
+            let caption = match (self.picking, compact) {
+                (true, _) => "取材中",
+                (false, true) => "取材",
+                (false, false) => "吸取材质",
+            };
+            let btn = ui.add_sized(
+                [if compact { 90. } else { 120. }, 36.],
+                egui::Button::new(format!("      {caption}")).selected(self.picking),
+            );
+            let btn = btn.on_hover_text(concat!(
+                "吸取表面材质。临时切换到油漆桶后，当前材质会覆盖命中的材质槽，",
+                "共享该槽的面同步变化，可撤销。"
+            ));
+            pipette(ui.painter(), btn.rect.left_center() + vec2(9., 9.), ACCENT);
+            if btn.clicked() {
+                if self.picking {
+                    self.cancel();
+                } else {
+                    self.picking = true;
+                }
+                self.miss = false;
+                self.browse = false;
+            }
+            let [r, g, b] = e.value.color;
+            let color = C::from(egui::Rgba::from_rgb(r, g, b));
+            let (rect, _) = ui.allocate_exact_size(vec2(30., 30.), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 6., color);
+            let mark = if e.changed { "•  " } else { "" };
+            if ui
+                .add_sized(
+                    [ui.available_width(), 36.],
+                    egui::Button::new(format!("{mark}{}", e.name))
+                        .right_text(if self.browse { "▲" } else { "▼" })
+                        .selected(self.browse)
+                        .truncate(),
+                )
+                .on_hover_text(format!("#{}  {} · 切换材质", i + 1, e.name))
+                .clicked()
+            {
+                self.browse = !self.browse;
+                self.cancel();
+            }
+        });
+        if self.browse {
+            self.choices(ui, layer);
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt(("editor", self.tab))
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.editor(ui, e, layer.enabled, rt));
+    }
+
+    fn choices(&mut self, ui: &mut Ui, layer: &rayweft_material_api::Snapshot) {
+        card(ui, |ui| {
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .margin(egui::Margin::symmetric(8, 6))
+                    .hint_text("搜索名称或编号")
+                    .desired_width(f32::INFINITY),
+            );
+            if input.gained_focus() {
+                self.cancel();
+            }
+            let q = self.filter.trim().to_lowercase();
+            let choices: Vec<_> = layer
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(j, v)| {
+                    q.is_empty() || v.name.to_lowercase().contains(&q) || (j + 1).to_string() == q
+                })
+                .collect();
+            if choices.is_empty() {
+                ui.label("未找到匹配材质");
+            }
+            let row = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical()
+                .id_salt("material-list")
+                .auto_shrink([false, false])
+                .show_rows(ui, row, choices.len(), |ui, range| {
+                    for n in range {
+                        let (j, v) = choices[n];
+                        ui.horizontal(|ui| {
+                            let [r, g, b] = v.value.color;
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(20., 20.), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                rect,
+                                4.,
+                                C::from(egui::Rgba::from_rgb(r, g, b)),
+                            );
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), row],
+                                    egui::Button::new(format!(
+                                        "{:02}    {}{}",
+                                        j + 1,
+                                        v.name,
+                                        if v.changed { "  •" } else { "" }
+                                    ))
+                                    .selected(self.selected == j)
+                                    .truncate(),
+                                )
+                                .on_hover_text(&v.name)
+                                .clicked()
+                            {
+                                self.select(Some(j));
+                            }
+                        });
+                    }
+                });
+        });
+    }
+
+    fn editor(&mut self, ui: &mut Ui, e: &rayweft_material_api::Entry, enabled: bool, rt: bool) {
+        // 多排参数保持完整的命中高度，只收紧行间距。
+        ui.spacing_mut().item_spacing.y = 5.;
+        let i = self.selected;
+        if let Some(msg) = &self.error {
+            ui.colored_label(C::LIGHT_RED, msg);
+        } else if let Some(msg) = &self.status {
+            ui.add(egui::Label::new(msg).truncate()).on_hover_text(msg);
+        }
+        if !rt {
+            ui.colored_label(C::LIGHT_YELLOW, "预览模式 · 按 R 切换至光追");
+        } else if !enabled {
+            ui.colored_label(C::LIGHT_YELLOW, "正在对比原始材质 · 打开覆盖继续编辑");
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("撤销").clicked() {
+                self.pending = Some(Edit::Undo);
+            }
+            if ui.button("重做").clicked() {
+                self.pending = Some(Edit::Redo);
+            }
+            if ui.button("复制").clicked() {
+                self.clipboard = Some(e.recipe.clone());
+            }
+            if ui
+                .add_enabled(self.clipboard.is_some(), egui::Button::new("粘贴"))
+                .clicked()
+                && let Some(v) = &self.clipboard
+            {
+                self.pending = Some(Edit::Replace(i, Box::new(v.clone())));
+            }
+            ui.menu_button("还原", |ui| {
+                if ui.button("还原当前").clicked() {
+                    self.pending = Some(Edit::Reset(i));
+                    ui.close();
+                }
+                ui.menu_button("全部还原…", |ui| {
+                    if ui.button("确认还原全部材质").clicked() {
+                        self.pending = Some(Edit::ResetAll);
+                        ui.close();
+                    }
+                });
+            });
+        });
+        ui.horizontal(|ui| {
+            let available = ui.available_width() - ui.spacing().item_spacing.x * 2.;
+            // 中间页签有五个汉字，窄窗也为它保留完整标题。
+            let widths = [available * 0.27, available * 0.40, available * 0.33];
+            for (j, label) in ["表面", "透射与涂层", "UV 映射"].iter().enumerate() {
+                if ui
+                    .add_sized(
+                        [widths[j], 34.],
+                        egui::Button::new(*label).selected(self.tab == j),
+                    )
+                    .clicked()
+                {
+                    self.tab = j;
+                }
+            }
+        });
+        ui.add_enabled_ui(enabled && rt, |ui| {
+            let mut next = e.recipe.clone();
+            let s = &mut next.settings;
+            let mut dirty = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui.available_width() < 312. {
+                    ui.spacing_mut().button_padding.x = 5.;
+                }
+                ui.weak("预设");
+                for name in ["哑光", "金属", "玻璃", "清漆", "灯带"] {
+                    if ui.button(name).clicked() {
+                        let base = s.base;
+                        *s = Default::default();
+                        s.base = base;
+                        match name {
+                            "金属" => {
+                                s.metal = 1.;
+                                s.rough = 0.2
+                            }
+                            "玻璃" => {
+                                s.transmission = 1.;
+                                s.thin = true;
+                                s.rough = 0.03;
+                            }
+                            "清漆" => {
+                                s.coat = 1.;
+                                s.coat_rough = 0.09;
+                            }
+                            "灯带" => {
+                                s.intensity = 12.;
+                                s.emission = [1., 0.8, 0.55];
+                            }
+                            _ => s.rough = 0.88,
+                        }
+                    }
+                }
+            });
+            if self.tab == 0 {
+                card(ui, |ui| {
+                    editor_title(ui, "表面属性");
+                    for k in [0, 1, 2, 3, 7, 5] {
+                        self.channel(ui, k, &mut next.maps[k], s, &mut dirty);
+                    }
+                });
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        title(ui, "自发光");
+                        let mut lit = s.intensity > 0.;
+                        if ui
+                            .checkbox(
+                                &mut lit,
+                                if s.intensity > 0. {
+                                    "已开启"
+                                } else {
+                                    "已关闭"
+                                },
+                            )
+                            .changed()
+                        {
+                            if lit {
+                                s.light_up(*self.powers.get(&i).unwrap_or(&4.));
+                            } else {
+                                self.powers.insert(i, s.intensity);
+                                s.intensity = 0.;
+                            }
+                        }
+                    });
+                    self.channel(ui, 4, &mut next.maps[4], s, &mut dirty);
+                    ui.add(parameter(
+                        "强度",
+                        egui::Slider::new(&mut s.intensity, 0.0..=1e6)
+                            .logarithmic(true)
+                            .smallest_positive(0.01)
+                            .max_decimals(3),
+                        Ramp::Light,
+                    ));
+                    if s.intensity > 0. && s.emission == [0.; 3] {
+                        ui.colored_label(C::LIGHT_YELLOW, "黑色不会发光");
+                    }
+                });
+            }
+            if self.tab == 1 {
+                card(ui, |ui| {
+                    editor_title(ui, "透射与涂层");
+                    self.channel(ui, 6, &mut next.maps[6], s, &mut dirty);
+                    ui.add(parameter(
+                        "折射率 IOR",
+                        egui::Slider::new(&mut s.ior, 1.0..=5.0),
+                        Ramp::Amount,
+                    ));
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut s.thin, "薄壁玻璃");
+                        ui.checkbox(&mut s.double, "双面");
+                    });
+                    ui.add(parameter(
+                        "清漆",
+                        egui::Slider::new(&mut s.coat, 0.0..=1.0),
+                        Ramp::Amount,
+                    ));
+                    ui.add(parameter(
+                        "清漆粗糙度",
+                        egui::Slider::new(&mut s.coat_rough, 0.0..=1.0),
+                        Ramp::Amount,
+                    ));
+                    ui.add(parameter(
+                        "Alpha 乘数",
+                        egui::Slider::new(&mut s.base[3], 0.0..=1.0),
+                        Ramp::Amount,
+                    ));
+                    ui.add(parameter(
+                        "镂空阈值",
+                        egui::Slider::new(&mut s.cutoff, 0.0..=1.0),
+                        Ramp::Amount,
+                    ));
+                    ui.small("阈值 0 关闭裁切；透明玻璃请使用透射。");
+                });
+            }
+            if self.tab == 2 {
+                card(ui, |ui| {
+                    editor_title(ui, "UV 与投影");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.linked, "锁定比例");
+                        ui.checkbox(&mut s.planar, "世界盒式投影");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("平铺");
+                        for axis in 0..2 {
+                            let old = s.repeat[axis];
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut s.repeat[axis])
+                                        .speed(0.02)
+                                        .range(-10000.0..=10000.)
+                                        .prefix(["U ", "V "][axis]),
+                                )
+                                .changed()
+                                && self.linked
+                                && old.abs() > 1e-6
+                            {
+                                s.repeat[1 - axis] *= s.repeat[axis] / old;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("偏移");
+                        for axis in 0..2 {
+                            ui.add(
+                                egui::DragValue::new(&mut s.offset[axis])
+                                    .speed(0.005)
+                                    .prefix(["U ", "V "][axis]),
+                            );
+                        }
+                    });
+                    ui.add(parameter(
+                        "旋转",
+                        egui::Slider::new(&mut s.degrees, -180.0..=180.).suffix("°"),
+                        Ramp::Amount,
+                    ));
+                    if ui.button("重置 UV").clicked() {
+                        s.degrees = 0.;
+                        s.offset = [0.; 2];
+                        s.repeat = [1.; 2];
+                        s.planar = false;
+                    }
+                });
+            }
+            if dirty || *s != e.recipe.settings {
+                self.pending = Some(if ui.input(|v| v.pointer.primary_down()) {
+                    Edit::Drag(i, self.gesture, Box::new(next))
+                } else {
+                    Edit::Replace(i, Box::new(next))
+                });
+            }
+        });
     }
     fn channel(
         &mut self,
@@ -690,7 +660,18 @@ egui::ScrollArea::horizontal().show(ui,|ui|{
             ui.horizontal(|ui| {
                 let label = rayweft_material_api::CHANNELS[k];
                 let slot = &mut self.thumbs[k];
-
+                let row = 36.;
+                ui.spacing_mut().button_padding.x = 5.;
+                let name = [
+                    "基础色",
+                    "法线",
+                    "粗糙度",
+                    "金属度",
+                    "发光色",
+                    "AO",
+                    "透射",
+                    "高光",
+                ][k];
                 let pick = if let Some(img) = map {
                     if slot
                         .as_ref()
@@ -710,43 +691,30 @@ egui::ScrollArea::horizontal().show(ui,|ui|{
                         *slot = Some((img.clone(), tex));
                     }
                     let id = slot.as_ref().unwrap().1.id();
-                    ui.add(egui::Button::image((id, egui::vec2(28., 28.))))
+                    ui.add_sized([36., row], egui::Button::image((id, egui::vec2(24., 24.))))
                         .on_hover_text(format!("{} × {} · 点击替换", img.width(), img.height()))
                         .clicked()
                 } else {
                     *slot = None;
-                    ui.add_sized([36., 30.], egui::Button::new("＋"))
+                    ui.add_sized([36., row], egui::Button::new("＋"))
                         .on_hover_text("添加贴图")
                         .clicked()
                 };
                 if pick {
                     self.pending = Some(Edit::PickMap(i, k));
                 }
-                if ui
-                    .add_enabled(map.is_some(), egui::Button::new("×"))
-                    .on_hover_text("移除贴图")
-                    .clicked()
+                if map.is_some()
+                    && ui
+                        .add_sized([30., row], egui::Button::new("×"))
+                        .on_hover_text("移除贴图")
+                        .clicked()
                 {
                     *map = None;
                     *dirty = true;
                 }
-                ui.add_sized(
-                    [65., 24.],
-                    egui::Label::new(
-                        [
-                            "基础色",
-                            "法线",
-                            "粗糙度",
-                            "金属度",
-                            "发光色",
-                            "AO",
-                            "透射",
-                            "高光",
-                        ][k],
-                    ),
-                )
-                .on_hover_text(label);
-                ui.spacing_mut().slider_width = 94.;
+                if matches!(k, 0 | 4) {
+                    ui.label(name).on_hover_text(label);
+                }
                 match k {
                     0 => {
                         let mut rgb = [s.base[0], s.base[1], s.base[2]];
@@ -773,10 +741,17 @@ egui::ScrollArea::horizontal().show(ui,|ui|{
                             6 => &mut s.transmission,
                             _ => &mut s.spec,
                         };
-                        ui.add(
-                            egui::Slider::new(v, if k == 1 { -10.0..=10.0 } else { 0.0..=1.0 })
-                                .fixed_decimals(3),
-                        );
+                        let (range, ramp) = if k == 1 {
+                            (-10.0..=10.0, Ramp::Normal)
+                        } else {
+                            (0.0..=1.0, Ramp::Amount)
+                        };
+                        ui.add(parameter(
+                            name,
+                            egui::Slider::new(v, range).fixed_decimals(3),
+                            ramp,
+                        ))
+                        .on_hover_text(label);
                     }
                 }
             });

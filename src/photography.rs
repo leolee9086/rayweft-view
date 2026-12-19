@@ -145,7 +145,7 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                         self.lens_dragging = false;
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for mm in [16., 24., 35., 50., 85.] {
                         if ui.button(format!("{mm} mm")).clicked() {
                             self.lens(camera, mm, false);
@@ -170,7 +170,7 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                                 {
                                     self.recall = Some(CameraEdit::Recall(*pose));
                                 }
-                                if ui.small_button("移除").clicked() {
+                                if ui.button("移除").clicked() {
                                     remove = Some(i);
                                 }
                             });
@@ -240,7 +240,7 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                     });
                     ui.small("不含暂停、降噪与保存。到时停止提交，已提交的工作仍需完成。");
                 } else {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (name, n) in [
                         ("草稿 16", 16),
                         ("标准 64", 64),
@@ -270,10 +270,12 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                 if self.settings.enhanced {ui.small("须在视口开启逐帧增强。使用最后一帧插件显示结果（已映射的 8 位颜色），不是 HDR 路径均值。EXR 仍保留该显示范围。");}
                 ui.add(egui::DragValue::new(&mut self.settings.ev).speed(0.1).suffix(" EV · 输出曝光"));
                 ui.collapsing("路径积分参数", |ui|{
-                    ui.add(egui::Slider::new(&mut self.settings.bounces,1..=8).text("反弹上限"));
+                    use rayweft_ui::{parameter, Ramp};
+                    ui.add(parameter("反弹上限", egui::Slider::new(&mut self.settings.bounces, 1..=8), Ramp::Amount));
                     ui.checkbox(&mut self.settings.fast,"快速反弹");
                     ui.checkbox(&mut self.settings.interfaces,"逐界面采样");
-                    ui.add_enabled(self.settings.interfaces,egui::Slider::new(&mut self.settings.transmission,0..=16).text("额外离散透射"));
+                    ui.add_enabled(self.settings.interfaces, parameter("额外离散透射",
+                        egui::Slider::new(&mut self.settings.transmission, 0..=16), Ramp::Amount));
                 });
                 if self.settings.enhanced {
                     ui.small("增强末帧已做显示映射，不再叠加 HDR 降噪。切回路径均值可恢复原降噪设置。");

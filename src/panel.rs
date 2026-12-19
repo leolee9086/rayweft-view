@@ -1,5 +1,8 @@
 //! 中文环境面板；场景截图仅含模型和天空，UI 在呈现前独立叠加。
 use egui::{FontData, FontDefinitions, FontFamily, Slider};
+mod theme;
+pub(crate) use theme::tool_panel;
+use rayweft_ui::{card, parameter, Ramp};
 use egui_wgpu::{Renderer, ScreenDescriptor};
 use rayweft_view::environment::Lighting;
 use winit::{event::WindowEvent, window::Window};
@@ -17,42 +20,42 @@ pub struct ToolPanel {
 }
 impl ToolPanel {
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::both().show(ui,|ui|{
-                ui.strong("光纬 · 标准视角");
-                ui.horizontal(|ui| {
-                    for (name, view) in Direction::ALL {
-                        if ui.button(name).clicked() {
-                            self.direction = Some(view);
-                        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.strong("光纬 · 标准视角");
+            ui.horizontal_wrapped(|ui| {
+                for (name, view) in Direction::ALL {
+                    if ui.button(name).clicked() {
+                        self.direction = Some(view);
                     }
-                });
-                if ui.button("切换全屏").clicked() {
-                    self.fullscreen = true;
-                }
-                ui.separator();
-                ui.strong("当前视口出图");
-                if let Some(args) = &self.frame_args
-                    && ui
-                        .button("复制出图机位")
-                        .on_hover_text(
-                            "复制相机与画幅参数，粘贴到 rayweft-view --render 命令末尾。不含材质和环境。",
-                        )
-                        .clicked()
-                {
-                    ui.ctx().copy_text(args.0.frame_args(args.1));
-                    self.message = Some("已复制机位和画幅参数".into());
-                }
-                if ui
-                    .add_enabled(self.hdr_ready, egui::Button::new("保存线性 EXR…"))
-                    .clicked()
-                {
-                    self.export_hdr = true;
-                }
-                ui.small("实时光追重建帧，不含界面、显示映射与神经增强。");
-                if let Some(message) = &self.message {
-                    ui.label(message);
                 }
             });
+            if ui.button("切换全屏").clicked() {
+                self.fullscreen = true;
+            }
+            ui.separator();
+            ui.strong("当前视口出图");
+            if let Some(args) = &self.frame_args
+                && ui
+                    .button("复制出图机位")
+                    .on_hover_text(
+                        "复制相机与画幅参数，粘贴到 rayweft-view --render 命令末尾。不含材质和环境。",
+                    )
+                    .clicked()
+            {
+                ui.ctx().copy_text(args.0.frame_args(args.1));
+                self.message = Some("已复制机位和画幅参数".into());
+            }
+            if ui
+                .add_enabled(self.hdr_ready, egui::Button::new("保存线性 EXR…"))
+                .clicked()
+            {
+                self.export_hdr = true;
+            }
+            ui.small("实时光追重建帧，不含界面、显示映射与神经增强。");
+            if let Some(message) = &self.message {
+                ui.label(message);
+            }
+        });
     }
 }
 pub struct Panel {
@@ -90,6 +93,8 @@ impl Panel {
             if let Some(catalog) = &self.texture_plugins {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.plugin_filter)
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(8, 6))
                         .hint_text("搜索名称、扩展或格式"),
                 );
                 let query = self.plugin_filter.trim().to_lowercase();
@@ -104,7 +109,7 @@ impl Panel {
                     found = true;
                     ui.separator();
                     let mut on = catalog.enabled(plugin.id);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.checkbox(&mut on, plugin.title).changed() {
                             self.plugin_message = match catalog.set_enabled(plugin.id, on) {
                                 Ok(()) => "下次打开模型生效；当前文档保持不变。".into(),
@@ -144,55 +149,28 @@ impl Panel {
                 return;
             };
             ui.label(&l.map.name);
-            ui.separator();
-            let mut dirty = ui
-                .add(Slider::new(&mut l.yaw, 0.0..=360.).text("旋转").suffix("°"))
-                .changed();
-            dirty |= ui
-                .add(
-                    Slider::new(&mut l.ev, -12.0..=12.)
-                        .text("曝光")
-                        .suffix(" EV"),
-                )
-                .changed();
-            dirty |= ui.checkbox(&mut l.visible, "显示环境背景").changed();
-            dirty |= ui
-                .add_enabled(
-                    l.visible,
-                    Slider::new(&mut l.background_ev, -8.0..=8.0)
-                        .text("背景补偿")
-                        .suffix(" EV"),
-                )
-                .on_hover_text("只改变相机看到的天球亮度，保留模型受光与反射")
-                .changed();
-            ui.separator();
-            ui.strong("太阳与阴影");
-            dirty |= ui
-                .add(Slider::new(&mut l.key, 0.0..=8.).text("主光倍率"))
-                .changed();
-            dirty |= ui.checkbox(&mut l.linked, "方位跟随天球旋转").changed();
-            dirty |= ui
-                .add(
-                    Slider::new(&mut l.azimuth, 0.0..=360.)
-                        .text("方位角")
-                        .suffix("°"),
-                )
-                .changed();
-            dirty |= ui
-                .add(
-                    Slider::new(&mut l.elevation, 0.0..=90.)
-                        .text("高度角")
-                        .suffix("°"),
-                )
-                .changed();
-            dirty |= ui
-                .add(
-                    Slider::new(&mut l.diameter, 0.1..=30.)
-                        .text("太阳角直径")
-                        .suffix("°"),
-                )
-                .changed();
-            ui.weak("角直径越大，阴影边缘越柔和");
+            let mut dirty = false;
+            card(ui, |ui| {
+                ui.strong("环境光照");
+                dirty |= ui.add(parameter("旋转", Slider::new(&mut l.yaw, 0.0..=360.).suffix("°"), Ramp::Amount)).changed();
+                dirty |= ui.add(parameter("曝光", Slider::new(&mut l.ev, -12.0..=12.).suffix(" EV"), Ramp::Light)).changed();
+                dirty |= ui.checkbox(&mut l.visible, "显示环境背景").changed();
+                dirty |= ui.add_enabled(l.visible, parameter("背景补偿", Slider::new(&mut l.background_ev, -8.0..=8.0).suffix(" EV"), Ramp::Light))
+                    .on_hover_text("只改变相机看到的天球亮度，保留模型受光与反射").changed();
+            });
+            card(ui, |ui| {
+                ui.strong("太阳与阴影");
+                dirty |= ui.add(parameter("主光倍率", Slider::new(&mut l.key, 0.0..=8.), Ramp::Light)).changed();
+                dirty |= ui.checkbox(&mut l.linked, "方位跟随天球旋转").changed();
+                for (title, value, range) in [
+                    ("方位角", &mut l.azimuth, 0.0..=360.),
+                    ("高度角", &mut l.elevation, 0.0..=90.),
+                    ("太阳角直径", &mut l.diameter, 0.1..=30.),
+                ] {
+                    dirty |= ui.add(parameter(title, Slider::new(value, range).suffix("°"), Ramp::Amount)).changed();
+                }
+                ui.weak("角直径越大，阴影边缘越柔和");
+            });
             if ui.button("重置光照").clicked() {
                 l = Lighting::new(l.map);
                 dirty = true;
@@ -323,7 +301,6 @@ impl Panel {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_max_width((root.ctx().content_rect().width()-52.).max(260.));
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().button_padding = egui::vec2(9., 5.);
                             let mut nav=self.navigation;
                             nav.ui(ui,self.boost);
                             if nav!=self.navigation {self.request_nav=Some(nav);root.ctx().request_repaint();}
@@ -413,7 +390,7 @@ impl Panel {
         }
         submit(
             &mut self.renderer,
-            window,
+            window.inner_size(),
             &ctx,
             output,
             device,
@@ -423,8 +400,9 @@ impl Panel {
         );
     }
 }
-pub fn egui_state(window: &Window) -> egui_winit::State {
+pub(crate) fn ui_context() -> egui::Context {
     let ctx = egui::Context::default();
+    theme::configure(&ctx);
     // 只在本机读取系统字体，安装包不分发商业字体。
     let root = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
@@ -438,26 +416,27 @@ pub fn egui_state(window: &Window) -> egui_winit::State {
         fonts
             .font_data
             .insert("zh".into(), FontData::from_owned(bytes).into());
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .push("zh".into());
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("zh".into());
+        }
         ctx.set_fonts(fonts);
     }
-    let state = egui_winit::State::new(
-        ctx,
+    ctx
+}
+
+pub fn egui_state(window: &Window) -> egui_winit::State {
+    egui_winit::State::new(
+        ui_context(),
         egui::ViewportId::ROOT,
         window,
         Some(window.scale_factor() as f32),
         window.theme(),
         None,
-    );
-    state
+    )
 }
 pub fn submit(
     renderer: &mut Renderer,
-    window: &Window,
+    size: winit::dpi::PhysicalSize<u32>,
     ctx: &egui::Context,
     output: egui::FullOutput,
     device: &wgpu::Device,
@@ -465,7 +444,6 @@ pub fn submit(
     color: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) {
-    let size = window.inner_size();
     let screen = ScreenDescriptor {
         size_in_pixels: [size.width, size.height],
         pixels_per_point: output.pixels_per_point,
@@ -501,3 +479,7 @@ pub fn submit(
         renderer.free_texture(id);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/panel.rs"]
+mod tests;

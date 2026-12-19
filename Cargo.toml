@@ -1,6 +1,6 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.99"
+version = "0.1.0-alpha.100"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
@@ -35,6 +35,7 @@ cordis-shm = { path = "src/plugins/shm" }
 rayweft-open-dlss-nr = { path = "src/plugins/open-dlss-nr" }
 
 [dependencies]
+rayweft-ui = { path = "src/ui-kit" }
 rayweft-render-device-api = { path = "src/plugins/render-device-api" }
 cordis-commands={path="src/plugins/commands"}
 cordis-mcp={path="src/plugins/mcp"}

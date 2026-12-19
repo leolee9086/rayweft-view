@@ -182,9 +182,10 @@ fn specs() -> Vec<Spec> {
                     ui.label("等待场景");
                     return;
                 };
-                let document=m.id;
+                let document = m.id;
+                let camera = rayweft_view::transforms::active_camera(&m._document.world);
                 let tree = a.trees.get(&mut m._document.world);
-                let click=a.outliner.model.show(ui,tree);
+                let click = a.outliner.model.show(ui, tree, camera);
                 let status=if let Some(id)=click{a.select_node(id).map(drop)}
                 else if let Some(action)=a.outliner.model.action.take(){
                     let api=a.transforms.clone();
