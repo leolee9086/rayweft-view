@@ -21,10 +21,14 @@ fn pack(@builtin(global_invocation_id) id: vec3<u32>) {
     if params.automatic != 0u { exposure = ae[0].x; }
     // 在线性域乘曝光，不经过屏幕色调映射或 8 位回读。
     let rgb = clamp(radiance[pixel].rgb * exposure, vec3<f32>(0.0), vec3<f32>(65504.0));
-    textureStore(hdr,id.xy,vec4<f32>(rgb,1.0));
     // 运动缓冲按追踪尺寸紧排，位移单位却是输出像素。上一帧减当前帧，NDC 的 y 向上。
     let q = min(vec2<u32>((vec2<f32>(id.xy)+0.5)*vec2<f32>(params.trace_size)/size),params.trace_size-1u);
     let v = motion[q.y*params.trace_size.x+q.x];
+    // HDR 的 alpha 只在桥内传递覆盖信息，不是材质透明度。
+    // 仅对未命中且无反应区标记的背景使用原始显示变换。首帧、失去历史、
+    // 极远几何和透明介质都不能仅因重投影无效而绕过前景增强。
+    let background = v.z == 0.0 && v.w == 0.0;
+    textureStore(hdr,id.xy,vec4<f32>(rgb,select(1.0,0.0,background)));
     // 天空同样使用 ThreeRT 已计算的远点重投影。非零深度标记避免重复进行天空矩阵变换。
     // 当前减前帧的位移以输出像素为单位，不能直接按追踪分辨率索引历史。
     // 不比较跨视角的原始 z（相机平移会改变它）；只拒绝可确定的天空/表面切换和反应区。

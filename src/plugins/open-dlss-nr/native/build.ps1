@@ -12,7 +12,7 @@ $flags = '/nologo /std:c++20 /utf-8 /O2 /EHsc /LD /DNOMINMAX /DWIN32_LEAN_AND_ME
 # 复用独立 Vulkan 帧处理代码，不编译或链接 Filament。构建与推理图匹配的三段着色器。
 & "$PSScriptRoot/adapt-context.ps1" $root
 foreach ($pass in 'nr_preprocess','nr_composite','velocity_unpack') {
-    $shader = if ($pass -eq "nr_preprocess") { "$out/rw_nr_preprocess.comp" } else { "$root/demo/shaders/$pass.comp" }
+    $shader = if ($pass -eq "velocity_unpack") { "$root/demo/shaders/$pass.comp" } else { "$out/rw_$pass.comp" }
     & "$root/tools/glslang/bin/glslang.exe" -V --target-env vulkan1.3 "-I$root/demo/shaders" $shader -o "$out/shaders/$pass.comp.spv"
 }
 if ($ProfileInit) {

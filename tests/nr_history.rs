@@ -1,4 +1,4 @@
-//! 直接读出交给 NR 的 RGBA32Uint，验证历史标记；不加载权重、不依赖主观截图。
+//! 直接读出交给 NR 的运动标记和 HDR 覆盖通道；不加载权重、不依赖主观截图。
 #[path = "../src/plugins/open-dlss-nr/src/inputs.rs"]
 #[allow(dead_code)]
 mod inputs;
@@ -23,11 +23,12 @@ fn reprojected_coverage() {
     let rgb = buf(&[[1.; 4]; 8]);
     let read = d.create_buffer(&w::BufferDescriptor {
         label: None,
-        size: 256,
+        size: 512,
         usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let mut pack = |motion: [[f32; 4]; 4], reset| {
+        let guides = motion;
         let motion = buf(&motion);
         let mut e = d.create_command_encoder(&Default::default());
         images.encode(
@@ -57,10 +58,32 @@ fn reprojected_coverage() {
             },
             images.motion.size(),
         );
+        e.copy_texture_to_buffer(
+            images.hdr.as_image_copy(),
+            w::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: w::TexelCopyBufferLayout {
+                    offset: 256,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            images.hdr.size(),
+        );
         q.submit([e.finish()]);
         read.slice(..).map_async(w::MapMode::Read, |r| r.unwrap());
         d.poll(w::PollType::wait_indefinitely()).unwrap();
         let data = read.slice(..).get_mapped_range().unwrap();
+        // 两个输出像素共用一条追踪射线。直接检查 RGBA16F 的第四分量。
+        for (i, pixel) in data[256..320].chunks_exact(8).enumerate() {
+            let g = guides[i / 2];
+            let expected = if g[2] == 0. && g[3] == 0. { 0 } else { 0x3c00 };
+            assert_eq!(
+                u16::from_le_bytes([pixel[6], pixel[7]]),
+                expected,
+                "像素 {i}"
+            );
+        }
         let lanes: [f32; 8] = std::array::from_fn(|i| {
             f32::from_le_bytes(data[i * 16 + 8..i * 16 + 12].try_into().unwrap())
         });
@@ -82,4 +105,11 @@ fn reprojected_coverage() {
         [0., 0., 0., 0., 4., 4., 0., 0.]
     );
     assert_eq!(pack([wall; 4], true), [4.; 8]);
+    assert_eq!(
+        pack(
+            [sky, [0., 0., 0., 1.], [0., 0., 1.0e-6, 0.], reactive],
+            true
+        ),
+        [4.; 8]
+    );
 }

@@ -66,18 +66,6 @@ impl Settings {
     }
 }
 
-#[test]
-fn display_output_never_inherits_hdr_filter() {
-    let mut s = Settings::default();
-    assert!(s.use_hdr_denoise());
-    s.enhanced = true;
-    assert!(!s.use_hdr_denoise());
-    s.enhanced = false;
-    assert!(s.use_hdr_denoise());
-    s.denoise = false;
-    assert!(!s.use_hdr_denoise());
-}
-
 #[derive(Default)]
 pub struct Controls {
     pub open: bool,
@@ -215,7 +203,11 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                     let n=dim[0].div_ceil(crate::photo_tiles::EDGE)*dim[1].div_ceil(crate::photo_tiles::EDGE);
                     if self.settings.timed {ui.label("分块出图请切换到按帧数，保证各块采样量一致。");} else {ui.label(format!("自动分块 · {n} 块 · 每块 {} 帧",self.settings.frames));}
                     if self.settings.exr{ui.small(format!("RGB32F 约 {:.2} GiB",dim[0] as f64 * dim[1] as f64 *12. /1073741824.));}
-                    if self.settings.enhanced||self.settings.denoise {ui.small("增强和降噪使用真实重叠邻域，局部推理与全幅推理可能有差异。");}
+                    if self.settings.enhanced {
+                        ui.small("分块边缘会渐变衔接同一像素的增强结果，局部明暗仍可能与整幅推理不同。");
+                    } else if self.settings.denoise {
+                        ui.small("降噪使用真实重叠邻域，局部推理与全幅推理可能有差异。");
+                    }
                 }
                 if dim[0] as u64 * h as u64 != dim[1] as u64 * w as u64 {
                     ui.small("画幅比例已改变，保持垂直视角，左右取景范围会变化。");
@@ -433,7 +425,7 @@ fn read_enhanced(trace: &Trace, src: &wgpu::Buffer, [w, h]: [u32; 2]) -> Result<
     let mapped = dst.slice(..).get_mapped_range()?;
     Ok(decode_bgra(&mapped))
 }
-fn decode_bgra(bytes: &[u8]) -> Vec<f32> {
+pub(crate) fn decode_bgra(bytes: &[u8]) -> Vec<f32> {
     let lut: [f32; 256] = std::array::from_fn(|i| {
         let v = i as f32 / 255.;
         if v <= 0.04045 {
@@ -449,20 +441,7 @@ fn decode_bgra(bytes: &[u8]) -> Vec<f32> {
         .flat_map(|b| [lut[b[2] as usize], lut[b[1] as usize], lut[b[0] as usize]])
         .collect()
 }
-#[test]
-fn enhanced_roundtrip() {
-    let mut data = Vec::new();
-    for i in 0u8..=255 {
-        data.extend([i, 0, 255 - i, 255]);
-    }
-    let rgb = decode_bgra(&data);
-    for (i, p) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        assert_eq!(
-            [srgb(p[0]), srgb(p[1]), srgb(p[2])],
-            [255 - i as u8, 0, i as u8]
-        );
-    }
-}
+
 pub(super) fn srgb(v: f32) -> u8 {
     let v = v.clamp(0., 1.);
     let x = if v <= 0.0031308 {
@@ -493,20 +472,6 @@ impl ShotClock {
             self.started = Some(now);
         }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn shot_clock_excludes_pause() {
-    let mut c = ShotClock::default();
-    let t = std::time::Instant::now();
-    let at = |ms| t + std::time::Duration::from_millis(ms);
-    c.update(t, false);
-    c.update(at(200), true);
-    c.update(at(3000), true);
-    c.update(at(4000), false);
-    c.update(at(4800), false);
-    assert_eq!(c.ms, 1000);
 }
 
 impl Shot {
@@ -648,7 +613,7 @@ impl Shot {
             }
         }
         if let Some(t) = self.tiles.as_mut() {
-            if !t.push(&pixels, &self.path)? {
+            if !t.push(&mut pixels, &self.path)? {
                 self.done = 0;
                 self.film = None;
                 return Ok(None);
@@ -680,3 +645,7 @@ impl Shot {
         )))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/photography.rs"]
+mod tests;

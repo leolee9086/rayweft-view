@@ -53,3 +53,8 @@ $pass=Replace-Once $pass 'block.seed = framesSinceReset_;' 'block.seed = framesS
 $shader=[IO.File]::ReadAllText("$Root/demo/shaders/nr_preprocess.comp")
 $shader=Replace-Once $shader 'gaussian3(id.x, id.y, params.seed)' 'gaussian3(id.x + (params.pad0 & 65535u), id.y + (params.pad0 >> 16u), params.seed)'
 [IO.File]::WriteAllText("$Root/build/rw_nr_preprocess.comp",$shader)
+
+# HDR.a=0 标记未命中背景。复用插件本身的显示变换和历史写入，不能在 PNG 上猜背景色。
+$composite=[IO.File]::ReadAllText("$Root/demo/shaders/nr_composite.comp")
+$composite=Replace-Once $composite 'if (params.nrEnabled == 0u) {' 'if (params.nrEnabled == 0u || raw.a == 0.0) {'
+[IO.File]::WriteAllText("$Root/build/rw_nr_composite.comp",$composite)

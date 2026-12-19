@@ -36,7 +36,11 @@ impl Images {
             })
         };
         let storage = w::TextureUsages::STORAGE_BINDING;
-        let hdr = texture("NR HDR", w::TextureFormat::Rgba16Float, storage);
+        let hdr = texture(
+            "NR HDR",
+            w::TextureFormat::Rgba16Float,
+            storage | w::TextureUsages::COPY_SRC,
+        );
         let motion = texture(
             "NR velocity",
             w::TextureFormat::Rgba32Uint,
