@@ -47,7 +47,7 @@ fn frame(
             ..Default::default()
         },
         |ui| {
-            redraw |= editor.show(ui);
+            redraw |= editor.show(ui, |_| panic!("调灯时不应读取选集"));
         },
     );
     (out, redraw)

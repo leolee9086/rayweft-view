@@ -120,6 +120,71 @@ fn drag_many_frames() -> Result<()> {
     Ok(())
 }
 #[test]
+fn center_uses_world_roots_and_preserves_history() -> Result<()> {
+    let mut w = World::new();
+    let at = |x, y, z| Mat4::from_translation(Vec3::new(x, y, z));
+    let parent = w.spawn(node(None, at(10., 0., 0.))).id();
+    let mut group = node(Some(parent), at(-2., 1., 1.));
+    group.global = at(8., 1., 1.);
+    let a = w.spawn(group).id();
+    let mut child = node(Some(a), at(100., 30., 20.));
+    child.global = at(108., 31., 21.);
+    let b = w.spawn(child).id();
+    let c = w.spawn(node(None, at(-2., 7., -1.))).id();
+    let d = w.spawn(node(None, at(0., 2., -1.))).id();
+    // 不取平均数；已被选中的父级覆盖的远处子项不应改变范围。
+    let ids = [b, a, d, a, c];
+    let handles = ids.map(|id| id.to_bits().to_string());
+    let pivot = Transforms.selection_center_handles(&w, &handles)?;
+    assert_eq!(pivot, [3., 4., 0.]);
+    assert_eq!(Transforms.selection_center(&w, &[a, c, d])?, pivot);
+    assert_eq!(Transforms.selection_center(&w, &[b])?, [108., 31., 21.]);
+    assert!(!w.contains_resource::<History>() && !w.contains_resource::<ChildrenIndex>());
+
+    let delta = WorldEdit {
+        pivot: Some(pivot),
+        rotate_deg: Some([0., 0., 90.]),
+        ..Default::default()
+    }
+    .matrix()?;
+    Transforms.world_batch(&mut w, &ids, delta, |_, changed| {
+        assert_eq!(changed.len(), 4);
+        Ok(())
+    })?;
+    let child = w.get::<Node>(b).unwrap();
+    assert_eq!(child.local, at(100., 30., 20.));
+    assert!(child.global.abs_diff_eq(delta * at(108., 31., 21.), 2e-5));
+    assert_eq!(Transforms.undo(&mut w)?.len(), 4);
+    assert_eq!(Transforms.selection_center_handles(&w, handles)?, pivot);
+    assert_eq!(Transforms.redo(&mut w)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn center_handles_extremes_and_rejects_invalid_selection() -> Result<()> {
+    let mut w = World::new();
+    let a = w.spawn(node(None, Mat4::from_translation(Vec3::splat(f32::MAX)))).id();
+    let b = w.spawn(node(None, Mat4::from_translation(Vec3::new(
+        f32::MAX, -f32::MAX, 0.,
+    )))).id();
+    assert_eq!(
+        Transforms.selection_center(&w, &[a, b])?,
+        [f32::MAX, 0., f32::MAX / 2.]
+    );
+    assert!(Transforms.selection_center(&w, &[]).is_err());
+    assert!(Transforms.selection_center_handles(&w, ["bad"]).is_err());
+    w.get_mut::<Node>(b).unwrap().global.w_axis.x = f32::NAN;
+    assert!(Transforms.selection_center(&w, &[a, b]).is_err());
+    w.get_mut::<Node>(a).unwrap().parent = Some(b);
+    w.get_mut::<Node>(b).unwrap().parent = Some(a);
+    assert!(Transforms.selection_center(&w, &[a]).is_err());
+    w.despawn(b);
+    assert!(Transforms.selection_center(&w, &[a]).is_err());
+    assert!(Transforms.selection_center_handles(&w, [b.to_bits().to_string()]).is_err());
+    Ok(())
+}
+
+#[test]
 fn world_pivot_two_roots() -> Result<()> {
     let mut w = World::new();
     let roots = [1., 3.].map(|x| {

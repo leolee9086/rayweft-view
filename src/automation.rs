@@ -308,6 +308,12 @@ struct Page {
 use crate::transform_panel::Action;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct Selection {
+    document: u64,
+    entities: Vec<String>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct WorldNodes {
     document: u64,
     entities: Vec<String>,
@@ -469,6 +475,29 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                     Ok(Output::Json(
                         json!({"document":model.id,"nodes":nodes,"next":next}),
                     ))
+                })
+                .await
+            }
+        },
+    )?;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "transform_selection_center",
+        "只读：选中根节点的世界原点范围中点（米），返回的 pivot 可用于世界增量或拖动",
+        SHARED,
+        move |p: Selection| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    ensure!(!app.loading, "等待场景就绪");
+                    let model = app.active.as_ref().context("等待文档")?;
+                    ensure!(model.id == p.document, "文档已切换");
+                    let pivot = app.transforms.selection_center_handles(
+                        &model._document.world,
+                        &p.entities,
+                    )?;
+                    Ok(Output::Json(json!({"document": model.id, "pivot": pivot})))
                 })
                 .await
             }
@@ -726,10 +755,7 @@ pub(super) fn execute_transform(
             app.gizmos.sample(w, Some(&session), d, end, &mut sync)?
         }
         Action::World(handles, edit) => {
-            let ids = handles
-                .iter()
-                .map(|s| api.resolve(w, s))
-                .collect::<Result<Vec<_>>>()?;
+            let ids = api.resolve_selection(w, &handles)?;
             api.world_batch(w, &ids, edit.matrix()?, &mut sync)?
         }
         Action::Apply(entity, edit) => api.edit_pose(w, &entity, edit, &mut sync)?,

@@ -292,9 +292,13 @@ impl Gizmo {
             .cloned()
             .collect();
         self.scrubs = super::scrub::ScrubButton::for_handles(&self.specs);
+        self.invalidate_frame();
+    }
+    // 窗口各自重绘，主窗画出新手柄前不能用旧投影发起拖动。
+    pub(super) fn invalidate_frame(&mut self) {
         self.frame = None;
     }
-    pub(super) fn controls(&mut self, ui: &mut egui::Ui, scrubbing: bool) {
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, scrubbing: bool) -> bool {
         let old = self.mode;
         ui.add_enabled_ui(self.grab.is_none() && !scrubbing, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -317,6 +321,7 @@ impl Gizmo {
             Mode::Rotate => "沿彩环绕世界轴旋转",
             Mode::Scale => "方头沿轴缩放，白心向右上拖动等比放大",
         });
+        self.mode != old
     }
     pub(super) fn stop(&mut self) -> bool {
         self.grab.take().is_some()

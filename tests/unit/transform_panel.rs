@@ -1,7 +1,7 @@
 use super::*;
 
 // 从实际绘制的文本定位操作点。没有渲染出按钮时测试应失败，不能从编辑器内取测试矩形。
-fn label_center(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
+pub(super) fn label_center(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
     label_position(frame, |text| text == label).unwrap_or_else(|| panic!("未找到可见控件：{label}"))
 }
 
@@ -30,7 +30,7 @@ fn frames() -> impl Fn(&mut Editor, Vec<egui::Event>) -> egui::FullOutput {
                 ..Default::default()
             },
             |root| {
-                editor.show(root);
+                editor.show(root, |_| panic!("未点击取中心时不应读取选集"));
             },
         )
     }

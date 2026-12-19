@@ -34,6 +34,8 @@ pub enum Action {
     Rename(String, String),
     Delete(String),
 }
+type Marked = std::collections::BTreeSet<String>;
+
 #[derive(Default)]
 pub struct Editor {
     gizmo: gizmo::Gizmo,
@@ -42,7 +44,7 @@ pub struct Editor {
     pub deferred_cancel: bool,
     drag: Option<scrub::Scrub>,
     last_offset: Option<[f32; 3]>,
-    marked: std::collections::BTreeSet<String>,
+    marked: Marked,
     shift: [f32; 3],
     pivot: [f32; 3],
     turn: [f32; 3],
@@ -79,7 +81,9 @@ impl Editor {
     /// 撤销创建时清除引用该实体的草稿，保留其余多选。
     pub fn forget(&mut self, id: bevy_ecs::entity::Entity) {
         let handle = id.to_bits().to_string();
-        self.marked.remove(&handle);
+        if self.marked.remove(&handle) {
+            self.gizmo.invalidate_frame();
+        }
         if self
             .target
             .as_ref()
@@ -150,6 +154,7 @@ impl Editor {
         self.load(row);
     }
     pub fn load(&mut self, row: Option<TransformRow>) {
+        self.gizmo.invalidate_frame();
         self.row = row;
         if let Some(row) = &self.row {
             self.position = row.position;
@@ -157,8 +162,98 @@ impl Editor {
             self.scale = [1.; 3];
         }
     }
-    /// 文档编辑和仅改变光域网显示都需要唤醒主视口。
-    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+    fn world_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        selection_center: impl FnOnce(&Marked) -> anyhow::Result<[f32; 3]>,
+    ) {
+        if self.grabbing() || self.drag.is_some() {
+            ui.disable();
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(row) = &self.row {
+                let marked = self.marked.contains(&row.entity);
+                if ui.selectable_label(marked, "加入 / 移出当前项").clicked() {
+                    if marked {
+                        self.marked.remove(&row.entity);
+                    } else {
+                        self.marked.insert(row.entity.clone());
+                        if self.marked.len() == 1 {
+                            self.pivot = row.world_position;
+                        }
+                    }
+                }
+                if ui.button("以当前项为枢轴").clicked() {
+                    self.pivot = row.world_position;
+                }
+            }
+            if ui
+                .add_enabled(
+                    !self.marked.is_empty(),
+                    egui::Button::new("以选集中心为枢轴"),
+                )
+                .on_hover_text("按世界原点取各轴范围中点。父子同选只算父级，点击后固定。")
+                .clicked()
+            {
+                match selection_center(&self.marked) {
+                    Ok(pivot) => {
+                        self.pivot = pivot;
+                        self.error = None;
+                    }
+                    Err(err) => self.error = Some(err.to_string()),
+                }
+                ui.ctx().request_repaint();
+            }
+            if ui.button("清空选择").clicked() {
+                self.marked.clear();
+            }
+        });
+        egui::Grid::new("world_batch").show(ui, |ui| {
+            for label in ["轴", "平移 m", "枢轴 m", "旋转 °", "缩放 ×"] {
+                ui.label(label);
+            }
+            ui.end_row();
+            let scale = self.factors.get_or_insert([1.; 3]);
+            for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+                ui.label(axis);
+                for v in [
+                    &mut self.shift[i],
+                    &mut self.pivot[i],
+                    &mut self.turn[i],
+                    &mut scale[i],
+                ] {
+                    ui.add(egui::DragValue::new(v).speed(0.01));
+                }
+                ui.end_row();
+            }
+        });
+        if ui
+            .add_enabled(!self.marked.is_empty(), egui::Button::new("应用世界增量"))
+            .clicked()
+        {
+            self.pending = Some(Action::World(
+                self.marked.iter().cloned().collect(),
+                rayweft_view::transforms::WorldEdit {
+                    translation: Some(self.shift),
+                    pivot: Some(self.pivot),
+                    rotate_deg: Some(self.turn),
+                    scale_by: self.factors,
+                },
+            ));
+            self.shift = [0.; 3];
+            self.turn = [0.; 3];
+            self.factors = None;
+        }
+    }
+
+    /// 只有点击取中心时才读文档。手柄和光域网的变化也需要唤醒独立的主视口。
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        selection_center: impl FnOnce(&Marked) -> anyhow::Result<[f32; 3]>,
+    ) -> bool {
+        let previous_selection = (self.marked.len(), self.pivot);
+        let mut mode_changed = false;
         let web_visible = |e: &Self| e.lamp.as_ref().is_some_and(|c| c.show_web);
         let previous_web = web_visible(self);
         let ctx = ui.ctx().clone();
@@ -189,64 +284,11 @@ impl Editor {
                     ui.weak("请从实体树或视口选取可编辑的对象。");
                 }
                 ui.heading("变换修改器");
-                self.gizmo.controls(ui, self.drag.is_some());
+                mode_changed = self.gizmo.controls(ui, self.drag.is_some());
                 self.scrub_controls(ui);
-                ui.collapsing(format!("世界多选 · {} 项", self.marked.len()), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(row) = &self.row {
-                            if ui.button("加入 / 移出当前项").clicked()
-                                && !self.marked.remove(&row.entity)
-                            {
-                                self.marked.insert(row.entity.clone());
-                                if self.marked.len() == 1 {
-                                    self.pivot = row.world_position;
-                                }
-                            }
-                            if ui.button("以当前项为枢轴").clicked() {
-                                self.pivot = row.world_position;
-                            }
-                        }
-                        if ui.button("清空选择").clicked() {
-                            self.marked.clear();
-                        }
-                    });
-                    egui::Grid::new("world_batch").show(ui, |ui| {
-                        for label in ["轴", "平移 m", "枢轴 m", "旋转 °", "缩放 ×"] {
-                            ui.label(label);
-                        }
-                        ui.end_row();
-                        let scale = self.factors.get_or_insert([1.; 3]);
-                        for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
-                            ui.label(axis);
-                            for v in [
-                                &mut self.shift[i],
-                                &mut self.pivot[i],
-                                &mut self.turn[i],
-                                &mut scale[i],
-                            ] {
-                                ui.add(egui::DragValue::new(v).speed(0.01));
-                            }
-                            ui.end_row();
-                        }
-                    });
-                    if ui
-                        .add_enabled(!self.marked.is_empty(), egui::Button::new("应用世界增量"))
-                        .clicked()
-                    {
-                        self.pending = Some(Action::World(
-                            self.marked.iter().cloned().collect(),
-                            rayweft_view::transforms::WorldEdit {
-                                translation: Some(self.shift),
-                                pivot: Some(self.pivot),
-                                rotate_deg: Some(self.turn),
-                                scale_by: self.factors,
-                            },
-                        ));
-                        self.shift = [0.; 3];
-                        self.turn = [0.; 3];
-                        self.factors = None;
-                    }
-                });
+                egui::CollapsingHeader::new(format!("世界多选 · {} 项", self.marked.len()))
+                    .id_salt("world_selection")
+                    .show(ui, |ui| self.world_controls(ui, selection_center));
                 ui.separator();
                 if let Some(row) = &self.row {
                     egui::Grid::new("pose_fields").show(ui, |ui| {
@@ -334,7 +376,15 @@ impl Editor {
                 });
             });
         self.poll_scrub(&ctx);
-        self.pending.is_some() || previous_web != web_visible(self)
+        let selection_changed = previous_selection != (self.marked.len(), self.pivot);
+        if selection_changed {
+            self.gizmo.invalidate_frame();
+            ctx.request_repaint();
+        }
+        self.pending.is_some()
+            || previous_web != web_visible(self)
+            || mode_changed
+            || selection_changed
     }
 }
 

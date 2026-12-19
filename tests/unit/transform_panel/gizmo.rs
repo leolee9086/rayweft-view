@@ -95,6 +95,106 @@ fn perspective_hit_and_constraint() {
     assert_eq!(f.layout(&[], None, Some(p), None), None);
 }
 #[test]
+fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Result<()> {
+    use super::super::tests::label_center;
+    use egui::Event;
+    use rayweft_view::{scene::Node, transforms::Transforms};
+    use std::cell::Cell;
+
+    let mut w = bevy_ecs::world::World::new();
+    let [a, b] = [-1., 1.].map(|x| {
+        let m = glam::Mat4::from_translation(Vec3::X * x);
+        w.spawn(Node { parent: None, local: m, global: m, source_index: 0 }).id()
+    });
+    let mut e = Editor::default();
+    e.focus_entity(Transforms.transform_row(&w, a));
+    e.set_handles(Arc::from([
+        HandleSpec::new("free", Handle::Center, [255; 3], 8.),
+        HandleSpec::new("rotate_z", Handle::Ring(Vec3::Z.into()), [255; 3], 92.),
+    ]));
+    let panel = egui::Context::default();
+    let viewport = egui::Context::default();
+    let f = frame();
+    let paint = |e: &mut Editor| {
+        let _ = viewport.run_ui(Default::default(), |ui| {
+            e.overlay(ui.ctx(), Some((f.cam, [1000, 1000])));
+        });
+    };
+    let reads = Cell::new(0);
+    let time = Cell::new(0.);
+    let fail = Cell::new(false);
+    let draw = |e: &mut Editor, events| {
+        // 让展开动画在下一帧完成，不依赖机器速度。
+        time.set(time.get() + 0.3);
+        let mut redraw = false;
+        let out = panel.run_ui(
+            egui::RawInput { events, time: Some(time.get()), ..Default::default() },
+            |ui| {
+                redraw |= e.show(ui, |marked| {
+                    reads.set(reads.get() + 1);
+                    anyhow::ensure!(!fail.get(), "等待场景就绪");
+                    Transforms.selection_center_handles(&w, marked)
+                });
+            },
+        );
+        (out, redraw)
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+    };
+    let click = |e: &mut Editor, label: &str| {
+        let pos = label_center(&draw(e, vec![]).0, label);
+        draw(e, vec![Event::PointerMoved(pos), button(pos, true)]);
+        draw(e, vec![button(pos, false)]).1
+    };
+    draw(&mut e, vec![]);
+    click(&mut e, "世界多选 · 0 项");
+    draw(&mut e, vec![]);
+    assert!(click(&mut e, "加入 / 移出当前项"));
+    e.focus_entity(Transforms.transform_row(&w, b));
+    // 数量变化不应把刚展开的控件折叠，也不能自动覆盖上次指定的枢轴。
+    assert!(click(&mut e, "加入 / 移出当前项"));
+    assert_eq!(e.pivot, [-1., 0., 0.]);
+    assert_eq!(reads.get(), 0);
+    fail.set(true);
+    click(&mut e, "以选集中心为枢轴");
+    assert!(e.error.is_some() && e.pending.is_none());
+    assert_eq!(e.pivot, [-1., 0., 0.]);
+    fail.set(false);
+    paint(&mut e);
+    assert_eq!(e.gizmo.frame.unwrap().origin, -Vec3::X);
+    assert!(click(&mut e, "以选集中心为枢轴"));
+    assert!(e.error.is_none() && e.pending.is_none() && e.gizmo.frame.is_none());
+    assert_eq!(e.pivot, [0.; 3]);
+    assert!(!draw(&mut e, vec![]).1);
+    paint(&mut e);
+    assert!(e.begin_handle(f.center));
+    assert!(matches!(e.pending.take(), Some(Action::StartDrag(ids, _, Some(p)))
+        if ids.len() == 2 && p == [0.; 3]));
+    e.abort_input();
+
+    paint(&mut e);
+    assert!(click(&mut e, "旋转"));
+    assert!(e.gizmo.frame.is_none());
+    let pos = label_center(&draw(&mut e, vec![]).0, "Z °");
+    draw(&mut e, vec![Event::PointerMoved(pos), button(pos, true)]);
+    let end = pos + Vec2::new(40., 0.);
+    draw(&mut e, vec![Event::PointerMoved(end)]);
+    assert!(matches!(e.pending.take(), Some(Action::StartDrag(ids, name, Some(p)))
+        if ids.len() == 2 && name == "rotate_z" && p == [0.; 3]));
+    draw(&mut e, vec![button(end, false)]);
+    assert!(matches!(e.pending.take(), Some(Action::Drag(_, Some(true)))));
+    e.turn[2] = 90.;
+    assert!(click(&mut e, "应用世界增量"));
+    assert!(matches!(e.pending.take(), Some(Action::World(ids, edit))
+        if ids.len() == 2 && edit.pivot == Some([0.; 3]) && edit.rotate_deg == Some([0., 0., 90.])));
+    assert_eq!(reads.get(), 2);
+    assert!(click(&mut e, "清空选择"));
+    assert_eq!(e.world_pivot(e.row.as_ref().unwrap()), [1., 0., 0.]);
+    Ok(())
+}
+
+#[test]
 fn viewport_gesture() {
     let f = frame();
     let mut e = Editor {

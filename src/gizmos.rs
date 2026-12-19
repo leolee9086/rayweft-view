@@ -311,13 +311,9 @@ impl Gizmos {
         ensure!(!entities.is_empty(), "请至少选择一个实体");
         ensure!(!w.contains_resource::<Gesture>(), "已有拖动会话");
         let (rule, mode) = self.snapshot(&constraint)?;
-        let ids = entities
-            .iter()
-            .map(|s| bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄"))
-            .collect::<Result<Vec<_>>>()?;
+        let ids = self.api.resolve_selection(w, &entities)?;
         let pivot = pivot.unwrap_or_else(|| {
-            w.get::<crate::scene::Node>(ids[0])
-                .map_or([0.; 3], |n| n.global.w_axis.truncate().to_array())
+            w.get::<crate::scene::Node>(ids[0]).unwrap().global.w_axis.truncate().to_array()
         });
         ensure!(pivot.iter().all(|x| x.is_finite()), "枢轴必须有限");
         self.api.begin_world(w, &ids)?;

@@ -284,29 +284,40 @@ impl History {
         !self.preview && self.drag.is_none() && self.world_drag.is_none()
     }
 }
+// 只走选项及其祖先。查中心和实际拖动必须用同一组根，不能把已随父级移动的节点再算一次。
+fn for_each_root(
+    w: &World,
+    ids: &[Entity],
+    mut visit: impl FnMut(Entity, &Node) -> Result<()>,
+) -> Result<()> {
+    ensure!(!ids.is_empty(), "需要选择实体");
+    let selected: HashSet<_> = ids.iter().copied().collect();
+    let mut seen = HashSet::new();
+    for &id in &selected {
+        let n = w.get::<Node>(id).context("节点已删除")?;
+        let mut cursor = n.parent;
+        seen.clear();
+        seen.insert(id);
+        let mut covered = false;
+        while let Some(p) = cursor {
+            ensure!(seen.insert(p), "层级循环");
+            covered |= selected.contains(&p);
+            cursor = w.get::<Node>(p).context("父节点已删除")?.parent;
+        }
+        if !covered {
+            visit(id, n)?;
+        }
+    }
+    Ok(())
+}
+
 impl WorldDrag {
     fn capture(w: &mut World, ids: &[Entity]) -> Result<Self> {
         w.init_resource::<History>();
         ensure!(w.resource::<History>().idle(), "请先结束拖动");
-        ensure!(!ids.is_empty(), "需要选择实体");
         let mut bases = Vec::new();
-        let selected: HashSet<_> = ids.iter().copied().collect();
-        let mut seen = HashSet::new();
         let mut edits = Vec::new();
-        for &id in &selected {
-            let n = w.get::<Node>(id).context("节点已删除")?;
-            let mut cursor = n.parent;
-            seen.clear();
-            seen.insert(id);
-            let mut covered = false;
-            while let Some(p) = cursor {
-                ensure!(seen.insert(p), "层级循环");
-                covered |= selected.contains(&p);
-                cursor = w.get::<Node>(p).context("父节点已删除")?.parent;
-            }
-            if covered {
-                continue;
-            }
+        for_each_root(w, ids, |id, n| {
             let basis = n
                 .parent
                 .map(|p| w.get::<Node>(p).unwrap().global)
@@ -320,7 +331,8 @@ impl WorldDrag {
                 before: n.local,
                 after: n.local,
             });
-        }
+            Ok(())
+        })?;
         let order = Drag::forest(w, &edits)?;
         Ok(Self {
             roots: edits,
@@ -390,6 +402,38 @@ impl WorldDrag {
     }
 }
 impl Transforms {
+    /// 保留输入顺序。未给枢轴的手势仍使用首项，不受后续根节点去重影响。
+    pub fn resolve_selection(
+        &self,
+        w: &World,
+        handles: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Vec<Entity>> {
+        handles.into_iter().map(|s| self.resolve(w, s.as_ref())).collect()
+    }
+
+    pub fn selection_center_handles(
+        &self,
+        w: &World,
+        handles: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<[f32; 3]> {
+        self.selection_center(w, &self.resolve_selection(w, handles)?)
+    }
+
+    /// 选中根的世界原点沿各轴取范围中点，不依赖网格或渲染缓存。仅在请求时读当前姿态。
+    pub fn selection_center(&self, w: &World, ids: &[Entity]) -> Result<[f32; 3]> {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for_each_root(w, ids, |_, node| {
+            let p = node.global.w_axis.truncate();
+            ensure!(p.is_finite(), "世界位置必须有限");
+            min = min.min(p);
+            max = max.max(p);
+            Ok(())
+        })?;
+        // 同号极值直接相加会溢出；先转双精度，再求中点并返回场景使用的精度。
+        Ok(((min.as_dvec3() + max.as_dvec3()) * 0.5).as_vec3().to_array())
+    }
+
     /// 世界增量统一左乘，选中的后代只经父节点传播。提交回调失败时保留原有重做栈。
     pub fn world_batch<T>(
         &self,

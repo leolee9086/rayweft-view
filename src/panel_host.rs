@@ -216,7 +216,11 @@ fn specs() -> Vec<Spec> {
             show: |a, ui| {
                 if let Some(v) = &mut a.view
                     && let Some(p) = &mut v.panel
-                    && p.transform.show(ui)
+                    && p.transform.show(ui, |marked| {
+                        ensure!(!a.loading, "等待场景就绪");
+                        let model = a.active.as_ref().context("等待文档")?;
+                        a.transforms.selection_center_handles(&model._document.world, marked)
+                    })
                 {
                     v.window.request_redraw();
                 }
