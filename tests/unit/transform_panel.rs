@@ -98,6 +98,9 @@ fn numeric_panel_emits_only_on_apply() {
         open: true,
         ..Default::default()
     };
+    editor.set_handles(
+        rayweft_view::gizmos::TranslationHandles::specs().map(|p| p.0).into(),
+    );
     editor.load(Some(TransformRow {
         parent: None,
         entity: "41".into(),
@@ -148,7 +151,11 @@ fn numeric_panel_emits_only_on_apply() {
         &mut editor,
         vec![egui::Event::PointerMoved(start + egui::vec2(20., 0.))],
     );
-    assert!(matches!(editor.pending.take(),Some(Action::StartDrag(ids,_,None)) if ids==["41"]));
+    assert!(matches!(
+        editor.pending.take(),
+        Some(Action::StartDrag(ids, rule, Some(pivot)))
+            if ids == ["41"] && rule == "x" && pivot == [0.; 3]
+    ));
     let end = start + egui::vec2(50., 0.);
     frame(&mut editor, vec![egui::Event::PointerMoved(end)]);
     assert!(matches!(
@@ -161,3 +168,6 @@ fn numeric_panel_emits_only_on_apply() {
         Some(Action::Drag([0.5, 0., 0.], Some(true)))
     ));
 }
+
+#[path = "transform_panel/scrub.rs"]
+mod scrub;

@@ -1,5 +1,6 @@
 //! 检查器只保留当前实体的属性快照与编辑草稿。
 mod gizmo;
+mod scrub;
 mod lights;
 mod modifiers;
 use crate::input::{Scope,Binding,Trigger,Gesture,key,mouse};
@@ -39,7 +40,7 @@ pub struct Editor {
     modifiers: modifiers::Controls,
     lamp: Option<lights::Controls>,
     pub deferred_cancel: bool,
-    drag: Option<(usize, f32)>,
+    drag: Option<scrub::Scrub>,
     last_offset: Option<[f32; 3]>,
     marked: std::collections::BTreeSet<String>,
     shift: [f32; 3],
@@ -88,6 +89,41 @@ impl Editor {
             self.load(None);
         }
     }
+    /// 手柄的绘制中心就是数值条和视口共用的世界枢轴。
+    fn world_pivot(&self, row: &TransformRow) -> [f32; 3] {
+        if self.marked.is_empty() {
+            row.world_position
+        } else {
+            self.pivot
+        }
+    }
+
+    fn begin_drag(&mut self, name: String, pivot: [f32; 3]) -> bool {
+        let Some(row) = &self.row else { return false };
+        if self.pending.is_some() || self.drag.is_some() || self.grabbing() {
+            return false;
+        }
+        let entities = if self.marked.is_empty() {
+            vec![row.entity.clone()]
+        } else {
+            self.marked.iter().cloned().collect()
+        };
+        self.last_offset = None;
+        self.pending = Some(Action::StartDrag(entities, name, Some(pivot)));
+        true
+    }
+
+    /// 只在总量变化时发预览；即使指针停住，松开也必须结束手势。
+    fn sample_drag(&mut self, offset: [f32; 3], released: bool) {
+        if released {
+            self.last_offset = None;
+            self.pending = Some(Action::Drag(offset, Some(true)));
+        } else if self.last_offset != Some(offset) {
+            self.last_offset = Some(offset);
+            self.pending = Some(Action::Drag(offset, None));
+        }
+    }
+
     pub fn abort_input(&mut self) {
         self.gizmo.stop();
         self.drag = None;
@@ -141,40 +177,8 @@ impl Editor {
                     ui.weak("请从实体树或视口选取可编辑的对象。");
                 }
                 ui.heading("变换修改器");
-                self.gizmo.controls(ui);
-                if let Some(row) = &self.row {
-                    ui.horizontal(|ui| {
-                        ui.label(if self.marked.is_empty() {
-                            "拖动当前"
-                        } else {
-                            "拖动多选"
-                        });
-                        for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
-                            let r = ui
-                                .add(
-                                    egui::Button::new(format!("↔ {label}"))
-                                        .sense(egui::Sense::drag()),
-                                )
-                                .on_hover_text("沿世界轴左右拖动，1 点 = 1 cm；松开提交");
-                            if r.drag_started()
-                                && let Some(origin) = ctx.input(|i| i.pointer.press_origin())
-                            {
-                                let ids = if self.marked.is_empty() {
-                                    vec![row.entity.clone()]
-                                } else {
-                                    self.marked.iter().cloned().collect()
-                                };
-                                self.last_offset = None;
-                                self.drag = Some((axis, origin.x));
-                                self.pending = Some(Action::StartDrag(
-                                    ids,
-                                    ["x", "y", "z"][axis].into(),
-                                    None,
-                                ));
-                            }
-                        }
-                    });
-                }
+                self.gizmo.controls(ui, self.drag.is_some());
+                self.scrub_controls(ui);
                 ui.collapsing(format!("世界多选 · {} 项", self.marked.len()), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if let Some(row) = &self.row {
@@ -320,28 +324,7 @@ impl Editor {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);
                 }
             });
-        if let Some((axis, start)) = self.drag {
-            let (cancel, pos, released) = ctx.input(|i| {
-                (
-                    !i.focused,
-                    i.pointer.interact_pos(),
-                    i.pointer.primary_released(),
-                )
-            });
-            if cancel || !self.open || pos.is_none() {
-                self.cancel_drag();
-            } else if !matches!(self.pending, Some(Action::StartDrag(..))) {
-                let mut offset = [0.; 3];
-                offset[axis] = (pos.unwrap().x - start) * 0.01;
-                if released || !ctx.input(|i| i.pointer.primary_down()) {
-                    self.drag = None;
-                    self.pending = Some(Action::Drag(offset, Some(true)));
-                } else if self.last_offset != Some(offset) {
-                    self.last_offset = Some(offset);
-                    self.pending = Some(Action::Drag(offset, None));
-                }
-            }
-        }
+        self.poll_scrub(&ctx);
         // 主视口消费事务后显式通知属性窗，不能在等待期间自旋。
     }
 }

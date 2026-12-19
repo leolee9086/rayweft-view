@@ -7,6 +7,12 @@ use rayweft_view::camera::Orbit;
 use rayweft_view::gizmos::{HandleSpec, Mode, Shape3 as Handle};
 use std::sync::Arc;
 use winit::event::WindowEvent as E;
+
+/// 数值条和视口使用相同的对数倍率；非活动分量保持 1，反向拖动始终为正。
+pub(super) fn stretch(axis: Vec3, octaves: f32) -> Vec3 {
+    Vec3::ONE + axis.abs() * (octaves.clamp(-12., 12.).exp2() - 1.)
+}
+
 #[derive(Clone, Copy)]
 struct Frame {
     cam: Orbit,
@@ -102,9 +108,9 @@ impl Frame {
                 let n = Vec3::from(axis);
                 let depth = (self.origin - self.cam.eye()).dot(self.cam.rotation() * Vec3::NEG_Z);
                 let amount = (q - start).dot(n) * self.f / (depth * spec.size);
-                Vec3::ONE + n.abs() * (amount.clamp(-12., 12.).exp2() - 1.)
+                stretch(n, amount)
             }
-            Handle::Uniform => Vec3::splat(((q.x - start.x) / 100.).clamp(-12., 12.).exp2()),
+            Handle::Uniform => stretch(Vec3::ONE, (q.x - start.x) / 100.),
             _ => q - start,
         };
         delta.is_finite().then_some(delta)
@@ -272,6 +278,7 @@ pub(super) struct Gizmo {
     all: Arc<[HandleSpec]>,
     mode: Mode,
     specs: Arc<[HandleSpec]>,
+    pub(super) scrubs: Vec<super::scrub::ScrubButton>,
     cursor: Option<Pos2>,
     frame: Option<Frame>,
     grab: Option<Grab>,
@@ -284,11 +291,12 @@ impl Gizmo {
             .filter(|s| s.shape.mode() == self.mode)
             .cloned()
             .collect();
+        self.scrubs = super::scrub::ScrubButton::for_handles(&self.specs);
         self.frame = None;
     }
-    pub(super) fn controls(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, scrubbing: bool) {
         let old = self.mode;
-        ui.add_enabled_ui(self.grab.is_none(), |ui| {
+        ui.add_enabled_ui(self.grab.is_none() && !scrubbing, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (mode, label) in [
                     (Mode::Move, "移动"),
@@ -324,7 +332,11 @@ impl Editor {
                 .iter()
                 .any(|s| s.shape.mode() == self.gizmo.mode)
             {
-                self.gizmo.mode = Mode::Move;
+                self.gizmo.mode = self
+                    .gizmo
+                    .all
+                    .first()
+                    .map_or(Mode::Move, |spec| spec.shape.mode());
             }
             self.gizmo.filter();
         }
@@ -339,19 +351,9 @@ impl Editor {
         let Some(start) = frame.point(self.gizmo.specs[h].shape, p) else {
             return false;
         };
-        let Some(row) = &self.row else {
+        if !self.begin_drag(self.gizmo.specs[h].name.clone(), frame.origin.to_array()) {
             return false;
-        };
-        let ids = if self.marked.is_empty() {
-            vec![row.entity.clone()]
-        } else {
-            self.marked.iter().cloned().collect()
-        };
-        self.pending = Some(Action::StartDrag(
-            ids,
-            self.gizmo.specs[h].name.clone(),
-            Some(frame.origin.to_array()),
-        ));
+        }
         self.gizmo.grab = Some(Grab {
             specs: self.gizmo.specs.clone(),
             frame,
@@ -454,15 +456,12 @@ impl Editor {
                 draw.light(&g, lamp);
             }
             if !matches!(self.pending, Some(Action::StartDrag(..))) {
+                let released = a.released;
                 let delta = a.offset.to_array();
-                if a.released {
-                    self.pending = Some(Action::Drag(delta, Some(true)));
+                if released {
                     self.gizmo.grab = None;
-                    self.last_offset = None;
-                } else if self.last_offset != Some(delta) {
-                    self.last_offset = Some(delta);
-                    self.pending = Some(Action::Drag(delta, None));
                 }
+                self.sample_drag(delta, released);
             }
             if self.pending.is_some() {
                 ctx.request_repaint();
@@ -482,11 +481,7 @@ impl Editor {
             cam,
             center,
             f,
-            origin: if self.marked.is_empty() {
-                row.world_position.into()
-            } else {
-                self.pivot.into()
-            },
+            origin: self.world_pivot(row).into(),
         };
         if row.kind == "light"
             && let Some(lamp) = &self.lamp
