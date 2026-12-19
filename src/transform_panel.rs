@@ -28,7 +28,7 @@ pub enum Action {
     Camera(rayweft_view::transforms::CameraEdit),
     History(bool),
     Modifier(String, ModifierEdit),
-    Light(String, rayweft_view::transforms::lights::Edit),
+    Operation(rayweft_view::transforms::operation::Operation),
     Playback(rayweft_view::transforms::modifiers::Transport),
     Group(String, Option<String>),
     Rename(String, String),
@@ -52,6 +52,7 @@ pub struct Editor {
     pub pending: Option<Action>,
     target: Option<(String, String)>,
     pub error: Option<String>,
+    pub warning: Option<String>,
     row: Option<TransformRow>,
     position: [f32; 3],
     rotation: [f32; 3],
@@ -144,6 +145,7 @@ impl Editor {
         self.open = true;
         self.refresh = false;
         self.error = None;
+        self.warning = None;
         self.load(row);
     }
     pub fn load(&mut self, row: Option<TransformRow>) {
@@ -159,6 +161,9 @@ impl Editor {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if let Some(warning) = &self.warning {
+                    ui.colored_label(egui::Color32::YELLOW, warning);
+                }
                 if let Some(row) = &self.row {
                     let kind = match row.kind {
                         "light" => "灯光",

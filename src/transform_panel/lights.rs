@@ -6,7 +6,10 @@ use bevy_ecs::{
 };
 use rayweft_view::{
     light_rig::Distribution,
-    transforms::lights::{Edit, Kind, Lamp, Patch, Values},
+    transforms::{
+        lights::{Edit, Kind, Patch, Snapshot, Values},
+        operation::Target,
+    },
 };
 
 pub(super) struct Controls {
@@ -24,7 +27,7 @@ impl Controls {
         let Some((id, lamp, node)) = selected.and_then(|id| {
             Some((
                 id,
-                w.get::<Lamp>(id)?,
+                Snapshot::read(w, id)?,
                 w.get::<rayweft_view::scene::Node>(id)?,
             ))
         }) else {
@@ -35,17 +38,17 @@ impl Controls {
         if slot.as_ref().is_none_or(|old| old.id != target) {
             *slot = Some(Self {
                 id: target,
-                kind: lamp.kind(),
-                saved: lamp.values(),
-                draft: lamp.values(),
-                initial: lamp.initial(),
+                kind: lamp.kind,
+                saved: lamp.values,
+                draft: lamp.values,
+                initial: lamp.initial,
                 drawing: None,
                 show_web: true,
             });
         }
         let c = slot.as_mut().unwrap();
-        if c.saved != lamp.values() {
-            c.saved = lamp.values();
+        if c.saved != lamp.values {
+            c.saved = lamp.values;
             c.draft = c.saved;
         }
         c.drawing = rayweft_view::trace::light_frame(node.global)
@@ -81,6 +84,8 @@ impl Controls {
         if handle.parse::<u64>().ok() != Some(self.id.1.to_bits()) {
             return;
         }
+        let (world, entity) = self.id;
+        let action = |edit: Edit| Action::Operation(edit.on(Target::Local(world, entity)));
         ui.push_id(self.id, |ui| {
             let d = &mut self.draft;
             let name = match self.kind {
@@ -114,11 +119,16 @@ impl Controls {
                         .speed(speed)
                         .suffix(format!(" {}", self.kind.unit())),
                 );
-                if ui.small_button("减半").clicked() {
-                    d.intensity *= 0.5;
-                }
-                if ui.small_button("加倍").clicked() {
-                    d.intensity = (d.intensity * 2.).min(f32::MAX);
+                let dirty = *d != self.saved;
+                for (label, stops) in [("−1 档", -1.0), ("+1 档", 1.0)] {
+                    if ui
+                        .add_enabled(!dirty, egui::Button::new(label).small())
+                        .on_hover_text("立即减半或加倍，只改灯光强度，可撤销")
+                        .on_disabled_hover_text("请先应用灯光草稿，再调整档位")
+                        .clicked()
+                    {
+                        *pending = Some(action(Edit::Exposure { stops }));
+                    }
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -130,7 +140,12 @@ impl Controls {
                     d.kelvin.get_or_insert(4000.);
                 }
                 if d.kelvin.is_none() {
-                    ui.color_edit_button_rgb(&mut d.color);
+                    // egui 即使没有输入，也会把 RGB 经 HSV 往返一次。浮点尾差
+                    // 不能算未提交改色，否则彩灯刚打开就会禁用调档。
+                    let mut color = d.color;
+                    if ui.color_edit_button_rgb(&mut color).changed() {
+                        d.color = color;
+                    }
                 } else {
                     let [r, g, b] = d.emission_color();
                     let s = r.max(g).max(b);
@@ -194,11 +209,11 @@ impl Controls {
             ui.horizontal_wrapped(|ui| {
                 let apply = ui.add_enabled(self.draft != self.saved, egui::Button::new("应用灯光"));
                 if apply.clicked() {
-                    *pending = Some(Action::Light(handle.into(), Edit::Set(self.change())));
+                    *pending = Some(action(Edit::Set(self.change())));
                 }
                 if ui.button("还原初始").clicked() {
                     self.draft = self.initial;
-                    *pending = Some(Action::Light(handle.into(), Edit::Reset));
+                    *pending = Some(action(Edit::Reset));
                 }
                 if ui.button("撤销").clicked() {
                     *pending = Some(Action::History(false));

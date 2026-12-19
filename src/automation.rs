@@ -6,6 +6,7 @@ mod sky;
 pub(crate) mod model_files;
 use crate::input::{Binding,Scope,Trigger,key,mouse};
 use winit::{event::MouseButton as M,keyboard::KeyCode as K};
+mod documents;
 mod lights;
 mod modifiers;
 pub(crate) use modifiers::stop as stop_animation;
@@ -675,11 +676,21 @@ pub(super) fn execute_transform(
         if let Some(view)=&app.view{view.window.request_redraw();}
         return Ok(Output::Json(json!({"document":document,"updated":updated,"rebuilt":rebuilt,"playback":playback})));
     }
-    if app.active.as_ref().is_some_and(|m|m.id==document){stop_animation(app)?;}
-    let model = app.active.as_mut().context("等待文档")?;
+    let model = app.active.as_ref().context("等待文档")?;
     ensure!(model.id == document, "文档已切换");
-    let view = app.view.as_mut().context("等待视口")?;
+    let view = app.view.as_ref().context("等待视口")?;
     ensure!(view.shot.is_none(), "请等待出图结束");
+    let world = &model._document.world;
+    // 没有预览和待提交导航时，直接在事务中解析一次目标即可。
+    if let Action::Operation(op) = &action
+        && (rayweft_view::transforms::modifiers::Modifiers::active(world)
+            || api.navigation_changed(world, model.camera))
+    {
+        op.validate(api, world)?;
+    }
+    stop_animation(app)?;
+    let model = app.active.as_mut().context("等待文档")?;
+    let view = app.view.as_mut().context("等待视口")?;
     let native = model.native.is_some();
     let mut sync = |source: &bevy_ecs::world::World, ids: &[bevy_ecs::entity::Entity]| {
         view.sync_nodes(source, ids, native)
@@ -701,10 +712,6 @@ pub(super) fn execute_transform(
             // 与实体回放相同，末尾统一 pull_camera、失效旧画面并更新面板。
             api.edit_camera(w, edit)?;
             (0, false)
-        }
-        Action::Light(handle,edit)=>{
-            let id=api.resolve(w,&handle)?;
-            api.edit_light(w,id,edit,|w,id| lights::sync(view,w,id,&mut warning))?
         }
         Action::Modifier(handle,edit)=>{
             use crate::transform_panel::ModifierEdit;
@@ -754,11 +761,15 @@ pub(super) fn execute_transform(
             api.rename(w,id,&name)?;
             (0,false)
         }
-        Action::Delete(_) | Action::History(_)=>{
+        Action::Delete(_) | Action::History(_) | Action::Operation(_) => {
             use rayweft_view::transforms::SceneChange;
-            let publish=|w:&mut bevy_ecs::world::World, change|match change {
+            let mut publish = |w: &mut bevy_ecs::world::World, change| match change {
                 SceneChange::Renamed(_)=>Ok((0,false)),
-                SceneChange::Light(id)=>lights::sync(view,w,id,&mut warning),
+                SceneChange::Light(id) => {
+                    let (rebuilt, caution) = view.sync_light(w, id)?;
+                    warning = caution;
+                    Ok((1, rebuilt))
+                }
                 SceneChange::Branch(ids,present)=>{
                     let status=view.sync_branch(w,&ids,present,native)?;
                     if !present && let Some(panel)=&mut view.panel{for &id in ids.iter(){panel.transform.forget(id);}}
@@ -782,6 +793,7 @@ pub(super) fn execute_transform(
             match action{
                 Action::Delete(entity)=>{let id=api.resolve(w,&entity)?;api.delete_branch(w,id,publish)?},
                 Action::History(redo)=>api.replay_with(w,redo,publish)?,
+                Action::Operation(operation) => operation.run(api, w, &mut publish)?,
                 _=>unreachable!(),
             }
         }
@@ -810,6 +822,9 @@ pub(super) fn execute_transform(
     }
     if updated > 0 {
         view.invalidate();
+    }
+    if let Some(panel) = &mut view.panel {
+        panel.transform.warning = warning.clone();
     }
     let mut result = json!({"document":document,"updated":updated,"rebuilt":rebuilt});
     if let Some(id)=created {result["entity"]=json!(id.to_bits().to_string());}
@@ -983,7 +998,6 @@ pub(super) async fn install(
         sky::register,
         hierarchy,
         modifiers::register,
-        lights::register,
         import_model,
         windows,
         ies,
@@ -1006,6 +1020,13 @@ pub(super) async fn install(
             .await?,
         );
     }
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(
+            Provider(lights::register),
+            (bus.clone(), documents::Documents::new(Main(proxy.clone()))),
+        ))
+        .await?,
+    );
     if materials {
         handles.push(
             ctx.spawn(PreparedPlugin::from_input(

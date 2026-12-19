@@ -488,6 +488,30 @@ fn asset_root<'a>(path: &'a Path, src: Option<&Snapshot>) -> Result<&'a Path> {
     }
     path.parent().context("GLB parent")
 }
+/// 提交被拒绝时先恢复光源表，再让外层撤回 ECS 值。恢复本身失败时保留两次错误。
+fn commit_light(
+    world: &mut World,
+    object: u32,
+    lamp: &Lamp,
+    mut commit: impl FnMut(&mut World) -> Result<bool>,
+) -> Result<bool> {
+    let Kind::Light(light) = &world.objects.get(&object).context("灯具已移除")?.kind else {
+        anyhow::bail!("渲染对象不是灯光");
+    };
+    let original = light.clone();
+    world.set_light(object, lamp.output(&original)?)?;
+    match commit(world) {
+        Ok(rebuilt) => Ok(rebuilt),
+        Err(err) => {
+            world.set_light(object, original)?;
+            commit(world).with_context(|| {
+                format!("灯光更新失败（{err:#}），恢复渲染状态也失败")
+            })?;
+            Err(err)
+        }
+    }
+}
+
 impl Trace {
     /// 调用前由 Document 验证自包含 GLB；上游从同一资产路径读取材质。
     pub fn open(gpu: Gpu, path: &Path, camera: Orbit, size: [u32; 2]) -> Result<Self> {
@@ -603,21 +627,20 @@ impl Trace {
         crate::transforms::Transforms.pull_camera(w, cam)
     }
     /// 单灯修改只替换光源表项。避免为调光复制整个场景或重新读取 IES。
-    pub fn sync_light(&mut self, ecs:&bevy_ecs::world::World, entity:bevy_ecs::entity::Entity) -> Result<bool> {
-        ensure!(self.bindings.as_ref().is_some_and(|b| b.world==ecs.id()),"灯具文档不匹配");
-        let object=ecs.get::<RigLight>(entity).context("灯具尚未绑定")?.object;
-        let lamp=ecs.get::<Lamp>(entity).context("缺少灯光参数")?;
-        let Kind::Light(light)=&self.world.objects.get(&object).context("灯具已移除")?.kind else {anyhow::bail!("渲染对象不是灯光")};
-        let original=light.clone();
-        self.world.set_light(object,lamp.output(&original)?)?;
-        match self.core.commit(&mut self.world){
-            Ok(rebuilt)=>{self.core.reset_history(); Ok(rebuilt)}
-            Err(err)=>{
-                self.world.set_light(object,original)?;
-                self.core.commit(&mut self.world).with_context(||format!("灯光更新失败（{err:#}），恢复渲染状态也失败"))?;
-                Err(err)
-            }
-        }
+    pub fn sync_light(
+        &mut self,
+        ecs: &bevy_ecs::world::World,
+        entity: bevy_ecs::entity::Entity,
+    ) -> Result<bool> {
+        ensure!(
+            self.bindings.as_ref().is_some_and(|b| b.world == ecs.id()),
+            "灯具文档不匹配"
+        );
+        let object = ecs.get::<RigLight>(entity).context("灯具尚未绑定")?.object;
+        let lamp = ecs.get::<Lamp>(entity).context("缺少灯光参数")?;
+        let rebuilt = commit_light(&mut self.world, object, lamp, |w| self.core.commit(w))?;
+        self.core.reset_history();
+        Ok(rebuilt)
     }
     /// 只为尚未绑定的文档灯具分配 ThreeRT 编号。一次批量构建，完成后才发布绑定。
     pub fn attach_photometry(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<bool> {

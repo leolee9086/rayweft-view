@@ -61,3 +61,52 @@ fn native_preview_reuses_rt_pixels() -> Result<()> {
     assert!(std::sync::Arc::ptr_eq(image.pixels(), &rt));
     Ok(())
 }
+
+#[test]
+fn rejected_light_restores_render_table_and_document() -> Result<()> {
+    use crate::transforms::{Transforms, lights::Edit};
+    let src = threert_render::desc::Light::Point {
+        color: [0.8, 0.5, 0.2],
+        intensity: 100.,
+        cast_shadow: true,
+        radius: 0.,
+        range: 0.,
+        volumetric_scattering: 0.3,
+        specular_scale: 0.8,
+    };
+    let mut render = World::default();
+    render.set_object(
+        7,
+        "补光".into(),
+        None,
+        Kind::Light(src.clone()),
+        true,
+        false,
+    )?;
+    let mut w = bevy_ecs::world::World::new();
+    let id = Transforms.group(&mut w, None, "补光")?;
+    w.entity_mut(id).insert(Lamp::new(&src));
+    let mut submitted = Vec::new();
+    let err = Transforms
+        .edit_light(&mut w, id, Edit::Exposure { stops: 1. }, |w, id| {
+            let lamp = w.get::<Lamp>(id).unwrap();
+            let rebuilt = commit_light(&mut render, 7, lamp, |world| {
+                let Kind::Light(threert_render::desc::Light::Point { intensity, .. }) =
+                    &world.objects[&7].kind
+                else {
+                    panic!("应保留点光源类型")
+                };
+                submitted.push(*intensity);
+                if submitted.len() == 1 {
+                    anyhow::bail!("后端拒绝")
+                }
+                Ok(false)
+            })?;
+            Ok((1, rebuilt))
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "后端拒绝");
+    assert_eq!(submitted, [200., 100.]);
+    assert!(!w.get::<Lamp>(id).unwrap().changed());
+    Ok(())
+}

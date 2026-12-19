@@ -11,6 +11,7 @@ use std::{
     sync::Arc,
 };
 pub mod lights;
+pub mod operation;
 pub mod modifiers;
 mod camera;
 pub use camera::CameraEdit;

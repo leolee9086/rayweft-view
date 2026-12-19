@@ -88,6 +88,10 @@ pub struct Patch {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
     Set(Patch),
+    /// 相对强度档位；1 档加倍，-1 档减半。不会改变相机曝光。
+    Exposure {
+        stops: f32,
+    },
     Reset,
 }
 
@@ -362,6 +366,23 @@ impl Transforms {
         let after = match edit {
             Edit::Reset => lamp.initial,
             Edit::Set(p) => before.patched(p)?,
+            Edit::Exposure { stops } => {
+                ensure!(stops.is_finite(), "强度档位必须是有限值");
+                // 用双精度算中间倍率，避免 2^128 先溢出而误拒绝原本可表示的小灯。
+                let intensity = if before.intensity == 0.0 {
+                    0.0
+                } else {
+                    (f64::from(before.intensity) * f64::from(stops).exp2()) as f32
+                };
+                ensure!(
+                    before.intensity == 0.0 || intensity > 0.0,
+                    "调档后的强度下溢"
+                );
+                before.patched(Patch {
+                    intensity: Some(intensity),
+                    ..Default::default()
+                })?
+            }
         };
         if before == after {
             return Ok((0, false));
@@ -378,5 +399,43 @@ impl Transforms {
                 Err(e)
             }
         }
+    }
+}
+
+/// 同一份只读快照供检查器与命令使用，不复制配光曲线本身。
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Snapshot {
+    pub kind: Kind,
+    pub unit: &'static str,
+    pub values: Values,
+    pub initial: Values,
+    pub emission_color: [f32; 3],
+    pub profile_curves: usize,
+    pub peak_cd: Option<f32>,
+}
+
+impl Snapshot {
+    pub fn read(w: &World, id: Entity) -> Option<Self> {
+        let lamp = w.get::<Lamp>(id)?;
+        let web = w.get::<crate::light_rig::Distribution>(id);
+        Some(Self {
+            kind: lamp.kind(),
+            unit: lamp.kind().unit(),
+            values: lamp.values(),
+            initial: lamp.initial(),
+            emission_color: lamp.values().emission_color(),
+            profile_curves: web.map_or(0, |d| d.curves.len()),
+            peak_cd: web.map(|d| d.peak_cd),
+        })
+    }
+}
+
+impl Edit {
+    pub fn on(self, target: super::operation::Target) -> super::operation::Operation {
+        super::operation::Operation::new(target, move |api, w, id, publish| {
+            api.edit_light(w, id, self, |w, id| {
+                publish(w, super::SceneChange::Light(id))
+            })
+        })
     }
 }

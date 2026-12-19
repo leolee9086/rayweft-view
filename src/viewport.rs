@@ -72,6 +72,25 @@ fn extent(config: &w::SurfaceConfiguration) -> w::Extent3d {
         depth_or_array_layers: 1,
     }
 }
+/// 异步建场未完成时只改文档；暂存管线也要跟随，以便解除隔离后显示最新值。
+/// 提交失败要回滚；提交后的材质重绑失败只能报告警告，不能回退已生效的灯光。
+fn publish_light<T>(
+    active: Option<&mut T>,
+    detached: Option<&mut T>,
+    w: &mut bevy_ecs::world::World,
+    commit: impl FnOnce(&mut T, &bevy_ecs::world::World) -> Result<bool>,
+    rebind: impl FnOnce(&mut bevy_ecs::world::World, &mut T) -> Result<()>,
+) -> Result<(bool, Option<String>)> {
+    let Some(trace) = active.or(detached) else {
+        return Ok((false, None));
+    };
+    let rebuilt = commit(trace, w)?;
+    if rebuilt && let Err(e) = rebind(w, trace) {
+        return Ok((true, Some(format!("灯光已更新，材质恢复失败：{e:#}"))));
+    }
+    Ok((rebuilt, None))
+}
+
 impl Viewport {
     pub fn new(window: Arc<Window>, gpu: Graphics) -> Result<Self> {
         let started = std::time::Instant::now();
@@ -392,6 +411,20 @@ impl Viewport {
         }
         Ok(())
     }
+    pub(super) fn sync_light(
+        &mut self,
+        w: &mut bevy_ecs::world::World,
+        id: bevy_ecs::entity::Entity,
+    ) -> Result<(bool, Option<String>)> {
+        publish_light(
+            self.trace.as_deref_mut(),
+            self.detached.as_deref_mut(),
+            w,
+            |trace, world| trace.sync_light(world, id),
+            rayweft_view::materials::rebind,
+        )
+    }
+
     /// 未就绪时只记变更句柄，异步管线完成后始终读取最新世界矩阵。
     pub(super) fn sync_branch(
         &mut self,
@@ -879,3 +912,7 @@ impl Viewport {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/viewport.rs"]
+mod tests;

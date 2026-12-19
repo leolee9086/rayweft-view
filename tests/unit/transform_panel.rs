@@ -99,7 +99,9 @@ fn numeric_panel_emits_only_on_apply() {
         ..Default::default()
     };
     editor.set_handles(
-        rayweft_view::gizmos::TranslationHandles::specs().map(|p| p.0).into(),
+        rayweft_view::gizmos::TranslationHandles::specs()
+            .map(|p| p.0)
+            .into(),
     );
     editor.load(Some(TransformRow {
         parent: None,
@@ -167,6 +169,92 @@ fn numeric_panel_emits_only_on_apply() {
         editor.pending.take(),
         Some(Action::Drag([0.5, 0., 0.], Some(true)))
     ));
+}
+
+#[test]
+fn light_stop_buttons_commit_once_and_protect_pending_color() -> anyhow::Result<()> {
+    use bevy_ecs::world::World;
+    use rayweft_view::transforms::{
+        SceneChange, Transforms,
+        lights::{Lamp, Snapshot},
+        modifiers::Modifiers,
+    };
+    use threert_render::desc::Light;
+    let mut w = World::new();
+    let id = Transforms.group(&mut w, None, "窗边补光")?;
+    let src = Light::Point {
+        color: [0.8, 0.5, 0.2],
+        intensity: 100.,
+        cast_shadow: true,
+        radius: 0.,
+        range: 0.,
+        volumetric_scattering: 0.3,
+        specular_scale: 0.8,
+    };
+    w.entity_mut(id).insert(Lamp::new(&src));
+    let mut editor = Editor::default();
+    let mut row = Transforms.transform_row(&w, id).unwrap();
+    row.kind = "light";
+    editor.focus_entity(Some(row));
+    let sync =
+        |editor: &mut Editor, w: &World| editor.sync_modifiers(&Modifiers::default(), w, Some(id));
+    sync(&mut editor, &w);
+    let frame = frames();
+    let click = |editor: &mut Editor, label| {
+        frame(editor, vec![]);
+        let pos = label_center(&frame(editor, vec![]), label);
+        for pressed in [true, false] {
+            frame(
+                editor,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        if matches!(label, "+1 档" | "应用灯光" | "还原初始") {
+            assert!(
+                matches!(editor.pending, Some(Action::Operation(_))),
+                "{label} 未响应"
+            );
+        }
+    };
+    let commit = |editor: &mut Editor, w: &mut World| -> anyhow::Result<_> {
+        let Some(Action::Operation(op)) = editor.pending.take() else {
+            panic!("按钮应当发起实体操作")
+        };
+        let mut published = 0;
+        op.run(&Transforms, w, &mut |_, change| {
+            assert!(matches!(change, SceneChange::Light(e) if e == id));
+            published += 1;
+            Ok((1, false))
+        })?;
+        assert_eq!(published, 1);
+        sync(editor, w);
+        Ok(Snapshot::read(w, id).unwrap().values)
+    };
+    click(&mut editor, "+1 档");
+    let brighter = commit(&mut editor, &mut w)?;
+    assert_eq!(brighter.intensity, 200.);
+    assert_eq!(brighter.color, [0.8, 0.5, 0.2]);
+    click(&mut editor, "暖白 2700 K");
+    click(&mut editor, "−1 档");
+    assert!(editor.pending.is_none(), "不能丢弃或顺带提交色温草稿");
+    click(&mut editor, "应用灯光");
+    let warm = commit(&mut editor, &mut w)?;
+    assert_eq!((warm.intensity, warm.kelvin), (200., Some(2700.)));
+    click(&mut editor, "−1 档");
+    let dimmed = commit(&mut editor, &mut w)?;
+    assert_eq!((dimmed.intensity, dimmed.kelvin), (100., Some(2700.)));
+    click(&mut editor, "还原初始");
+    let original = commit(&mut editor, &mut w)?;
+    assert_eq!(original, Snapshot::read(&w, id).unwrap().initial);
+    Ok(())
 }
 
 #[path = "transform_panel/scrub.rs"]
