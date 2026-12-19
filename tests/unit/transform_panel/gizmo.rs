@@ -158,18 +158,18 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     assert_eq!(reads.get(), 0);
     fail.set(true);
     click(&mut e, "以选集中心为枢轴");
-    assert!(e.error.is_some() && e.pending.is_none());
+    assert!(e.center_error.is_some() && e.pending.is_none());
     assert_eq!(e.pivot, [-1., 0., 0.]);
     fail.set(false);
     paint(&mut e);
     assert_eq!(e.gizmo.frame.unwrap().origin, -Vec3::X);
     assert!(click(&mut e, "以选集中心为枢轴"));
-    assert!(e.error.is_none() && e.pending.is_none() && e.gizmo.frame.is_none());
+    assert!(e.center_error.is_none() && e.pending.is_none() && e.gizmo.frame.is_none());
     assert_eq!(e.pivot, [0.; 3]);
     assert!(!draw(&mut e, vec![]).1);
     paint(&mut e);
     assert!(e.begin_handle(f.center));
-    assert!(matches!(e.pending.take(), Some(Action::StartDrag(ids, _, Some(p)))
+    assert!(matches!(e.pending.take(), Some(Action::StartDrag(ids, _, Some(p), super::super::PivotMode::Fixed))
         if ids.len() == 2 && p == [0.; 3]));
     e.abort_input();
 
@@ -180,15 +180,43 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     draw(&mut e, vec![Event::PointerMoved(pos), button(pos, true)]);
     let end = pos + Vec2::new(40., 0.);
     draw(&mut e, vec![Event::PointerMoved(end)]);
-    assert!(matches!(e.pending.take(), Some(Action::StartDrag(ids, name, Some(p)))
+    assert!(matches!(e.pending.take(), Some(Action::StartDrag(ids, name, Some(p), super::super::PivotMode::Fixed))
         if ids.len() == 2 && name == "rotate_z" && p == [0.; 3]));
     draw(&mut e, vec![button(end, false)]);
     assert!(matches!(e.pending.take(), Some(Action::Drag(_, Some(true)))));
     e.turn[2] = 90.;
     assert!(click(&mut e, "应用世界增量"));
-    assert!(matches!(e.pending.take(), Some(Action::World(ids, edit))
+    assert!(matches!(e.pending.take(), Some(Action::World(ids, edit, super::super::PivotMode::Fixed))
         if ids.len() == 2 && edit.pivot == Some([0.; 3]) && edit.rotate_deg == Some([0., 0., 90.])));
     assert_eq!(reads.get(), 2);
+    assert!(click(&mut e, "跟随选集中心"));
+    assert_eq!(reads.get(), 3);
+    assert!(!draw(&mut e, vec![]).1);
+    assert_eq!(reads.get(), 3);
+    assert!(click(&mut e, "加入 / 移出当前项"));
+    assert_eq!(e.pivot, [-1., 0., 0.]);
+    assert!(click(&mut e, "加入 / 移出当前项"));
+    assert_eq!(e.pivot, [0.; 3]);
+    assert_eq!(reads.get(), 5);
+    assert!(click(&mut e, "应用世界增量"));
+    assert!(matches!(e.pending.take(), Some(Action::World(_, edit, super::super::PivotMode::SelectionCenter))
+        if edit.pivot.is_none()));
+    // 新手势不能把显示坐标作为显式 pivot 发回执行器。
+    assert!(click(&mut e, "移动"));
+    paint(&mut e);
+    assert!(e.begin_handle(f.center));
+    assert!(matches!(e.pending.take(), Some(Action::StartDrag(_, _, None, super::super::PivotMode::SelectionCenter))));
+    e.abort_input();
+    assert!(click(&mut e, "跟随选集中心"));
+    assert_eq!(e.pivot, [0.; 3]);
+    assert_eq!(reads.get(), 5);
+    assert!(click(&mut e, "跟随选集中心"));
+    e.forget(a);
+    assert!(e.refresh_center(&Transforms, &w));
+    assert_eq!(e.pivot, [1., 0., 0.]);
+    paint(&mut e);
+    assert_eq!(e.gizmo.frame.unwrap().origin, Vec3::X);
+    assert!(!e.refresh_center(&Transforms, &w));
     assert!(click(&mut e, "清空选择"));
     assert_eq!(e.world_pivot(e.row.as_ref().unwrap()), [1., 0., 0.]);
     Ok(())

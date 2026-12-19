@@ -92,6 +92,71 @@ fn motion_cost() -> Result<()> {
     }
     Ok(())
 }
+
+/// 多选的成本分成取快照、连续预览、完成后回读。固定与跟随交替，避免只给后者热缓存。
+#[test]
+#[ignore = "手动 Release 多选中心计时"]
+fn selection_center_motion_cost() -> Result<()> {
+    use std::time::Instant;
+    let mut w = World::new();
+    let ids: Vec<_> = (0..100_000)
+        .map(|i| {
+            let local = Mat4::from_translation(Vec3::X * i as f32);
+            w.spawn(node(None, local)).id()
+        })
+        .collect();
+    for count in [100, 10_000] {
+        let selection = &ids[..count];
+        let handles: Vec<_> = selection.iter().map(|e| e.to_bits().to_string()).collect();
+        let expected = [(count - 1) as f32 * 0.5, 0., 0.];
+        let mut setup = [Vec::new(), Vec::new()];
+        let mut frames = [Vec::new(), Vec::new()];
+        let mut readback = Vec::new();
+        for round in 0..14 {
+            let mode = round % 2;
+            let start = Instant::now();
+            if mode == 0 {
+                Transforms.begin_world(&mut w, selection)?;
+            } else {
+                assert_eq!(Transforms.begin_centered(&mut w, selection)?, expected);
+            }
+            if round >= 2 {
+                setup[mode].push(start.elapsed().as_micros());
+            }
+            for i in 1..=20 {
+                let delta = Mat4::from_translation(Vec3::Y * i as f32);
+                let start = Instant::now();
+                let n = Transforms.preview_world(&mut w, delta, |_, changed| Ok(changed.len()))?;
+                if round >= 2 {
+                    frames[mode].push(start.elapsed().as_micros());
+                }
+                assert_eq!(n, count);
+            }
+            Transforms.preview_world(&mut w, Mat4::IDENTITY, |_, _| Ok(()))?;
+            Transforms.finish_world(&mut w, false)?;
+            if mode == 1 {
+                let start = Instant::now();
+                let center = Transforms.selection_center_handles(&w, &handles)?;
+                if round >= 2 {
+                    readback.push(start.elapsed().as_micros());
+                }
+                assert_eq!(center, expected);
+            }
+        }
+        readback.sort_unstable();
+        for mode in 0..2 {
+            setup[mode].sort_unstable();
+            frames[mode].sort_unstable();
+            println!(
+                "roots={count} follow={} setup_us={} frame_us={} p95_us={} readback_us={}",
+                mode == 1, setup[mode][3], frames[mode][60], frames[mode][113],
+                if mode == 1 { readback[3] } else { 0 },
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn drag_many_frames() -> Result<()> {
     let mut w = World::new();
@@ -181,6 +246,36 @@ fn center_handles_extremes_and_rejects_invalid_selection() -> Result<()> {
     w.despawn(b);
     assert!(Transforms.selection_center(&w, &[a]).is_err());
     assert!(Transforms.selection_center_handles(&w, [b.to_bits().to_string()]).is_err());
+    Ok(())
+}
+
+#[test]
+fn centered_world_edit_samples_again_after_translation() -> Result<()> {
+    let mut w = World::new();
+    let [a, b] = [1., 5.].map(|x| w.spawn(node(None, Mat4::from_translation(Vec3::X * x))).id());
+    let child = w.spawn(node(Some(a), Mat4::from_translation(Vec3::Y * 9.))).id();
+    w.get_mut::<Node>(child).unwrap().global = Mat4::from_translation(Vec3::new(1., 9., 0.));
+    let ids = [child, b, a, b];
+    let center = PivotMode::SelectionCenter;
+    let sync = |_: &World, changed: &[Entity]| Ok(changed.len());
+    let shift = WorldEdit { translation: Some([2., 3., 0.]), ..Default::default() };
+    let turn = WorldEdit { rotate_deg: Some([0., 0., 90.]), ..Default::default() };
+    assert_eq!(Transforms.world_edit(&mut w, &ids, shift, center, sync)?, 3);
+    let pivot = Transforms.selection_center(&w, &ids)?;
+    assert_eq!(pivot, [5., 3., 0.]);
+    assert_eq!(Transforms.world_edit(&mut w, &ids, turn, center, sync)?, 3);
+    let pos = |w: &World, id| w.get::<Node>(id).unwrap().global.w_axis.truncate();
+    assert!(pos(&w, a).abs_diff_eq(Vec3::new(5., 1., 0.), 1e-5));
+    assert!(pos(&w, child).abs_diff_eq(Vec3::new(-4., 1., 0.), 1e-5));
+    assert!(pos(&w, b).abs_diff_eq(Vec3::new(5., 5., 0.), 1e-5));
+    Transforms.undo(&mut w)?;
+    let conflict = WorldEdit { pivot: Some([0.; 3]), ..turn };
+    assert!(Transforms.world_edit(&mut w, &ids, conflict, center, sync).is_err());
+    let invalid = WorldEdit { scale_by: Some([0.; 3]), ..turn };
+    assert!(Transforms.world_edit(&mut w, &ids, invalid, center, sync).is_err());
+    assert_eq!(pos(&w, a), Vec3::new(3., 3., 0.));
+    Transforms.redo(&mut w)?;
+    assert!(pos(&w, b).abs_diff_eq(Vec3::new(5., 5., 0.), 1e-5));
     Ok(())
 }
 

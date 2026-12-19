@@ -55,6 +55,46 @@ fn sampling_preserves_numeric_draft() -> anyhow::Result<()> {
 }
 
 #[test]
+fn selection_center_only_tracks_navigation_for_a_marked_camera() -> anyhow::Result<()> {
+    use rayweft_view::{camera::Orbit, transforms::Transforms};
+    let mut w = bevy_ecs::world::World::new();
+    let mut cam = Orbit::fit(-glam::Vec3::ONE, glam::Vec3::ONE, 1.);
+    Transforms.attach_camera(&mut w, cam);
+    let id = Transforms.group(&mut w, None, "不随导航移动")?;
+    let mut editor = Editor::default();
+    editor.focus_entity(Transforms.transform_row(&w, id));
+    editor.marked.insert(id.to_bits().to_string());
+    editor.set_center(Ok([0.; 3]), PivotMode::SelectionCenter);
+    cam.pan(6., 0., 240.);
+    assert!(Transforms.navigation(&mut w, cam)?);
+    assert!(!editor.refresh_center(&Transforms, &w));
+
+    let camera = Transforms.transform_page(&mut w, 0).into_iter().find(|r| r.kind == "camera").unwrap();
+    editor.focus_entity(Some(camera));
+    let ctx = egui::Context::default();
+    let mut draw = |events| {
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            editor.world_controls(ui, |marked| Transforms.selection_center_handles(&w, marked));
+        })
+    };
+    let _ = draw(vec![]);
+    let p = label_center(&draw(vec![]), "加入 / 移出当前项");
+    let button = |pressed| egui::Event::PointerButton {
+        pos: p, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+    };
+    let _ = draw(vec![egui::Event::PointerMoved(p), button(true)]);
+    let _ = draw(vec![button(false)]);
+    assert_eq!(editor.marked.len(), 2);
+    assert!(!editor.refresh_center(&Transforms, &w));
+    cam.pan(12., 0., 240.);
+    assert!(Transforms.navigation(&mut w, cam)?);
+    assert!(editor.refresh_center(&Transforms, &w));
+    assert_eq!(editor.pivot, Transforms.selection_center_handles(&w, &editor.marked)?);
+    assert!(!editor.refresh_center(&Transforms, &w));
+    Ok(())
+}
+
+#[test]
 fn empty_selection_redoes_after_forgetting_a_light() {
     use bevy_ecs::world::World;
     let id = World::new().spawn_empty().id();
@@ -160,7 +200,7 @@ fn numeric_panel_emits_only_on_apply() {
     );
     assert!(matches!(
         editor.pending.take(),
-        Some(Action::StartDrag(ids, rule, Some(pivot)))
+        Some(Action::StartDrag(ids, rule, Some(pivot), PivotMode::Fixed))
             if ids == ["41"] && rule == "x" && pivot == [0.; 3]
     ));
     let end = start + egui::vec2(50., 0.);

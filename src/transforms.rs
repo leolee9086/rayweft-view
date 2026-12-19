@@ -57,6 +57,51 @@ impl PoseEdit {
         Ok(m)
     }
 }
+/// 单次操作的枢轴策略。固定模式保留调用方原有的省略值，中心模式从同一批根快照取值。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PivotMode {
+    #[default]
+    Fixed,
+    SelectionCenter,
+}
+
+impl PivotMode {
+    pub fn validate(self, point: Option<[f32; 3]>) -> Result<()> {
+        ensure!(
+            self == Self::Fixed || point.is_none(),
+            "选集中心模式不能同时指定 pivot 坐标"
+        );
+        Ok(())
+    }
+}
+
+// 查询与编辑同用这个累加器。编辑已有根快照，计算时不再解析句柄和向上遍历。
+struct OriginBounds {
+    min: Vec3,
+    max: Vec3,
+}
+
+impl OriginBounds {
+    fn new() -> Self {
+        Self {
+            min: Vec3::splat(f32::INFINITY),
+            max: Vec3::splat(f32::NEG_INFINITY),
+        }
+    }
+    fn include(&mut self, global: Mat4) -> Result<()> {
+        let p = global.w_axis.truncate();
+        ensure!(p.is_finite(), "世界位置必须有限");
+        self.min = self.min.min(p);
+        self.max = self.max.max(p);
+        Ok(())
+    }
+    fn center(self) -> [f32; 3] {
+        // 非空、无环的选集必有根。同号极值直接相加会溢出，双精度求中点后再转回场景精度。
+        ((self.min.as_dvec3() + self.max.as_dvec3()) * 0.5).as_vec3().to_array()
+    }
+}
+
 /// 世界轴共用增量，先按轴缩放再绕共同枢轴旋转，最后位移。
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -340,6 +385,25 @@ impl WorldDrag {
             order,
         })
     }
+    fn center(&self) -> Result<[f32; 3]> {
+        let mut bounds = OriginBounds::new();
+        for &(_, global) in &self.bases {
+            bounds.include(global)?;
+        }
+        Ok(bounds.center())
+    }
+
+    fn apply_once<T>(
+        mut self,
+        w: &mut World,
+        delta: Mat4,
+        sync: impl FnMut(&World, &[Entity]) -> Result<T>,
+    ) -> Result<T> {
+        let status = self.sample(w, delta, sync)?;
+        self.commit(w);
+        Ok(status)
+    }
+
     // 每一帧从按下时的基准求目标；与上一帧的差异只用于提交和失败恢复。
     fn sample<T>(
         &mut self,
@@ -403,6 +467,11 @@ impl WorldDrag {
 }
 impl Transforms {
     /// 保留输入顺序。未给枢轴的手势仍使用首项，不受后续根节点去重影响。
+    /// 拖动或动画预览时，世界矩阵不代表已提交的编辑基。
+    pub fn editing_idle(&self, w: &World) -> bool {
+        w.get_resource::<History>().is_none_or(History::idle)
+    }
+
     pub fn resolve_selection(
         &self,
         w: &World,
@@ -421,17 +490,9 @@ impl Transforms {
 
     /// 选中根的世界原点沿各轴取范围中点，不依赖网格或渲染缓存。仅在请求时读当前姿态。
     pub fn selection_center(&self, w: &World, ids: &[Entity]) -> Result<[f32; 3]> {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for_each_root(w, ids, |_, node| {
-            let p = node.global.w_axis.truncate();
-            ensure!(p.is_finite(), "世界位置必须有限");
-            min = min.min(p);
-            max = max.max(p);
-            Ok(())
-        })?;
-        // 同号极值直接相加会溢出；先转双精度，再求中点并返回场景使用的精度。
-        Ok(((min.as_dvec3() + max.as_dvec3()) * 0.5).as_vec3().to_array())
+        let mut bounds = OriginBounds::new();
+        for_each_root(w, ids, |_, node| bounds.include(node.global))?;
+        Ok(bounds.center())
     }
 
     /// 世界增量统一左乘，选中的后代只经父节点传播。提交回调失败时保留原有重做栈。
@@ -442,11 +503,34 @@ impl Transforms {
         delta: Mat4,
         sync: impl FnMut(&World, &[Entity]) -> Result<T>,
     ) -> Result<T> {
-        let mut drag = WorldDrag::capture(w, ids)?;
-        let status = drag.sample(w, delta, sync)?;
-        drag.commit(w);
-        Ok(status)
+        WorldDrag::capture(w, ids)?.apply_once(w, delta, sync)
     }
+
+    /// 编辑时读取快照中的世界原点；中间没有可供另一条命令改变选集姿态的间隙。
+    pub fn world_edit<T>(
+        &self,
+        w: &mut World,
+        ids: &[Entity],
+        mut edit: WorldEdit,
+        mode: PivotMode,
+        sync: impl FnMut(&World, &[Entity]) -> Result<T>,
+    ) -> Result<T> {
+        if mode == PivotMode::Fixed {
+            return self.world_batch(w, ids, edit.matrix()?, sync);
+        }
+        mode.validate(edit.pivot)?;
+        let drag = WorldDrag::capture(w, ids)?;
+        edit.pivot = Some(drag.center()?);
+        drag.apply_once(w, edit.matrix()?, sync)
+    }
+    /// 只有完整快照与中心都成功后才发布会话。后续采样不再计算中心。
+    pub(crate) fn begin_centered(&self, w: &mut World, ids: &[Entity]) -> Result<[f32; 3]> {
+        let drag = WorldDrag::capture(w, ids)?;
+        let pivot = drag.center()?;
+        w.resource_mut::<History>().world_drag = Some(drag);
+        Ok(pivot)
+    }
+
     pub fn begin_world(&self, w: &mut World, ids: &[Entity]) -> Result<()> {
         let drag = WorldDrag::capture(w, ids)?;
         w.resource_mut::<History>().world_drag = Some(drag);

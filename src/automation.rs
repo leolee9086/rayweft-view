@@ -306,6 +306,7 @@ struct Page {
     offset: Option<usize>,
 }
 use crate::transform_panel::Action;
+use rayweft_view::transforms::PivotMode;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Selection {
@@ -318,6 +319,8 @@ struct WorldNodes {
     document: u64,
     entities: Vec<String>,
     edit: rayweft_view::transforms::WorldEdit,
+    #[serde(default)]
+    pivot_mode: PivotMode,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -355,6 +358,8 @@ struct BeginDrag {
     entities: Vec<String>,
     constraint: Option<String>,
     pivot: Option<[f32; 3]>,
+    #[serde(default)]
+    pivot_mode: PivotMode,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -381,7 +386,7 @@ fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     bus.register(
         ctx,
         "transform_drag_begin",
-        "开始拖动，约束名见 transform_drag_status，默认 free",
+        "开始拖动，约束名见 transform_drag_status。pivot_mode=selection_center 在按下时取选集中心，不传时按 pivot 或首项",
         SHARED,
         move |p: BeginDrag| {
             let h = h.clone();
@@ -396,6 +401,7 @@ fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                             p.entities,
                             p.constraint.unwrap_or_else(|| "free".into()),
                             p.pivot,
+                            p.pivot_mode,
                         ),
                     )
                 })
@@ -554,10 +560,27 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     )?;
     let bridge = host.clone();
     let editor = api.clone();
-    bus.register(ctx,"transform_world","多选世界增量：translation 位移米，pivot 公共枢轴米（默认世界原点），rotate_deg XYZ 度，scale_by 正倍率；父子同时选中仅作用一次",SHARED,move |p:WorldNodes|{
-        let h=bridge.clone();let api=editor.clone();
-        async move{h.ask(move |app|execute_transform(app,p.document,&api,Action::World(p.entities,p.edit))).await}
-    })?;
+    bus.register(
+        ctx,
+        "transform_world",
+        "多选世界增量：edit 内填 translation 米、rotate_deg XYZ 度、scale_by 正倍率。顶层 pivot_mode=selection_center 取本次选集中心，省略时用 edit.pivot 或世界原点",
+        SHARED,
+        move |p: WorldNodes| {
+            let h = bridge.clone();
+            let api = editor.clone();
+            async move {
+                h.ask(move |app| {
+                    execute_transform(
+                        app,
+                        p.document,
+                        &api,
+                        Action::World(p.entities, p.edit, p.pivot_mode),
+                    )
+                })
+                .await
+            }
+        },
+    )?;
     let bridge = host.clone();
     let editor = api.clone();
     bus.register(
@@ -672,7 +695,8 @@ pub(super) fn sync_properties(app: &mut App) {
     if reload {
         editor.load(selected.and_then(|id| app.transforms.transform_row(w, id)));
     }
-    if reload || lamp_changed {
+    let centered = editor.open && editor.refresh_center(&app.transforms, w);
+    if reload || lamp_changed || centered {
         app.windows.refresh("properties");
     }
 }
@@ -696,11 +720,31 @@ pub(super) fn execute_transform(
     ensure!(view.shot.is_none(), "请等待出图结束");
     let world = &model._document.world;
     // 没有预览和待提交导航时，直接在事务中解析一次目标即可。
-    if let Action::Operation(op) = &action
-        && (rayweft_view::transforms::modifiers::Modifiers::active(world)
-            || api.navigation_changed(world, model.camera))
-    {
-        op.validate(api, world)?;
+    // 无效枢轴或过期选集不能打断正在播放的预览，合法请求则在恢复编辑基后取中心。
+    let changing_base = || {
+        rayweft_view::transforms::modifiers::Modifiers::active(world)
+            || api.navigation_changed(world, model.camera)
+    };
+    let check_selection = |ids: &[String], point, mode: PivotMode| -> Result<()> {
+        mode.validate(point)?;
+        ensure!(!ids.is_empty(), "需要选择实体");
+        api.resolve_selection(world, ids)?;
+        Ok(())
+    };
+    match &action {
+        Action::World(ids, edit, mode) if changing_base() => {
+            check_selection(ids, edit.pivot, *mode)?;
+            edit.matrix()?;
+        }
+        Action::StartDrag(ids, _, point, mode) | Action::RemoteStart(ids, _, point, mode)
+            if changing_base() =>
+        {
+            check_selection(ids, *point, *mode)?;
+        }
+        Action::Operation(op) if changing_base() => {
+            op.validate(api, world)?;
+        }
+        _ => {}
     }
     stop_animation(app)?;
     let model = app.active.as_mut().context("等待文档")?;
@@ -739,24 +783,24 @@ pub(super) fn execute_transform(
                 ModifierEdit::Reset=>app.modifiers.reset(w,id,&mut sync)?,
             }
         }
-        Action::RemoteStart(ids, rule, pivot) => {
-            app.gizmos.begin(w, ids, rule, true, pivot)?;
+        Action::RemoteStart(ids, rule, pivot, mode) => {
+            app.gizmos.begin_with_pivot(w, ids, rule, true, pivot, mode)?;
             let s = w.resource::<Gesture>();
             return Ok(Output::Json(
                 json!({"document":document,"session":s.session,"constraint":s.constraint,"mode":s.mode,"pivot":s.pivot}),
             ));
         }
-        Action::StartDrag(ids, rule, pivot) => {
-            app.gizmos.begin(w, ids, rule, false, pivot)?;
+        Action::StartDrag(ids, rule, pivot, mode) => {
+            app.gizmos.begin_with_pivot(w, ids, rule, false, pivot, mode)?;
             (0, false)
         }
         Action::Drag(d, end) => app.gizmos.sample(w, None, Some(d), end, &mut sync)?,
         Action::RemoteSample(session, d, end) => {
             app.gizmos.sample(w, Some(&session), d, end, &mut sync)?
         }
-        Action::World(handles, edit) => {
+        Action::World(handles, edit, mode) => {
             let ids = api.resolve_selection(w, &handles)?;
-            api.world_batch(w, &ids, edit.matrix()?, &mut sync)?
+            api.world_edit(w, &ids, edit, mode, &mut sync)?
         }
         Action::Apply(entity, edit) => api.edit_pose(w, &entity, edit, &mut sync)?,
         Action::Reparent(entity, parent) => {
@@ -830,12 +874,14 @@ pub(super) fn execute_transform(
     }
     let updated = updated + usize::from(camera_changed);
     // 光度节点的纯缩放可能只改变 ECS，仍需重置倍率草稿。
-    if let Some(panel) = &mut view.panel
-        && panel.transform.open
-        && !preview
-    {
-        panel.transform.refresh |= refresh_pose;
-        view.window.request_redraw();
+    if !preview && let Some(panel) = &mut view.panel {
+        if refresh_pose {
+            panel.transform.invalidate_center();
+        }
+        if panel.transform.open {
+            panel.transform.refresh |= refresh_pose;
+            view.window.request_redraw();
+        }
     }
     if updated > 0 {
         view.invalidate();

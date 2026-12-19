@@ -41,10 +41,73 @@ fn start(frame: &Frame, editor: &mut Editor, text: &str) -> Pos2 {
 
 fn send(editor: &mut Editor, api: &Gizmos, w: &mut World) -> anyhow::Result<()> {
     match editor.pending.take().expect("应当发出手势") {
-        Action::StartDrag(ids, name, pivot) => api.begin(w, ids, name, false, pivot),
+        Action::StartDrag(ids, name, pivot, mode) => api.begin_with_pivot(w, ids, name, false, pivot, mode),
         Action::Drag(raw, end) => api.sample(w, None, Some(raw), end, |_, _| Ok(())),
         _ => panic!("数值拖动不能绕开手柄事务"),
     }
+}
+
+/// 同一套已挂载插件：平移时控件冻结，下一手旋转改用提交后的世界中心。
+fn follow_selection_center(
+    editor: &mut Editor,
+    api: &Gizmos,
+    w: &mut World,
+    frame: &Frame,
+    [a, b]: [bevy_ecs::entity::Entity; 2],
+) -> anyhow::Result<()> {
+    use rayweft_view::{gizmos::Gesture, transforms::PivotMode};
+    let point = |w: &World, id| w.get::<Node>(id).unwrap().global.w_axis.truncate();
+    let before = [1.5, 0.5, 0.];
+    let after = [2.5, 0.5, 0.];
+    editor.set_center(Transforms.selection_center_handles(w, &editor.marked), PivotMode::SelectionCenter);
+    assert_eq!(editor.pivot, before);
+    let start_x = start(frame, editor, "↔ X");
+    send(editor, api, w)?;
+    assert_eq!(w.resource::<Gesture>().pivot, before);
+    let end = start_x + vec2(100., 0.);
+    frame(editor, vec![Event::PointerMoved(end)]);
+    send(editor, api, w)?;
+    assert_eq!(point(w, a), Vec3::X);
+    assert!(!editor.refresh_center(&Transforms, w));
+    assert_eq!(editor.pivot, before);
+    frame(editor, vec![button(end, false)]);
+    send(editor, api, w)?;
+    editor.invalidate_center();
+    assert!(editor.refresh_center(&Transforms, w));
+    assert!(!editor.refresh_center(&Transforms, w));
+    assert_eq!(editor.world_pivot(editor.row.as_ref().unwrap()), after);
+
+    switch(frame, editor, "旋转");
+    let end = start(frame, editor, "Z °") + vec2(90., 0.);
+    send(editor, api, w)?;
+    assert_eq!(w.resource::<Gesture>().pivot, after);
+    frame(editor, vec![Event::PointerMoved(end)]);
+    send(editor, api, w)?;
+    assert!(point(w, a).abs_diff_eq(Vec3::new(3., -1., 0.), 1e-5));
+    assert!(point(w, b).abs_diff_eq(Vec3::new(2., 2., 0.), 1e-5));
+    editor.cancel_drag();
+    send(editor, api, w)?;
+    frame(editor, vec![button(end, false)]);
+    editor.invalidate_center();
+    assert!(editor.refresh_center(&Transforms, w));
+    assert_eq!(editor.pivot, after);
+    assert_eq!(point(w, a), Vec3::X);
+
+    // 窗口关闭时也可能有外部命令；重新点选另一行不能丢掉待刷新标志。
+    editor.open = false;
+    Transforms.undo(w)?;
+    editor.invalidate_center();
+    editor.focus_entity(Transforms.transform_row(w, b));
+    assert!(editor.refresh_center(&Transforms, w));
+    assert_eq!(editor.pivot, before);
+    Transforms.redo(w)?;
+    editor.invalidate_center();
+    assert!(editor.refresh_center(&Transforms, w));
+    assert_eq!(editor.pivot, after);
+    Transforms.undo(w)?;
+    editor.focus_entity(Transforms.transform_row(w, a));
+    editor.fix_pivot();
+    Ok(())
 }
 
 #[test]
@@ -85,9 +148,11 @@ fn mode_drives_shared_pivot_history_and_unload() -> anyhow::Result<()> {
     editor.focus_entity(Transforms.transform_row(&world, a));
     editor.set_handles(api.handles());
     editor.marked = [a, b].map(|id| id.to_bits().to_string()).into();
-    editor.pivot = [1., 1., 0.];
     let frame = frames();
     frame(&mut editor, vec![]);
+    follow_selection_center(&mut editor, &api, &mut world, &frame, [a, b])?;
+    assert_eq!(positions(&world), original);
+    editor.pivot = [1., 1., 0.];
 
     switch(&frame, &mut editor, "旋转");
     let p = start(&frame, &mut editor, "Z °");
@@ -162,7 +227,7 @@ fn same_axis_extensions_keep_their_rule_names_and_single_pivot() -> anyhow::Resu
     let frame = frames();
     frame(&mut editor, vec![]);
     start(&frame, &mut editor, "snap °");
-    let Some(Action::StartDrag(ids, name, Some(pivot))) = editor.pending.take() else {
+    let Some(Action::StartDrag(ids, name, Some(pivot), _)) = editor.pending.take() else {
         panic!("没有使用已挂载的旋转约束")
     };
     assert_eq!(ids, [id.to_bits().to_string()]);

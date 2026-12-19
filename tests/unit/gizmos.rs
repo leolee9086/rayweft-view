@@ -93,6 +93,31 @@ fn gizmo_extension_lifecycle() -> Result<()> {
         api.sample(&mut w, None, None, Some(false), |_, _| Ok(()))?;
         assert_eq!(read(&w), glam::Vec3::ZERO);
     }
+    // 三角形绕 Z 旋转 45° 后，包围范围的中心会变化。采样时不能用它替换起点。
+    let mut triangle = ids.clone();
+    for p in [glam::Vec3::X * 4., glam::Vec3::Y * 2.] {
+        let m = glam::Mat4::from_translation(p);
+        let node = crate::scene::Node { source_index: 0, parent: None, local: m, global: m };
+        triangle.push(w.spawn(node).id().to_bits().to_string());
+    }
+    let centered = |w: &mut World, point| {
+        api.begin_with_pivot(
+            w, triangle.clone(), "rotate_z".into(), false, point, PivotMode::SelectionCenter,
+        )
+    };
+    assert!(centered(&mut w, Some([0.; 3])).is_err());
+    assert!(!w.contains_resource::<Gesture>());
+    centered(&mut w, None)?;
+    let pivot = [2., 1., 0.];
+    assert_eq!(w.resource::<Gesture>().pivot, pivot);
+    api.sample(&mut w, None, Some([0., 0., 45.]), None, |_, _| Ok(()))?;
+    assert_ne!(api.api.selection_center_handles(&w, &triangle)?, pivot);
+    assert_eq!(w.resource::<Gesture>().pivot, pivot);
+    api.sample(&mut w, None, Some([0., 0., 90.]), None, |_, _| Ok(()))?;
+    assert!(read(&w).abs_diff_eq(glam::Vec3::new(3., -1., 0.), 1e-5));
+    api.sample(&mut w, None, None, Some(false), |_, _| Ok(()))?;
+    assert_eq!(read(&w), glam::Vec3::ZERO);
+    assert_eq!(api.api.selection_center_handles(&w, &triangle)?, pivot);
     rt.block_on(affine.dispose())?;
     let grid = mount!(Grid);
     let before = api.handles();

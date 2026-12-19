@@ -17,12 +17,13 @@ pub(crate) fn register_inputs(ctx:&cordis::Context,bus:&std::sync::Arc<cordis_co
 }
 pub use modifiers::Edit as ModifierEdit;
 use rayweft_view::trace::TransformRow;
+use rayweft_view::transforms::PivotMode;
 pub enum Action {
-    StartDrag(Vec<String>, String, Option<[f32; 3]>),
-    RemoteStart(Vec<String>, String, Option<[f32; 3]>),
+    StartDrag(Vec<String>, String, Option<[f32; 3]>, PivotMode),
+    RemoteStart(Vec<String>, String, Option<[f32; 3]>, PivotMode),
     RemoteSample(String, Option<[f32; 3]>, Option<bool>),
     Drag([f32; 3], Option<bool>),
-    World(Vec<String>, rayweft_view::transforms::WorldEdit),
+    World(Vec<String>, rayweft_view::transforms::WorldEdit, PivotMode),
     Reparent(String, Option<String>),
     Apply(String, rayweft_view::transforms::PoseEdit),
     Camera(rayweft_view::transforms::CameraEdit),
@@ -47,6 +48,11 @@ pub struct Editor {
     marked: Marked,
     shift: [f32; 3],
     pivot: [f32; 3],
+    pivot_mode: PivotMode,
+    center_error: Option<String>,
+    center_dirty: bool,
+    // 活动相机是叶节点，仅在明确选中它时跟踪导航造成的位置变化。
+    marked_camera: Option<(bevy_ecs::entity::Entity, [f32; 3])>,
     turn: [f32; 3],
     factors: Option<[f32; 3]>,
     pub open: bool,
@@ -83,6 +89,13 @@ impl Editor {
         let handle = id.to_bits().to_string();
         if self.marked.remove(&handle) {
             self.gizmo.invalidate_frame();
+            if self.marked_camera.is_some_and(|(camera, _)| camera == id) {
+                self.marked_camera = None;
+            }
+            self.invalidate_center();
+            if self.marked.is_empty() {
+                self.fix_pivot();
+            }
         }
         if self
             .target
@@ -95,6 +108,67 @@ impl Editor {
             self.load(None);
         }
     }
+    /// 关闭属性窗时也保留失效通知；主视口和属性窗只消费一次。
+    pub fn invalidate_center(&mut self) {
+        if self.pivot_mode == PivotMode::SelectionCenter {
+            self.center_dirty = true;
+            self.gizmo.invalidate_frame();
+        }
+    }
+
+    /// 显示用的中心只读完成态。执行时由事务重新从根快照取值。
+    pub fn refresh_center(
+        &mut self,
+        api: &rayweft_view::transforms::Transforms,
+        world: &bevy_ecs::world::World,
+    ) -> bool {
+        if self.pivot_mode != PivotMode::SelectionCenter {
+            return false;
+        }
+        if !api.editing_idle(world) {
+            // 播放、定位或远程手势可能临时改变显示值，结束后再读一次。
+            self.center_dirty = true;
+            return false;
+        }
+        if let Some((id, previous)) = &mut self.marked_camera
+            && let Some(node) = world.get::<rayweft_view::scene::Node>(*id)
+        {
+            let position = node.global.w_axis.truncate().to_array();
+            self.center_dirty |= *previous != position;
+            *previous = position;
+        }
+        if !std::mem::take(&mut self.center_dirty) {
+            return false;
+        }
+        let result = api.selection_center_handles(world, &self.marked);
+        self.set_center(result, PivotMode::SelectionCenter);
+        true
+    }
+
+    fn set_center(&mut self, result: anyhow::Result<[f32; 3]>, mode: PivotMode) {
+        match result {
+            Ok(point) => {
+                if self.pivot != point {
+                    self.gizmo.invalidate_frame();
+                }
+                self.pivot = point;
+                self.pivot_mode = mode;
+                self.center_error = None;
+                self.center_dirty = false;
+            }
+            Err(err) => self.center_error = Some(err.to_string()),
+        }
+    }
+
+    fn fix_pivot(&mut self) {
+        self.pivot_mode = PivotMode::Fixed;
+        self.center_error = None;
+        self.center_dirty = false;
+        if self.marked.is_empty() {
+            self.marked_camera = None;
+        }
+    }
+
     /// 手柄的绘制中心就是数值条和视口共用的世界枢轴。
     fn world_pivot(&self, row: &TransformRow) -> [f32; 3] {
         if self.marked.is_empty() {
@@ -115,7 +189,9 @@ impl Editor {
             self.marked.iter().cloned().collect()
         };
         self.last_offset = None;
-        self.pending = Some(Action::StartDrag(entities, name, Some(pivot)));
+        let mode = self.pivot_mode;
+        let point = (mode == PivotMode::Fixed).then_some(pivot);
+        self.pending = Some(Action::StartDrag(entities, name, point, mode));
         true
     }
 
@@ -170,6 +246,9 @@ impl Editor {
         if self.grabbing() || self.drag.is_some() {
             ui.disable();
         }
+        let old_len = self.marked.len();
+        let mut follow = self.pivot_mode == PivotMode::SelectionCenter;
+        let mut take_center = false;
         ui.horizontal_wrapped(|ui| {
             if let Some(row) = &self.row {
                 let marked = self.marked.contains(&row.entity);
@@ -182,9 +261,22 @@ impl Editor {
                             self.pivot = row.world_position;
                         }
                     }
+                    if row.kind == "camera" {
+                        self.marked_camera = if marked {
+                            None
+                        } else {
+                            row.entity
+                                .parse()
+                                .ok()
+                                .and_then(bevy_ecs::entity::Entity::try_from_bits)
+                                .map(|id| (id, row.world_position))
+                        };
+                    }
                 }
                 if ui.button("以当前项为枢轴").clicked() {
                     self.pivot = row.world_position;
+                    self.fix_pivot();
+                    follow = false;
                 }
             }
             if ui
@@ -195,19 +287,38 @@ impl Editor {
                 .on_hover_text("按世界原点取各轴范围中点。父子同选只算父级，点击后固定。")
                 .clicked()
             {
-                match selection_center(&self.marked) {
-                    Ok(pivot) => {
-                        self.pivot = pivot;
-                        self.error = None;
-                    }
-                    Err(err) => self.error = Some(err.to_string()),
-                }
-                ui.ctx().request_repaint();
+                follow = false;
+                take_center = true;
             }
             if ui.button("清空选择").clicked() {
                 self.marked.clear();
             }
         });
+        let toggle = ui
+            .add_enabled(
+                !self.marked.is_empty(),
+                egui::Checkbox::new(&mut follow, "跟随选集中心"),
+            )
+            .on_hover_text("增减选项、松开手柄或撤销后自动居中。拖动期间始终使用按下时的中心。");
+        let changed = old_len != self.marked.len();
+        if self.marked.is_empty() {
+            self.fix_pivot();
+        } else if take_center || (follow && (changed || toggle.changed())) {
+            let mode = if follow {
+                PivotMode::SelectionCenter
+            } else {
+                PivotMode::Fixed
+            };
+            self.set_center(selection_center(&self.marked), mode);
+            ui.ctx().request_repaint();
+        } else if toggle.changed() {
+            // 取消跟随后保留最后一次显示的坐标，不让手柄突然跳回第一个选项。
+            self.fix_pivot();
+        }
+        if let Some(error) = &self.center_error {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+        let fixed = self.pivot_mode == PivotMode::Fixed;
         egui::Grid::new("world_batch").show(ui, |ui| {
             for label in ["轴", "平移 m", "枢轴 m", "旋转 °", "缩放 ×"] {
                 ui.label(label);
@@ -216,12 +327,9 @@ impl Editor {
             let scale = self.factors.get_or_insert([1.; 3]);
             for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
                 ui.label(axis);
-                for v in [
-                    &mut self.shift[i],
-                    &mut self.pivot[i],
-                    &mut self.turn[i],
-                    &mut scale[i],
-                ] {
+                ui.add(egui::DragValue::new(&mut self.shift[i]).speed(0.01));
+                ui.add_enabled(fixed, egui::DragValue::new(&mut self.pivot[i]).speed(0.01));
+                for v in [&mut self.turn[i], &mut scale[i]] {
                     ui.add(egui::DragValue::new(v).speed(0.01));
                 }
                 ui.end_row();
@@ -235,10 +343,11 @@ impl Editor {
                 self.marked.iter().cloned().collect(),
                 rayweft_view::transforms::WorldEdit {
                     translation: Some(self.shift),
-                    pivot: Some(self.pivot),
+                    pivot: fixed.then_some(self.pivot),
                     rotate_deg: Some(self.turn),
                     scale_by: self.factors,
                 },
+                self.pivot_mode,
             ));
             self.shift = [0.; 3];
             self.turn = [0.; 3];
@@ -246,13 +355,13 @@ impl Editor {
         }
     }
 
-    /// 只有点击取中心时才读文档。手柄和光域网的变化也需要唤醒独立的主视口。
+    /// 手柄和光域网的变化也需要唤醒独立的主视口。
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         selection_center: impl FnOnce(&Marked) -> anyhow::Result<[f32; 3]>,
     ) -> bool {
-        let previous_selection = (self.marked.len(), self.pivot);
+        let previous_selection = (self.marked.len(), self.pivot, self.pivot_mode);
         let mut mode_changed = false;
         let web_visible = |e: &Self| e.lamp.as_ref().is_some_and(|c| c.show_web);
         let previous_web = web_visible(self);
@@ -376,7 +485,7 @@ impl Editor {
                 });
             });
         self.poll_scrub(&ctx);
-        let selection_changed = previous_selection != (self.marked.len(), self.pivot);
+        let selection_changed = previous_selection != (self.marked.len(), self.pivot, self.pivot_mode);
         if selection_changed {
             self.gizmo.invalidate_frame();
             ctx.request_repaint();

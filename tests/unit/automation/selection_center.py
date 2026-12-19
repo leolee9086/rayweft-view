@@ -77,13 +77,14 @@ def check(v, root, captures):
         assert result["document"] == doc and result["updated"] == count, result
         assert not result["rebuilt"] and not result.get("warning"), result
 
-    def measure(angle, tag):
-        # 独立解析解：原点围绕 (0.25, 0) 绕 Z 转动。先验证节点，再从实际光追帧取样。
+    def measure(angle, tag, shift=0):
+        # 独立解析解：位移后的根原点中点，不读命令返回值来预测位置。
+        x0 = .25 + shift
         c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
         nodes = rows()
         for e, dx, dy, z in [(group, -.75, 0, .55), (red, -1, 0, .55),
                              (shade, -1, .16, .62), (blue, .75, 0, .55)]:
-            expected = [.25 + dx * c - dy * s, dx * s + dy * c, z]
+            expected = [x0 + dx * c - dy * s, dx * s + dy * c, z]
             assert math.dist(nodes[e]["world_position"], expected) < 1e-5, (tag, nodes[e], expected)
         assert nodes[red]["parent"] == group and nodes[shade]["parent"] == group
         image = v.frame(samples=24)
@@ -96,19 +97,23 @@ def check(v, root, captures):
             r = max(1, round(image.height / 75))
             return [round(c, 2) for c in ImageStat.Stat(image.crop((cx - r, cy - r, cx + r, cy + r))).mean]
 
-        left = sample(.25 - c, -s)
-        right = sample(.25 + .75 * c, .75 * s)
-        dark = [sample(-.75, 0), sample(1, 0)] if angle == 90 else [sample(.25, -1), sample(.25, .75)]
+        left = sample(x0 - c, -s)
+        right = sample(x0 + .75 * c, .75 * s)
+        # 正交位置和移动前同角度的旧灯位都要暗，避免残灯或绕旧枢轴转动。
+        dark = ([sample(x0 + 1, 0), sample(x0 - .75, 0)] if angle == 90
+                else [sample(x0, -1), sample(x0, .75)])
+        if shift:
+            dark.extend([sample(.25 - c, -s), sample(.25 + .75 * c, .75 * s)])
         print(tag, "red", left, "blue", right, "off", dark)
         assert left[0] > max(80, 2 * left[2]) and right[2] > max(80, 1.5 * right[0])
         assert max(map(max, dark)) < min(left[0], right[2]) * .1
 
-    def reject(d, entities):
+    def reject(d, entities, name="transform_selection_center", **args):
         try:
-            v.call("transform_selection_center", document=d, entities=entities)
+            v.call(name, document=d, entities=entities, **args)
         except ValueError:
             return
-        raise AssertionError((d, entities))
+        raise AssertionError((name, d, entities, args))
 
     measure(0, "start")
     # 不指定枢轴时，仍按首项（哪怕是被覆盖的子级）开始手势。
@@ -136,7 +141,53 @@ def check(v, root, captures):
     measure(90, "world")
     changed(call("transform_history", redo=False))
     measure(180, "undo_world")
-    print("selection_center_ok", pivot)
+
+    # 保持兼容：世界增量省略两种枢轴参数时绕世界原点。用偏心灯组排除误用选集中心。
+    changed(call("transform_world", entities=ids, edit=dict(rotate_deg=[0, 0, 90])))
+    assert math.dist(rows()[group]["world_position"], [0, 1, .55]) < 1e-5
+    changed(call("transform_history", redo=False))
+
+    # 从 180° 开始，横移后应围绕新中心 (-0.15, 0) 而不是旧中心或世界原点转动。
+    shift = -.4
+    moved = [pivot[0] + shift, 0, .55]
+    auto = dict(entities=ids, pivot_mode="selection_center")
+    turn = dict(rotate_deg=[0, 0, -90])
+    changed(call("transform_world", **auto, edit=dict(translation=[shift, 0, 0])))
+    measure(180, "shift", shift)
+    drag = call("transform_drag_begin", **auto, constraint="rotate_z")
+    assert math.dist(drag["pivot"], moved) < 1e-5, drag
+    changed(call("transform_drag_preview", session=drag["session"], offset=[0, 0, -90]))
+    measure(90, "follow_preview", shift)
+    changed(call("transform_drag_cancel", session=drag["session"]))
+    measure(180, "follow_cancel", shift)
+    changed(call("transform_world", **auto, edit=turn))
+    measure(90, "follow_world", shift)
+    changed(call("transform_history", redo=False))
+    measure(180, "follow_undo", shift)
+    reject(doc, ids, "transform_world", pivot_mode="selection_center", edit=dict(pivot=pivot, **turn))
+    reject(doc, ids, "transform_drag_begin", pivot_mode="selection_center", pivot=pivot)
+    reject(doc + 1, ids, "transform_world", pivot_mode="selection_center", edit=turn)
+    reject(doc + 1, ids, "transform_drag_begin", pivot_mode="selection_center")
+    assert call("transform_drag_status")["drag"] is None
+    changed(call("transform_history", redo=True))
+    measure(90, "follow_redo", shift)
+
+    # 动画采样不写编辑基。非法请求不应打断预览；合法手势应先恢复再解析枢轴。
+    layer = dict(kind="oscillation", enabled=True, values=[.6, 0, 0, 4])
+    call("modifier_edit", entity=blue, edit=dict(action="set", layer=layer))
+    paused = call("modifier_playback", control=dict(action="seek", seconds=1))["playback"]
+    preview = call("transform_selection_center", entities=ids)["pivot"]
+    assert math.dist(preview, [moved[0] + .3, 0, .55]) < 1e-5, preview
+    reject(doc, ids, "transform_world", pivot_mode="selection_center", edit=dict(pivot=pivot, **turn))
+    reject(doc, ids, "transform_drag_begin", pivot_mode="selection_center", pivot=pivot)
+    reject(doc, [blue, "invalid"], "transform_drag_begin", pivot_mode="selection_center")
+    assert call("modifier_list")["playback"] == paused
+    assert call("transform_selection_center", entities=ids)["pivot"] == preview
+    drag = call("transform_drag_begin", **auto, constraint="rotate_z")
+    assert math.dist(drag["pivot"], moved) < 1e-5, drag
+    call("transform_drag_cancel", session=drag["session"])
+    measure(90, "after_animation", shift)
+    print("selection_center_ok", pivot, "moved", moved, "preview", preview)
 
 
 if __name__ == "__main__":

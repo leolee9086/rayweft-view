@@ -1,5 +1,5 @@
 //! 插件贡献三维手柄与输入约束。以按下时的世界枢轴和基姿对总量求值。
-use crate::transforms::Transforms;
+use crate::transforms::{PivotMode, Transforms};
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::prelude::{Resource, World};
 use cordis::{Context, Plugin, Service};
@@ -308,15 +308,34 @@ impl Gizmos {
         remote: bool,
         pivot: Option<[f32; 3]>,
     ) -> Result<()> {
+        self.begin_with_pivot(w, entities, constraint, remote, pivot, PivotMode::Fixed)
+    }
+
+    pub fn begin_with_pivot(
+        &self,
+        w: &mut World,
+        entities: Vec<String>,
+        constraint: String,
+        remote: bool,
+        pivot: Option<[f32; 3]>,
+        pivot_mode: PivotMode,
+    ) -> Result<()> {
+        pivot_mode.validate(pivot)?;
         ensure!(!entities.is_empty(), "请至少选择一个实体");
         ensure!(!w.contains_resource::<Gesture>(), "已有拖动会话");
         let (rule, mode) = self.snapshot(&constraint)?;
         let ids = self.api.resolve_selection(w, &entities)?;
-        let pivot = pivot.unwrap_or_else(|| {
-            w.get::<crate::scene::Node>(ids[0]).unwrap().global.w_axis.truncate().to_array()
-        });
-        ensure!(pivot.iter().all(|x| x.is_finite()), "枢轴必须有限");
-        self.api.begin_world(w, &ids)?;
+        let pivot = match pivot_mode {
+            PivotMode::SelectionCenter => self.api.begin_centered(w, &ids)?,
+            PivotMode::Fixed => {
+                let p = pivot.unwrap_or_else(|| {
+                    w.get::<crate::scene::Node>(ids[0]).unwrap().global.w_axis.truncate().to_array()
+                });
+                ensure!(p.iter().all(|x| x.is_finite()), "枢轴必须有限");
+                self.api.begin_world(w, &ids)?;
+                p
+            }
+        };
         let session = remote.then(|| self.next.fetch_add(1, Ordering::Relaxed).to_string());
         w.insert_resource(Gesture {
             session,

@@ -4,6 +4,30 @@
 
 窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。默认键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境、`shortcuts` 快捷键与鼠标。主窗口仍负责视口操纵器和材质吸管。
 
+## Alpha 97：跟随选集中心
+
+想先把几盏灯一起挪到桌面上方，再绕它们的新中心旋转？在「实体属性 → 世界多选」逐个加入对象，勾选「跟随选集中心」。用手柄或数值条平移后松开，再旋转或缩放，无需再点一次取中心。
+
+- 中心是**选中根节点世界原点**的各轴范围中点。组和组内灯都选中时，只算组。计算方式见下节。
+- 增减选项、提交编辑、撤销和重做后重新居中。每次按下只取一次中心，预览始终相对起点；取消后恢复原位。旋转不对称的选集时，松手后各轴范围可能变化，下一次手势使用新的中点。
+- 跟随时枢轴坐标只读。取消勾选保留最后显示的坐标，可以手填；点「以当前项为枢轴」或「以选集中心为枢轴」改为固定点。清空后回到单选行为。切换策略不写变换历史。
+- 这里跟随的是编辑结果，不对动画逐帧重新求中心。手动变换会先退出动画预览，在恢复的编辑姿态上取值。只读命令 `transform_selection_center` 查询的则是当前世界姿态，包含预览。
+
+窗口 MCP 在 `transform_world` 和 `transform_drag_begin` 的**顶层**按次传 `pivot_mode="selection_center"`。无需先查中心，也不改变属性窗的勾选状态。它与显式坐标（分别为 `edit.pivot`、`pivot`）互斥。省略策略或传 `"fixed"` 保留旧规则：没有坐标时世界增量绕世界原点，拖动绕首项的世界原点。
+
+```python
+batch = dict(document=doc, entities=[group, blue], pivot_mode="selection_center")
+v.call("transform_world", **batch, edit=dict(translation=[-0.4, 0, 0]))
+drag = v.call("transform_drag_begin", **batch, constraint="rotate_z")
+print(drag["pivot"])  # 已包含上一步的位移；整个会话不变
+v.call("transform_drag_preview", document=doc, session=drag["session"], offset=[0, 0, -90])
+v.call("transform_drag_commit", document=doc, session=drag["session"])
+```
+
+硬件回归沿用下节的双灯脚本。灯组和独立蓝灯的中心 X 从 0.25 m 平移到 −0.15 m 后，绕新中心转 −90°，检查节点、光斑和旧灯位，并验证取消、撤销重做、冲突参数和动画退出。旧灯位的像素仅用于排查残影，不是照度测量。
+
+多选计时：`cargo test --release --locked --lib selection_center_motion_cost -- --ignored --test-threads=1 --nocapture`。十万节点中选 100 或 10,000 个独立根，交替测固定和跟随。分别报告创建手势、连续预览及结束后从实体句柄回读中心的耗时。只计 CPU 变换，不含光追、绘制及窗口事件。
+
 ## Alpha 96：以选集中心为枢轴
 
 在实体树或视口选中对象，展开「实体属性 → 世界多选」，用「加入 / 移出当前项」逐个加入。点「以选集中心为枢轴」，主视口的手柄立即移到该点。此后拖视口彩环、拖数值条「Z °」或填写角度再点「应用世界增量」，都绕同一个世界坐标转动。点「清空选择」回到当前项。
@@ -20,7 +44,7 @@ pivot = v.call("transform_selection_center", **selection)["pivot"]
 v.call("transform_world", **selection, edit=dict(pivot=pivot, rotate_deg=[0, 0, 90]))
 ```
 
-交互拖动时将同一个 `pivot` 传给 `transform_drag_begin`，然后按原协议预览并提交或取消。不传 `pivot` 时仍按原规则：`transform_world` 使用世界原点，`transform_drag_begin` 使用首项世界原点。
+交互拖动时将同一个 `pivot` 传给 `transform_drag_begin`，然后按原协议预览并提交或取消。不传 `pivot_mode` 和 `pivot` 时仍按原规则：`transform_world` 使用世界原点，`transform_drag_begin` 使用首项世界原点。
 
 硬件回归：仓库根目录执行 `$env:PYTHONPATH="tools"; python tests/unit/automation/selection_center.py`，依赖 Pillow 与发布构建。脚本自建白板、灯罩和红蓝两盏 IES，固定镜头，分别对 0°、90°、180°、撤销、重做、世界增量及回退的光追帧取样。验证新位置出现相应颜色、正交对照位置变暗，并核对每次位姿更新只同步两个灯和灯罩，无场景重建。加 `--captures 新目录` 可保存无界面帧。
 
@@ -165,7 +189,7 @@ material_panel   {"open":false,"picking":false}
 
 在「实体属性」选择模式。红、绿、蓝对应世界 X、Y、Z。抓住彩环绕轴旋转，沿方头柄拖动可单轴缩放，拖白色中心等比缩放。单选以节点世界位置为枢轴，多选可取选集中心、当前项或手填坐标。父子同时选中时只对最上层选中项施加一次增量。
 
-`transform_drag_begin` 可传世界坐标 `pivot`，省略时取首个实体的世界位置。例如 `{"document":1,"entities":["41","42"],"constraint":"rotate_z","pivot":[0,0,0]}`。把返回的 `session` 交给 `transform_drag_preview`，使用 `offset:[0,0,90]` 绕 Z 转 90°。`transform_drag_commit` 提交为一条历史，或用 `transform_drag_cancel` 取消。`offset` 始终是相对按下时的总量。
+`transform_drag_begin` 可传世界坐标 `pivot`，也可传 `pivot_mode="selection_center"`。两者都省略时取首个实体的世界位置。例如 `{"document":1,"entities":["41","42"],"constraint":"rotate_z","pivot":[0,0,0]}`。把返回的 `session` 交给 `transform_drag_preview`，使用 `offset:[0,0,90]` 绕 Z 转 90°。`transform_drag_commit` 提交为一条历史，或用 `transform_drag_cancel` 取消。`offset` 始终是相对按下时的总量。
 
 | 约束 | `offset` 的含义 |
 | --- | --- |
