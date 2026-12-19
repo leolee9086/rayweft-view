@@ -1,5 +1,6 @@
 //! Native ThreeRT scene with a studio sky and the same orbit as the preview.
 use crate::camera::Orbit;
+use crate::transforms::{active_camera, camera_frame};
 use crate::transforms::lights::Lamp;
 use crate::light_rig::Distribution;
 use anyhow::{Context, Result, ensure};
@@ -13,20 +14,6 @@ use threert_render::{
 };
 
 const CAMERA: u32 = 1;
-#[derive(bevy_ecs::prelude::Resource)]
-struct ViewCamera {
-    entity: bevy_ecs::entity::Entity,
-    last: Orbit,
-    last_world: glam::Mat4,
-}
-pub(crate) fn active_camera(w: &bevy_ecs::world::World) -> Option<bevy_ecs::entity::Entity> {
-    w.get_resource::<ViewCamera>().map(|c| c.entity)
-}
-fn camera_frame(global: glam::Mat4) -> Result<(Vec3, Quat)> {
-    let frame = light_frame(global).context("镜头需要右手世界坐标架")?;
-    Ok((frame.w_axis.truncate(), Quat::from_mat4(&frame).normalize()))
-}
-
 /// 灯具只保存渲染身份。位置和方向始终使用与几何相同的 Node。
 #[derive(bevy_ecs::component::Component)]
 pub struct RigLight {
@@ -94,74 +81,6 @@ pub struct TransformRow {
     pub world_position: [f32; 3],
 }
 impl crate::transforms::Transforms {
-    pub fn attach_camera(&self, w: &mut bevy_ecs::world::World, cam: Orbit) {
-        if active_camera(w).is_none() {
-            let global = cam.world_matrix();
-            let entity = w
-                .spawn((
-                    crate::scene::Node {
-                        source_index: usize::MAX,
-                        parent: None,
-                        local: global,
-                        global,
-                    },
-                    crate::native::Label("活动相机".into()),
-                ))
-                .id();
-            w.insert_resource(ViewCamera {
-                entity,
-                last: cam,
-                last_world: global,
-            });
-        }
-    }
-    pub fn navigation_changed(&self,w:&bevy_ecs::world::World,cam:Orbit)->bool{
-        w.get_resource::<ViewCamera>().is_some_and(|c| c.last != cam)
-    }
-    pub fn navigation(&self, w: &mut bevy_ecs::world::World, cam: Orbit) -> Result<bool> {
-        let Some(c) = w.get_resource::<ViewCamera>() else {
-            return Ok(false);
-        };
-        if c.last == cam {
-            return Ok(false);
-        }
-        let changed = c.last.world_matrix() != cam.world_matrix();
-        // 只把导航旋转增量施加到线性基，保留实体的缩放及继承的剪切。
-        let mut pose = c.last_world;
-        if changed {
-            if c.last.rotation() != cam.rotation() {
-                let delta = cam.rotation() * c.last.rotation().conjugate();
-                pose = glam::Mat4::from_quat(delta.normalize()) * pose;
-            }
-            pose.w_axis = cam.eye().extend(1.);
-            self.navigate_leaf(w, c.entity, pose)?;
-        }
-        let mut state = w.resource_mut::<ViewCamera>();
-        state.last = cam;
-        if changed {
-            state.last_world = pose;
-        }
-        Ok(changed)
-    }
-    /// 实体编辑后把世界刚性基交回导航器，焦距和轨道距离由镜头保留。
-    pub fn pull_camera(&self, w: &mut bevy_ecs::world::World, cam: &mut Orbit) -> Result<bool> {
-        let Some(id) = active_camera(w) else {
-            return Ok(false);
-        };
-        let global = w
-            .get::<crate::scene::Node>(id)
-            .context("相机已删除")?
-            .global;
-        let mut state = w.resource_mut::<ViewCamera>();
-        if state.last_world == global {
-            return Ok(false);
-        }
-        let (eye, q) = camera_frame(global)?;
-        *cam = cam.with_pose(eye, q, cam.distance())?;
-        state.last = *cam;
-        state.last_world = global;
-        Ok(true)
-    }
     pub fn transform_row(
         &self,
         w: &bevy_ecs::world::World,

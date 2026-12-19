@@ -24,6 +24,7 @@ pub enum Action {
     World(Vec<String>, rayweft_view::transforms::WorldEdit),
     Reparent(String, Option<String>),
     Apply(String, rayweft_view::transforms::PoseEdit),
+    Camera(rayweft_view::transforms::CameraEdit),
     History(bool),
     Modifier(String, ModifierEdit),
     Light(String, rayweft_view::transforms::lights::Edit),

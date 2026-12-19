@@ -1,4 +1,5 @@
 //! 贡献者之间没有调用依赖。仅宿主桥负责把工作送回拥有 ECS 和 GPU 的线程。
+pub(crate) mod camera;
 pub(crate) mod navigation;
 pub(crate) mod inspector;
 mod sky;
@@ -571,7 +572,7 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     bus.register(
         ctx,
         "transform_history",
-        "撤销最近一次位姿、重挂或新增灯具；redo=true 重做",
+        "撤销最近一次实体编辑或完整机位变更；redo=true 重做",
         SHARED,
         move |p: Replay| {
             let h = h.clone();
@@ -696,6 +697,11 @@ pub(super) fn execute_transform(
     let mut warning = None;
     let (updated, rebuilt) = match action {
         Action::Playback(_)=>unreachable!(),
+        Action::Camera(edit) => {
+            // 与实体回放相同，末尾统一 pull_camera、失效旧画面并更新面板。
+            api.edit_camera(w, edit)?;
+            (0, false)
+        }
         Action::Light(handle,edit)=>{
             let id=api.resolve(w,&handle)?;
             api.edit_light(w,id,edit,|w,id| lights::sync(view,w,id,&mut warning))?
@@ -759,6 +765,7 @@ pub(super) fn execute_transform(
                     app.windows.refresh("material");
                     Ok(status)
                 }
+                SceneChange::Poses(ids) if ids.is_empty() => Ok((0, false)),
                 SceneChange::Poses(ids) => view.sync_nodes(w, &ids, native),
                 SceneChange::Inserted(id) | SceneChange::Removed(id) => {
                     let present = matches!(change, SceneChange::Inserted(_));
@@ -983,6 +990,7 @@ pub(super) async fn install(
         pick_node,
         transforms,
         gizmos,
+        camera::register,
         navigation::register,
         capture,
     ];

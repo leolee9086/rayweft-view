@@ -1466,9 +1466,14 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                 view.cancel_shot("已取消出图");
                                 return;
                             }
-                            if let Some(cam) = panel.photo.recall.take() {
-                                model.camera = cam;
-                                view.window.request_redraw();
+                            if let Some(edit) = panel.photo.recall.take() {
+                                let document = model.id;
+                                if let Err(err) = automation::camera::submit(self, document, edit)
+                                    && let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut())
+                                {
+                                    p.photo.status = format!("切换镜头失败：{err}");
+                                    self.windows.refresh("photo");
+                                }
                                 return;
                             }
                             #[cfg(windows)]

@@ -62,13 +62,14 @@ class Viewer:
                 return reply["result"]
         raise RuntimeError("窗口退出或运行超时")
 
-    def tool(self, name, **args):
+    # 工具名只走位置参数；name 留给 render_frame 等命令自己的业务字段。
+    def tool(self, name, /, **args):
         out = self.rpc("tools/call", name=name, arguments=args)
         if out.get("isError"):
             raise ValueError(out["content"])
         return out["content"][0]
 
-    def call(self, name, **args):
+    def call(self, name, /, **args):
         return json.loads(self.tool(name, **args)["text"])
 
     def capture(self):

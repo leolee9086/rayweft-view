@@ -21,9 +21,13 @@ fn play(w: &mut World, redo: bool) -> Result<SceneChange> {
 fn creation_reuses_handle_and_orders_pose_parent_and_navigation() -> Result<()> {
     let mut w = World::new();
     let parent = w.spawn(root()).id();
-    let camera = w.spawn(root()).id();
-    let move_camera =
-        |w: &mut World, x| Transforms.navigate_leaf(w, camera, Mat4::from_translation(Vec3::X * x));
+    let start = crate::camera::Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.)
+        .with_pose(Vec3::ZERO, glam::Quat::IDENTITY, 2.)?;
+    Transforms.attach_camera(&mut w, start);
+    let camera = super::super::active_camera(&w).unwrap();
+    let move_camera = |w: &mut World, x| -> Result<bool> {
+        Transforms.navigation(w, start.with_pose(Vec3::X * x, glam::Quat::IDENTITY, 2.)?)
+    };
     move_camera(&mut w, 1.)?;
     let id = create(&mut w)?;
     Trees.select(&mut w, id)?;

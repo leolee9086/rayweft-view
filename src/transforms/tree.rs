@@ -100,7 +100,7 @@ impl Transforms {
         idle(w)?;
         let label = Label(name(value)?);
         ensure!(
-            parent.is_none() || parent != crate::trace::active_camera(w),
+            parent.is_none() || parent != super::active_camera(w),
             "活动相机是导航叶节点"
         );
         let global = match parent {
@@ -139,7 +139,7 @@ impl Transforms {
         sync: impl FnMut(&mut World, SceneChange) -> Result<T>,
     ) -> Result<T> {
         idle(w)?;
-        let camera = crate::trace::active_camera(w);
+        let camera = super::active_camera(w);
         let children = &ChildrenIndex::get(w).children;
         let mut ids = vec![id];
         let mut i = 0;

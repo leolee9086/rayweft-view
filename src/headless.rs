@@ -321,14 +321,7 @@ impl Host {
         } else {
             fit
         };
-        let camera = match (r.eye, r.target, r.orientation, r.orbit_distance) {
-            (None, None, None, None) => fit,
-            (Some(eye), Some(target), None, None) => fit.look_at(eye.into(), target.into())?,
-            (Some(eye), None, Some(q), Some(distance)) => {
-                fit.with_pose(eye.into(), glam::Quat::from_array(q), distance)?
-            }
-            _ => anyhow::bail!("指定 eye + target 或 eye + orientation + orbit_distance"),
-        };
+        let camera = fit.with_world_view(r.eye, r.target, r.orientation, r.orbit_distance)?;
         let mut native = document.native_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
         let size = r.tile.map_or([r.width, r.height], |t| [t, t]);

@@ -184,7 +184,7 @@ cargo test --release --locked --lib photometric_receiver_motion -- --ignored --n
 
 原来的 `--eye` + `--target` 仍表示无滚转机位。需要完整方向时改用 `--eye 0 0 2 --orientation 0 0 1 0 --orbit-distance 2 --vertical-fov 53.13`。四元数顺序为 x y z w，表示从相机局部到世界，局部 −Z 向前、+Y 向上。示例绕 Z 旋转 180°。轨道距离以米计，决定轨道中心及裁剪范围，并非焦距。
 
-无窗口请求对应字段为 `"eye":[0,0,2],"orientation":[0,0,1,0],"orbit_distance":2`，省略 target。输出记录同时列出目标点和方向供分析，回放时只选择一种参数组合。窗口实体列表中的相机编辑仍待接入。
+无窗口请求对应字段为 `"eye":[0,0,2],"orientation":[0,0,1,0],"orbit_distance":2`，省略 target。输出记录同时列出目标点和方向供分析，回放时只选择一种参数组合。窗口相机实体见下节，完整机位读写见 Alpha 90。
 
 硬件回归 photometric_receiver_motion：固定眼点、灯具及墙面，仅翻转镜头 180°，128² 图左右测区绿通道均值从 222.81 / 17.92 变为 17.14 / 222.67。另测极点方向、平移、缩放、复制参数解析和旧镜头行为。
 
@@ -192,9 +192,48 @@ cargo test --release --locked --lib photometric_receiver_motion -- --ignored --n
 
 文档激活后，在实体变换面板或窗口 MCP 的 `transform_list` 查找 `kind: "camera"`。可用已有的位姿、世界多选、轴向拖动及重挂命令。相机作为叶节点，可跟随已绑定组合，不能用作其他节点的父级。相机局部 −Z 朝前，+Y 朝上；只取右手刚性基用于镜头，正倍率不改变焦距。
 
-导航变换回写当前父空间，相邻导航更新合并为一条位姿历史，其他编辑或历史回放会结束合并。撤销恢复空间位姿，焦距与当前轨道距离独立。视口下一次绘制时提交镜头；命令返回的 updated 包含发生世界矩阵变化的活动相机，不是 GPU 完成信号。编辑仍限当前会话，暂不提供多相机切换。
+导航变换回写当前父空间，相邻导航更新合并为一条位姿历史，其他编辑或历史回放会结束合并。Alpha 90 起，导航和取回机位的撤销同时恢复焦距和轨道距离。视口下一次绘制时提交镜头；命令返回的 updated 包含发生世界矩阵变化的活动相机，不是 GPU 完成信号。编辑仍限当前会话，暂不提供多相机切换。
 
 硬件夹具：相机实体绕 Z 旋转 180° 后左右测区绿通道为 17.11 / 222.67；挂到组合后跟随右移 0.4 m，连续五次平移一次撤销，撤销组合移动和重挂后恢复眼点。真实窗口 MCP 位置、旋转、分轴缩放及撤销→重做→撤销返回 updated=1，rebuilt=false。
+
+## Alpha 90：完整机位的取回、撤销和无头复用
+
+打开「摄像出图」，可以拖动焦距、更换预设焦段，或点已记住的机位。一次连续焦距拖动合并为一步；点击焦段、取回机位分别记一步。用变换检查器的撤销/重做，或 `transform_history`，同时恢复机位、滚转、轨道距离和垂直视角。只调焦距不动实体，也不会把动画预览时的运动写入创作姿态。连续漫游仍按原来的相邻导航合并规则处理。
+
+### 窗口 MCP：`camera_view`
+
+`document` 是 `viewer_snapshot` 的当前文档编号，下例假设为 1。只传编号即查询，不写历史、不打断动画。编辑要求场景已就绪，且不在出图或实体拖动中。
+
+```json
+{"document":1}
+```
+
+只换成 36 mm，保留位置、方向和轨道距离。按 24 mm 片高换算；也可改传 `vertical_fov`（5–120°），两种参数不要一起给。
+
+```json
+{"document":1,"focal_mm":36}
+```
+
+设置完整机位：世界眼点（米）、相机局部到世界的单位四元数 xyzw、轨道距离（米），可同时换焦距。示例绕光轴滚转 180°。无滚转时可改用 `eye` 和 `target`，此时不传 `orientation`、`orbit_distance`。
+
+```json
+{"document":1,"eye":[0,0,3.5],"orientation":[0,0,1,0],"orbit_distance":3,"focal_mm":21}
+```
+
+每次返回 `view`、`focal_mm` 和文档编号；写入另返回 `updated` 和 `rebuilt`，表示文档提交结果，不是画面已完成的信号。失败的机位参数不会丢弃重做记录。
+
+### 传给无窗口 MCP
+
+取返回对象内的 `view` 字段，直接展开到同一模型的 `render_frame` 参数中。它只有 `eye`、`orientation`、`orbit_distance`、`vertical_fov` 四个字段。不要展开整份返回值。下面的 `window` 和 `headless` 分别连接窗口和无头实例。
+
+```python
+shot = window.call("camera_view", document=1)["view"]
+headless.call("render_frame", name="shot01", width=1920, height=1080, frames=32, **shot)
+```
+
+要复现水平构图请保持宽高比一致。这只传镜头，不传当前模型编辑、灯光、动画或显示处理，不是保存工程。`target` 为辅助瞄准点，不是景深对焦距离。
+
+在仓库根用 `python tools/check_camera_view.py --exe <程序>` 可运行窗口到无头的联动验收（需要光追 GPU、Python 的 numpy、Pillow 和 OpenEXR）。脚本在同一双面板模型上抽测四处固定位置，覆盖变焦、撤销、错误输入后重做、滚转以及无头发光分量的取景。不做整图画质或耗时比较。
 
 ## Alpha 72：场景内直接拖动
 

@@ -2,7 +2,7 @@
 use crate::sample_film::SampleFilm;
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
-use rayweft_view::{camera::Orbit, trace::Trace};
+use rayweft_view::{camera::Orbit, trace::Trace, transforms::CameraEdit};
 use std::{convert::Infallible, path::PathBuf, sync::Arc};
 
 pub struct Photography;
@@ -75,12 +75,24 @@ pub struct Controls {
     pub paused: bool,
     pub batch: bool,
     pub sequence: (usize, usize),
-    pub recall: Option<Orbit>,
+    pub recall: Option<CameraEdit>,
+    // 每次焦距拖动的第一个有效改动开启新事务，按下但未改变数值时不建记录。
+    pub lens_dragging: bool,
     pub progress: Option<(u64, u64)>,
     pub status: String,
     pub shots: Vec<Orbit>,
 }
 impl Controls {
+    fn lens(&mut self, camera: Orbit, mm: f32, continuing: bool) {
+        match camera.with_focal_mm(mm) {
+            Ok(cam) => self.recall = Some(CameraEdit::Lens {
+                vertical_fov: cam.vertical_fov(),
+                continuing,
+            }),
+            Err(err) => self.status = err.to_string(),
+        }
+    }
+
     pub fn show(&mut self, ui:&mut egui::Ui, view: Option<(Orbit, [u32; 2])>, ready: bool) {
 egui::ScrollArea::vertical().show(ui,|ui|{
                 let Some((camera, [w, h])) = view else {
@@ -116,22 +128,27 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                 let mut mm = camera.focal_mm();
                 ui.horizontal(|ui| {
                     ui.label("焦距（24 mm 片高）");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut mm)
-                                .speed(0.1)
-                                .range(7.0..=274.)
-                                .suffix(" mm"),
-                        )
-                        .changed()
-                    {
-                        self.recall = camera.with_focal_mm(mm).ok();
+                    let response = ui.add(
+                        egui::DragValue::new(&mut mm)
+                            .speed(0.1)
+                            .range(7.0..=274.)
+                            .suffix(" mm"),
+                    );
+                    if response.drag_started() {
+                        self.lens_dragging = false;
+                    }
+                    if response.changed() {
+                        self.lens(camera, mm, self.lens_dragging);
+                        self.lens_dragging = true;
+                    }
+                    if !response.dragged() {
+                        self.lens_dragging = false;
                     }
                 });
                 ui.horizontal(|ui| {
                     for mm in [16., 24., 35., 50., 85.] {
                         if ui.button(format!("{mm} mm")).clicked() {
-                            self.recall = camera.with_focal_mm(mm).ok();
+                            self.lens(camera, mm, false);
                         }
                     }
                 });
@@ -151,7 +168,7 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                                     )
                                     .clicked()
                                 {
-                                    self.recall = Some(*pose);
+                                    self.recall = Some(CameraEdit::Recall(*pose));
                                 }
                                 if ui.small_button("移除").clicked() {
                                     remove = Some(i);

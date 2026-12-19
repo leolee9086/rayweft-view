@@ -71,6 +71,23 @@ impl Orbit {
     pub fn with_focal_mm(self, mm: f32) -> anyhow::Result<Self> {
         self.with_vertical_fov(2. * (12. / mm).atan().to_degrees())
     }
+    /// 视口命令与无头出图接受相同的两种世界机位；未指定时沿用当前取景。
+    pub fn with_world_view(
+        self,
+        eye: Option<[f32; 3]>,
+        target: Option<[f32; 3]>,
+        orientation: Option<[f32; 4]>,
+        orbit_distance: Option<f32>,
+    ) -> anyhow::Result<Self> {
+        match (eye, target, orientation, orbit_distance) {
+            (None, None, None, None) => Ok(self),
+            (Some(eye), Some(target), None, None) => self.look_at(eye.into(), target.into()),
+            (Some(eye), None, Some(q), Some(distance)) => {
+                self.with_pose(eye.into(), Quat::from_array(q), distance)
+            }
+            _ => anyhow::bail!("指定 eye + target 或 eye + orientation + orbit_distance"),
+        }
+    }
     /// 从刚性世界位姿恢复镜头，保留绕光轴的滚转及轨道中心距离。
     pub fn with_pose(
         mut self,

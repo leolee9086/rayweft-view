@@ -11,6 +11,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(super) enum Entry {
     Pose(Arc<[Edit]>),
+    Camera(Arc<super::camera::Change>),
     // 保存创建时的根位姿，用于拒绝外部未登记的覆盖。普通位姿记录无需为矩阵留空间。
     Created(Arc<(Entity, Mat4)>),
     Branch(Arc<[Entity]>, bool),
@@ -192,6 +193,17 @@ impl Transforms {
                     Ok(result) => result,
                     Err(err) => {
                         set_present(w, id, initial, !redo)?;
+                        return Err(err);
+                    }
+                }
+            }
+            Entry::Camera(edit) => {
+                let ids = edit.apply(w, redo)?;
+                match sync(w, SceneChange::Poses(ids)) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        let restored = edit.apply(w, !redo)?;
+                        sync(w, SceneChange::Poses(restored))?;
                         return Err(err);
                     }
                 }
