@@ -16,6 +16,7 @@ pub struct ToolPanel {
     pub export_hdr: bool,
     pub hdr_ready: bool,
     pub message: Option<String>,
+    pub selection: rayweft_view::preview::outline::Style,
     pub visible: bool,
 }
 impl ToolPanel {
@@ -55,6 +56,16 @@ impl ToolPanel {
             if let Some(message) = &self.message {
                 ui.label(message);
             }
+            ui.separator();
+            ui.strong("选中模型描边");
+            let s = &mut self.selection;
+            ui.add(Slider::new(&mut s.contour, 0.0..=3.0).text("轮廓宽度").suffix(" px"));
+            ui.add(Slider::new(&mut s.contour_opacity, 0.0..=1.0).text("轮廓强度"));
+            ui.add(Slider::new(&mut s.crease, 0.0..=3.0).text("折棱宽度").suffix(" px"));
+            ui.add(Slider::new(&mut s.crease_opacity, 0.0..=1.0).text("折棱强度"));
+            ui.add(Slider::new(&mut s.angle, 5.0..=90.0).text("最小折角").suffix("°"));
+            ui.small("宽度设为 0 即关闭该层。描边不会写入出图。");
+            if ui.button("恢复描边默认值").clicked() { *s = Default::default(); }
         });
     }
 }

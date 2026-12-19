@@ -651,10 +651,12 @@ pub(super) fn panel_tick(app: &mut App) {
 
 // 视口标记属于文档；即使没打开检查器，也要在预览或撤销改变全局矩阵后取新快照。
 fn sync_markers(app: &mut App) {
-    if let Some(model) = &app.active
-        && let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut())
+    if let Some(model) = &mut app.active
+        && let Some(view) = app.view.as_mut()
     {
-        let world = &model._document.world;
+        let world = &mut model._document.world;
+        view.sync_selection(model.id, &app.trees, world);
+        let Some(panel) = &mut view.panel else { return; };
         panel.transform.sync_markers(&app.gizmos, world, app.trees.selected(world));
     }
 }

@@ -55,6 +55,18 @@ fn sampling_preserves_numeric_draft() -> anyhow::Result<()> {
 }
 
 #[test]
+fn outlines_follow_the_effective_drag_set_instead_of_the_focused_row() {
+    let mut world = bevy_ecs::world::World::new();
+    let [a,b,c] = std::array::from_fn(|_| world.spawn_empty().id());
+    let mut editor = Editor::default();
+    assert!(editor.outline_roots(None).next().is_none());
+    assert_eq!(editor.outline_roots(Some(a)).collect::<Vec<_>>(), [a]);
+    editor.marked.extend([b, c].map(|id| id.to_bits().to_string()));
+    let ids = editor.outline_roots(Some(a)).collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids, [b,c].into());
+}
+
+#[test]
 fn selection_center_only_tracks_navigation_for_a_marked_camera() -> anyhow::Result<()> {
     use rayweft_view::{camera::Orbit, transforms::Transforms};
     let mut w = bevy_ecs::world::World::new();

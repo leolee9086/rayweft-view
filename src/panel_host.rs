@@ -269,8 +269,9 @@ fn specs() -> Vec<Spec> {
             if let Some(v) = &mut a.view
                 && let Some(p) = &mut v.panel
             {
+                let selection = p.tools.selection;
                 p.tools.show(ui);
-                if p.tools.fullscreen || p.tools.direction.is_some() || p.tools.export_hdr {
+                if selection != p.tools.selection || p.tools.fullscreen || p.tools.direction.is_some() || p.tools.export_hdr {
                     v.window.request_redraw();
                 }
             }

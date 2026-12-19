@@ -69,6 +69,15 @@ pub struct Editor {
     scale: [f32; 3],
 }
 impl Editor {
+    /// 与开始拖动时的实际作用对象一致：有世界多选集时，当前属性行仅用于浏览。
+    pub(crate) fn outline_roots(&self, active: Option<bevy_ecs::entity::Entity>)
+        -> impl Iterator<Item = bevy_ecs::entity::Entity> + '_
+    {
+        let single = active.filter(|_| self.marked.is_empty());
+        single.into_iter().chain(self.marked.iter().filter_map(|key| {
+            bevy_ecs::entity::Entity::try_from_bits(key.parse().ok()?)
+        }))
+    }
     pub fn sync_modifiers(
         &mut self,
         api: &rayweft_view::transforms::modifiers::Modifiers,

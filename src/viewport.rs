@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use rayweft_view::trace::Trace;
 use rayweft_view::{
     camera::Orbit,
-    preview::{Mesh, Preview},
+    preview::{Mesh, Preview, outline},
     scene::RasterData,
 };
 use std::sync::Arc;
@@ -62,6 +62,7 @@ pub struct Viewport {
     surface: w::Surface<'static>,
     config: w::SurfaceConfiguration,
     preview: Preview,
+    outline: outline::Outline,
     depth: w::TextureView,
     meshes: Vec<Mesh>,
 }
@@ -152,6 +153,7 @@ impl Viewport {
             surface,
             config,
             preview,
+            outline: Default::default(),
             depth,
             meshes: vec![],
         })
@@ -349,6 +351,7 @@ impl Viewport {
         drop((
             self.panel.take(),
             self.presenter,
+            self.outline,
             self.preview,
             self.depth,
             self.meshes,
@@ -407,6 +410,7 @@ impl Viewport {
         {
             mesh.textures
                 .insert(id, self.preview.albedo(&self.device, &self.queue, img)?);
+            self.outline.textures_changed();
             self.window.request_redraw();
         }
         Ok(())
@@ -457,6 +461,7 @@ impl Viewport {
         let pending = native && self.trace.is_none();
         for mesh in &self.meshes {
             mesh.update_instances(&self.queue, w, ids, |id, moved| {
+                self.outline.moved(id);
                 if (!native || (pending && present)) && moved {
                     self.dirty.insert(id);
                 } else {
@@ -503,6 +508,7 @@ impl Viewport {
         let mut count = 0;
         for mesh in &self.meshes {
             count += mesh.update_instances(&self.queue, w, ids, |id, moved| {
+                self.outline.moved(id);
                 if pending || !native {
                     if moved {
                         self.dirty.insert(id);
@@ -558,10 +564,55 @@ impl Viewport {
         if !append {
             self.meshes.clear();
         }
+        self.outline.reset();
         self.meshes.push(mesh);
         self.dirty.clear();
         self.window.request_redraw();
     }
+    pub(super) fn sync_selection(
+        &mut self,
+        document: u64,
+        trees: &rayweft_view::hierarchy::Trees,
+        world: &mut bevy_ecs::world::World,
+    ) {
+        let Some(panel) = &self.panel else {
+            return;
+        };
+        let roots = panel.transform.outline_roots(trees.selected(world));
+        self.outline
+            .sync(document, trees, world, roots, &self.meshes);
+    }
+    // 只在呈现目标合成，面板与手柄还会覆盖在笔触上。摄影输出可能使用另外的相机。
+    fn selection_scene(&self, camera: Orbit) -> Option<outline::Style> {
+        let style = self.panel.as_ref()?.tools.selection;
+        if self.shot.is_some() || !self.outline.active(style) {
+            return None;
+        }
+        if self.enabled && self.trace.is_some() && self.last_camera != Some(camera) {
+            return None;
+        }
+        Some(style)
+    }
+    fn paint_selection(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        color: &w::TextureView,
+        camera: Orbit,
+        style: outline::Style,
+    ) {
+        let scene = outline::Scene {
+            pipelines: &self.pipelines,
+            queue: &self.queue,
+            preview: &self.preview,
+            meshes: &self.meshes,
+            format: self.config.format,
+            size: [self.config.width, self.config.height],
+            camera,
+            style,
+        };
+        self.outline.draw(scene, encoder, color);
+    }
+
     /// 仅用户请求截图时，使用与窗口相同的渲染通道重画至可读纹理。
     pub fn capture(&mut self, camera: &Orbit) -> Result<image::RgbaImage> {
         self.capture_frame(camera, None)
@@ -603,6 +654,11 @@ impl Viewport {
             );
             self.preview
                 .draw_all(&mut encoder, &color, &self.depth, &self.meshes);
+        }
+        if ui.is_some()
+            && let Some(style) = self.selection_scene(*camera)
+        {
+            self.paint_selection(&mut encoder, &color, *camera, style);
         }
         if let Some((sky, inspector)) = ui
             && let Some(panel) = &mut self.panel
@@ -711,6 +767,7 @@ impl Viewport {
             self.samples = 0;
             self.last_camera = Some(*camera);
         }
+        let selection = self.selection_scene(*camera);
         let settled = self.settled();
         if settled && let Some(job) = self.shot.as_mut() {
             job.tick(true);
@@ -883,6 +940,11 @@ impl Viewport {
                     }
                 }
             }
+            if let Some(style) = selection {
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                self.paint_selection(&mut encoder, &color, *camera, style);
+                self.queue.submit([encoder.finish()]);
+            }
         } else {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             self.preview.update_camera(
@@ -891,6 +953,9 @@ impl Viewport {
             );
             self.preview
                 .draw_all(&mut encoder, &color, &self.depth, &self.meshes);
+            if let Some(style) = selection {
+                self.paint_selection(&mut encoder, &color, *camera, style);
+            }
             self.queue.submit([encoder.finish()]);
         }
         if let Some(panel) = &mut self.panel {
