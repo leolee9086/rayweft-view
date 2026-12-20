@@ -140,108 +140,9 @@ impl Mesh {
 
 pub use crate::texture::Texture as Albedo;
 
-// 自动推导的绑定组只属于单条管线。预览和选区取样必须共用原图，
-// 显式指定同一布局，避免选择一次再上传一份贴图。
-fn geometry_layout(device: &w::Device) -> w::PipelineLayout {
-    let entry = |binding, visibility, ty| w::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty,
-        count: None,
-    };
-    let group = |entries: &[w::BindGroupLayoutEntry]| {
-        device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-            label: Some("geometry"),
-            entries,
-        })
-    };
-    let vs = w::ShaderStages::VERTEX;
-    let fs = w::ShaderStages::FRAGMENT;
-    let camera = group(&[entry(
-        0,
-        vs,
-        w::BindingType::Buffer {
-            ty: w::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-    )]);
-    let image = group(&[
-        entry(
-            0,
-            fs,
-            w::BindingType::Texture {
-                sample_type: w::TextureSampleType::Float { filterable: true },
-                view_dimension: w::TextureViewDimension::D2,
-                multisampled: false,
-            },
-        ),
-        entry(
-            1,
-            fs,
-            w::BindingType::Sampler(w::SamplerBindingType::Filtering),
-        ),
-    ]);
-    device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-        label: Some("geometry"),
-        bind_group_layouts: &[Some(&camera), Some(&image)],
-        ..Default::default()
-    })
-}
-
-fn geometry_pipeline(
-    device: &w::Device,
-    cache: Option<&w::PipelineCache>,
-    layout: &w::PipelineLayout,
-    shader: &w::ShaderModule,
-    fragment: &str,
-    target: Option<w::TextureFormat>,
-    compare: w::CompareFunction,
-) -> w::RenderPipeline {
-    let targets = target.map(|f| [Some(f.into())]);
-    device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some(fragment),
-            layout: Some(layout),
-            vertex: w::VertexState {
-                module: shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-            buffers: &[
-                Some(w::VertexBufferLayout {
-                    array_stride: size_of::<Vertex>() as u64,
-                    step_mode: w::VertexStepMode::Vertex,
-                    attributes: &w::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
-                }),
-                Some(w::VertexBufferLayout {
-                    array_stride: size_of::<glam::Mat4>() as u64,
-                    step_mode: w::VertexStepMode::Instance,
-                    attributes: &w::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4],
-                }),
-            ],
-            },
-            fragment: Some(w::FragmentState {
-                module: shader,
-                entry_point: Some(fragment),
-            targets: targets.as_ref().map_or(&[][..], |t| t.as_slice()),
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(w::DepthStencilState {
-                format: w::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(compare),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-                cache,
-            })
-}
+use rayweft_render_device_api::geometry::{geometry_layout, geometry_pipeline, shader};
 
 pub struct Preview {
-    layout: w::PipelineLayout,
-    shader: w::ShaderModule,
     pipeline: w::RenderPipeline,
     camera: w::Buffer,
     group: w::BindGroup,
@@ -255,7 +156,7 @@ impl Preview {
         format: w::TextureFormat,
     ) -> Self {
         let device = pipelines.device();
-        let shader = device.create_shader_module(w::include_wgsl!("preview.wgsl"));
+        let shader = shader(device, include_str!("preview.wgsl"));
         let layout = geometry_layout(device);
         let pipeline = pipelines.build(|device, cache| {
             geometry_pipeline(
@@ -299,8 +200,6 @@ impl Preview {
             &[255; 4],
         );
         Self {
-            layout,
-            shader,
             sampler,
             white,
             pipeline,

@@ -14,13 +14,16 @@ pub struct ToolPanel {
     pub fullscreen: bool,
     pub frame_args: Option<(rayweft_view::camera::Orbit, [u32; 2])>,
     pub export_hdr: bool,
+    pub export_svg: bool,
+    pub svg_message: Option<String>,
+    pub svg_busy: bool,
     pub hdr_ready: bool,
     pub message: Option<String>,
     pub selection: rayweft_view::preview::outline::Style,
     pub visible: bool,
 }
 impl ToolPanel {
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn show(&mut self, ui: &mut egui::Ui, status: &mut rayweft_status_overlay::Overlay) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.strong("光纬 · 标准视角");
             ui.horizontal_wrapped(|ui| {
@@ -33,6 +36,7 @@ impl ToolPanel {
             if ui.button("切换全屏").clicked() {
                 self.fullscreen = true;
             }
+            status.controls(ui);
             ui.separator();
             ui.strong("当前视口出图");
             if let Some(args) = &self.frame_args
@@ -57,15 +61,16 @@ impl ToolPanel {
                 ui.label(message);
             }
             ui.separator();
-            ui.strong("选中模型描边");
-            let s = &mut self.selection;
-            ui.add(Slider::new(&mut s.contour, 0.0..=3.0).text("轮廓宽度").suffix(" px"));
-            ui.add(Slider::new(&mut s.contour_opacity, 0.0..=1.0).text("轮廓强度"));
-            ui.add(Slider::new(&mut s.crease, 0.0..=3.0).text("折棱宽度").suffix(" px"));
-            ui.add(Slider::new(&mut s.crease_opacity, 0.0..=1.0).text("折棱强度"));
-            ui.add(Slider::new(&mut s.angle, 5.0..=90.0).text("最小折角").suffix("°"));
-            ui.small("宽度设为 0 即关闭该层。描边不会写入出图。");
-            if ui.button("恢复描边默认值").clicked() { *s = Default::default(); }
+            self.selection.controls(ui);
+            #[cfg(windows)]
+            {
+                ui.separator();
+                if ui.add_enabled(!self.svg_busy, egui::Button::new("导出选区七视图 SVG…")).clicked() {
+                    self.export_svg = true;
+                }
+                ui.small("前后左右、顶底和等轴测，同一比例。仅计算选区内几何遮挡，沿用最小折角。");
+                if let Some(message) = &self.svg_message { ui.label(message); }
+            }
         });
     }
 }
@@ -263,10 +268,14 @@ impl Panel {
         color: &wgpu::TextureView,
         _sky: Option<&Lighting>,
         material_ready: bool,
+        mut overlay: Option<(&mut rayweft_status_overlay::Overlay, rayweft_status_overlay::Activity)>,
     ) {
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();
         let output = ctx.run_ui(raw, |root| {
+            if let Some((ref mut status, activity)) = overlay {
+                status.paint(root.ctx(), activity);
+            }
             if !self.tasks.is_empty() {
                 egui::Area::new("model-progress".into())
                     .anchor(egui::Align2::CENTER_BOTTOM, [0., -24.])

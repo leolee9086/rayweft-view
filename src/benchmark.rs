@@ -1,4 +1,5 @@
 //! Frame intervals measured at presentation submission, including swapchain pacing.
+pub mod selection;
 use std::time::{Duration, Instant};
 /// 仅在独立验收模式计量。私有提交量不是物理驻留量，更不代表 GPU 显存。
 #[cfg(windows)]

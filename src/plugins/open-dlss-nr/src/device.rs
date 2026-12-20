@@ -112,6 +112,7 @@ pub fn open(
     adapter: &wgpu::Adapter,
     desc: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<(wgpu::Device, wgpu::Queue)> {
+    let desc = &rayweft_render_device_api::shared_desktop(desc);
     let f = desc.required_features;
     ensure!(adapter.features().contains(f), "设备缺少请求的 wgpu 特性");
     ensure!(

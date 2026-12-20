@@ -17,7 +17,16 @@ pub fn open(work: Workload, factory: Option<Factory>, ready: impl FnOnce(&Gpu)) 
         Workload::Trace => PipelineMode::SceneIndependent,
         Workload::Raster => PipelineMode::OnDemand,
     };
-    pollster::block_on(Gpu::new_async_with_factory(options, factory, ready))
+    let factory = factory.unwrap_or(native);
+    pollster::block_on(Gpu::new_async_with_factory(options, Some(factory), ready))
+}
+
+fn native(
+    adapter: &wgpu::Adapter,
+    desc: &wgpu::DeviceDescriptor<'_>,
+) -> Result<(wgpu::Device, wgpu::Queue)> {
+    let desc = rayweft_render_device_api::shared_desktop(desc);
+    Ok(pollster::block_on(adapter.request_device(&desc))?)
 }
 
 // 插件只依赖 wgpu 和设备接口。所有权留在 ThreeRT，后台线程只克隆设备级句柄。

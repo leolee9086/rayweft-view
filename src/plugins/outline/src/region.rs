@@ -1,18 +1,17 @@
-//! 小选区只启动覆盖它的工作组。深度图、采样网格和相机仍使用完整视口坐标。
-use crate::scene::{
-    Geometry, Node,
-    bounds::{Bounds, Box3},
-};
-use bevy_ecs::prelude::{Entity, Mut, World};
-use glam::{Mat4, UVec2, Vec2, Vec4};
-use std::collections::HashSet;
+//! 采样网格始终锁定在全视口。局部附件仅改变整数原点，不重算投影。
+use glam::{Mat4, UVec2, Vec2, Vec3, Vec4};
+#[derive(Clone, Copy)]
+pub struct Box3 {
+    pub min: Vec3,
+    pub max: Vec3,
+}
 
 // 给 CPU 端的包围盒更新设置上限，避免密集装配每次移动都二次遍历选中实例。
-const MAX_BOXES: usize = 256;
+pub const MAX_BOXES: usize = 256;
 const GROUP: u32 = 8;
 
 #[derive(Default)]
-pub(super) struct Footprint {
+pub struct Footprint {
     boxes: Vec<(Box3, Mat4)>,
     stale: bool,
 }
@@ -23,27 +22,21 @@ impl Footprint {
         self.stale = true;
     }
 
-    pub fn refresh(&mut self, world: &mut World, ids: &HashSet<Entity>) {
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+    pub fn refresh(&mut self, n: usize, fill: impl FnOnce(&mut Vec<(Box3, Mat4)>)) {
         if !self.stale {
             return;
         }
         self.stale = false;
         self.boxes.clear();
-        if ids.is_empty() || ids.len() > MAX_BOXES {
+        if n == 0 || n > MAX_BOXES {
             return;
         }
-        world.init_resource::<Bounds>();
-        world.resource_scope(|w, mut cache: Mut<Bounds>| {
-            for &id in ids {
-                let Some(node) = w.get::<Node>(id) else { break };
-                let Some(bounds) = w.get::<Geometry>(id).and_then(|g| cache.get(g)) else {
-                    break;
-                };
-                self.boxes.push((bounds, node.global));
-            }
-        });
+        fill(&mut self.boxes);
         // 一个失效实体也不能导致其他已提交至 GPU 的几何被局部矩形漏掉。
-        if self.boxes.len() != ids.len() {
+        if self.boxes.len() != n {
             self.boxes.clear();
         }
     }
@@ -84,7 +77,7 @@ impl Footprint {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub(super) struct Region {
+pub struct Region {
     pub origin: [u32; 2],
     pub size: [u32; 2],
 }

@@ -4,21 +4,8 @@ use crate::scene::{Document, Geometry, Node, Primitive};
 use anyhow::{Result, ensure};
 use bevy_ecs::entity::Entity;
 use glam::{Mat4, Vec3};
-use std::{collections::HashMap, ops::Range, sync::Arc};
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct Vertex {
-    pub position: [f32; 3],
-    pub color: [f32; 3],
-    pub uv: [f32; 2],
-}
-#[derive(Clone, Debug)]
-pub struct Batch {
-    pub indices: Range<u32>,
-    pub instances: Range<u32>,
-    pub image: Option<usize>,
-}
+use std::{collections::HashMap, sync::Arc};
+pub use rayweft_render_device_api::geometry::{Batch, Vertex};
 pub struct RasterData {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,

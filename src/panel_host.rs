@@ -270,8 +270,11 @@ fn specs() -> Vec<Spec> {
                 && let Some(p) = &mut v.panel
             {
                 let selection = p.tools.selection;
-                p.tools.show(ui);
-                if selection != p.tools.selection || p.tools.fullscreen || p.tools.direction.is_some() || p.tools.export_hdr {
+                let old_status = v.overlay.enabled();
+                p.tools.show(ui, &mut v.overlay);
+                if old_status != v.overlay.enabled() || selection != p.tools.selection
+                    || p.tools.fullscreen || p.tools.direction.is_some()
+                    || p.tools.export_hdr || p.tools.export_svg {
                     v.window.request_redraw();
                 }
             }

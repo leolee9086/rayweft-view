@@ -40,6 +40,7 @@ pub struct Viewport {
     enhancement_document: Option<u64>,
     enhancement_failure: Option<Arc<str>>,
     pub panel: Option<crate::panel::Panel>,
+    pub overlay: rayweft_status_overlay::Overlay,
     pub window: Arc<Window>,
     pub(crate) adapter: w::Adapter,
     pub(crate) instance: w::Instance,
@@ -93,7 +94,10 @@ fn publish_light<T>(
 }
 
 impl Viewport {
-    pub fn new(window: Arc<Window>, gpu: Graphics) -> Result<Self> {
+    pub fn new(
+        window: Arc<Window>, gpu: Graphics, overlay: rayweft_status_overlay::Overlay,
+        layer: rayweft_outline::Layer,
+    ) -> Result<Self> {
         let started = std::time::Instant::now();
         let device = gpu.pipelines.device();
         anyhow::ensure!(
@@ -128,6 +132,7 @@ impl Viewport {
         );
         Ok(Self {
             panel: None,
+            overlay,
             shot: None,
             window,
             adapter: gpu.adapter.clone(),
@@ -153,7 +158,7 @@ impl Viewport {
             surface,
             config,
             preview,
-            outline: Default::default(),
+            outline: outline::Outline::new(layer),
             depth,
             meshes: vec![],
         })
@@ -313,6 +318,7 @@ impl Viewport {
         anyhow::ensure!(self.shot.is_none(), "正在出图");
         anyhow::ensure!(!rt || !self.raster_only(), "单体模型没有逐节点光追绑定");
         anyhow::ensure!(!rt || self.trace.is_some(), "光追尚不可用");
+        if !rt { self.park_trace()?; }
         self.enabled = rt;
         self.invalidate();
         let mode = if rt { "RT" } else { "Preview" };
@@ -386,9 +392,21 @@ impl Viewport {
     pub fn preparing_enhancement(&self) -> bool {
         self.enhancement.as_ref().is_some_and(|p| p.pending())
     }
+    // 不因失焦或被其它窗口盖住而释放，避免两个可见视图来回切换时反复分配。
+    fn park_trace(&mut self) -> Result<()> {
+        if self.shot.is_some() { return Ok(()); }
+        if let Some(trace) = self.trace.as_mut().or(self.detached.as_mut()) {
+            trace.park_targets()?;
+            self.samples = 0;
+            if let Some(pass) = &mut self.enhancement { pass.suspend(); }
+        }
+        Ok(())
+    }
     pub fn resize(&mut self) {
         let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
+        if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
+            self.outline.release();
+            if let Err(err) = self.park_trace() { eprintln!("释放最小化窗口的帧资源失败：{err:#}"); }
             return;
         }
         if size.width != self.config.width || size.height != self.config.height {
@@ -555,6 +573,7 @@ impl Viewport {
         }
         self.trace = Some(t);
         self.reconcile_model();
+        if !self.enabled || self.window.is_minimized() == Some(true) { self.park_trace()?; }
         Ok(())
     }
     pub fn prepare_mesh(&self, data: &RasterData) -> Result<Mesh> {
@@ -569,6 +588,7 @@ impl Viewport {
         self.dirty.clear();
         self.window.request_redraw();
     }
+    pub fn outline_bytes(&self) -> u64 { self.outline.bytes() }
     pub(super) fn sync_selection(
         &mut self,
         document: u64,
@@ -578,6 +598,10 @@ impl Viewport {
         let Some(panel) = &self.panel else {
             return;
         };
+        if !panel.tools.selection.enabled() || self.shot.is_some() {
+            self.outline.release();
+            return;
+        }
         let roots = panel.transform.outline_roots(trees.selected(world));
         self.outline
             .sync(document, trees, world, roots, &self.meshes);
@@ -636,6 +660,7 @@ impl Viewport {
         let color = target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if let Some(trace) = self.trace.as_ref().filter(|_| self.enabled) {
+            anyhow::ensure!(!trace.parked(), "请恢复视口并等待光追首帧");
             anyhow::ensure!(self.presenter.has_frame(), "wait for first RT frame");
             self.presenter.draw(
                 &self.device,
@@ -672,6 +697,7 @@ impl Viewport {
                 &color,
                 sky,
                 inspector && self.trace.is_some(),
+                None,
             );
             encoder = self.device.create_command_encoder(&Default::default());
         }
@@ -679,7 +705,7 @@ impl Viewport {
     }
     fn acquire(&mut self) -> Result<Option<w::SurfaceTexture>> {
         let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
+        if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
             return Ok(None);
         }
         match self.surface.get_current_texture() {
@@ -729,7 +755,7 @@ impl Viewport {
         }
         self.queue.submit([encoder.finish()]);
         if let Some(panel) = &mut self.panel {
-            panel.paint(&self.window, &self.device, &self.queue, &color, None, false);
+            panel.paint(&self.window, &self.device, &self.queue, &color, None, false, None);
         }
         self.window.pre_present_notify();
         self.queue.present(frame);
@@ -958,6 +984,14 @@ impl Viewport {
             }
             self.queue.submit([encoder.finish()]);
         }
+        use rayweft_status_overlay::Activity;
+        let activity = if !self.enabled || self.trace.is_none() {
+            Activity::OnDemand
+        } else if self.settled() {
+            Activity::Settled
+        } else {
+            Activity::Continuous
+        };
         if let Some(panel) = &mut self.panel {
             panel.tools.hdr_ready = self.enabled && self.trace.is_some();
             panel.tools.frame_args = Some((*camera, [self.config.width, self.config.height]));
@@ -968,10 +1002,12 @@ impl Viewport {
                 &color,
                 sky,
                 inspector && self.trace.is_some(),
+                Some((&mut self.overlay, activity)),
             );
         }
         self.window.pre_present_notify();
         self.queue.present(frame);
+        self.overlay.presented(activity);
         Ok(true)
     }
 }

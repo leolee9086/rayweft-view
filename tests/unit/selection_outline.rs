@@ -5,43 +5,7 @@ use crate::{
     scene::{Geometry, Node},
 };
 use glam::{Mat4, Vec3};
-
-#[test]
-fn partition_covers_each_instance_once_per_material() {
-    let batches = [
-        Batch {
-            indices: 0..3,
-            instances: 2..10,
-            image: None,
-        },
-        Batch {
-            indices: 3..6,
-            instances: 2..10,
-            image: Some(4),
-        },
-        Batch {
-            indices: 6..9,
-            instances: 10..11,
-            image: None,
-        },
-    ];
-    let selected = vec![6, 3, 5, 9, 1, 10];
-    let p = Partition::new(&batches, selected.clone());
-    assert_eq!(p.front.len(), 7);
-    for src in &batches {
-        for i in src.instances.clone() {
-            let has = |part: &[Batch]| {
-                part.iter()
-                    .filter(|b| {
-                        b.indices == src.indices && b.image == src.image && b.instances.contains(&i)
-                    })
-                    .count()
-            };
-            let take = usize::from(selected.contains(&i));
-            assert_eq!((has(&p.front), has(&p.rest)), (take, 1 - take));
-        }
-    }
-}
+use rayweft_outline::Region;
 
 fn node(parent: Option<Entity>, source_index: usize, global: Mat4) -> Node {
     Node {
@@ -66,13 +30,13 @@ fn nested_selection_deduplicates_and_invalidates_only_the_changed_layer() {
     let mut o = Outline::default();
     o.sync(1, &Trees, &mut w, [root, a, b].into_iter(), &[]);
     assert_eq!(o.selected, HashSet::from([a, b]));
-    o.dirty = Dirty::default();
-    o.sync(1, &Trees, &mut w, [root, a, b].into_iter(), &[]);
-    assert_eq!(o.dirty, Dirty::default());
-    o.moved(b);
-    assert!(o.dirty.front && !o.dirty.rest);
+    assert!(!o.footprint.stale());
     o.moved(c);
-    assert_eq!(o.dirty, Dirty::BOTH);
+    assert!(!o.footprint.stale());
+    o.moved(b);
+    assert!(o.footprint.stale());
+    o.sync(1, &Trees, &mut w, [root, a, b].into_iter(), &[]);
+    assert!(!o.footprint.stale());
     o.sync(1, &Trees, &mut w, [a, b, c].into_iter(), &[]);
     assert_eq!(o.selected, HashSet::from([a, b, c]));
     w.despawn(a);
@@ -99,7 +63,6 @@ fn sample_geometry() -> Geometry {
 
 #[test]
 fn projected_region_tracks_motion_and_does_not_clip_uncertain_boxes() {
-    use region::Region;
     let mut w = World::new();
     let g = sample_geometry();
     let a = w.spawn((node(None, 0, Mat4::IDENTITY), g.clone())).id();
@@ -162,7 +125,7 @@ fn projected_region_contains_sampled_points_after_mirror_and_world_offset() {
             o.moved(id);
             o.sync(1, &Trees, &mut w, [id].into_iter(), &[]);
             let r = o.footprint.project(vp, size);
-            assert_ne!(r, region::Region::full(size));
+            assert_ne!(r, Region::full(size));
             for p in &w.get::<Geometry>(id).unwrap().0[0].positions {
                 let n = vp.project_point3(m.transform_point3(Vec3::from(*p)));
                 let pixel = [(n.x + 1.) * 494.5, (1. - n.y) * 260.5];
@@ -318,6 +281,10 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
                 ms.push(now.elapsed().as_secs_f64() * 1000. / 8.);
             }
             ms.sort_by(f64::total_cmp);
+            eprintln!("outline_bytes {size:?} {kind}: {}", outline.bytes());
+            let pixels = u64::from(size[0]) * u64::from(size[1]);
+            if kind == "dense" { assert_eq!(outline.bytes(), pixels * 36); }
+            else { assert!(outline.bytes() < pixels * 26); }
             eprintln!(
                 "selection {size:?} {kind}: median={:.3} ms/frame batches={ms:.3?}",
                 ms[2]

@@ -25,6 +25,7 @@ fn fullscreen(window: &Window) {
 mod browser;
 mod ies_drop;
 mod export;
+mod selection_svg;
 use rayweft_albedo_drop::{DropPlugin, ImageDrop};
 use rayweft_material_api::{Edit as MaterialEdit, Materials};
 use rayweft_material_panel::{PanelClient, PanelPlugin};
@@ -145,6 +146,9 @@ photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
     importer: Arc<Importers>,
     catalog: Arc<Catalog>,
     tools: Arc<ViewTools>,
+    overlays: Arc<rayweft_status_overlay::Overlays>,
+    outlines: Arc<rayweft_outline::Outlines>,
+    svg_slots: Arc<tokio::sync::Semaphore>,
     photography: Arc<photography::Photography>,
     materials: MaterialServices,
     window: Option<Arc<Window>>,
@@ -180,6 +184,7 @@ photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
     motion_pending: bool,
     frozen: Option<image::RgbaImage>,
     benchmark: Option<benchmark::OrbitRun>,
+    motion_bench: Option<benchmark::selection::MotionRun>,
     input:input::Input,
     navigation:automation::navigation::Navigation,
     clock:automation::navigation::Clock,
@@ -600,8 +605,9 @@ self.sync_tree();self.sync_windows(el);
         }
         match el.create_window(
             window_group::attributes("Rayweft View · 拖入模型或打开文件")
-                .with_active(!self.smoke)
-                .with_inner_size(if self.benchmark.is_some() {
+                .with_active(!self.smoke && self.motion_bench.is_none())
+                .with_resizable(self.motion_bench.is_none())
+                .with_inner_size(if self.benchmark.is_some() || self.motion_bench.is_some() {
                     winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
                 } else {
                     LogicalSize::new(1100., 720.).into()
@@ -801,7 +807,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                     .window
                     .clone()
                     .context("window missing")
-                    .and_then(|w| Viewport::new(w, gpu));
+                    .and_then(|w| Viewport::new(w, gpu, self.overlays.for_window(), self.outlines.layer()));
                 match view {
                     Ok(mut v) => {
                         if self.lighting.is_some() {
@@ -1445,6 +1451,12 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                 return;
                             }
                             #[cfg(windows)]
+                            if std::mem::take(&mut panel.tools.export_svg) {
+                                let document = model.id;
+                                self.save_svg_dialog(document);
+                                return;
+                            }
+                            #[cfg(windows)]
                             if std::mem::take(&mut panel.tools.export_hdr)
                                 && let Some(trace) = view.trace.as_ref().filter(|_| view.enabled)
                             {
@@ -1510,6 +1522,15 @@ self.windows.refresh("tools");
                             };
                             view.window
                                 .set_title(&format!("{} · {status}", model.title));
+                        }
+                        if let Some(bench) = &mut self.motion_bench {
+                            if self.rt_frames == 0 || self.remaining > 0 { return; }
+                            match bench.tick(model, view, &self.trees, &self.gizmos) {
+                                Ok(true) => { self.frames = self.rt_frames; el.exit(); }
+                                Ok(false) => {}
+                                Err(err) => self.fail(el, err),
+                            }
+                            return;
                         }
                         if let Some(bench) = &mut self.benchmark {
                             if self.rt_frames == 0 {
@@ -1619,6 +1640,8 @@ fn run(
     let importer = ctx.try_service::<Importers>()?;
     let catalog = ctx.try_service::<Catalog>()?;
     let tools = ctx.try_service::<ViewTools>()?;
+    let overlays = ctx.try_service::<rayweft_status_overlay::Overlays>()?;
+    let outlines = ctx.try_service::<rayweft_outline::Outlines>()?;
     let photography = ctx.try_service::<photography::Photography>()?;
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
@@ -1710,6 +1733,7 @@ fn run(
     }
 
     let bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-rt"));
+    let motion_bench = first.as_deref() == Some(std::ffi::OsStr::new("--bench-selection"));
     let audit_fixed_frames = if first.as_deref() == Some(std::ffi::OsStr::new("--audit-fixed-rt")) {
         let count = args
             .next()
@@ -1739,6 +1763,7 @@ fn run(
         || idle_test
         || stress
         || bench
+        || motion_bench
         || first.as_deref() == Some(std::ffi::OsStr::new("--smoke-rt"));
     let export_preview = first.as_deref() == Some(std::ffi::OsStr::new("--export-preview"));
     let smoke = rt_smoke || first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
@@ -1859,6 +1884,9 @@ photometry:ctx.try_service()?,
         importer,
         catalog,
         tools,
+        overlays,
+        outlines,
+        svg_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         photography,
         materials,
         window: None,
@@ -1894,6 +1922,7 @@ photometry:ctx.try_service()?,
         motion_pending: false,
         frozen: None,
         benchmark: bench.then(benchmark::OrbitRun::default),
+        motion_bench: motion_bench.then(benchmark::selection::MotionRun::default),
         input:input::Input::new(ctx.try_service()?),
         navigation:Default::default(),clock:Default::default(),
         capture: false,
@@ -2123,6 +2152,12 @@ fn main() -> Result<(), BoxError> {
     let status_plugin =
         runtime.block_on(ctx.spawn(PreparedPlugin::from_input(status::StatusPlugin, ())))?;
     let views = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ViewToolsPlugin, ())))?;
+    let overlays = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
+        rayweft_status_overlay::StatusOverlayPlugin, (),
+    )))?;
+    let outlines = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
+        rayweft_outline::OutlinePlugin, (),
+    )))?;
     let photos = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
         photography::PhotographyPlugin,
         (),
@@ -2180,6 +2215,8 @@ fn main() -> Result<(), BoxError> {
     }
     runtime.block_on(plugin.dispose())?;
     runtime.block_on(photos.dispose())?;
+    runtime.block_on(outlines.dispose())?;
+    runtime.block_on(overlays.dispose())?;
     runtime.block_on(views.dispose())?;
     runtime.block_on(status_plugin.dispose())?;
     if let Some(h) = drop_plugin {

@@ -3490,12 +3490,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "rayweft-outline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cordis-rs",
+ "egui",
+ "glam 0.30.10",
+ "rayweft-render-device-api",
+ "roxmltree",
+ "tempfile",
+ "wgpu",
+]
+
+[[package]]
 name = "rayweft-render-device-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "cordis-rs",
  "wgpu",
+]
+
+[[package]]
+name = "rayweft-status-overlay"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "egui",
 ]
 
 [[package]]
@@ -3507,7 +3531,7 @@ dependencies = [
 
 [[package]]
 name = "rayweft-view"
-version = "0.1.0-alpha.102"
+version = "0.1.0-alpha.103"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3537,7 +3561,9 @@ dependencies = [
  "rayweft-material-api",
  "rayweft-material-panel",
  "rayweft-open-dlss-nr",
+ "rayweft-outline",
  "rayweft-render-device-api",
+ "rayweft-status-overlay",
  "rayweft-ui",
  "rfd",
  "roxmltree",

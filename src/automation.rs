@@ -232,6 +232,15 @@ let o=&mut app.outliner;if let Some(open)=p.open{o.open=open;}Ok(Output::Json(js
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct OverlaySwitch { enabled: bool }
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SelectionSvg {
+    document: u64,
+    path: std::path::PathBuf,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct RenderMode {
     document: u64,
     rt: bool,
@@ -251,6 +260,37 @@ ensure!(p.path.is_absolute(),"请使用绝对路径");let path=p.path.clone();le
 h.ask(move|app|Ok(Output::Json(app.insert_ies(p.document,p.path,profile,p.position.into())?))).await}})
 }
 fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    bus.register(ctx, "viewer_export_selection_svg",
+        "导出当前选中模型及子层级的七视图 SVG（绝对新路径，不覆写；只计算几何遮挡）",
+        SHARED, move |args: SelectionSvg| {
+            let h = h.clone();
+            async move {
+                let SelectionSvg { document, path } = args;
+                ensure!(path.is_absolute(), "请使用绝对路径");
+                let snapshot = h.ask(move |app| app.svg_selection(document)).await?;
+                let target = path.clone();
+                let report = tokio::task::spawn_blocking(move || snapshot.write(&target)).await??;
+                Ok(Output::Json(json!({
+                    "document":document, "path":path, "views":7,
+                    "triangles":report.triangles, "segments":report.segments
+                })))
+            }
+        })?;
+    let h = host.clone();
+    bus.register(ctx, "viewer_status_overlay", "显示或隐藏主视口的帧率读数", SHARED, move |args: OverlaySwitch| {
+        let h = h.clone();
+        async move { h.ask(move |app| {
+            let view = app.view.as_mut().context("等待主视口")?;
+            ensure!(view.panel.is_some(), "当前没有视口界面");
+            if view.overlay.enabled() != args.enabled {
+                view.overlay.set_enabled(args.enabled);
+                view.window.request_redraw();
+                app.windows.refresh("tools");
+            }
+            Ok(Output::Json(json!({"enabled":args.enabled})))
+        }).await }
+    })?;
     let h = host.clone();
     bus.register_local(
         ctx,
@@ -300,6 +340,12 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             "loading":app.loading,"document":app.active.as_ref().map(|m|m.id),
             "rt":view.is_some_and(|v|v.enabled&&v.trace.is_some()),
 "raster_only":view.is_some_and(|v|v.raster_only()),
+            "rt_parked": view.and_then(|v| v.trace.as_ref().or(v.detached.as_ref())).is_some_and(|t| t.parked()),
+            "outline_texture_bytes": view.map(|v| v.outline_bytes()),
+            "status_overlay": view.map(|v| json!({
+                "enabled": v.overlay.enabled(), "fps": v.overlay.fps(),
+                "presented": v.overlay.count(), "settled": v.enabled && v.trace.is_some() && v.settled()
+            })),
             "samples":view.map(|v|v.samples),"size":size.map(|s|[s.width,s.height]),"panel":state
         })))
     }).await

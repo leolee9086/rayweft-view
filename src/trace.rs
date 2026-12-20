@@ -175,6 +175,7 @@ pub struct Trace {
     pub core: LiveCore,
     pub world: World,
     size: [u32; 2],
+    parked: bool,
     pose: (Vec3, Quat),
 }
 
@@ -578,6 +579,7 @@ impl Trace {
             core,
             world,
             size,
+            parked: false,
             pose: (camera.eye(), camera.rotation()),
         })
     }
@@ -1028,10 +1030,21 @@ impl Trace {
         }
         Ok((staged.updated, rebuilt))
     }
+    /// 多开时仅保留场景、加速结构和管线。缩小的是逐像素的历史/工作集，
+    /// 不是文档画幅或实时质量；恢复后先按实际尺寸重建，再进行第一次采样。
+    pub fn park_targets(&mut self) -> Result<()> {
+        if !self.parked {
+            self.core.resize(1, 1)?;
+            self.parked = true;
+        }
+        Ok(())
+    }
+    pub fn parked(&self) -> bool { self.parked }
     pub fn update(&mut self, camera: Orbit, size: [u32; 2]) -> Result<()> {
-        if self.size != size {
+        if self.parked || self.size != size {
             self.core.resize(size[0], size[1])?;
             self.size = size;
+            self.parked = false;
         }
         let pose = (camera.eye(), camera.rotation());
         let lens = self.world.scene_camera().context("缺少当前相机")?;
@@ -1068,6 +1081,7 @@ impl Trace {
     }
     /// 保存当前实时重建的线性 HDR，不混入菜单、显示映射或神经增强结果。
     pub fn save_live_hdr(&self, path: &Path) -> Result<()> {
+        ensure!(!self.parked, "光追已休眠，恢复视口后再导出");
         let pixels = self.core.read_hdr()?;
         anyhow::ensure!(pixels.iter().all(|v| v.is_finite()), "光追帧存在非有限值");
         let img = image::Rgb32FImage::from_raw(self.size[0], self.size[1], pixels)
@@ -1080,6 +1094,7 @@ impl Trace {
         Ok(())
     }
     pub fn snapshot(&self) -> Result<image::RgbaImage> {
+        ensure!(!self.parked, "光追已休眠，恢复视口后再截图");
         let mut pixels = self.core.read_bgra()?;
         for p in pixels.as_chunks_mut::<4>().0 {
             p.swap(0, 2);

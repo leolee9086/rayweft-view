@@ -7,6 +7,7 @@ struct Params {
     offset: f32, focal: f32, cosine: f32, scale: f32,
     width: vec2f, alpha: vec2f,
     origin: vec2f,
+    view: vec2f, has_blockers: f32,
 }
 @group(0) @binding(3) var<uniform> style: Params;
 @group(0) @binding(4) var coverage: texture_storage_2d<rgba8unorm, write>;
@@ -16,6 +17,8 @@ const SIDE = 24u;
 const N = SIDE * SIDE;
 var<workgroup> depth: array<vec2f, N>;
 var<workgroup> ink: array<atomic<u32>, 2u*16u*16u>;
+var<workgroup> visible: atomic<u32>;
+
 
 // q=1/w 在投影平面上是线性函数。斜率已除以当前 q，焦距以子像素计。
 // 求出朝向相机的平面法线，不依赖绕序、顶点法线或导入的切线。
@@ -82,29 +85,38 @@ fn resolve(@builtin(local_invocation_index) id: u32,
            @builtin(local_invocation_id) lane: vec3u,
            @builtin(workgroup_id) group: vec3u,
            @builtin(global_invocation_id) gid: vec3u) {
-    let size = vec2i(textureDimensions(front));
+    let size = vec2i(style.view*style.scale);
     let scale = u32(style.scale);
     let side = scale*12u;
     let offset = vec2u(style.origin);
     let origin = (vec2i(offset + group.xy*8u) - vec2i(2))*i32(scale);
     // WGSL 保证工作组变量为零初始值，无需单独清空 ink。
+    var any_visible = false;
     for (var i=id; i<side*side; i+=64u) {
         let p = origin + vec2i(vec2u(i%side,i/side));
         let uv = clamp(p,vec2i(0),size-1);
-        depth[i] = vec2f(textureLoad(front,uv,0),textureLoad(blockers,uv,0));
+        let z = textureLoad(front,uv,0);
+        var blocker = 0.0;
+        if style.has_blockers > 0.0 { blocker = textureLoad(blockers,uv,0); }
+        depth[i] = vec2f(z,blocker);
+        any_visible = any_visible || z > blocker;
     }
+    if any_visible { atomicStore(&visible, 1u); }
+    let pixel = offset + gid.xy;
+    // 只有可见样本相邻的交点才可能落笔；空块也要清除上一帧覆盖率。
     workgroupBarrier();
-    for (var i=id; i<side*side; i+=64u) {
-        let local = vec2i(vec2u(i%side,i/side));
-        let p = origin + local;
-        // 视口边界不是模型边界。
-        if all(p >= vec2i(0)) && all(p < size) {
-            if local.x+1<i32(side) && p.x+1<size.x { cross_edge(i,i+1u,p,vec2i(1,0),local,size); }
-            if local.y+1<i32(side) && p.y+1<size.y { cross_edge(i,i+side,p,vec2i(0,1),local,size); }
+    if atomicLoad(&visible) != 0u {
+        for (var i=id; i<side*side; i+=64u) {
+            let local = vec2i(vec2u(i%side,i/side));
+            let p = origin + local;
+            // 视口边界不是模型边界。
+            if all(p >= vec2i(0)) && all(p < size) {
+                if local.x+1<i32(side) && p.x+1<size.x { cross_edge(i,i+1u,p,vec2i(1,0),local,size); }
+                if local.y+1<i32(side) && p.y+1<size.y { cross_edge(i,i+side,p,vec2i(0,1),local,size); }
+            }
         }
     }
     workgroupBarrier();
-    let pixel = offset + gid.xy;
     if any(pixel >= textureDimensions(coverage)) { return; }
     let base = lane.xy*scale;
     var alpha = vec2f(0.0);

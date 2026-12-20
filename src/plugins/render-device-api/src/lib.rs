@@ -1,8 +1,17 @@
 //! 设备协商只发生在创建渲染器之前，逐帧执行不经过 Cordis。
+pub mod geometry;
 use anyhow::Result;
 use wgpu::{Adapter, Device, DeviceDescriptor, Queue};
 
 pub type Factory = fn(&Adapter, &DeviceDescriptor<'_>) -> Result<(Device, Queue)>;
+
+/// 每个进程各有设备及独立内存池。减小池的分配粒度，不改变纹理格式或设备特性。
+pub fn shared_desktop<'a>(desc: &DeviceDescriptor<'a>) -> DeviceDescriptor<'a> {
+    DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..desc.clone()
+    }
+}
 
 /// 宿主为一次创建提供缓存，批次析构时由宿主统一写回。
 pub trait PipelineBatch {

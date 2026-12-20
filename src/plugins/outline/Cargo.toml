@@ -1,0 +1,19 @@
+[package]
+name = "rayweft-outline"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+cordis-rs = "0.11"
+egui = "0.36"
+glam = "0.30"
+bytemuck = "1"
+wgpu = "30"
+rayweft-render-device-api = { path = "../render-device-api" }
+anyhow = "1"
+tempfile = "3"
+
+[dev-dependencies]
+roxmltree = "0.21"
