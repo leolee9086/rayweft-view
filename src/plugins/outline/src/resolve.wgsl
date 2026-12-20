@@ -4,10 +4,10 @@
 @group(0) @binding(1) var blockers: texture_depth_2d;
 @group(0) @binding(2) var plane: texture_2d<f32>;
 struct Params {
-    padding: f32, focal: f32, cosine: f32, scale: f32,
+    origin: vec2f, end: vec2f, // 与 symbol.wgsl 共用当前有效矩形（右、下开区间）
+    focal: f32, cosine: f32, scale: f32, has_blockers: f32,
     width: vec2f, alpha: vec2f,
-    origin: vec2f,
-    view: vec2f, has_blockers: f32,
+    view: vec2f,
 }
 @group(0) @binding(3) var<uniform> style: Params;
 @group(0) @binding(4) var coverage: texture_storage_2d<rgba8unorm, write>;
@@ -16,7 +16,8 @@ struct Params {
 const SIDE = 24u;
 const N = SIDE * SIDE;
 var<workgroup> depth: array<vec2f, N>;
-var<workgroup> ink: array<atomic<u32>, 2u*16u*16u>;
+// 前两路按面板原宽落笔，后两路用同一交点和深度另算细笔，不能靠调透明度冒充收细。
+var<workgroup> ink: array<atomic<u32>, 4u*16u*16u>;
 var<workgroup> visible: atomic<u32>;
 
 
@@ -25,6 +26,25 @@ var<workgroup> visible: atomic<u32>;
 fn normal(s: vec2f, p: vec2i, size: vec2i) -> vec3f {
     let x = vec2f(p) + 0.5 - vec2f(size)*0.5;
     return normalize(vec3f(s * style.focal, 1.0 - dot(x,s)));
+}
+
+fn coverage_at(d: f32, radius: f32) -> f32 {
+    return clamp(radius + 0.5 - d, 0.0, min(1.0, 2.0*radius));
+}
+
+// 只对外形/开口量负空间。在跨边方向上找下一次有面的采样，超过三像素就
+// 不再区分。必须读选中层而非遮挡层（遮挡者不能改变孔径），也不能只看本组。
+// 有效投影之外没有选中几何；遇到视口或附件边界则视为开放，不虚构封口。
+fn opening(p: vec2i, step: vec2i) -> f32 {
+    let size = vec2i(textureDimensions(front));
+    for (var k = 1; k < 3*i32(style.scale); k++) {
+        let at = p + step*k;
+        if any(at < vec2i(0)) || any(at >= size) { break; }
+        if textureLoad(front,at,0) > 0.0 {
+            return smoothstep(1.25,2.75,f32(k)/style.scale);
+        }
+    }
+    return 1.0;
 }
 
 fn cross_edge(i: u32, j: u32, p: vec2i, step: vec2i, local: vec2i, size: vec2i) {
@@ -59,7 +79,15 @@ fn cross_edge(i: u32, j: u32, p: vec2i, step: vec2i, local: vec2i, size: vec2i) 
     // 无论重复几次，atomicMax 都保留同层的并集，避免高密网格把线画粗。
     let layer = select(0u,1u,crease);
     let r = 0.5*style.width[layer]*style.scale;
-    if r <= 0.0 { return; }
+    if r <= 0.0 || style.alpha[layer] <= 0.0 { return; }
+    // 单侧有面的是外形或开口，两侧有面但深度不连续的是内部遮挡。
+    // 一个像素里可有多个角色相交；各自收细后再取并集，优先保住外形。
+    var width = select(0.64,0.50,crease);
+    if min(a.x,b.x) == 0.0 {
+        let forward = a.x > 0.0;
+        width = 0.84*opening(select(p,p+step,forward), select(-step,step,forward));
+    }
+    let fine = min(r, 0.5*width*style.scale);
     let reach = r+0.5;
     let s = i32(style.scale);
     let at = vec2f(local) + t*vec2f(step);
@@ -73,9 +101,12 @@ fn cross_edge(i: u32, j: u32, p: vec2i, step: vec2i, local: vec2i, size: vec2i) 
             // 笔触越过轮廓时仍然逐子样本检查遮挡层，不能把选区透印到前景。
             let d = depth[u32(y*12*s+x)];
             if d.y >= select(owner.x,d.x,d.x>0.0) { continue; }
-            let opacity = min(min(reach-sqrt(d2),1.0),2.0*r);
-            let index = u32((y-2*s)*8*s+x-2*s);
-            atomicMax(&ink[2u*index+layer],bitcast<u32>(opacity));
+            let distance_px = sqrt(d2);
+            let index = u32((y-2*s)*8*s+x-2*s)*4u + layer;
+            atomicMax(&ink[index],bitcast<u32>(coverage_at(distance_px,r)));
+            if fine > 0.0 && distance_px < fine+0.5 {
+                atomicMax(&ink[index+2u],bitcast<u32>(coverage_at(distance_px,fine)));
+            }
         }
     }
 }
@@ -119,14 +150,15 @@ fn resolve(@builtin(local_invocation_index) id: u32,
     workgroupBarrier();
     if any(pixel >= textureDimensions(coverage)) { return; }
     let base = lane.xy*scale;
-    var alpha = vec2f(0.0);
+    var alpha = vec4f(0.0);
     for (var y=0u; y<scale; y++) {
         for (var x=0u; x<scale; x++) {
             let sub = base + vec2u(x,y);
-            let i = 2u*(sub.x+sub.y*8u*scale);
-            let a = vec2u(atomicLoad(&ink[i]),atomicLoad(&ink[i+1u]));
-            alpha += bitcast<vec2f>(a);
+            let i = 4u*(sub.x+sub.y*8u*scale);
+            let a = vec4u(atomicLoad(&ink[i]),atomicLoad(&ink[i+1u]),
+                          atomicLoad(&ink[i+2u]),atomicLoad(&ink[i+3u]));
+            alpha += bitcast<vec4f>(a);
         }
     }
-    textureStore(coverage,vec2i(pixel),vec4f(style.alpha*alpha/(style.scale*style.scale),0.0,0.0));
+    textureStore(coverage,vec2i(pixel),style.alpha.xyxy*alpha/(style.scale*style.scale));
 }

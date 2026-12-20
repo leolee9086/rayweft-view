@@ -12,6 +12,8 @@ pub(super) struct Renderer {
     planes: w::RenderPipeline,
     blockers: w::RenderPipeline,
     resolve: w::ComputePipeline,
+    simplify: w::RenderPipeline,
+    linear: w::Sampler,
     blend: w::RenderPipeline,
     camera: w::Buffer,
     params: w::Buffer,
@@ -29,6 +31,8 @@ struct Images {
     rest: Option<w::TextureView>,
     slopes: w::TextureView,
     resolve: w::BindGroup,
+    simplify: w::BindGroup,
+    mask: w::TextureView,
     blend: w::BindGroup,
 }
 
@@ -74,17 +78,24 @@ fn tile(view: [u32; 2], region: Region, previous: Option<Region>) -> Region {
 fn image_bytes(size: [u32; 2], scale: u32, blockers: bool) -> u64 {
     u64::from(size[0])
         * u64::from(size[1])
-        * u64::from(4 + scale * scale * if blockers { 12 } else { 8 })
+        // 常规/细芯候选 RGBA8，加静帧只读的最终覆盖 RG8。
+        * u64::from(6 + scale * scale * if blockers { 12 } else { 8 })
 }
 
 impl Renderer {
     pub(super) fn new(pipelines: &Pipelines, format: w::TextureFormat) -> Self {
         let d = pipelines.device();
         let solve = d.create_shader_module(w::include_wgsl!("resolve.wgsl"));
+        let detail = d.create_shader_module(w::include_wgsl!("symbol.wgsl"));
+        let linear = d.create_sampler(&w::SamplerDescriptor {
+            mag_filter: w::FilterMode::Linear,
+            min_filter: w::FilterMode::Linear,
+            ..Default::default()
+        });
         let compose = d.create_shader_module(w::include_wgsl!("blend.wgsl"));
         let layout = geometry_layout(d);
         let shader = shader(d, include_str!("planes.wgsl"));
-        let (planes, blockers, resolve, blend) = pipelines.build(|d, cache| {
+        let (planes, blockers, resolve, simplify, blend) = pipelines.build(|d, cache| {
             let raster = |fs, target| {
                 geometry_pipeline(
                     d,
@@ -95,6 +106,33 @@ impl Renderer {
                     target,
                     w::CompareFunction::Greater,
                 )
+            };
+            let screen = |label, module, fragment, format, blend| {
+                d.create_render_pipeline(&w::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: None,
+                    vertex: w::VertexState {
+                        module: &compose,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(w::FragmentState {
+                        module,
+                        entry_point: Some(fragment),
+                        compilation_options: Default::default(),
+                        targets: &[Some(w::ColorTargetState {
+                            format,
+                            blend,
+                            write_mask: w::ColorWrites::COLOR,
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache,
+                })
             };
             (
                 raster("plane", Some(w::TextureFormat::Rg16Float)),
@@ -107,31 +145,20 @@ impl Renderer {
                     compilation_options: Default::default(),
                     cache,
                 }),
-                d.create_render_pipeline(&w::RenderPipelineDescriptor {
-                    label: Some("selection: composite"),
-                    layout: None,
-                    vertex: w::VertexState {
-                        module: &compose,
-                        entry_point: Some("vs"),
-                        buffers: &[],
-                        compilation_options: Default::default(),
-                    },
-                    fragment: Some(w::FragmentState {
-                        module: &compose,
-                        entry_point: Some("fs"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(w::ColorTargetState {
-                            format,
-                            blend: Some(w::BlendState::ALPHA_BLENDING),
-                            write_mask: w::ColorWrites::COLOR,
-                        })],
-                    }),
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    multiview_mask: None,
-                    cache,
-                }),
+                screen(
+                    "selection: simplify",
+                    &detail,
+                    "simplify",
+                    w::TextureFormat::Rg8Unorm,
+                    None,
+                ),
+                screen(
+                    "selection: composite",
+                    &compose,
+                    "fs",
+                    format,
+                    Some(w::BlendState::ALPHA_BLENDING),
+                ),
             )
         });
         let uniform = |size| {
@@ -157,6 +184,8 @@ impl Renderer {
             planes,
             blockers,
             resolve,
+            simplify,
+            linear,
             blend,
             camera,
             params,
@@ -196,12 +225,13 @@ impl Renderer {
         let rest =
             blockers.then(|| tex("occluder z", w::TextureFormat::Depth32Float, scale, render));
         let slopes = tex("selected dq", w::TextureFormat::Rg16Float, scale, render);
-        let mask = tex(
-            "stroke coverage",
+        let strokes = tex(
+            "visible strokes",
             w::TextureFormat::Rgba8Unorm,
             1,
             w::TextureUsages::STORAGE_BINDING,
         );
+        let mask = tex("stroke coverage", w::TextureFormat::Rg8Unorm, 1, render);
         let bind = |layout: &w::BindGroupLayout, entries: &[w::BindGroupEntry]| {
             d.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("selection images"),
@@ -213,17 +243,29 @@ impl Renderer {
             binding,
             resource: w::BindingResource::TextureView(texture),
         };
+        let params = |binding| w::BindGroupEntry {
+            binding,
+            resource: self.params.as_entire_binding(),
+        };
         let resolve = bind(
             &self.resolve.get_bind_group_layout(0),
             &[
                 view(0, &front),
                 view(1, rest.as_ref().unwrap_or(&front)),
                 view(2, &slopes),
+                params(3),
+                view(4, &strokes),
+            ],
+        );
+        let simplify = bind(
+            &self.simplify.get_bind_group_layout(0),
+            &[
+                view(0, &strokes),
                 w::BindGroupEntry {
-                    binding: 3,
-                    resource: self.params.as_entire_binding(),
+                    binding: 1,
+                    resource: w::BindingResource::Sampler(&self.linear),
                 },
-                view(4, &mask),
+                params(2),
             ],
         );
         let blend = bind(&self.blend.get_bind_group_layout(0), &[view(0, &mask)]);
@@ -237,6 +279,8 @@ impl Renderer {
             rest,
             slopes,
             resolve,
+            simplify,
+            mask,
             blend,
         }
     }
@@ -285,20 +329,21 @@ impl Renderer {
             let scale = im.scale as f32;
             let focal = 0.5 * size[1] as f32 * scale * projection.y_axis.y;
             let params = [
-                0., // 与 WGSL 的 16 字节对齐布局保持一致。
+                // 前四个数供交点与分级共用，防止平移后读到上次工作窗的残线。
+                region.origin[0] as f32,
+                region.origin[1] as f32,
+                (region.origin[0] + region.size[0]) as f32,
+                (region.origin[1] + region.size[1]) as f32,
                 focal,
                 style.angle.to_radians().cos(),
                 scale,
+                if blockers { 1. } else { 0. },
                 style.contour.clamp(0., 3.),
                 style.crease.clamp(0., 3.),
                 style.contour_opacity,
                 style.crease_opacity,
-                im.region.origin[0] as f32,
-                im.region.origin[1] as f32,
                 size[0] as f32,
                 size[1] as f32,
-                if blockers { 1. } else { 0. },
-                0.,
                 0.,
                 0.,
             ];
@@ -378,26 +423,55 @@ impl Renderer {
             pass.set_pipeline(&self.resolve);
             pass.set_bind_group(0, &im.resolve, &[]);
             pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            drop(pass);
+            // 笔触跨工作组统计；硬件在独立通道间保证读取的都是这次完整写入的交点。
+            screen_pass(
+                encoder,
+                &im.mask,
+                im.region,
+                &self.simplify,
+                &im.simplify,
+                w::LoadOp::Clear(w::Color::TRANSPARENT),
+            );
         }
-        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("selection overlay"),
-            color_attachments: &[Some(w::RenderPassColorAttachment {
-                view: color,
-                depth_slice: None,
-                resolve_target: None,
-                ops: w::Operations {
-                    load: w::LoadOp::Load,
-                    store: w::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        let [x, y] = im.region.origin;
-        pass.set_scissor_rect(x, y, width, height);
-        pass.set_pipeline(&self.blend);
-        pass.set_bind_group(0, &im.blend, &[]);
-        pass.draw(0..3, 0..1);
+        screen_pass(
+            encoder,
+            color,
+            im.region,
+            &self.blend,
+            &im.blend,
+            w::LoadOp::Load,
+        );
     }
+}
+
+fn screen_pass(
+    encoder: &mut w::CommandEncoder,
+    color: &w::TextureView,
+    region: Region,
+    pipeline: &w::RenderPipeline,
+    inputs: &w::BindGroup,
+    load: w::LoadOp<w::Color>,
+) {
+    let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+        label: Some("selection screen"),
+        color_attachments: &[Some(w::RenderPassColorAttachment {
+            view: color,
+            depth_slice: None,
+            resolve_target: None,
+            ops: w::Operations {
+                load,
+                store: w::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+    let [x, y] = region.origin;
+    let [width, height] = region.size;
+    pass.set_scissor_rect(x, y, width, height);
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, inputs, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]
@@ -423,7 +497,8 @@ mod tests {
             last = Some(t);
         }
         assert!(changes < 90);
-        assert_eq!(image_bytes([3840, 2160], 2, false), 3840 * 2160 * 36);
-        assert_eq!(image_bytes([1920, 1080], 2, true), 1920 * 1080 * 52);
+        assert_eq!(image_bytes([3840, 2160], 2, false), 3840 * 2160 * 38);
+        assert_eq!(image_bytes([1920, 1080], 2, true), 1920 * 1080 * 54);
+        assert_eq!(image_bytes([5000, 3000], 1, true), 5000 * 3000 * 18);
     }
 }
