@@ -17,7 +17,9 @@ const SIDE = 24u;
 const N = SIDE * SIDE;
 var<workgroup> depth: array<vec2f, N>;
 // 前两路按面板原宽落笔，后两路用同一交点和深度另算细笔，不能靠调透明度冒充收细。
-var<workgroup> ink: array<atomic<u32>, 4u*16u*16u>;
+// 分成四个连续平面，同一层相邻子像素落到相邻的共享内存字。
+const LAYER = 16u * 16u;
+var<workgroup> ink: array<atomic<u32>, 4u*LAYER>;
 var<workgroup> visible: atomic<u32>;
 
 
@@ -80,6 +82,13 @@ fn cross_edge(i: u32, j: u32, p: vec2i, step: vec2i, local: vec2i, size: vec2i) 
     let layer = select(0u,1u,crease);
     let r = 0.5*style.width[layer]*style.scale;
     if r <= 0.0 || style.alpha[layer] <= 0.0 { return; }
+    let reach = r+0.5;
+    let s = i32(style.scale);
+    let at = vec2f(local) + t*vec2f(step);
+    let lo = max(vec2i(2*s),vec2i(ceil(at-reach)));
+    let hi = min(vec2i(10*s-1),vec2i(floor(at+reach)));
+    // 邻组也会遇到保护带里的交点；只有笔触实际落入本组时才需要探开口。
+    if any(lo > hi) { return; }
     // 单侧有面的是外形或开口，两侧有面但深度不连续的是内部遮挡。
     // 一个像素里可有多个角色相交；各自收细后再取并集，优先保住外形。
     var width = select(0.64,0.50,crease);
@@ -88,24 +97,21 @@ fn cross_edge(i: u32, j: u32, p: vec2i, step: vec2i, local: vec2i, size: vec2i) 
         width = 0.84*opening(select(p,p+step,forward), select(-step,step,forward));
     }
     let fine = min(r, 0.5*width*style.scale);
-    let reach = r+0.5;
-    let s = i32(style.scale);
-    let at = vec2f(local) + t*vec2f(step);
-    let lo = max(vec2i(2*s),vec2i(ceil(at-reach)));
-    let hi = min(vec2i(10*s-1),vec2i(floor(at+reach)));
     for (var y=lo.y; y<=hi.y; y++) {
         for (var x=lo.x; x<=hi.x; x++) {
             let v = vec2f(vec2i(x,y))-at;
             let d2 = dot(v,v);
             if d2 >= reach*reach { continue; }
             // 笔触越过轮廓时仍然逐子样本检查遮挡层，不能把选区透印到前景。
-            let d = depth[u32(y*12*s+x)];
-            if d.y >= select(owner.x,d.x,d.x>0.0) { continue; }
+            if style.has_blockers > 0.0 {
+                let d = depth[u32(y*12*s+x)];
+                if d.y >= select(owner.x,d.x,d.x>0.0) { continue; }
+            }
             let distance_px = sqrt(d2);
-            let index = u32((y-2*s)*8*s+x-2*s)*4u + layer;
+            let index = u32((y-2*s)*8*s+x-2*s) + layer*LAYER;
             atomicMax(&ink[index],bitcast<u32>(coverage_at(distance_px,r)));
             if fine > 0.0 && distance_px < fine+0.5 {
-                atomicMax(&ink[index+2u],bitcast<u32>(coverage_at(distance_px,fine)));
+                atomicMax(&ink[index+2u*LAYER],bitcast<u32>(coverage_at(distance_px,fine)));
             }
         }
     }
@@ -154,9 +160,9 @@ fn resolve(@builtin(local_invocation_index) id: u32,
     for (var y=0u; y<scale; y++) {
         for (var x=0u; x<scale; x++) {
             let sub = base + vec2u(x,y);
-            let i = 4u*(sub.x+sub.y*8u*scale);
-            let a = vec4u(atomicLoad(&ink[i]),atomicLoad(&ink[i+1u]),
-                          atomicLoad(&ink[i+2u]),atomicLoad(&ink[i+3u]));
+            let i = sub.x+sub.y*8u*scale;
+            let a = vec4u(atomicLoad(&ink[i]),atomicLoad(&ink[i+LAYER]),
+                          atomicLoad(&ink[i+2u*LAYER]),atomicLoad(&ink[i+3u*LAYER]));
             alpha += bitcast<vec4f>(a);
         }
     }
