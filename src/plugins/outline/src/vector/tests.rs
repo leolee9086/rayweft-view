@@ -138,3 +138,55 @@ fn invalid_or_empty_selection_never_publishes_a_partial_file() {
     );
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
+
+#[test]
+fn shallow_facets_only_emit_their_projected_silhouette() {
+    // 单个钝折面：正视时两翼落在公共边两侧；从侧面看则同侧，
+    // 此时即便小于折角阈值，脊线也是最外侧的投影轮廓。
+    let verts = [[0., -1., 0.1], [0., 1., 0.1], [-1., 0., 0.], [1., 0., 0.]];
+    for mirror in [1., -1.] {
+        let mesh = Mesh::build(
+            [Part {
+                world: Mat4::from_scale(Vec3::new(mirror, 1., 1.)),
+                positions: &verts,
+                indices: &[0, 1, 2, 0, 1, 3],
+            }],
+            35.,
+        )
+        .unwrap();
+        let sheet = Sheet::new(&mesh);
+        let count = |i: usize| VIEWS[i].draw(&mesh, &sheet, &mut Vec::new()).unwrap();
+        assert_eq!(count(0), 4, "平缓面内部出现折棱");
+        assert_eq!(count(1), 4);
+        assert_eq!(count(2), 3, "侧投影轮廓缺边");
+        assert_eq!(count(6), 4);
+        assert_eq!(count(3), 3);
+    }
+}
+
+#[test]
+fn open_half_drum_does_not_draw_internal_ribs() {
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for i in 0..=60 {
+        let (x, z) = ((i as f32 - 30.) * std::f32::consts::PI / 60.).sin_cos();
+        positions.extend([[x, -1., z], [x, 1., z]]);
+        if i > 0 {
+            let a = (i - 1) * 2;
+            indices.extend([a, a + 1, a + 3, a, a + 3, a + 2]);
+        }
+    }
+    let mesh = Mesh::build(
+        [Part {
+            world: Mat4::IDENTITY,
+            positions: &positions,
+            indices: &indices,
+        }],
+        35.,
+    )
+    .unwrap();
+    let sheet = Sheet::new(&mesh);
+    for i in 0..4 {
+        assert_eq!(VIEWS[i].draw(&mesh, &sheet, &mut Vec::new()).unwrap(), 4);
+    }
+}

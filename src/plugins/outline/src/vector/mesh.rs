@@ -24,7 +24,8 @@ impl Edge {
         let [a, b] = self.ends.map(|i| projected[i as usize].truncate());
         let [x, y] = sides.map(|i| (b - a).perp_dot(projected[i as usize].truncate() - a));
         // 对面两个顶点投影在同侧，说明此处是视图的轮廓而非内部细分线。
-        x * y <= 0.
+        // 一个面恰好侧对相机时也交给精确消隐；无需依赖面片绕序。
+        x * y >= 0.
     }
 }
 
