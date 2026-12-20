@@ -1,5 +1,10 @@
 # 增强成片：分块过渡与测量（Alpha 88）
 
+> 历史实验记录，不是当前操作说明。统一成片后，显示增强不能导出线性 HDR。
+> 该插件没有可交换的跨块时域历史和整幅注意力，当前不接受其分页请求。
+> 必须选择受支持的画幅，或明确关闭增强、看过原生预览后重新出图。
+> 现行路径及验收见 [成片归属与实窗对照](render-results.md)。
+
 ## 使用范围
 
 摄影面板选择「增强插件末帧」并启用视口增强。超过 4194304 像素或单边超过 4096 像素时，按每块 768×768 的核心区域独立渲染。只在拼接增强成片时使用下面的过渡；常规路径均值、OIDN、无窗口 HDR/AOV 和单窗预览不走此步骤。
@@ -39,21 +44,10 @@ OpenDLSS-NR 现在从 ThreeRT 的深度和反应区标记识别未命中的背�
 
 同机位修正后，在三个竖向和两个横向无几何区域抽测，切线平均绝对差和跨带各通道均值差均为 0。取切线前 32 至后 96 像素的条带，两端各取 16 像素，沿切线每 4 个像素采样。平坦背景采样为 RGB (55,63,76)，前景两个采样点仍是 (255,99,81) 和 (197,242,162)。这不意味着有纹理的天空、自动曝光变化或玻璃边界也应为常量。
 
-复验完整主包（使用已有本地模型，需 Python、NumPy、Pillow、OpenEXR）：
+## 当前版本回归
+
+使用真实模型与待测包中的增强插件，先验证增强视口确实推理成功，再验证跨块任务明确失败且没有写出替代文件。历史过渡实现及其专用测试已删除。
 
 ```powershell
-python tools/check_enhanced_tiles.py --exe <解压目录>/rayweft-view.exe --output target/新成片.png
+python tools/check_enhanced_tiles.py --exe <解压目录>/rayweft-view.exe --output target/不该出现的成片.png
 ```
-
-## 回归
-
-- 默认文件测试走 PNG 和 EXR 的实际写出、重开。六块、三像素尾列、四窗交点、黑底与单像素棋盘用于检验错位、边缘串色和暗边。
-- 录制测试使用相同的显示解码、过渡和 PNG 量化函数。已有录制时只读取文件，不重新推理。运行位置为仓库根目录：
-
-```powershell
-cargo test --release --locked --bin rayweft-view photo_tiles::overlap
-$env:RAYWEFT_NR_TILE_FRAMES = (Resolve-Path target/tile110/global113.bgra).Path
-cargo test --release --locked --bin rayweft-view recorded_nr_seam -- --ignored --nocapture
-```
-
-录制文件不随包分发。若需新录制，使用已安装运行库与模型的 `open_nr_device` 硬件测试，启用 `RAYWEFT_NR_TILE_REPLAY`，并把 `RAYWEFT_NR_REPLAY` 设为尚不存在的输出文件。布局为 A/B/A 三组，每组四帧、无文件头、每帧 960×960 BGRA8。
