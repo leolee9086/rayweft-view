@@ -133,9 +133,8 @@ pub trait Raster {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Camera {
     pub view: glam::Mat4,
-    pub fov: f32,
-    pub near: f32,
-    pub far: f32,
+    /// 与宿主预览共用反向无限远透视，深度严格正比于 1/w。
+    pub projection: glam::Mat4,
 }
 pub struct Scene<'a> {
     pub pipelines: &'a Pipelines,

@@ -71,3 +71,25 @@ fn frames_all_corners() {
         }
     }
 }
+
+#[test]
+fn pivot_is_not_a_clipping_plane() {
+    // 不改变任何光线，仅移动导航中心；斜板贯穿原来的近端和远端。
+    let orbit = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.5);
+    let at = |distance| {
+        orbit
+            .with_pose(Vec3::ZERO, Quat::IDENTITY, distance)
+            .unwrap()
+    };
+    let matrix = at(4.).matrix(1.5);
+    for dist in [0.02, 8., 15000.] {
+        assert_eq!(at(dist).matrix(1.5), matrix);
+    }
+    let mut previous = 1.;
+    for depth in [0.0001, 0.01, 3., 8., 1e6] {
+        let p = matrix.project_point3(Vec3::new(0.2, 0.1, -1.) * depth);
+        assert!(p.z > 0. && p.z < previous, "{p:?}");
+        previous = p.z;
+    }
+    assert!(matrix.project_point3(Vec3::Z).z < 0.);
+}

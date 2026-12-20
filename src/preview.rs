@@ -166,7 +166,7 @@ impl Preview {
                 &shader,
                 "fs",
                 Some(format),
-                w::CompareFunction::Less,
+                w::CompareFunction::Greater,
             )
         });
         let camera = device.create_buffer(&w::BufferDescriptor {
@@ -358,7 +358,7 @@ impl Preview {
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(w::Operations {
-                    load: w::LoadOp::Clear(1.),
+                    load: w::LoadOp::Clear(0.),
                     store: w::StoreOp::Discard,
                 }),
                 stencil_ops: None,

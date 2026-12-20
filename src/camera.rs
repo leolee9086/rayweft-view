@@ -149,16 +149,15 @@ impl Orbit {
             self.vertical_fov
         )
     }
-    pub fn planes(&self) -> (f32, f32) {
-        (
-            (self.distance - self.radius * 1.5).max(self.radius * 0.0001),
-            self.distance + self.radius * 4.,
-        )
+    /// 世界单位为米。反向浮点深度在远处仍保留相对精度，无须跟随轨道中心
+    /// 重估裁面。主射线也只跳过眼前 10 微米，避免把身后的几何投到眼前。
+    pub const NEAR: f32 = 1e-5;
+
+    pub fn projection(&self, aspect: f32) -> Mat4 {
+        Mat4::perspective_infinite_reverse_rh(self.vertical_fov.to_radians(), aspect, Self::NEAR)
     }
     pub fn matrix(&self, aspect: f32) -> Mat4 {
-        let (near, far) = self.planes();
-        Mat4::perspective_rh(self.vertical_fov.to_radians(), aspect, near, far)
-            * Mat4::from_rotation_translation(self.rotation(), self.eye()).inverse()
+        self.projection(aspect) * self.world_matrix().inverse()
     }
     pub fn rotate(&mut self, dx: f32, dy: f32) {
         if let Some((_, q)) = &mut self.pose {

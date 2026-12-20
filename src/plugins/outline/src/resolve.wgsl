@@ -4,7 +4,7 @@
 @group(0) @binding(1) var blockers: texture_depth_2d;
 @group(0) @binding(2) var plane: texture_2d<f32>;
 struct Params {
-    offset: f32, focal: f32, cosine: f32, scale: f32,
+    padding: f32, focal: f32, cosine: f32, scale: f32,
     width: vec2f, alpha: vec2f,
     origin: vec2f,
     view: vec2f, has_blockers: f32,
@@ -36,7 +36,7 @@ fn cross_edge(i: u32, j: u32, p: vec2i, step: vec2i, local: vec2i, size: vec2i) 
     if min(a.x,b.x) > 0.0 {
         let sa = textureLoad(plane,p,0).rg / 2048.0;
         let sb = textureLoad(plane,p+step,0).rg / 2048.0;
-        let q = vec2f(a.x,b.x) + style.offset;
+        let q = vec2f(a.x,b.x);
         let da = q.x * dot(sa,vec2f(step));
         let db = q.y * dot(sb,vec2f(step));
         let delta = b.x - a.x;

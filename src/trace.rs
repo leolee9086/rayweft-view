@@ -420,10 +420,11 @@ fn studio(
 ) -> Result<(World, Vec<(u32,Distribution)>)> {
     let mut world = World::default();
     let mut lights = Vec::new();
-    // 相机移动沿用同一套投影，近远面预留给缩放。
-    let (_, far) = camera.planes();
+    // 主射线采用与光栅、选区一致的前向近面。描述符要求有限 far，
+    // ThreeRT 主射线没有远裁面，使用引擎的无穷距离哨值。
     let lens = from_value(
-        json!({"near":far*0.00001,"far":far*100.,"fov":camera.vertical_fov(),"exposure":{"mode":"manual","ev100":0}}),
+        json!({"near": Orbit::NEAR, "far": 3.0e38_f32, "fov": camera.vertical_fov(),
+               "exposure":{"mode":"manual","ev100":0}}),
     )?;
     world.set_object(
         CAMERA,

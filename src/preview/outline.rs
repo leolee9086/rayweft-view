@@ -148,7 +148,7 @@ impl Outline {
         self.layer.active(style)
     }
     pub fn draw(&mut self, scene: Scene, encoder: &mut w::CommandEncoder, color: &w::TextureView) {
-        let (near, far) = scene.camera.planes();
+        let aspect = scene.size[0] as f32 / scene.size[1] as f32;
         let raster = Raster(scene.preview, scene.meshes);
         self.layer.draw(
             rayweft_outline::Scene {
@@ -159,10 +159,8 @@ impl Outline {
                 size: scene.size,
                 style: scene.style,
                 camera: rayweft_outline::Camera {
-                    near,
-                    far,
+                    projection: scene.camera.projection(aspect),
                     view: scene.camera.world_matrix().inverse(),
-                    fov: scene.camera.vertical_fov().to_radians(),
                 },
             },
             &self.footprint,

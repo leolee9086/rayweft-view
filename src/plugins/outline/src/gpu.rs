@@ -259,15 +259,7 @@ impl Renderer {
         let resolve =
             dirty.front || dirty.rest || old.is_none_or(|im| im.style != Some(scene.style));
         if resolve {
-            // 反向 Z：深度在远处仍保留相对精度。还原仿射的 1/w 只需加回常量。
-            let super::Camera {
-                view,
-                near,
-                far,
-                fov,
-            } = scene.camera;
-            let projection =
-                glam::Mat4::perspective_rh(fov, size[0] as f32 / size[1] as f32, far, near);
+            let super::Camera { view, projection } = scene.camera;
             let vp = projection * view;
             let region = footprint.project(vp, size);
             if region.size[0] == 0 {
@@ -293,7 +285,7 @@ impl Renderer {
             let scale = im.scale as f32;
             let focal = 0.5 * size[1] as f32 * scale * projection.y_axis.y;
             let params = [
-                near / (far - near),
+                0., // 与 WGSL 的 16 字节对齐布局保持一致。
                 focal,
                 style.angle.to_radians().cos(),
                 scale,
