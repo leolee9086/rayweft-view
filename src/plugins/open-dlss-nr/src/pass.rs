@@ -73,10 +73,13 @@ pub unsafe fn check_interop(session: &Session, pipelines: &Pipelines, q: &w::Que
     Ok(())
 }
 pub fn new() -> Box<dyn FramePass> {
-    Box::new(Pass::default())
+    let mut pass = Box::<Pass>::default();
+    pass.probe = std::env::var("RAYWEFT_NR_INPUT_PROBE").as_deref() == Ok("1");
+    pass
 }
 #[derive(Default)]
 struct Pass {
+    probe: bool,
     // 会话持有纹理视图，必须先于纹理析构。
     session: Option<Session>,
     preparing: Option<Preparation>,
@@ -228,6 +231,7 @@ impl FramePass for Pass {
             .load(Ordering::Acquire)
             .then_some("首次启用：下载并校验模型（约 180 MiB）")
     }
+    fn input_only(&self) -> bool { self.probe }
     fn pending(&self) -> bool {
         self.preparing.is_some()
     }
@@ -257,7 +261,7 @@ impl FramePass for Pass {
             return Ok(());
         }
         self.ready = false;
-        if std::env::var("RAYWEFT_NR_INPUT_PROBE").as_deref() != Ok("1") {
+        if !self.probe {
             if let Some(job) = &self.preparing {
                 if !job.done.load(Ordering::Acquire) {
                     return Ok(());
