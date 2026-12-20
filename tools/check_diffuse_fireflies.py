@@ -15,7 +15,7 @@ from PIL import Image
 from scipy import ndimage as nd
 
 
-def fixture(root):
+def fixture(root, *, metal=False):
     scene = dict(asset={"version": "2.0"}, scene=0, scenes=[{"nodes": [0]}],
                  nodes=[dict(mesh=0)], meshes=[dict(primitives=[])],
                  extensionsUsed=["KHR_materials_transmission", "KHR_materials_emissive_strength"],
@@ -31,10 +31,10 @@ def fixture(root):
                                        count=len(a), min=a.min(0).tolist(), max=a.max(0).tolist()))
         return i
 
-    def surface(points, normals, rgb, roughness, **material):
+    def surface(points, normals, rgb, roughness, metalness=0, **material):
         m = len(scene["materials"])
         scene["materials"].append(dict(doubleSided=True, pbrMetallicRoughness=dict(
-            baseColorFactor=[*rgb, 1], metallicFactor=0, roughnessFactor=roughness), **material))
+            baseColorFactor=[*rgb, 1], metallicFactor=metalness, roughnessFactor=roughness), **material))
         scene["meshes"][0]["primitives"].append(dict(material=m, attributes=dict(
             POSITION=vec3(points), NORMAL=vec3(normals))))
 
@@ -58,6 +58,19 @@ def fixture(root):
     surface(panel(.44, .25, .82, .018), [(0, 0, -1)] * 6, [0, 0, 0], 1,
             emissiveFactor=[1, .7, .36],
             extensions={"KHR_materials_emissive_strength": {"emissiveStrength": 150}})
+    if metal:
+        # 解析抛光金属球，位于玻璃与小灯的左侧，反射环境并遮挡部分曲面。
+        # 两极合并为单一顶点方向，剔除退化三角形。
+        az, lat = np.meshgrid(np.linspace(0, 2*np.pi, 129), np.linspace(-np.pi/2, np.pi/2, 65))
+        unit = np.stack([np.cos(az)*np.cos(lat), np.sin(lat), np.sin(az)*np.cos(lat)], -1)
+        unit[0, :] = [0, -1, 0]
+        unit[-1, :] = [0, 1, 0]
+        unit[:, -1] = unit[:, 0]
+        ids = np.arange(az.size).reshape(az.shape)[:-1, :-1, None]
+        tri = unit.reshape(-1, 3)[ids + [0, 129, 130, 0, 130, 1]].reshape(-1, 3, 3)
+        a, b, c = tri.transpose(1, 0, 2)
+        n = tri[np.linalg.norm(np.cross(b-a, c-a), axis=1) > 0].reshape(-1, 3)
+        surface(n*.29 + [-.46, .08, .51], n, [.9, .7, .42], .15, metalness=1)
     scene["buffers"].append(dict(uri="fold.bin", byteLength=len(data)))
     (root / "fold.bin").write_bytes(data)
     path = root / "fold.gltf"
@@ -80,8 +93,10 @@ def render(exe, scene, name, frames, reference=False):
     assert meta["seed"] == seed and meta["frames"] == frames, meta
     f = "sample-mean.exr" if reference else "linear.exr"
     data = OpenEXR.File(str(out / f)).channels()["RGB"].pixels.astype(np.float32)
-    colour = np.asarray(Image.open(out / "display.png").convert("RGB"), dtype=np.float32)
     y = np.float32([.2126, .7152, .0722])
+    if reference:
+        return data @ y, None
+    colour = np.asarray(Image.open(out / "display.png").convert("RGB"), dtype=np.float32)
     return data @ y, colour @ y
 
 
