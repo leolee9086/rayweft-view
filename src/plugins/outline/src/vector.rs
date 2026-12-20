@@ -1,5 +1,6 @@
 //! 选区矢量稿只依赖 CPU 几何；正交视图采用相同比例，不读取帧缓冲或材质贴图。
 mod mesh;
+mod symbol;
 #[cfg(test)]
 mod tests;
 mod visibility;
@@ -11,6 +12,7 @@ use std::{
     io::{BufWriter, Write},
     path::Path,
 };
+use symbol::{PEN, Stroke};
 use visibility::Occluders;
 
 // 长度以选区最大轴长为 1，避免毫米构件和整座建筑采用同一世界空间容差。
@@ -95,29 +97,6 @@ fn point(p: DVec2) -> Point {
     (p * (SCALE * 10000.)).round().as_i64vec2().to_array()
 }
 
-// 将共线、相接或部分重叠的可见段合并。采用输出网格的整数直线键，
-// 例如窗扇叠在窗框上的短边不会在编辑器里变成两根重合的线。
-fn merge(strokes: &mut Vec<[Point; 2]>) {
-    let line = |[[a, b], [c, d]]: [Point; 2]| {
-        let (x, y) = (c - a, d - b);
-        let (mut m, mut n) = (x, y.abs());
-        while n != 0 {
-            (m, n) = (n, m % n);
-        }
-        let (x, y) = (x / m, y / m);
-        (x, y, x * b - y * a)
-    };
-    strokes.sort_unstable_by_key(|&s| (line(s), s));
-    strokes.dedup_by(|next, last| {
-        if next[0] <= last[1] && line(*next) == line(*last) {
-            last[1] = last[1].max(next[1]);
-            true
-        } else {
-            false
-        }
-    });
-}
-
 // 三视图的投影轴应互相对齐。按包围盒给每行/列留位置，不为薄件预留立方体的空白。
 struct Sheet {
     x: [u32; 4],
@@ -163,9 +142,9 @@ impl View {
         let mut depth = Occluders::new(&points, &mesh.faces);
         let mut strokes = Vec::new();
         for edge in &mesh.edges {
-            if !edge.candidate(&points) {
+            let Some(role) = edge.candidate(&points) else {
                 continue;
-            }
+            };
             let [a, b] = edge.ends.map(|i| points[i as usize]);
             if (a - b).truncate().length_squared() <= EPS * EPS {
                 continue;
@@ -174,22 +153,27 @@ impl View {
                 let to_page = |t| point(a.lerp(b, t).truncate());
                 let (p, q) = (to_page(start), to_page(end));
                 if p != q {
-                    strokes.push([p.min(q), p.max(q)]);
+                    strokes.push(Stroke::new(p, q, role));
                 }
             });
         }
         // 仅在输出精度下去重，不能提前舍入深度导致窄间隙消失。
+        symbol::resolve(&mut strokes, &depth);
         drop(depth);
-        merge(&mut strokes);
         let [col, row] = self.cell;
         writeln!(
             out,
             r#"  <g id="{}" transform="translate({} {})"><title>{}</title>"#,
             self.id, sheet.x[col], sheet.y[row], self.title
         )?;
-        for &[[a, b], [c, d]] in &strokes {
+        for stroke in &strokes {
+            let [[a, b], [c, d]] = stroke.ends;
             let [x, y, u, v] = [a, b, c, d].map(|i| i as f64 / 10000.);
-            writeln!(out, r#"    <path d="M{x:.4} {y:.4} L{u:.4} {v:.4}"/>"#)?;
+            write!(out, r#"    <path d="M{x:.4} {y:.4} L{u:.4} {v:.4}""#)?;
+            if stroke.width < PEN {
+                write!(out, r#" stroke-width="{:.3}""#, stroke.width)?;
+            }
+            writeln!(out, "/>")?;
         }
         writeln!(out, "  </g>")?;
         Ok(strokes.len())
@@ -221,7 +205,7 @@ impl super::Outlines {
         let sheet = Sheet::new(&mesh);
         writeln!(
             out,
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}" fill="none" stroke="#171b24" stroke-width="1.5" stroke-linecap="round">"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}" fill="none" stroke="#171b24" stroke-width="{PEN}" stroke-linecap="round">"##,
             sheet.width, sheet.height
         )?;
         let mut segments = 0;

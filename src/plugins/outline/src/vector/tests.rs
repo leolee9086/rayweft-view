@@ -96,7 +96,7 @@ fn joins_uv_seams_across_materials_and_applies_instance_transforms() {
 }
 #[test]
 fn shared_strokes_are_merged_but_a_hidden_gap_stays_open() {
-    let mut lines = vec![
+    let lines = [
         [[4, -4], [8, -8]],
         [[0, 0], [5, -5]],
         [[8, -8], [9, -9]],
@@ -105,7 +105,11 @@ fn shared_strokes_are_merged_but_a_hidden_gap_stays_open() {
         [[4, 1], [4, 7]],
         [[4, 2], [4, 9]],
     ];
-    merge(&mut lines);
+    let mut strokes = lines
+        .map(|[a, b]| Stroke::new(a, b, symbol::Role::Contour))
+        .to_vec();
+    symbol::merge(&mut strokes);
+    let lines = strokes.iter().map(|s| s.ends).collect::<Vec<_>>();
     assert_eq!(lines.len(), 4);
     assert!(lines.contains(&[[0, 0], [9, -9]]));
     assert!(lines.contains(&[[4, 1], [4, 9]]));
@@ -186,7 +190,7 @@ fn open_half_drum_does_not_draw_internal_ribs() {
     )
     .unwrap();
     let sheet = Sheet::new(&mesh);
-    for i in 0..4 {
-        assert_eq!(VIEWS[i].draw(&mesh, &sheet, &mut Vec::new()).unwrap(), 4);
+    for view in &VIEWS[..4] {
+        assert_eq!(view.draw(&mesh, &sheet, &mut Vec::new()).unwrap(), 4);
     }
 }

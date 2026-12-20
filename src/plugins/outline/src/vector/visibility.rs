@@ -129,6 +129,31 @@ impl<'a> Occluders<'a> {
             hidden: Vec::new(),
         }
     }
+    // 仅给已经过精确消隐的线标记语义。沿投影法线探测两侧是否都有选区面，
+    // 不用离散采样去截线，也不把三角形自身的反面当成背景。
+    pub fn backed(&self, p: glam::DVec2, delta: glam::DVec2) -> bool {
+        let Some(root) = self.nodes.len().checked_sub(1) else {
+            return false;
+        };
+        self.covers(root, p - delta) && self.covers(root, p + delta)
+    }
+
+    fn covers(&self, index: usize, p: glam::DVec2) -> bool {
+        let node = &self.nodes[index];
+        if p.cmplt(node.bounds.lo.truncate()).any() || p.cmpgt(node.bounds.hi.truncate()).any() {
+            return false;
+        }
+        match &node.branch {
+            Branch::Split(l, r) => self.covers(*l, p) || self.covers(*r, p),
+            Branch::Leaf(range) => self.faces[range.clone()].iter().any(|f| {
+                let [a, b, c] = f.corners.map(|i| self.points[i as usize].truncate());
+                let side = |a: glam::DVec2, b: glam::DVec2| (b - a).perp_dot(p - a);
+                let (x, y, z) = (side(a, b), side(b, c), side(c, a));
+                x.min(y).min(z) >= 0. || x.max(y).max(z) <= 0.
+            }),
+        }
+    }
+
     fn collect(&mut self, index: usize, edge: Bounds, p: DVec3, q: DVec3) {
         let node = &self.nodes[index];
         if !node.bounds.can_hide(edge) {

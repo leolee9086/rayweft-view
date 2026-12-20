@@ -12,20 +12,27 @@ pub(super) struct Mesh {
 
 pub(super) struct Edge {
     pub ends: [u32; 2],
-    // 只有浅折棱需要视角判断；边界和锐边始终交给消隐。
-    smooth: Option<[u32; 2]>,
+    // 开边和非流形边保守地按轮廓候选处理。双面边保留邻接，
+    // 同一条硬棱换个视角也可能成为物体轮廓。
+    sides: Option<[u32; 2]>,
+    sharp: bool,
 }
 
 impl Edge {
-    pub fn candidate(&self, projected: &[DVec3]) -> bool {
-        let Some(sides) = self.smooth else {
-            return true;
+    pub fn candidate(&self, projected: &[DVec3]) -> Option<super::symbol::Role> {
+        use super::symbol::Role;
+        let Some(sides) = self.sides else {
+            return Some(Role::Contour);
         };
         let [a, b] = self.ends.map(|i| projected[i as usize].truncate());
         let [x, y] = sides.map(|i| (b - a).perp_dot(projected[i as usize].truncate() - a));
         // 对面两个顶点投影在同侧，说明此处是视图的轮廓而非内部细分线。
         // 一个面恰好侧对相机时也交给精确消隐；无需依赖面片绕序。
-        x * y >= 0.
+        if x * y >= 0. {
+            Some(Role::Contour)
+        } else {
+            self.sharp.then_some(Role::Crease)
+        }
     }
 }
 
@@ -93,7 +100,8 @@ impl Mesh {
         let threshold = angle.to_radians().cos();
         for group in adj.chunk_by(|a, b| a[..2] == b[..2]) {
             let [u, v, w] = group[0];
-            let mut smooth = None;
+            let mut sides = None;
+            let mut sharp = false;
             if group.len() == 2 {
                 let t = group[1][2];
                 let a = points[u as usize];
@@ -104,13 +112,13 @@ impl Mesh {
                 if cosine >= 1. - 1e-12 {
                     continue;
                 }
-                if cosine > threshold + 1e-12 {
-                    smooth = Some([w, t]);
-                }
+                sides = Some([w, t]);
+                sharp = cosine <= threshold + 1e-12;
             }
             edges.push(Edge {
                 ends: [u, v],
-                smooth,
+                sides,
+                sharp,
             });
         }
         Ok(Self {
