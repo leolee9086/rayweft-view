@@ -283,8 +283,11 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
             ms.sort_by(f64::total_cmp);
             eprintln!("outline_bytes {size:?} {kind}: {}", outline.bytes());
             let pixels = u64::from(size[0]) * u64::from(size[1]);
-            if kind == "dense" { assert_eq!(outline.bytes(), pixels * 38); }
-            else { assert!(outline.bytes() < pixels * 27); }
+            if kind == "dense" {
+                assert_eq!(outline.bytes(), pixels * 38);
+            } else {
+                assert!(outline.bytes() < pixels * 27);
+            }
             eprintln!(
                 "selection {size:?} {kind}: median={:.3} ms/frame batches={ms:.3?}",
                 ms[2]
