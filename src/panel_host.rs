@@ -232,7 +232,7 @@ fn specs() -> Vec<Spec> {
                 && let Some(p) = &mut v.panel
             {
                 let prev = p.photo.paused;
-                p.photo.show(ui, p.tools.frame_args, p.tools.hdr_ready);
+                p.photo.show(ui, p.photo.view.or(p.tools.frame_args), p.photo.ready);
                 if prev != p.photo.paused
                     || p.photo.start
                     || p.photo.cancel
@@ -313,7 +313,10 @@ pub struct Host {
     photo: Option<(
         Option<(rayweft_view::camera::Orbit, [u32; 2])>,
         Option<(u64, u64)>,
+        Option<crate::render_session::PageProgress>,
         (usize, usize),
+        bool,
+        Option<crate::render_session::Stamp>,
         bool,
     )>,
 }
@@ -387,10 +390,13 @@ impl App {
                 }
             }
             let stamp = (
-                p.tools.frame_args,
+                p.photo.view.or(p.tools.frame_args),
                 p.photo.progress,
+                p.photo.page_progress,
                 p.photo.sequence,
                 p.photo.paused,
+                p.photo.displayed,
+                p.photo.ready,
             );
             if self.windows.photo != Some(stamp) {
                 self.windows.photo = Some(stamp);

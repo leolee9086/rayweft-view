@@ -1,8 +1,10 @@
-//! 摄像出图插件：共享当前场景的逐帧原生 Film，不重载资产、不从显示图反推 HDR。
-use crate::sample_film::SampleFilm;
+//! 摄像出图：只调度额外的采样工作并分发已发布的成片。
+mod writer;
+pub(crate) use writer::{Receipt,Writer};
+use crate::render_session::{RenderResult,RenderSession,Request,Stamp};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
-use rayweft_view::{camera::Orbit, trace::Trace, transforms::CameraEdit};
+use rayweft_view::{camera::Orbit,transforms::CameraEdit};
 use std::{convert::Infallible, path::PathBuf, sync::Arc};
 
 pub struct Photography;
@@ -30,39 +32,11 @@ pub struct Settings {
     pub seconds: u32,
     pub frames: u32,
     pub exr: bool,
-    pub ev: f32,
-    pub resolution: Option<[u32; 2]>,
-    pub denoise: bool,
-    pub device: crate::final_denoise::Device,
-    pub enhanced: bool,
-    pub bounces: u32,
-    pub fast: bool,
-    pub interfaces: bool,
-    pub transmission: u8,
+    pub resolution: Option<[u32;2]>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            timed: false,
-            seconds: 60,
-            frames: 256,
-            enhanced: false,
-            bounces: 8,
-            fast: false,
-            interfaces: true,
-            transmission: 8,
-            denoise: true,
-            device: Default::default(),
-            exr: false,
-            ev: 0.,
-            resolution: None,
-        }
-    }
-}
-impl Settings {
-    // 插件末帧仅有已映射的 BGRA8。逆 sRGB 不会还原场景辐亮度，不能送入 HDR 滤波器。
-    fn use_hdr_denoise(&self) -> bool {
-        self.denoise && !self.enhanced
+        Self { timed:false, seconds:60, frames:256, exr:false, resolution:None }
     }
 }
 
@@ -79,10 +53,27 @@ pub struct Controls {
     // 每次焦距拖动的第一个有效改动开启新事务，按下但未改变数值时不建记录。
     pub lens_dragging: bool,
     pub progress: Option<(u64, u64)>,
+    pub page_progress: Option<crate::render_session::PageProgress>,
+    pub displayed: Option<Stamp>,
+    pub display_only: bool,
+    pub notice: Option<&'static str>,
+    pub view: Option<(Orbit,[u32;2])>,
+    pub ready: bool,
     pub status: String,
+    pub write_status: String,
+    // 后续成功的回执不得掩盖本批次中先前的失败。错误留到手动确认。
+    pub write_failure: Option<String>,
     pub shots: Vec<Orbit>,
 }
 impl Controls {
+    pub fn written(&mut self, message: String, failed: bool) {
+        if failed {
+            self.write_status.clear();
+            self.write_failure = Some(message);
+        } else {
+            self.write_status = message;
+        }
+    }
     fn lens(&mut self, camera: Orbit, mm: f32, continuing: bool) {
         match camera.with_focal_mm(mm) {
             Ok(cam) => self.recall = Some(CameraEdit::Lens {
@@ -103,11 +94,21 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                     "当前镜头 · {w} × {h} · 垂直视角 {:.1}°",
                     camera.vertical_fov()
                 ));
+                if let Some(message) = self.write_failure.as_ref() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, message);
+                    if ui.small_button("知道了").clicked() { self.write_failure = None; }
+                }
+                if !self.write_status.is_empty() { ui.label(&self.write_status); }
+                if let Some(notice) = self.notice { ui.small(notice); }
+                if let Some(s) = self.displayed {
+                    ui.small(format!("任务 {} · 版本 {} · 同机位 {} 帧 · {}", s.task,s.version,s.accumulated,if s.complete {"最终成片"} else {"阶段成片"}));
+                }
                 if let Some((done, total)) = self.progress {
                     ui.add(
                         egui::ProgressBar::new(done as f32 / total as f32)
                             .text(if self.settings.timed {format!("正在积分 {:.1} / {} 秒",done as f64/1000.,total/1000)}else{format!("正在积分 {done} / {total}")}),
                     );
+                    if let Some(stage) = self.page_progress { ui.small(stage.to_string()); }
                     ui.label(format!("第 {} / {} 张", self.sequence.0, self.sequence.1));
                     ui.small("出图机位已锁定。更换场景或修改材质、灯光将取消后续出图，已完成文件保留。");
                     if ui
@@ -215,16 +216,11 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                         self.settings.resolution = Some(dim);
                     }
                 });
-                let valid=dim.iter().all(|n|*n>0 && *n<=32768) && !(self.settings.timed && crate::photo_tiles::tiled(dim));
-                if crate::photo_tiles::tiled(dim){
-                    let n=dim[0].div_ceil(crate::photo_tiles::EDGE)*dim[1].div_ceil(crate::photo_tiles::EDGE);
-                    if self.settings.timed {ui.label("分块出图请切换到按帧数，保证各块采样量一致。");} else {ui.label(format!("自动分块 · {n} 块 · 每块 {} 帧",self.settings.frames));}
-                    if self.settings.exr{ui.small(format!("RGB32F 约 {:.2} GiB",dim[0] as f64 * dim[1] as f64 *12. /1073741824.));}
-                    if self.settings.enhanced {
-                        ui.small("分块边缘会渐变衔接同一像素的增强结果，局部明暗仍可能与整幅推理不同。");
-                    } else if self.settings.denoise {
-                        ui.small("降噪使用真实重叠邻域，局部推理与全幅推理可能有差异。");
-                    }
+                let tiled = crate::render_session::needs_tiles(dim);
+                let valid=dim.iter().all(|n|*n>0 && *n<=32768) && !((tiled || self.settings.exr) && self.display_only);
+                if tiled {
+                    if self.display_only { ui.label("增强插件没有跨块历史，请调小画幅或关闭增强后重新预览。"); }
+                    else { ui.small("全幅分块 · 仅展示覆盖全图的版本。按时间出图至少完成一轮，可能超过预算。请预留临时磁盘空间。"); }
                 }
                 if dim[0] as u64 * h as u64 != dim[1] as u64 * w as u64 {
                     ui.small("画幅比例已改变，保持垂直视角，左右取景范围会变化。");
@@ -238,7 +234,7 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                         ui.label("每个机位采样");
                         ui.add(egui::DragValue::new(&mut self.settings.seconds).range(1..=u32::MAX).suffix(" 秒"));
                     });
-                    ui.small("不含暂停、降噪与保存。到时停止提交，已提交的工作仍需完成。");
+                    ui.small("不含暂停与保存。到时停止提交，已提交的工作仍需完成。");
                 } else {
                 ui.horizontal_wrapped(|ui| {
                     for (name, n) in [
@@ -262,31 +258,12 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                     ui.selectable_value(&mut self.settings.exr, false, "PNG · sRGB");
                     ui.selectable_value(&mut self.settings.exr, true, "EXR · RGB32F");
                 });
-                ui.horizontal_wrapped(|ui|{
-                    ui.label("输出来源");
-                    ui.selectable_value(&mut self.settings.enhanced,false,"路径均值");
-                    ui.selectable_value(&mut self.settings.enhanced,true,"增强插件末帧");
-                });
-                if self.settings.enhanced {ui.small("须在视口开启逐帧增强。使用最后一帧插件显示结果（已映射的 8 位颜色），不是 HDR 路径均值。EXR 仍保留该显示范围。");}
-                ui.add(egui::DragValue::new(&mut self.settings.ev).speed(0.1).suffix(" EV · 输出曝光"));
-                ui.collapsing("路径积分参数", |ui|{
-                    use rayweft_ui::{parameter, Ramp};
-                    ui.add(parameter("反弹上限", egui::Slider::new(&mut self.settings.bounces, 1..=8), Ramp::Amount));
-                    ui.checkbox(&mut self.settings.fast,"快速反弹");
-                    ui.checkbox(&mut self.settings.interfaces,"逐界面采样");
-                    ui.add_enabled(self.settings.interfaces, parameter("额外离散透射",
-                        egui::Slider::new(&mut self.settings.transmission, 0..=16), Ramp::Amount));
-                });
-                if self.settings.enhanced {
-                    ui.small("增强末帧已做显示映射，不再叠加 HDR 降噪。切回路径均值可恢复原降噪设置。");
+                ui.small("帧数是本次新增预算。沿用视口的积分、重建和显影，兼容的历史继续累积。");
+                if self.display_only {
+                    ui.label("当前成片仅提供显示图，不能另存为可重放的线性 HDR。");
                 } else {
-                    ui.checkbox(&mut self.settings.denoise,"最终降噪 · Open Image Denoise");
+                    ui.small("PNG 保存当前显示效果；EXR 保留同一版本显示变换前的线性 HDR。原始积分请使用无头诊断导出。");
                 }
-                if self.settings.use_hdr_denoise() {
-                    use crate::final_denoise::Device;
-                    ui.horizontal(|ui|{ui.selectable_value(&mut self.settings.device,Device::Cuda,"CUDA");ui.selectable_value(&mut self.settings.device,Device::Cpu,"CPU");});
-                }
-                if self.settings.exr {ui.small("要原始积分，请选路径均值、0 EV，并取消最终降噪。");}
                 if ui
                     .add_enabled(
                         ready && valid && self.recall.is_none(),
@@ -307,7 +284,7 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                     self.batch = true;
                     self.start = true;
                 }
-                if !ready {
+                if !ready && self.notice.is_none() {
                     ui.label("请等待硬件光追就绪并保持开启");
                 }
                 ui.label(&self.status);
@@ -315,166 +292,44 @@ egui::ScrollArea::vertical().show(ui,|ui|{
     }
 }
 
+/// 摄影仅持有冻结的请求、额外预算及目的地。它不能读写渲染内核。
 pub struct Shot {
     clock: ShotClock,
-    pub camera: Orbit,
-    previous: (u32, bool, bool, u8, bool),
-    pub index: usize,
-    pub pending: std::collections::VecDeque<(Orbit, PathBuf)>,
+    pub request: Request,
     pub done: u32,
-    pub settings: Settings,
-    pub tiles: Option<crate::photo_tiles::Tiles>,
-    pub film: Option<SampleFilm>,
-    pub size: [u32; 2],
+    index: usize,
+    pending: std::collections::VecDeque<(Orbit,PathBuf)>,
+    settings: Settings,
     path: PathBuf,
 }
+
 impl Photography {
-    pub fn batch(
-        &self,
-        trace: &mut Trace,
-        size: [u32; 2],
-        settings: Settings,
-        dir: PathBuf,
-        poses: &[Orbit],
-    ) -> Result<Shot> {
+    pub fn batch(&self, session: &RenderSession, size:[u32;2], settings: Settings, dir: PathBuf, poses: &[Orbit]) -> Result<Shot> {
         let ext = if settings.exr { "exr" } else { "png" };
         let mut jobs = std::collections::VecDeque::new();
-        for (i, cam) in poses.iter().enumerate() {
-            let path = dir.join(format!("view-{:03}.{ext}", i + 1));
-            ensure!(!path.try_exists()?, "{} 已存在，换一个目录", path.display());
-            jobs.push_back((*cam, path));
+        for (i, camera) in poses.iter().enumerate() {
+            let path = dir.join(format!("view-{:03}.{ext}", i+1));
+            ensure!(!path.try_exists()?, "{} 已存在，换一个目录",path.display());
+            jobs.push_back((*camera,path));
         }
-        let (camera, path) = jobs.pop_front().context("没有机位")?;
-        let mut job = self.start(trace, camera, size, settings, path)?;
-        job.pending = jobs;
-        Ok(job)
+        let (camera,path) = jobs.pop_front().context("没有机位")?;
+        let mut shot = self.start(session,camera,size,settings,path)?;
+        shot.pending = jobs;
+        Ok(shot)
     }
-    pub fn start(
-        &self,
-        trace: &mut Trace,
-        camera: Orbit,
-        size: [u32; 2],
-        settings: Settings,
-        path: PathBuf,
-    ) -> Result<Shot> {
+
+    pub fn start(&self, session:&RenderSession, camera: Orbit, size:[u32;2], settings:Settings, path:PathBuf) -> Result<Shot> {
         ensure!(!path.try_exists()?, "文件已存在，请换一个名称");
-        ensure!(
-            settings.frames > 0
-                && settings.frames <= 1 << 24
-                && settings.ev.exp2().is_finite()
-                && settings.ev.exp2() > 0.,
-            "采样或曝光超出范围"
-        );
-        let full = settings.resolution.unwrap_or(size);
-        ensure!(
-            !settings.timed || (settings.seconds > 0 && !crate::photo_tiles::tiled(full)),
-            "时间模式需要正秒数且为整帧输出"
-        );
-        ensure!(
-            full.iter().all(|n| (1..=32768).contains(n)),
-            "输出边长应在1到32768之间"
-        );
-        let tiles = crate::photo_tiles::tiled(full)
-            .then(|| {
-                crate::photo_tiles::Tiles::new(&path, full, settings, trace.core.has_film_cache())
-            })
-            .transpose()?;
-        let size = tiles.as_ref().map_or(full, |t| [t.side; 2]);
-        ensure!(trace.core.g.view_fits(size[0], size[1]), "设备不支持工作块");
-        // 一个任务的全部机位使用同一工作尺寸。只复用 GPU 工作区，不复用样本。
-        let film = (!settings.enhanced)
-            .then(|| SampleFilm::mean(&trace.core.g, size))
-            .transpose()?;
-        let core = &mut trace.core;
-        let previous = (
-            core.bounces,
-            core.fast_bounce,
-            core.sample_interfaces,
-            core.transmission_budget,
-            core.path_film,
-        );
-        core.bounces = settings.bounces;
-        core.fast_bounce = settings.fast;
-        core.sample_interfaces = settings.interfaces;
-        core.transmission_budget = if settings.interfaces {
-            settings.transmission
-        } else {
-            0
-        };
-        trace.core.path_film = tiles.is_some() || !settings.enhanced;
-        trace.core.reset_history();
-        Ok(Shot {
-            previous,
-            index: 1,
-            pending: Default::default(),
-            camera,
-            clock: ShotClock::default(),
-            done: 0,
-            settings,
-            tiles,
-            film,
-            size,
-            path,
-        })
+        ensure!((1..=1<<24).contains(&settings.frames) && (!settings.timed || settings.seconds>0), "采样帧数或时间超出范围");
+        let size = settings.resolution.unwrap_or(size);
+        let plan = session.output_plan(size,settings.exr)?.retarget(camera,size);
+        let limit = if settings.timed { 1 << 24 } else { settings.frames };
+        let paging = crate::render_session::Paging::select(size,None,false,limit,settings.timed);
+        let request = Request::new(plan,paging,path.parent().context("没有目标目录")?);
+        Ok(Shot { request,index:1,pending:Default::default(),clock:ShotClock::default(),done:0,settings,path })
     }
-}
-/// 读取本帧插件交给 Presenter 的 BGRA8，而非交换链（无 UI、无缩放）。
-/// 逆 sRGB 仅恢复显示线性，不推测已被映射掉的场景高光。
-fn read_enhanced(trace: &Trace, src: &wgpu::Buffer, [w, h]: [u32; 2]) -> Result<Vec<f32>> {
-    let size = u64::from(w) * u64::from(h) * 4;
-    ensure!(
-        src.size() == size && src.usage().contains(wgpu::BufferUsages::COPY_SRC),
-        "增强插件未提供可读的整帧显示输出"
-    );
-    let d = &trace.core.g.device;
-    let dst = d.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("enhanced photo"),
-        size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut e = d.create_command_encoder(&Default::default());
-    e.copy_buffer_to_buffer(src, 0, &dst, 0, size);
-    trace.core.g.queue.submit([e.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    dst.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    d.poll(wgpu::PollType::wait_indefinitely())?;
-    rx.recv()??;
-    let mapped = dst.slice(..).get_mapped_range()?;
-    Ok(decode_bgra(&mapped))
-}
-pub(crate) fn decode_bgra(bytes: &[u8]) -> Vec<f32> {
-    let lut: [f32; 256] = std::array::from_fn(|i| {
-        let v = i as f32 / 255.;
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    });
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|b| [lut[b[2] as usize], lut[b[1] as usize], lut[b[0] as usize]])
-        .collect()
 }
 
-pub(super) fn srgb(v: f32) -> u8 {
-    let v = v.clamp(0., 1.);
-    let x = if v <= 0.0031308 {
-        12.92 * v
-    } else {
-        1.055 * v.powf(1. / 2.4) - 0.055
-    };
-    (255. * x).round() as u8
-}
-pub enum Preparation {
-    Training,
-    Ready,
-}
 // 窗口本身受交换链节流；复用逐帧进度更新，不为计时等待 GPU。
 #[derive(Default)]
 struct ShotClock {
@@ -512,149 +367,23 @@ impl Shot {
             self.done >= self.settings.frames
         }
     }
-    pub fn restore(&self, trace: &mut Trace) {
-        let core = &mut trace.core;
-        if self.tiles.is_some() {
-            core.end_film_window();
-        }
-        (
-            core.bounces,
-            core.fast_bounce,
-            core.sample_interfaces,
-            core.transmission_budget,
-            core.path_film,
-        ) = self.previous;
-        core.reset_history();
+    pub fn sequence(&self) -> (usize,usize) {
+        (self.index,self.index+self.pending.len())
     }
-    pub fn advance(&mut self, trace: &mut Trace) -> Result<bool> {
-        let Some((camera, path)) = self.pending.pop_front() else {
-            return Ok(false);
-        };
-        if let Some(t) = self.tiles.as_ref() {
-            self.tiles = Some(crate::photo_tiles::Tiles::new(
-                &path,
-                t.full(),
-                self.settings,
-                trace.core.has_film_cache(),
-            )?);
-        }
-        self.done = 0;
-        self.clock = ShotClock::default();
-        self.camera = camera;
-        self.path = path;
-        self.index += 1;
-        trace.core.reset_history();
-        Ok(true)
+    pub fn progress(&self) -> (u64,u64) {
+        if self.settings.timed { (self.clock.ms,u64::from(self.settings.seconds)*1000) }
+        else { (self.done.into(),self.settings.frames.into()) }
     }
-    pub fn sequence(&self) -> (usize, usize) {
-        (self.index, self.index + self.pending.len())
-    }
-    pub fn progress(&self) -> (u64, u64) {
-        if self.settings.timed {
-            return (self.clock.ms, u64::from(self.settings.seconds) * 1000);
-        }
-        self.tiles
-            .as_ref()
-            .map_or((self.done.into(), self.settings.frames.into()), |t| {
-                t.progress(self.done, self.settings.frames)
-            })
-    }
-    /// 与窗口共用设备、场景和材质。一次只在开始新机位或换块时清屏幕历史。
-    pub fn prepare_tile(&mut self, trace: &mut Trace) -> Result<Preparation> {
-        let Some(t) = self.tiles.as_mut() else {
-            return Ok(Preparation::Ready);
-        };
-        let core = &mut trace.core;
-        if !t.started {
-            if t.pilot > 0 {
-                core.begin_film_pilot(t.full())?;
-            }
-            t.started = true;
-        }
-        if t.pilot > 0 {
-            for _ in 0..t.pilot.min(4) {
-                core.render(1, |_, _| {});
-                t.pilot -= 1;
-            }
-            if t.pilot == 0 {
-                core.freeze_film_cache()?;
-            } else {
-                return Ok(Preparation::Training);
-            }
-        }
-        t.begin_once(|origin, full| core.begin_film_window(origin, full))?;
-        Ok(Preparation::Ready)
-    }
-    pub fn save(
-        &mut self,
-        trace: &Trace,
-        enhanced: Option<&wgpu::Buffer>,
-    ) -> Result<Option<String>> {
-        let [w, h] = self.size;
-        let dir = self.path.parent().context("无目标目录")?;
-        let mut pixels = if self.settings.enhanced {
-            read_enhanced(
-                trace,
-                enhanced.context("本帧没有增强输出；请开启并等待插件就绪")?,
-                self.size,
-            )?
-        } else {
-            let mut layers = self.film.as_mut().context("未准备路径统计缓冲")?.read(
-                &trace.core.g.device,
-                &trace.core.g.queue,
-                self.done,
-            )?;
-            std::mem::take(&mut layers[0].1)
-        };
-        let mut backend = String::new();
-        if self.settings.use_hdr_denoise() {
-            let (filtered, label) = crate::final_denoise::filter(
-                pixels,
-                self.size,
-                dir,
-                self.settings.device,
-                self.tiles.is_some(),
-            )?;
-            backend = format!(" · OIDN {label}");
-            pixels = filtered;
-        }
-        let gain = self.settings.ev.exp2();
-        if gain != 1. {
-            for x in &mut pixels {
-                *x *= gain;
-                ensure!(x.is_finite(), "曝光后超出浮点范围");
-            }
-        }
-        if let Some(t) = self.tiles.as_mut() {
-            if !t.push(&mut pixels, &self.path)? {
-                self.done = 0;
-                return Ok(None);
-            }
-            println!("film_window_starts={}", t.window_starts());
-            return Ok(Some(format!(
-                "已完成 {}×{} · 每块 {} 帧{backend}：{}",
-                t.full()[0],
-                t.full()[1],
-                self.done,
-                self.path.display()
-            )));
-        }
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        if self.settings.exr {
-            let image = image::Rgb32FImage::from_raw(w, h, pixels).context("画幅不匹配")?;
-            image::DynamicImage::ImageRgb32F(image)
-                .write_to(tmp.as_file_mut(), image::ImageFormat::OpenExr)?;
-        } else {
-            let image = image::RgbImage::from_raw(w, h, pixels.into_iter().map(srgb).collect())
-                .context("画幅不匹配")?;
-            image.write_to(tmp.as_file_mut(), image::ImageFormat::Png)?;
-        }
-        tmp.persist_noclobber(&self.path)?;
-        Ok(Some(format!(
-            "已完成 {} 帧{backend}：{}",
-            self.done,
-            self.path.display()
-        )))
+    pub fn advance(&mut self) -> bool {
+        let Some((pose,path))=self.pending.pop_front() else { return false; };
+        // 批次创建时已确保所有相机共用目标目录和预算。
+        self.request = Request::new(self.request.plan.retarget(pose,self.request.plan.size),
+            self.request.mode(), path.parent().expect("批次目标目录"));
+        self.index+=1;
+        self.done=0;
+        self.clock=ShotClock::default();
+        self.path=path;
+        true
     }
 }
 

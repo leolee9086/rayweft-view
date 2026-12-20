@@ -1041,7 +1041,7 @@ impl Trace {
     }
     pub fn parked(&self) -> bool { self.parked }
     pub fn update(&mut self, camera: Orbit, size: [u32; 2]) -> Result<()> {
-        if self.parked || self.size != size {
+        if self.parked || self.size != size || [self.core.w,self.core.h] != size {
             self.core.resize(size[0], size[1])?;
             self.size = size;
             self.parked = false;
@@ -1079,20 +1079,7 @@ impl Trace {
         self.core.reset_history();
         Ok(rebuilt)
     }
-    /// 保存当前实时重建的线性 HDR，不混入菜单、显示映射或神经增强结果。
-    pub fn save_live_hdr(&self, path: &Path) -> Result<()> {
-        ensure!(!self.parked, "光追已休眠，恢复视口后再导出");
-        let pixels = self.core.read_hdr()?;
-        anyhow::ensure!(pixels.iter().all(|v| v.is_finite()), "光追帧存在非有限值");
-        let img = image::Rgb32FImage::from_raw(self.size[0], self.size[1], pixels)
-            .context("光追帧尺寸不匹配")?;
-        // 临时文件留在同一卷，仅在完整编码成功后发布，不覆盖已有作品。
-        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("缺少目标目录")?)?;
-        image::DynamicImage::ImageRgb32F(img)
-            .write_to(tmp.as_file_mut(), image::ImageFormat::OpenExr)?;
-        tmp.persist_noclobber(path)?;
-        Ok(())
-    }
+    /// 底层设备读回诊断。成片保存不从可变的 Trace 取图。
     pub fn snapshot(&self) -> Result<image::RgbaImage> {
         ensure!(!self.parked, "光追已休眠，恢复视口后再截图");
         let mut pixels = self.core.read_bgra()?;

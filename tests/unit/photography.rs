@@ -1,30 +1,9 @@
-use super::{Settings, ShotClock, decode_bgra, srgb};
+use super::{Settings,ShotClock};
 
 #[test]
-fn display_output_never_inherits_hdr_filter() {
-    let mut s = Settings::default();
-    assert!(s.use_hdr_denoise());
-    s.enhanced = true;
-    assert!(!s.use_hdr_denoise());
-    s.enhanced = false;
-    assert!(s.use_hdr_denoise());
-    s.denoise = false;
-    assert!(!s.use_hdr_denoise());
-}
-
-#[test]
-fn enhanced_roundtrip() {
-    let mut data = Vec::new();
-    for i in 0u8..=255 {
-        data.extend([i, 0, 255 - i, 255]);
-    }
-    let rgb = decode_bgra(&data);
-    for (i, p) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        assert_eq!(
-            [srgb(p[0]), srgb(p[1]), srgb(p[2])],
-            [255 - i as u8, 0, i as u8]
-        );
-    }
+fn default_budget_does_not_specify_image_processing() {
+    let Settings { timed,seconds,frames,exr,resolution } = Settings::default();
+    assert_eq!((timed, seconds, frames, exr, resolution), (false,60,256,false,None));
 }
 
 #[test]
@@ -38,4 +17,13 @@ fn shot_clock_excludes_pause() {
     c.update(at(4000), false);
     c.update(at(4800), false);
     assert_eq!(c.ms, 1000);
+}
+
+#[test]
+fn later_success_must_not_mask_a_failed_photo() {
+    let mut ui = super::Controls::default();
+    ui.written("第一张写盘失败".into(), true);
+    ui.written("第二张已保存".into(), false);
+    assert_eq!(ui.write_failure.as_deref(), Some("第一张写盘失败"));
+    assert_eq!(ui.write_status, "第二张已保存");
 }

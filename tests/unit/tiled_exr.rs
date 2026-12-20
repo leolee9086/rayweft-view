@@ -8,7 +8,7 @@ fn exr_rejects_invalid_tiles() -> Result<()> {
     let mut out = TiledExr::new(&d.path().join("test.exr"), layout)?;
     let data = [0.; 108];
     let last = layout.region(3).unwrap();
-    assert_eq!(last.extent(), [1, 1]);
+    assert_eq!(last.extent, [1, 1]);
     assert!(layout.region(4).is_none());
     assert!(out.push(last, &data[..107]).is_err());
     assert!(

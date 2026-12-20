@@ -67,3 +67,33 @@ fn copied_camera() -> Result<()> {
     assert!(parse_job(["test".into(), "--eye".into()].into_iter()).is_err());
     Ok(())
 }
+
+#[test]
+fn visual_and_raw_are_distinct_contracts() -> Result<()> {
+    let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
+    assert!(job("normal")?.validate_product(false).is_ok());
+    assert!(job("enhanced")?.validate_product(true).is_err());
+    assert!(job("enhanced --display-only")?.validate_product(true).is_ok());
+    assert!(job("raw --sample-stats --display-only")?.validate_product(false).is_err());
+    assert!(job("large --tile 511")?.validate_product(false).is_ok());
+    assert!(job("large --tile 511 --display-only")?.validate_product(true).is_err());
+    assert!(job("large --tile 511 --halo 16")?.validate_product(false).is_err());
+    assert!(job("raw --tile 511 --sample-stats")?.validate_product(false).is_ok());
+    Ok(())
+}
+
+#[test]
+fn cancelled_or_existing_destination_never_publishes() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    let root = tempfile::tempdir()?;
+    let dest = root.path().join("result");
+    let stage = tempfile::tempdir_in(root.path())?;
+    std::fs::write(stage.path().join("example"), b"test")?;
+    assert!(publish_directory(&stage, &dest, &AtomicBool::new(true)).is_err());
+    assert!(!dest.exists());
+    publish_directory(&stage, &dest, &AtomicBool::new(false))?;
+    let other = tempfile::tempdir_in(root.path())?;
+    assert!(publish_directory(&other, &dest, &AtomicBool::new(false)).is_err());
+    assert_eq!(std::fs::read(dest.join("example"))?, b"test");
+    Ok(())
+}

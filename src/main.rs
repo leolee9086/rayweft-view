@@ -9,8 +9,9 @@ mod automation;
 mod benchmark;
 mod final_denoise;
 mod headless;
-mod photo_tiles;
 mod photography;
+mod render_session;
+mod result_audit;
 mod sample_film;
 mod status;
 mod tiled_exr;
@@ -83,6 +84,7 @@ struct Loaded {
 }
 enum Message {
     Execute(automation::Dispatch),
+    Encoded(photography::Receipt),
     Disconnect,
     Material(u64, MaterialEdit),
     DropError(u64, String),
@@ -430,8 +432,9 @@ self.windows.refresh("environment");
                     )?))
                 }
             };
-            // 第一次分派可能触发驱动编译，让窗口继续响应预览操作。
-            let warm = || -> Result<Box<Trace>> {
+            // 建场和管线编译留在后台。相机、灯光及文档绑定完成后，由 RenderSession
+            // 提交第一帧；不能在临时机位上先写一次历史、缓存和随机序列。
+            let prepare = || -> Result<Box<Trace>> {
                 println!("rt_phase=construct generation={id}");
                 let mut trace = build()?;
                 println!("rt_phase=constructed generation={id}");
@@ -442,20 +445,12 @@ self.windows.refresh("environment");
                 if std::env::var_os("THREERT_GPU_TIMING").is_some() {
                     println!("scene_timings={:?}", trace.core.load_timings());
                 }
-                work.stage("渲染光追首帧");
-                trace.core.render(1, |_, _| {});
-                let warmed = started.elapsed();
-                println!("rt_phase=warmed generation={id}");
                 work.stage("保存管线缓存");
                 drop(batch);
-                println!(
-                    "rt_build={constructed:?} warm={:?} persist={:?}",
-                    warmed - constructed,
-                    started.elapsed() - warmed
-                );
+                println!("rt_build={constructed:?} persist={:?}", started.elapsed() - constructed);
                 Ok(trace)
             };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(warm))
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("RT initialization panicked")));
             drop(work);
             let _ = proxy.send_event(Message::Traced(id, result));
@@ -627,6 +622,27 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
         match event {
             Message::Execute(work) => {
                 work(self);
+                return;
+            }
+            Message::Encoded(receipt) => {
+                let Some(view) = &mut self.view else { return; };
+                view.writer.acknowledge();
+                let same = self.active.as_ref().is_some_and(|m| m.id == receipt.document);
+                if self.rt_smoke {
+                    println!("audit_encoded={} same_document={same}", receipt.stamp.version);
+                    if receipt.failed { return self.fail(el, anyhow::anyhow!(receipt.message)); }
+                }
+                // 旧文档的回执仍释放配额，但绝不更新新文档的成功状态或改写其进度。
+                if same && let Some(panel) = &mut view.panel {
+                    if receipt.tool {
+                        panel.tools.message = Some(receipt.message);
+                        self.windows.refresh("tools");
+                    } else {
+                        panel.photo.written(receipt.message,receipt.failed);
+                        self.windows.refresh("photo");
+                    }
+                }
+                view.window.request_redraw();
                 return;
             }
             Message::Disconnect => {
@@ -807,7 +823,12 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                     .window
                     .clone()
                     .context("window missing")
-                    .and_then(|w| Viewport::new(w, gpu, self.overlays.for_window(), self.outlines.layer()));
+                    .and_then(|w| {
+                        let proxy = self.proxy.clone();
+                        Viewport::new(w, gpu, self.overlays.for_window(), self.outlines.layer(),move |receipt| {
+                            let _ = proxy.send_event(Message::Encoded(receipt));
+                        })
+                    });
                 match view {
                     Ok(mut v) => {
                         if self.lighting.is_some() {
@@ -1007,14 +1028,29 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                 if self.measure_open && self.tracing {
                     println!("preview_begin={:?}", self.start.elapsed());
                 }
+                if self.rt_smoke && self.rt_frames == 0 && view.trace.is_some()
+                    && let Ok(json) = std::env::var("RAYWEFT_TEST_CAMERA")
+                {
+                    let pose = serde_json::from_str::<([f32; 3], [f32; 3], f32)>(&json)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|(eye, target, fov)| model.camera.look_at(eye.into(), target.into())?.with_vertical_fov(fov));
+                    match pose {
+                        Ok(camera) => model.camera = camera,
+                        Err(err) => return self.fail(el, err),
+                    }
+                }
                 view.sync_enhancement(&mut model._document.world, model.id);
                 match view.present(
+                    model.id,
                     &model.camera,
                     self.lighting.as_ref(),
                     self.windows.registered("material"),
                 ) {
                     Err(e) => self.fail(el, e),
-                    Ok(false) => {}
+                    Ok(false) => {
+                        // 失败的帧不会 present，但仍须交还插件失败状态，禁止下一轮自动重试。
+                        view.collect_enhancement(&mut model._document.world);
+                    }
                     Ok(true) => {
                         if let Some(p) = &mut self.imports.preview && view.panel.is_some() {
                             p.presented = true;
@@ -1146,18 +1182,34 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                             if self.rt_smoke
                                 && let Some(path) = std::env::var_os("RAYWEFT_TEST_PHOTO")
                             {
-                                if self.rt_frames == 1 {
+                                // 只有实窗证据模式才会推迟写入。切换后等到新文档真正发布一帧。
+                                if self.frames >= 6 && let Some(audit) = view.audit.as_mut() {
+                                    if self.frames == 6 {
+                                        let Ok(current) = view.session.latest() else { return; };
+                                        if !audit.replaced(current) { return; }
+                                        if let Err(err) = audit.release(current) { return self.fail(el,err); }
+                                        self.frames = 7;
+                                    }
+                                    if view.writer.busy() { return; }
+                                    self.frames = 4;
+                                    el.exit();
+                                    return;
+                                }
+                                let start = if view.audit.is_some() { 128 } else { 1 };
+                                let budget = std::env::var("RAYWEFT_TEST_FRAMES")
+                                    .ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(8);
+                                if self.rt_frames < start {
+                                    view.window.request_redraw();
+                                    return;
+                                }
+                                if self.rt_frames == start {
                                     let path = PathBuf::from(&path);
                                     let settings = photography::Settings {
-                                        frames: std::env::var("RAYWEFT_TEST_FRAMES")
-                                            .ok()
-                                            .and_then(|v| v.parse().ok())
-                                            .unwrap_or(8),
+                                        frames: budget,
                                         exr: !path.is_dir()
                                             && path
                                                 .extension()
                                                 .is_some_and(|v| v.eq_ignore_ascii_case("exr")),
-                                        ev: 0.,
                                         resolution: std::env::var("RAYWEFT_TEST_SIZE")
                                             .ok()
                                             .and_then(|v| {
@@ -1168,12 +1220,14 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                                 std::env::var_os("RAYWEFT_TEST_BATCH")
                                                     .map(|_| [513, 289])
                                             }),
-                                        denoise: std::env::var_os("RAYWEFT_TEST_RAW").is_none(),
-                                        enhanced: std::env::var_os("RAYWEFT_TEST_ENHANCED")
-                                            .is_some(),
                                         ..Default::default()
                                     };
-                                    let trace = view.trace.as_mut().unwrap();
+                                    if std::env::var_os("RAYWEFT_TEST_RAW").is_some() {
+                                        return self.fail(el, anyhow::anyhow!("原始均值请使用 --render --sample-stats"));
+                                    }
+                                    if std::env::var_os("RAYWEFT_TEST_ENHANCED").is_some()
+                                        && !view.session.latest().is_ok_and(|r| !r.has_hdr())
+                                    { return self.fail(el,anyhow::anyhow!("没有所要求的增强成片")); }
                                     if std::env::var_os("RAYWEFT_TEST_SIDE").is_some() {
                                         model.camera = model
                                             .camera
@@ -1185,7 +1239,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     }
                                     let test = if std::env::var_os("RAYWEFT_TEST_BATCH").is_some() {
                                         self.photography.batch(
-                                            trace,
+                                            &view.session,
                                             [size.width, size.height],
                                             settings,
                                             path,
@@ -1196,7 +1250,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                         )
                                     } else {
                                         self.photography.start(
-                                            trace,
+                                            &view.session,
                                             model.camera,
                                             [size.width, size.height],
                                             settings,
@@ -1209,21 +1263,25 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     }
                                 }
                                 // 出图期间视口镜头变更不能混入当前相机快照，也不应终止长任务。
-                                if self.rt_frames == 12
+                                if self.rt_frames == start + 11
                                     && std::env::var_os("RAYWEFT_TEST_NAVIGATE").is_some()
                                 {
                                     model.camera.rotate(30., 12.);
                                 }
-                                if std::env::var_os("RAYWEFT_TEST_CANCEL").is_some()
-                                    && self.rt_frames >= 12
-                                {
-                                    if self.rt_frames == 12 && view.shot.is_some() {
+                                let cancel_tick = std::env::var("RAYWEFT_TEST_CANCEL").ok().map(|v| {
+                                    if v == "page" { start + 35 } else { start + 11 }
+                                });
+                                if let Some(at) = cancel_tick.filter(|at| self.rt_frames >= *at) {
+                                    if self.rt_frames == at && view.shot.is_some() {
+                                        println!("photo_cancel_stage={:?}",view.session.page_progress());
                                         view.cancel_shot("验收取消");
                                         return;
                                     }
                                     if view.shot.is_some()
                                         || PathBuf::from(path).exists()
-                                        || self.rt_frames != 13
+                                        || self.rt_frames != at + 1
+                                        || view.session.paging()
+                                        || !view.session.latest().is_ok_and(|r| r.stamp.task == 0 && !r.stamp.complete)
                                     {
                                         return self
                                             .fail(el, anyhow::anyhow!("取消后残留任务或输出"));
@@ -1239,21 +1297,31 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                 }
                                 let batch = std::env::var_os("RAYWEFT_TEST_BATCH").is_some();
                                 let path = PathBuf::from(path);
-                                if std::env::var_os("RAYWEFT_TEST_SIZE").is_some() {
-                                    if !path.is_file() {
-                                        return self.fail(el, anyhow::anyhow!("缺少分块成片"));
+                                if let Some(audit) = view.audit.as_mut() {
+                                    if let Err(e) = view.session.latest().and_then(|r|audit.verify(r,self.frames)) {
+                                        return self.fail(el,e);
                                     }
-                                    // 再呈现一帧，验证从工作块恢复交互尺寸。
-                                    if self.frames == 0 {
-                                        self.frames = 1;
+                                    if self.frames == 1 { model.camera.rotate(30.,12.); }
+                                    if self.frames < 5 {
+                                        self.frames += 1;
                                         view.window.request_redraw();
                                         return;
                                     }
-                                } else if if batch {
-                                    self.rt_frames != 17 || !path.join("view-002.png").is_file()
-                                } else {
-                                    self.rt_frames != 9 || !path.is_file()
-                                } {
+                                    if !view.writer.busy() { return self.fail(el,anyhow::anyhow!("旧图编码未按计划挂起")); }
+                                    let target = if batch { path.join("view-002.png") } else { path.clone() };
+                                    if target.exists() { return self.fail(el,anyhow::anyhow!("编码开始前已有输出")); }
+                                    if let Some(next) = audit.switch.clone() {
+                                        self.frames = 6;
+                                        self.open(next);
+                                    } else {
+                                        if let Err(e) = view.session.latest().and_then(|r|audit.release(r)) { return self.fail(el,e); }
+                                        self.frames = 7;
+                                    }
+                                    return;
+                                }
+                                if view.writer.busy() { return; }
+                                let expected = if batch { path.join("view-002.png") } else { path };
+                                if !view.session.latest().is_ok_and(|r| r.stamp.complete && r.stamp.step == budget) || !expected.is_file() {
                                     return self.fail(el, anyhow::anyhow!("成片验收失败"));
                                 }
                                 self.frames = 4;
@@ -1371,11 +1439,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                 .extension()
                                 .is_some_and(|s| s.eq_ignore_ascii_case("exr"))
                             {
-                                view.trace
-                                    .as_ref()
-                                    .filter(|_| view.enabled)
-                                    .context("EXR 需要光追模式")
-                                    .and_then(|t| t.save_live_hdr(&path))
+                                view.session.latest().and_then(|r| r.save_linear(&path))
                             } else {
                                 view.capture(&model.camera)
                                     .and_then(|img| save_png(&path, img))
@@ -1388,7 +1452,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                         if let Some(panel) = &mut view.panel {
                             #[cfg(windows)]
                             if std::mem::take(&mut panel.photo.start)
-                                && let Some(trace) = view.trace.as_mut().filter(|_| view.enabled)
+                                && panel.photo.ready && view.enabled && view.trace.is_some() && view.shot.is_none()
                             {
                                 let settings = panel.photo.settings;
                                 let ext = if settings.exr { "exr" } else { "png" };
@@ -1403,10 +1467,10 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                         .save_file()
                                 };
                                 if let Some(path) = selected {
-                                    let dims = [size.width, size.height];
+                                    let (pose, dims) = panel.photo.view.unwrap_or((model.camera, [size.width, size.height]));
                                     let task = if panel.photo.batch {
                                         self.photography.batch(
-                                            trace,
+                                            &view.session,
                                             dims,
                                             settings,
                                             path,
@@ -1414,8 +1478,8 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                         )
                                     } else {
                                         self.photography.start(
-                                            trace,
-                                            model.camera,
+                                            &view.session,
+                                            pose,
                                             dims,
                                             settings,
                                             path.with_extension(ext),
@@ -1425,10 +1489,9 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                         Ok(job) => {
                                             panel.photo.paused = false;
                                             panel.photo.sequence = job.sequence();
+                                            panel.photo.status.clear();
+                                            panel.photo.progress = Some(job.progress());
                                             view.shot = Some(job);
-                                            panel.photo.progress =
-                                                Some((0, settings.frames.into()));
-                                            view.samples = 0;
                                         }
                                         Err(e) => panel.photo.status = format!("无法出图：{e}"),
                                     }
@@ -1458,7 +1521,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                             }
                             #[cfg(windows)]
                             if std::mem::take(&mut panel.tools.export_hdr)
-                                && let Some(trace) = view.trace.as_ref().filter(|_| view.enabled)
+                                && panel.tools.hdr_ready && view.enabled && view.trace.is_some()
                             {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .set_parent(view.window.as_ref())
@@ -1467,9 +1530,9 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     .save_file()
                                 {
                                     let path = path.with_extension("exr");
-                                    panel.tools.message = Some(match trace.save_live_hdr(&path) {
-                                        Ok(()) => format!("已保存 {}", path.display()),
-                                        Err(e) => format!("保存失败（请使用新文件名）：{e}"),
+                                    panel.tools.message = Some(match view.session.latest().and_then(|r| view.writer.export(model.id, r, path.clone())) {
+                                        Ok(()) => format!("正在写入 {}", path.display()),
+                                        Err(e) => format!("无法开始写入：{e}"),
                                     });
 self.windows.refresh("tools");
                                 }
@@ -1645,6 +1708,12 @@ fn run(
     let photography = ctx.try_service::<photography::Photography>()?;
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--replay-display")) {
+        let source = PathBuf::from(args.next().context("需要带显影条件的线性成片 EXR")?);
+        let dest = PathBuf::from(args.next().context("需要新的显示 PNG 路径")?);
+        anyhow::ensure!(args.next().is_none(), "回放不接受额外显影参数");
+        return render_session::replay_display(&source, &dest);
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--develop")) {
         let mut args = args.peekable();
         let guided = args.next_if(|v| v == "--guides").is_some();

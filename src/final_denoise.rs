@@ -1,28 +1,21 @@
-//! 最终颜色仅在积分完成后交给独立 OIDN 进程。PFM 保持浮点 HDR，临时目录隔离并发实例。
+//! 仅用于显式的离线 develop 数据实验，不进入视觉成片生产链。
 use anyhow::{Context, Result, ensure};
 use std::io::{BufRead, BufReader, Read, Write};
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub enum Device {
-    #[default]
-    Cuda,
-    Cpu,
+
+fn srgb(v: f32) -> u8 {
+    let v = v.clamp(0., 1.);
+    let x = if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1. / 2.4) - 0.055
+    };
+    (255. * x).round() as u8
 }
 
-pub fn filter(
-    data: Vec<f32>,
-    size: [u32; 2],
-    directory: &std::path::Path,
-    device: Device,
-    tiled: bool,
-) -> Result<(Vec<f32>, &'static str)> {
-    filter_guided(data, size, directory, device, tiled, None)
-}
 fn filter_guided(
     mut data: Vec<f32>,
     [w, h]: [u32; 2],
     directory: &std::path::Path,
-    device: Device,
-    tiled: bool,
     guides: Option<&std::path::Path>,
 ) -> Result<(Vec<f32>, &'static str)> {
     let start = std::time::Instant::now();
@@ -65,10 +58,6 @@ fn filter_guided(
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
-        }
-        // 分块时不可逐块自动估计亮度；统一 HDR 输入标尺，防止局部增益跳变。
-        if tiled {
-            cmd.args(["--input_scale", "1"]);
         }
         // 这些是抖动采样的均值，不能宣称无噪声。
         if guides.is_some() {
@@ -115,12 +104,8 @@ fn filter_guided(
         ensure!(data.iter().all(|v| v.is_finite()), "降噪产生无效像素");
         Ok(())
     };
-    // 选择后端只影响最终降噪，不能隐式改变渲染设备或替换用户选择。
-    let (backend, label) = match device {
-        Device::Cuda => ("cuda", "CUDA"),
-        Device::Cpu => ("cpu", "CPU"),
-    };
-    run(backend, &mut data)?;
+    let label = "CUDA";
+    run("cuda", &mut data)?;
     println!(
         "oidn_backend={label} oidn_total_ms={:.2}",
         start.elapsed().as_secs_f64() * 1000.
@@ -160,8 +145,6 @@ pub fn develop(
         raw.as_raw().clone(),
         [w, h],
         out,
-        Device::Cuda,
-        false,
         guides,
     )?;
     let denoise_ms = start.elapsed().as_secs_f64() * 1000.;
@@ -178,7 +161,7 @@ pub fn develop(
             // 两幅图共用同一个增益和白点，绝不对滤波结果重新测光。
             let s = f64::from(luma(&p).max(0.)) * f64::from(gain);
             let k = f64::from(gain) * (1. + s / 9.) / (1. + s);
-            image::Rgb(p.map(|v| crate::photography::srgb((f64::from(v) * k) as f32)))
+            image::Rgb(p.map(|v| srgb((f64::from(v) * k) as f32)))
         });
         publish(DynamicImage::ImageRgb8(display), name, ImageFormat::Png)?;
     }

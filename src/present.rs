@@ -36,26 +36,19 @@ impl Presenter {
             binding: None,
         }
     }
-    /// 启动期只创建管线。真实画面首次绘制后才有可供截图的绑定。
-    pub fn has_frame(&self) -> bool {
-        self.binding.is_some()
-    }
+    pub fn release(&mut self) { self.binding = None; }
 
     pub fn draw(
         &mut self,
         device: &w::Device,
         encoder: &mut w::CommandEncoder,
-        output: &w::Buffer,
-        width: u32,
+        result: &crate::render_session::RenderResult,
         color: &w::TextureView,
     ) {
+        let output = result.display();
         let dest = color.texture().size();
-        let dims = [
-            width,
-            (output.size() / 4 / u64::from(width)) as u32,
-            dest.width,
-            dest.height,
-        ];
+        let [width,height] = result.preview_size();
+        let dims = [width,height,dest.width,dest.height];
         if self
             .binding
             .as_ref()

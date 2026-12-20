@@ -5,7 +5,7 @@ use std::{
     io::{BufWriter, Seek, SeekFrom, Write},
     path::Path,
 };
-/// 所有成片路径共用的整数像素布局。只有这里裁定末行、末列和边界邻域。
+/// 仅用于原始路径样本诊断。正式成片的工作窗、邻域和历史由渲染器管理。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TileLayout {
     full: [u32; 2],
@@ -71,18 +71,6 @@ impl TileLayout {
 impl TileRegion {
     pub fn origin(self) -> [u32; 2] {
         self.origin
-    }
-    pub fn offset(self) -> [u32; 2] {
-        self.offset
-    }
-    pub fn extent(self) -> [u32; 2] {
-        self.extent
-    }
-    pub fn start_x(self) -> u32 {
-        self.origin[0] + self.offset[0]
-    }
-    pub fn last_col(self) -> bool {
-        self.index[0] + 1 == self.layout.nx
     }
     pub fn validate(self, len: usize) -> Result<()> {
         let [x, y] = self.index;

@@ -1,5 +1,6 @@
 //! 离屏任务宿主。模型和写入根目录由启动者指定，不让 MCP 客户端任意选择文件系统路径。
-//! 复用窗口的 Importers、Document 和 Trace；第一阶段导出的是实时重建信号，不是独立积分参考。
+//! 默认输出与视口共用成片会话；显式路径统计只产生诊断数据，不输出视觉成片。
+use crate::render_session::{DisplayState, Paging, pilot_size, RenderSession, Request as RenderRequest};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, PreparedPlugin};
 use cordis_commands::{CommandPlugin, Commands, Output, Source};
@@ -66,7 +67,7 @@ struct Request {
     /// 新建子目录名，拒绝覆盖。
     name: String,
     width: u32,
-    /// 原生 Film 的分块边长，指定后输出线性 tiled EXR。
+    /// 成片工作窗边长；省略时大画幅自动分页。只有样本诊断输出 tiled EXR。
     tile: Option<u32>,
     #[serde(default)]
     reverse_tiles: bool,
@@ -112,6 +113,9 @@ struct Request {
     /// 额外允许的离散透射事件；不改变其他散射预算。
     #[serde(default)]
     transmission_budget: u8,
+    /// 只请求显示成片。仅提供映射后输出的增强器不能生成线性 EXR。
+    #[serde(default)]
+    display_only: bool,
     /// 原生网格逐路径统计，含分离直射；signals 同时导出四个可加分量。
     #[serde(default)]
     sample_stats: bool,
@@ -161,6 +165,20 @@ impl RenderWait {
     }
 }
 impl Request {
+    fn validate_product(&self, enhanced: bool) -> Result<()> {
+        ensure!(!self.sample_stats || !self.display_only, "原始样本统计与显示成片不能合并请求");
+        let paged = self.tile.is_some() || crate::render_session::needs_tiles([self.width,self.height]);
+        if !self.sample_stats {
+            ensure!(!enhanced || !paged, "当前增强插件没有可交换的跨块历史，不能静默改用原生重建");
+            ensure!(self.cache_pilot == 0 && self.halo == 0 && self.compare_tile.is_none() && !self.verify_order,
+                "先导帧数、保护带与原始分块验证开关仅适用于 --sample-stats");
+            ensure!(!paged || !self.signals, "分页成片尚不提供诊断分量");
+        }
+        ensure!(!enhanced || self.display_only || self.sample_stats,
+            "增强只提供显示成片，请指定 --display-only，不能把显示图当作 HDR");
+        Ok(())
+    }
+
     fn frame_limit(&self) -> Result<u32> {
         ensure!(self.budget_ms != Some(0), "采样时间必须大于零");
         if let Some(n) = self.frames {
@@ -246,7 +264,13 @@ impl Host {
         })
     }
     fn render(&self, r: Request, stop: &std::sync::atomic::AtomicBool) -> Result<Output> {
+        let provider = self.provider.as_ref().filter(|p| p.start_enabled);
+        r.validate_product(provider.is_some())?;
         let cap = r.frame_limit()?;
+        let full = [r.width,r.height];
+        let paging = if r.sample_stats { None } else {
+            Paging::select(full,r.tile,r.reverse_tiles,cap,r.budget_ms.is_some())
+        };
         let started = Instant::now();
         let mut clock = StageClock::new(started);
         ensure!(
@@ -258,7 +282,10 @@ impl Host {
             "任务名仅允许英数、减号和下划线"
         );
         ensure!(
-            if let Some(t) = r.tile {
+            if paging.is_some() {
+                full.into_iter().all(|s| (64..=32768).contains(&s))
+                    && r.tile.is_none_or(|edge| (64..=2048).contains(&edge))
+            } else if let Some(t) = r.tile {
                 (64..=1024).contains(&t)
                     && (64..=32768).contains(&r.width)
                     && (64..=32768).contains(&r.height)
@@ -273,7 +300,7 @@ impl Host {
                     && (64..=4096).contains(&r.height)
                     && u64::from(r.width) * u64::from(r.height) <= 4194304
             },
-            "整帧或分块预算无效；分块仅支持固定帧数、无附加信号"
+            "画幅、工作窗或诊断预算无效；成片窗口边长为 64 至 2048，诊断分页仅支持固定帧数"
         );
         ensure!(
             r.uniform_sky.is_none() || self.rig.as_ref().and_then(|rig| rig.sky_kind()).is_none(),
@@ -301,8 +328,8 @@ impl Host {
             r.transmission_budget <= 16 && (r.transmission_budget == 0 || r.sample_interfaces),
             "额外透射预算需要常规界面采样，最多16次"
         );
-        let dir = self.root.join(&r.name);
-        ensure!(!dir.exists(), "任务名已使用");
+        let destination = self.root.join(&r.name);
+        ensure!(!destination.try_exists()?, "任务名已使用");
         ensure!(
             r.pilot_frames <= 4096 && (r.pilot_frames == 0 || r.sample_stats),
             "预热仅适用于样本诊断，最多 4096 帧"
@@ -324,7 +351,8 @@ impl Host {
         let camera = fit.with_world_view(r.eye, r.target, r.orientation, r.orbit_distance)?;
         let mut native = document.native_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
-        let size = r.tile.map_or([r.width, r.height], |t| [t, t]);
+        let size = if r.sample_stats { r.tile.map_or(full,|t|[t,t]) } else { full };
+        let initial_size = if paging.is_some() { pilot_size(full) } else { size };
         clock.mark("camera_materials");
         let previous = self
             .gpu
@@ -356,17 +384,21 @@ impl Host {
             gpu,
             resolved.as_deref().unwrap_or(&self.input),
             camera,
-            size,
+            initial_size,
             native.as_ref(),
             light,
         )?;
         let core = &mut trace.core;
-        core.enable_static_contact_probe();
+        if r.sample_stats {
+            core.enable_static_contact_probe();
+        }
         if let Some(fast) = r.fast_bounce {
             core.fast_bounce = fast;
         }
-        core.sample_interfaces = r.sample_interfaces;
-        core.transmission_budget = r.transmission_budget;
+        if r.sample_interfaces {
+            core.sample_interfaces = true;
+            core.transmission_budget = r.transmission_budget;
+        }
         if let Some([x, y, z, ux, uy, uz, vx, vy, vz, p]) = r.aperture {
             core.set_sky_aperture([x, y, z], [ux, uy, uz], [vx, vy, vz], p)?;
         }
@@ -377,10 +409,12 @@ impl Host {
         core.g.device.poll(wgpu::PollType::wait_indefinitely())?;
         let scene_details = core.load_timings().to_vec();
         clock.mark("scene_build_sync");
-        if let Some(t) = r.tile {
+        // 先完成整个目录，再一次发布；取消、编码失败时 TempDir 自动清理。
+        let stage = tempfile::Builder::new().prefix(".render-").tempdir_in(&self.root)?;
+        let dir = stage.path();
+        if let Some(t) = r.tile.filter(|_|r.sample_stats) {
             core.path_film = true;
             let d = core.g.device.clone();
-            std::fs::create_dir(&dir)?;
             ensure!(
                 !core.g.merged || (r.halo == 0 && r.compare_tile.is_none()),
                 "合并式 GPU 布局不支持带缓存换尺寸"
@@ -493,19 +527,32 @@ impl Host {
             record["transport"] = transport_settings(core, r.cache_pilot > 0);
             record["scene_diagnostics"] = json!(scene_details);
             clock.finish(&mut record, started);
+            record["product"] = json!("raw-path-statistics");
             std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
+            publish_directory(&stage, &destination, stop)?;
             *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
             return Ok(Output::Json(record));
         }
-        let film = if r.sample_stats {
-            // 单帧有均值但无样本方差；SampleFilm::read 仅在 n>=2 时输出方差。
+        let mut session = RenderSession::default();
+        let mut pass = None;
+        let mut film = None;
+        let mut task = None;
+        if r.sample_stats {
             core.path_film = true;
-            Some(crate::sample_film::SampleFilm::with_guides(
+            film = Some(crate::sample_film::SampleFilm::with_guides(
                 &core.g, size, r.signals, r.guides,
-            )?)
+            )?);
         } else {
-            None
-        };
+            if let Some(provider) = provider {
+                pass = Some(prepare_pass(provider, &core.g, size, stop)?);
+            }
+            let plan = session.plan(core, camera, size, provider.map(|p| p.label))?;
+            if !r.display_only {
+                plan.require_linear()?;
+            }
+            // Windows 不允许重命名含有打开的临时底片的目录。工作文件与发布目录同卷、互为兄弟。
+            task = Some(RenderRequest::new(plan, paging, &self.root));
+        }
         let d = core.g.device.clone();
         d.poll(wgpu::PollType::wait_indefinitely())?;
         clock.mark("film_prepare");
@@ -519,7 +566,8 @@ impl Host {
             clock.mark("pilot");
         }
         let mut wait = RenderWait::default();
-        let sampling = clock.last;
+        let mut sampling = clock.last;
+        let mut pilot_frames = r.pilot_frames;
         let mut frames = 0u32;
         let budget = r
             .budget_ms
@@ -527,7 +575,7 @@ impl Host {
         let mut next_check = 1;
         let mut checks = 0u32;
         let mut synced = 0;
-        for _ in 0..cap {
+        while frames < cap {
             ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
             if let Some(film) = &film {
                 let mut native = false;
@@ -538,12 +586,25 @@ impl Host {
                     }
                 });
                 ensure!(native, "样本统计不接受低分辨率重复采样");
+                frames += 1;
             } else {
-                core.render(1, |_, _| {});
+                let task = task.as_ref().context("缺少成片请求")?;
+                let warming = session.warming(task);
+                let ready = session.advance(core, task, frames, DisplayState::Ready, pass.as_mut())?;
+                if warming {
+                    pilot_frames += 1;
+                    if !session.warming(task) {
+                        clock.mark("pilot");
+                        sampling = clock.last;
+                    }
+                }
+                let Some(next) = ready else {
+                    continue; // 先导和未覆盖全幅的工作窗都不计入有效帧数。
+                };
+                frames = next;
             }
-            frames += 1;
             if let Some(limit) = budget
-                && frames == next_check
+                && (paging.is_some() || frames >= next_check)
             {
                 wait.sync(&d)?;
                 checks += 1;
@@ -559,38 +620,39 @@ impl Host {
             wait.sync(&d)?;
         }
         clock.mark("render");
-        std::fs::create_dir(&dir)?;
-        clock.mark("output_prepare");
+        ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+        let mut result = None;
         if let Some(mut film) = film {
             let layers = film.read(&d, &core.g.queue, frames)?;
             clock.mark("readback");
             for (channel, rgb) in layers {
-                exr(&dir, channel, size, rgb)?;
+                exr(dir, channel, size, rgb)?;
             }
         } else {
-            let hdr = core.read_hdr()?;
-            clock.mark("readback");
-            exr(&dir, "linear", size, hdr)?;
+            let published = session.finish(core, task.context("缺少成片请求")?.id)?;
+            if !r.display_only {
+                published.save_linear(&dir.join("linear.exr"))?;
+            }
+            result = Some(published);
         }
         clock.mark("exr_write");
         if r.signals && !r.sample_stats {
             let signals = core.read_signals()?;
             clock.mark("signals_readback");
             for (name, pixels) in ["diffuse", "specular", "emission"].into_iter().zip(signals) {
-                exr(&dir, name, size, pixels)?;
+                exr(dir, name, size, pixels)?;
             }
             clock.mark("signals_write");
         }
-        let mut bytes = core.read_bgra()?;
-        clock.mark("display_readback");
-        for px in bytes.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
+        if let Some(published) = result {
+            published.save_png(&dir.join("display.png"))?;
+            clock.mark("png_write");
         }
-        image::RgbaImage::from_raw(r.width, r.height, bytes)
-            .context("显示缓冲尺寸不符")?
-            .save(dir.join("display.png"))?;
-        clock.mark("png_write");
-        let mut record = json!({"name":r.name,"path":dir,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":r.pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||(camera.eye()-camera.rotation()*glam::Vec3::Z*camera.distance()).to_array()),"orientation":camera.rotation().to_array(),"orbit_distance":camera.distance(),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats{"native-path-mean-before-reconstruction-display-is-live"}else{"live-reconstructed-before-exposure"},"signals":r.signals});
+        let mut record = json!({"name":r.name,"path":destination,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||(camera.eye()-camera.rotation()*glam::Vec3::Z*camera.distance()).to_array()),"orientation":camera.rotation().to_array(),"orbit_distance":camera.distance(),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats {Some("native-path-mean-before-reconstruction")} else if r.display_only {None} else {Some("live-reconstructed-before-exposure")},"signals":r.signals});
+        record["product"] = json!(if r.sample_stats { "raw-path-statistics" } else { "render-result" });
+        if let Some(published) = result {
+            record["result"] = published.metadata();
+        }
         record["budget_checks"] = json!(checks);
         let actual = clock.stages["render"];
         record["stop_reason"] = json!(if r.budget_ms.is_some_and(|ms| actual >= f64::from(ms)) {
@@ -605,14 +667,47 @@ impl Host {
             record["light_rig"] = light_record(rig, r.uniform_sky);
         }
         record["guides"] = json!(r.guides);
-        record["transport"] = transport_settings(core, false);
+        record["transport"] = transport_settings(core, paging.is_some());
         record["scene_diagnostics"] = json!(scene_details);
         clock.finish(&mut record, started);
-        std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)?;
+        std::fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&record)?)
+            .with_context(|| format!("写入任务记录 {}", dir.display()))?;
+        drop(session); // 输出都已消费，发布之前释放冻结的槽位和分页底片。
+        publish_directory(&stage, &destination, stop)?;
         *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
         Ok(Output::Json(record))
     }
 }
+/// 仅无头任务需要等待。窗口用同一个插件的重绘通知，不阻塞事件循环。
+fn prepare_pass(
+    provider: &DeviceProvider, gpu: &Gpu, size: [u32;2], stop: &std::sync::atomic::AtomicBool,
+) -> Result<Box<dyn rayweft_render_device_api::FramePass>> {
+    let mut pass = (provider.create)();
+    ensure!(!pass.input_only(), "增强输入探针不会输出成片");
+    let wake = std::thread::current();
+    pass.set_waker(Arc::new(move || wake.unpark()));
+    let pipelines = rayweft_view::device::pipelines(gpu);
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            pass.suspend();
+            anyhow::bail!("已取消");
+        }
+        pass.prepare(&pipelines, size)?;
+        if !pass.pending() { return Ok(pass); }
+        if !pass.completed() {
+            std::thread::park_timeout(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+fn publish_directory(stage:&tempfile::TempDir, dst:&Path, stop:&std::sync::atomic::AtomicBool) -> Result<()> {
+    ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+    ensure!(!dst.try_exists()?, "任务名已使用");
+    std::fs::rename(stage.path(), dst)
+        .with_context(|| format!("发布成片目录 {} → {}", stage.path().display(), dst.display()))?;
+    Ok(())
+}
+
 struct Cancel(Arc<std::sync::atomic::AtomicBool>);
 impl Drop for Cancel {
     fn drop(&mut self) {
@@ -624,7 +719,7 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
     bus.register(
         ctx,
         "render_frame",
-        "无窗口渲染固定模型：线性 EXR、显示 PNG 与可选分量；机位为世界坐标。",
+        "无窗口固定机位：成片为同版本线性 EXR 与显示 PNG，display_only 仅输出显示；sample_stats 仅导出原始统计。",
         &[Source::Automation],
         move |r: Request| {
             let host = host.clone();
@@ -657,7 +752,7 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
         let mut take = || args.next().with_context(|| format!("{arg} 缺少参数"));
         let val = match key.as_str() {
             "signals" | "sample_stats" | "sample_interfaces" | "reverse_tiles" | "verify_order"
-            | "guides" | "fast_bounce" => json!(true),
+            | "guides" | "display_only" | "fast_bounce" => json!(true),
             "no_fast_bounce" => {
                 job["fast_bounce"] = json!(false);
                 continue;

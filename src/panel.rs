@@ -321,6 +321,13 @@ impl Panel {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_max_width((root.ctx().content_rect().width()-52.).max(260.));
                         ui.horizontal_wrapped(|ui| {
+                            if let Some(notice) = self.photo.notice {
+                                ui.colored_label(egui::Color32::LIGHT_YELLOW, notice);
+                            } else if let Some(version) = self.photo.displayed.filter(|v|v.task != 0) {
+                                ui.small(format!("任务 {} · v{} · 新增 {} 帧 · {}", version.task,version.version,version.step,
+                                    if version.complete {"最终成片"} else {"阶段成片"}));
+                            }
+                            if let Some(stage) = self.photo.page_progress { ui.small(stage.to_string()); }
                             let mut nav=self.navigation;
                             nav.ui(ui,self.boost);
                             if nav!=self.navigation {self.request_nav=Some(nav);root.ctx().request_repaint();}
@@ -376,6 +383,8 @@ impl Panel {
                                 if snapshot.failed {
                                     ui.colored_label(egui::Color32::LIGHT_RED, "未启用")
                                         .on_hover_text(snapshot.status.as_ref());
+                                    if ui.button("重试增强").clicked() { self.request_enhancement = Some(true); }
+                                    if ui.button("关闭增强并重新预览").clicked() { self.request_enhancement = Some(false); }
                                 } else if snapshot.requested {
                                     ui.small(snapshot.status.as_ref());
                                 }
