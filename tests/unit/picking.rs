@@ -1,4 +1,5 @@
 use super::*;
+use crate::scene::Primitive;
 use glam::Mat4;
 #[test]
 fn shared_mesh_nearest_and_move() -> anyhow::Result<()> {
@@ -51,7 +52,7 @@ fn shared_mesh_nearest_and_move() -> anyhow::Result<()> {
     assert!(back.normal.abs_diff_eq(Vec3::NEG_Z, 1e-5));
     w.get_mut::<Node>(near).unwrap().global.w_axis.x = 5.;
     assert_eq!(center(&mut w).entity, far);
-    assert_eq!(w.resource::<Bounds>().0.len(), 1);
+    assert_eq!(w.resource::<Bounds>().len(), 1);
     assert!(Picking.pixel(&mut w, cam, [800, 600], [800., 0.]).is_err());
     Ok(())
 }

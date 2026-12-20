@@ -1,16 +1,15 @@
 //! Cordis 提供拾取服务；共享网格的局部包围盒缓存在文档中，移动实例只改变逆射线。
 use crate::{
     camera::Orbit,
-    scene::{Geometry, Node, Primitive},
+    scene::{
+        Geometry, Node,
+        bounds::{Bounds, Box3},
+    },
 };
-use bevy_ecs::prelude::{Entity, Resource, World};
+use bevy_ecs::prelude::{Entity, World};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
 use glam::Vec3;
-use std::{
-    collections::HashMap,
-    convert::Infallible,
-    sync::{Arc, Weak},
-};
+use std::{convert::Infallible, sync::Arc};
 pub struct PickingPlugin;
 pub struct Picking;
 impl Service for Picking {
@@ -37,20 +36,9 @@ pub struct Hit {
     pub normal: Vec3,
     pub distance: f32,
 }
-#[derive(Default, Resource)]
-struct Bounds(HashMap<usize, (Weak<[Primitive]>, Vec3, Vec3)>);
-impl Bounds {
-    fn overlaps(&mut self, g: &Geometry, o: Vec3, d: Vec3, best: f32) -> bool {
-        let (_, min, max) = self.0.entry(g.0.as_ptr() as usize).or_insert_with(|| {
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = -lo;
-            for p in g.0.iter().flat_map(|p| &p.positions) {
-                let v = Vec3::from(*p);
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            (Arc::downgrade(&g.0), lo, hi)
-        });
+impl Box3 {
+    fn overlaps(self, o: Vec3, d: Vec3, best: f32) -> bool {
+        let Self { min, max } = self;
         let mut near = 0f32;
         let mut far = best;
         for i in 0..3 {
@@ -100,7 +88,7 @@ impl Picking {
         let dir = dir.try_normalize()?;
         world.init_resource::<Bounds>();
         world.resource_scope(|world, mut bounds: bevy_ecs::prelude::Mut<Bounds>| {
-            bounds.0.retain(|_, (g, _, _)| g.strong_count() > 0);
+            bounds.prune();
             let mut best = f32::INFINITY;
             let mut hit = None;
             for (entity, n, g) in world.query::<(Entity, &Node, &Geometry)>().iter(world) {
@@ -110,7 +98,7 @@ impl Picking {
                 let inv = n.global.inverse();
                 let o = inv.transform_point3(origin);
                 let d = inv.transform_vector3(dir);
-                if !bounds.overlaps(g, o, d, best) {
+                if bounds.get(g).is_none_or(|b| !b.overlaps(o, d, best)) {
                     continue;
                 }
                 for p in g.0.iter() {

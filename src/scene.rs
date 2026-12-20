@@ -1,4 +1,5 @@
 //! A document owns one ECS world. Decoded primitives are shared across instances.
+pub(crate) mod bounds;
 pub use crate::extract::RasterData;
 use anyhow::{Context, Result, bail, ensure};
 use bevy_ecs::prelude::{Component, Entity, World};

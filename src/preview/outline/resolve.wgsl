@@ -6,6 +6,7 @@
 struct Params {
     offset: f32, focal: f32, cosine: f32, scale: f32,
     width: vec2f, alpha: vec2f,
+    origin: vec2f,
 }
 @group(0) @binding(3) var<uniform> style: Params;
 @group(0) @binding(4) var coverage: texture_storage_2d<rgba8unorm, write>;
@@ -84,7 +85,8 @@ fn resolve(@builtin(local_invocation_index) id: u32,
     let size = vec2i(textureDimensions(front));
     let scale = u32(style.scale);
     let side = scale*12u;
-    let origin = (vec2i(group.xy)*8 - vec2i(2))*i32(scale);
+    let offset = vec2u(style.origin);
+    let origin = (vec2i(offset + group.xy*8u) - vec2i(2))*i32(scale);
     // WGSL 保证工作组变量为零初始值，无需单独清空 ink。
     for (var i=id; i<side*side; i+=64u) {
         let p = origin + vec2i(vec2u(i%side,i/side));
@@ -102,7 +104,8 @@ fn resolve(@builtin(local_invocation_index) id: u32,
         }
     }
     workgroupBarrier();
-    if any(gid.xy >= textureDimensions(coverage)) { return; }
+    let pixel = offset + gid.xy;
+    if any(pixel >= textureDimensions(coverage)) { return; }
     let base = lane.xy*scale;
     var alpha = vec2f(0.0);
     for (var y=0u; y<scale; y++) {
@@ -113,5 +116,5 @@ fn resolve(@builtin(local_invocation_index) id: u32,
             alpha += bitcast<vec2f>(a);
         }
     }
-    textureStore(coverage,vec2i(gid.xy),vec4f(style.alpha*alpha/(style.scale*style.scale),0.0,0.0));
+    textureStore(coverage,vec2i(pixel),vec4f(style.alpha*alpha/(style.scale*style.scale),0.0,0.0));
 }

@@ -82,6 +82,105 @@ fn nested_selection_deduplicates_and_invalidates_only_the_changed_layer() {
     assert!(o.selected.is_empty());
 }
 
+fn sample_geometry() -> Geometry {
+    Geometry(
+        vec![crate::scene::Primitive {
+            positions: vec![[-0.5, -0.4, -0.3], [0.5, 0.4, 0.3], [0.5, -0.4, 0.3]],
+            indices: vec![0, 1, 2],
+            normals: vec![],
+            uv: vec![],
+            image: None,
+            color: [1.; 4],
+            material: None,
+        }]
+        .into(),
+    )
+}
+
+#[test]
+fn projected_region_tracks_motion_and_does_not_clip_uncertain_boxes() {
+    use region::Region;
+    let mut w = World::new();
+    let g = sample_geometry();
+    let a = w.spawn((node(None, 0, Mat4::IDENTITY), g.clone())).id();
+    let b = w
+        .spawn((node(None, 1, Mat4::from_translation(Vec3::X * 1.5)), g))
+        .id();
+    let size = [513, 309];
+    let vp =
+        Mat4::perspective_rh(1., 513. / 309., 100., 0.01) * Mat4::from_translation(-Vec3::Z * 4.);
+    let full = Region::full(size);
+    let mut o = Outline::default();
+    let region = |o: &Outline| o.footprint.project(vp, size);
+    let sync = |o: &mut Outline, w: &mut World| o.sync(1, &Trees, w, [a].into_iter(), &[]);
+    sync(&mut o, &mut w);
+    let first = region(&o);
+    assert!(first.size[0] < 120 && first.size[0] >= 72 && first.origin[0] > 0);
+    assert_eq!(first.origin.map(|v| v % 8), [0; 2]);
+    o.moved(b);
+    assert_eq!(region(&o), first);
+    o.sync(1, &Trees, &mut w, [a, b].into_iter(), &[]);
+    assert!(region(&o).size[0] > first.size[0]);
+    assert_eq!(w.resource::<crate::scene::bounds::Bounds>().len(), 1);
+    for (position, expected) in [
+        (Vec3::X * -50., Region::default()),
+        (Vec3::Z * 4., full), // 只有一部分越过眼平面，不允许用角点除负数裁线。
+        (Vec3::ZERO, first),
+    ] {
+        w.get_mut::<Node>(a).unwrap().global = Mat4::from_translation(position);
+        o.moved(a);
+        assert_eq!(region(&o), full);
+        sync(&mut o, &mut w);
+        assert_eq!(region(&o), expected);
+    }
+    let c = w
+        .spawn((node(None, 2, Mat4::IDENTITY), Geometry([].into())))
+        .id();
+    o.sync(1, &Trees, &mut w, [a, c].into_iter(), &[]);
+    assert_eq!(region(&o), full);
+}
+
+#[test]
+fn projected_region_contains_sampled_points_after_mirror_and_world_offset() {
+    let mut w = World::new();
+    let size = [989, 521];
+    let mut o = Outline::default();
+    let g = sample_geometry();
+    let id = w.spawn((node(None, 0, Mat4::IDENTITY), g)).id();
+    let mut samples = 0;
+    for offset in [0., -2048., 131072.] {
+        let vp = Mat4::perspective_rh(1., 989. / 521., 100., 0.01)
+            * Mat4::from_translation(Vec3::new(-offset, 0., -4.));
+        for i in -9..=9 {
+            let t = i as f32 * 0.44;
+            let m = Mat4::from_scale_rotation_translation(
+                Vec3::new(-0.75, 1.4, 0.5),
+                glam::Quat::from_rotation_y(t),
+                Vec3::new(offset + t, (t * 0.6).sin(), t.cos()),
+            );
+            w.get_mut::<Node>(id).unwrap().global = m;
+            o.moved(id);
+            o.sync(1, &Trees, &mut w, [id].into_iter(), &[]);
+            let r = o.footprint.project(vp, size);
+            assert_ne!(r, region::Region::full(size));
+            for p in &w.get::<Geometry>(id).unwrap().0[0].positions {
+                let n = vp.project_point3(m.transform_point3(Vec3::from(*p)));
+                let pixel = [(n.x + 1.) * 494.5, (1. - n.y) * 260.5];
+                if n.x.abs() < 1. && n.y.abs() < 1. {
+                    samples += 1;
+                    for axis in 0..2 {
+                        let start = r.origin[axis] as f32;
+                        let end = start + r.size[axis] as f32;
+                        assert!(start <= (pixel[axis] - 2.).max(0.));
+                        assert!(end >= (pixel[axis] + 2.).min(size[axis] as f32));
+                    }
+                }
+            }
+        }
+    }
+    assert!(samples > 100);
+}
+
 // 构造可复现的屏幕密集场景：同一立方体网格，100,000 个真实实例。
 // 只计选择图层，含 CPU 编码、矩阵更新、提交和队列排空；不当成整机交互帧率。
 #[test]
@@ -125,7 +224,19 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
             image: None,
         }],
     )?;
-    let g = Geometry([].into());
+    // 快照和实体共享同一份几何；不能用空组件测量依赖包围盒的单选路径。
+    let g = Geometry(
+        vec![crate::scene::Primitive {
+            positions: vertices.iter().map(|v| v.position).collect(),
+            indices: indices.to_vec(),
+            normals: vec![],
+            uv: vec![],
+            image: None,
+            color: [1.; 4],
+            material: None,
+        }]
+        .into(),
+    );
     let mut ids = Vec::new();
     for (i, &m) in transforms.iter().enumerate() {
         let id = world
@@ -166,7 +277,6 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
             ("dense", root),
         ] {
             let mut frame = |i: u32| -> anyhow::Result<()> {
-                outline.sync(1, &Trees, &mut world, std::iter::once(root_id), &meshes);
                 let mut camera = cam;
                 if kind == "drag" {
                     world.get_mut::<Node>(single).unwrap().global =
@@ -175,6 +285,7 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
                 } else if kind != "static" {
                     camera.rotate(i as f32, 0.);
                 }
+                outline.sync(1, &Trees, &mut world, std::iter::once(root_id), &meshes);
                 let mut encoder = d.create_command_encoder(&Default::default());
                 outline.draw(
                     Scene {

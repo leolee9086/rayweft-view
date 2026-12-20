@@ -1,5 +1,8 @@
 //! 深度、表面斜率和覆盖率都是视口私有资源，不写 RT 的 HDR、历史或导出目标。
-use super::{Dirty, Partition, Preview, Scene};
+use super::{
+    Dirty, Partition, Preview, Scene,
+    region::{Footprint, Region},
+};
 use crate::preview::geometry_pipeline;
 use rayweft_render_device_api::Pipelines;
 use wgpu as w;
@@ -17,6 +20,9 @@ pub(super) struct Renderer {
 struct Images {
     size: [u32; 2],
     scale: u32,
+    // 缓存图只允许在上一次求解过的区域内采样。旧位置不清空也不会留下残线。
+    region: Region,
+    style: Option<super::Style>,
     front: w::TextureView,
     rest: w::TextureView,
     slopes: w::TextureView,
@@ -97,7 +103,7 @@ impl Renderer {
             })
         };
         let camera = uniform(64);
-        let params = uniform(32);
+        let params = uniform(48);
         let geometry = d.create_bind_group(&w::BindGroupDescriptor {
             label: Some("selection projection"),
             layout: &planes.get_bind_group_layout(0),
@@ -177,6 +183,8 @@ impl Renderer {
         Images {
             size,
             scale,
+            region: Region::default(),
+            style: None,
             front,
             rest,
             slopes,
@@ -188,24 +196,27 @@ impl Renderer {
         &mut self,
         scene: &Scene,
         parts: &[Partition],
+        footprint: &Footprint,
         encoder: &mut w::CommandEncoder,
         color: &w::TextureView,
-        dirty: &mut Dirty,
-        style_changed: bool,
+        mut dirty: Dirty,
     ) {
         let size = scene.size;
         if self.images.as_ref().is_none_or(|im| im.size != size) {
             self.images = Some(self.allocate(scene.pipelines.device(), size));
-            *dirty = Dirty::BOTH;
+            dirty = Dirty::BOTH;
         }
-        let im = self.images.as_ref().unwrap();
-        if dirty.front || dirty.rest || style_changed {
+        let im = self.images.as_mut().unwrap();
+        let resolve = dirty.front || dirty.rest || im.style != Some(scene.style);
+        if resolve {
+            im.style = Some(scene.style);
             // 反向 Z：深度在远处仍保留相对精度。还原仿射的 1/w 只需加回常量。
             let (near, far) = scene.camera.planes();
             let fov = scene.camera.vertical_fov().to_radians();
             let projection =
                 glam::Mat4::perspective_rh(fov, size[0] as f32 / size[1] as f32, far, near);
             let vp = projection * scene.camera.world_matrix().inverse();
+            im.region = footprint.project(vp, size);
             scene
                 .queue
                 .write_buffer(&self.camera, 0, bytemuck::cast_slice(&vp.to_cols_array()));
@@ -221,6 +232,10 @@ impl Renderer {
                 style.crease.clamp(0., 3.),
                 style.contour_opacity,
                 style.crease_opacity,
+                im.region.origin[0] as f32,
+                im.region.origin[1] as f32,
+                0.,
+                0.,
             ];
             scene
                 .queue
@@ -269,13 +284,20 @@ impl Renderer {
                     );
                 }
             }
+        }
+        // 即使选区离屏，也提交变动的遮挡层。它可能在选区回到屏内时被复用。
+        let [width, height] = im.region.size;
+        if width == 0 {
+            return;
+        }
+        if resolve {
             let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                 label: Some("selection lines"),
                 ..Default::default()
             });
             pass.set_pipeline(&self.resolve);
             pass.set_bind_group(0, &im.resolve, &[]);
-            pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("selection overlay"),
@@ -290,6 +312,8 @@ impl Renderer {
             })],
             ..Default::default()
         });
+        let [x, y] = im.region.origin;
+        pass.set_scissor_rect(x, y, width, height);
         pass.set_pipeline(&self.blend);
         pass.set_bind_group(0, &im.blend, &[]);
         pass.draw(0..3, 0..1);

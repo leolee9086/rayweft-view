@@ -1,6 +1,7 @@
 //! 编辑器选择线。层级变化时拆分原有实例区间，视图变化时渲染可见面；
 //! 静止帧只混合一张覆盖率图。既不遍历三角形，也不要求模型拓扑封闭。
 mod gpu;
+mod region;
 
 use super::{Batch, Mesh, Preview};
 use crate::{
@@ -94,9 +95,9 @@ pub struct Outline {
     roots: Vec<Entity>,
     revision: Option<(u64, u64)>,
     selected: HashSet<Entity>,
+    footprint: region::Footprint,
     parts: Vec<Partition>,
     gpu: Option<gpu::Renderer>,
-    style: Option<Style>,
     camera: Option<Orbit>,
     dirty: Dirty,
 }
@@ -118,6 +119,7 @@ impl Outline {
         self.revision = None;
         self.parts.clear();
         self.selected.clear();
+        self.footprint.invalidate();
         self.dirty = Dirty::BOTH;
     }
     pub fn textures_changed(&mut self) {
@@ -126,6 +128,7 @@ impl Outline {
     pub fn moved(&mut self, id: Entity) {
         if self.selected.contains(&id) {
             self.dirty.front = true;
+            self.footprint.invalidate();
         } else {
             self.dirty.rest = true;
         }
@@ -151,6 +154,7 @@ impl Outline {
             n += 1;
         }
         if !change && n == self.roots.len() {
+            self.footprint.refresh(world, &self.selected);
             return;
         }
         self.roots.truncate(n);
@@ -160,6 +164,8 @@ impl Outline {
         } else {
             descendants(trees.get(world), &self.roots)
         };
+        self.footprint.invalidate();
+        self.footprint.refresh(world, &self.selected);
         self.parts.clear();
         self.dirty = Dirty::BOTH;
         if self.selected.is_empty() {
@@ -202,14 +208,12 @@ impl Outline {
         gpu.encode(
             &scene,
             &self.parts,
+            &self.footprint,
             encoder,
             color,
-            &mut self.dirty,
-            self.style != Some(scene.style),
+            std::mem::take(&mut self.dirty),
         );
         self.camera = Some(scene.camera);
-        self.style = Some(scene.style);
-        self.dirty = Dirty::default();
     }
 }
 
