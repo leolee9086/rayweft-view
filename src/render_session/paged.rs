@@ -58,6 +58,25 @@ impl Paging {
             .find(|&n| n > done)
             .map_or(0, |n| (n - done).min(maximum).min(NATIVE_EPOCH_FRAMES))
     }
+
+    // 只有至少三个段时，才会在一个段结束后同时持有上一代和下一代。
+    // 先用已经选定的帧上限模拟完整排程，不能用请求总帧数直接猜代数。
+    fn history_banks(self, maximum: u32) -> u32 {
+        let mut done = 0;
+        let mut segments = 0;
+        while done < self.limit {
+            let samples = self.segment(done, maximum);
+            if samples == 0 {
+                return 2;
+            }
+            done += samples;
+            segments += 1;
+            if segments > 2 {
+                return 2;
+            }
+        }
+        1
+    }
 }
 
 /// 工作窗提交只是本段内部进度，不能充当有效全幅样本或成片版本。
@@ -249,6 +268,8 @@ impl RenderSession {
                 None => {
                     let frames = if mode.timed { 1 } else { mode.limit };
                     let layout = NativeLayout::select(core, plan.size, mode.edge, frames)?;
+                    let banks = mode.history_banks(layout.frame_limit());
+                    let layout = layout.with_history_banks(banks)?;
                     pages.layout = Some(layout);
                     layout
                 }
@@ -392,5 +413,33 @@ mod tests {
             .headless();
         assert_eq!([0, 6, 12].map(|done| a.segment(done, 6)), [6, 6, 5]);
         assert_eq!(a.segment(0, 17), 17);
+    }
+
+    #[test]
+    fn history_banks_follow_segment_overlap() {
+        let final_only = |limit| {
+            Paging::select([3840, 2160], None, false, limit, false)
+                .unwrap()
+                .headless()
+                .history_banks(16)
+        };
+        assert_eq!(final_only(16), 1);
+        assert_eq!(final_only(32), 1);
+        assert_eq!(final_only(48), 2);
+
+        let desktop = Paging::select([3840, 2160], None, false, 32, false).unwrap();
+        assert_eq!(desktop.history_banks(16), 2);
+        assert_eq!(
+            Paging::select([3840, 2160], None, false, 2, true)
+                .unwrap()
+                .history_banks(1),
+            1
+        );
+        assert_eq!(
+            Paging::select([3840, 2160], None, false, 3, true)
+                .unwrap()
+                .history_banks(1),
+            2
+        );
     }
 }
