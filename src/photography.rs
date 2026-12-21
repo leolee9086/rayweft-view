@@ -330,7 +330,7 @@ impl Photography {
     }
 }
 
-// 窗口本身受交换链节流；复用逐帧进度更新，不为计时等待 GPU。
+// 任务时钟只在积分期间运行；先导、显式暂停、等待增强与保存配额时冻结。
 #[derive(Default)]
 struct ShotClock {
     started: Option<std::time::Instant>,

@@ -84,6 +84,7 @@ struct Loaded {
 }
 enum Message {
     Execute(automation::Dispatch),
+    EnhancementReady,
     Encoded(photography::Receipt),
     Disconnect,
     Material(u64, MaterialEdit),
@@ -196,6 +197,7 @@ photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
     parked: Option<Box<Trace>>,
     rt_frames: u32,
     prepare_test_frames: u32,
+    shot_probe: result_audit::ShotProbe,
     frames: u32,
     error: Option<anyhow::Error>,
 }
@@ -578,21 +580,53 @@ self.windows.clear();
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.commit_import(el);
         self.advance_imports();
-self.sync_tree();self.sync_windows(el);
-        // 不让等待驱动的阶段停在一张静态预览，也不在就绪后持续轮询。
-        let busy = self.status.busy();
-        if busy && let Some(view) = &self.view {
-            let now = Instant::now();
-            if now >= self.progress_tick {
-                view.window.request_redraw();
-                self.progress_tick = now + std::time::Duration::from_millis(100);
-            }
-            el.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                self.progress_tick,
-            ));
-        } else {
-            el.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        if el.exiting() {
+            return;
         }
+        // 时间片和提交数都有上限。长帧结束即交还控制，先处理输入和后台回执。
+        let mut running = false;
+        let mut probe_wake = None;
+        if let (Some(view), Some(model)) = (&mut self.view, &mut self.active)
+            && view.shot.is_some()
+        {
+            let start = Instant::now();
+            running = view.shot_ready();
+            for _ in 0..4 {
+                if !running {
+                    break;
+                }
+                view.advance_shot(model.id);
+                if self.rt_smoke {
+                    self.shot_probe.after_submission(view, &mut model.camera);
+                }
+                running = view.shot_ready();
+                if start.elapsed() >= std::time::Duration::from_millis(6) {
+                    break;
+                }
+            }
+            view.collect_enhancement(&mut model._document.world);
+            if self.rt_smoke {
+                match self.shot_probe.after_slice(view, running) {
+                    Ok(wake) => probe_wake = wake,
+                    Err(e) => return self.fail(el, e),
+                }
+            }
+        }
+        self.sync_tree();
+        self.sync_windows(el);
+        let busy = self.status.busy();
+        let now = Instant::now();
+        if busy && now >= self.progress_tick {
+            if let Some(view) = &self.view { view.window.request_redraw(); }
+            self.progress_tick = now + std::time::Duration::from_millis(100);
+        }
+        use winit::event_loop::ControlFlow;
+        let deadline = busy.then_some(self.progress_tick).into_iter().chain(probe_wake).min();
+        el.set_control_flow(if running {
+            ControlFlow::Poll
+        } else {
+            deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+        });
     }
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -624,6 +658,10 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                 work(self);
                 return;
             }
+            Message::EnhancementReady => {
+                if let Some(view) = &self.view { view.window.request_redraw(); }
+                return;
+            }
             Message::Encoded(receipt) => {
                 let Some(view) = &mut self.view else { return; };
                 view.writer.acknowledge();
@@ -631,6 +669,17 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                 if self.rt_smoke {
                     println!("audit_encoded={} same_document={same}", receipt.stamp.version);
                     if receipt.failed { return self.fail(el, anyhow::anyhow!(receipt.message)); }
+                    if let Err(e) = self.shot_probe.encoded(view, receipt.stamp, self.rt_frames) {
+                        return self.fail(el, e);
+                    }
+                    if let Some(audit) = &view.audit
+                        && audit.encoding() && !view.writer.busy()
+                    {
+                        if let Err(e) = audit.finish(receipt.stamp) { return self.fail(el, e); }
+                        self.frames = 4;
+                        el.exit();
+                        return;
+                    }
                 }
                 // 旧文档的回执仍释放配额，但绝不更新新文档的成功状态或改写其进度。
                 if same && let Some(panel) = &mut view.panel {
@@ -919,6 +968,13 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         // 工具窗事件必须先按窗口分流，尤其是关闭、焦点及缩放。
         if self.window.as_ref().is_none_or(|main|main.id()!=id){if let Err(e)=self.tool_event(id,event){eprintln!("工具窗: {e}");}return;}
+        // 自动取证窗口的镜头由脚本驱动；物理鼠标和按键留给正常的交互窗口。
+        if self.rt_smoke && self.view.as_ref().is_some_and(|v| v.audit.is_some())
+            && matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. } | WindowEvent::KeyboardInput { .. })
+        {
+            return;
+        }
         match self.route_input(&event) {
             Ok(true)=>return,
             Ok(false)=>{},
@@ -1039,7 +1095,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                         Err(err) => return self.fail(el, err),
                     }
                 }
-                view.sync_enhancement(&mut model._document.world, model.id);
+                view.sync_enhancement(&mut model._document.world, model.id, &self.proxy);
                 match view.present(
                     model.id,
                     &model.camera,
@@ -1182,30 +1238,25 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                             if self.rt_smoke
                                 && let Some(path) = std::env::var_os("RAYWEFT_TEST_PHOTO")
                             {
-                                // 只有实窗证据模式才会推迟写入。切换后等到新文档真正发布一帧。
-                                if self.frames >= 6 && let Some(audit) = view.audit.as_mut() {
-                                    if self.frames == 6 {
-                                        let Ok(current) = view.session.latest() else { return; };
-                                        if !audit.replaced(current) { return; }
-                                        if let Err(err) = audit.release(current) { return self.fail(el,err); }
-                                        self.frames = 7;
+                                if view.shot.is_some() { return; }
+                                let start = if let Some(audit) = view.audit.as_mut() {
+                                    // 预热必须积满 128 帧并被实际读回。窗口重绘次数只用于普通冒烟。
+                                    if audit.warming() {
+                                        view.window.request_redraw();
+                                        return;
                                     }
-                                    if view.writer.busy() { return; }
-                                    self.frames = 4;
-                                    el.exit();
-                                    return;
-                                }
-                                let start = if view.audit.is_some() { 128 } else { 1 };
+                                    audit.start()
+                                } else {
+                                    self.rt_frames == 1
+                                };
                                 let budget = std::env::var("RAYWEFT_TEST_FRAMES")
                                     .ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(8);
-                                if self.rt_frames < start {
-                                    view.window.request_redraw();
-                                    return;
-                                }
-                                if self.rt_frames == start {
+                                if start {
                                     let path = PathBuf::from(&path);
                                     let settings = photography::Settings {
                                         frames: budget,
+                                        timed: self.shot_probe.background,
+                                        seconds: 2,
                                         exr: !path.is_dir()
                                             && path
                                                 .extension()
@@ -1220,7 +1271,6 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                                 std::env::var_os("RAYWEFT_TEST_BATCH")
                                                     .map(|_| [513, 289])
                                             }),
-                                        ..Default::default()
                                     };
                                     if std::env::var_os("RAYWEFT_TEST_RAW").is_some() {
                                         return self.fail(el, anyhow::anyhow!("原始均值请使用 --render --sample-stats"));
@@ -1238,15 +1288,16 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                             .unwrap();
                                     }
                                     let test = if std::env::var_os("RAYWEFT_TEST_BATCH").is_some() {
+                                        let mut poses = vec![model.camera, model.camera.with_focal_mm(50.).unwrap()];
+                                        if self.shot_probe.pressure {
+                                            poses.push(model.camera.with_focal_mm(35.).unwrap());
+                                        }
                                         self.photography.batch(
                                             &view.session,
                                             [size.width, size.height],
                                             settings,
                                             path,
-                                            &[
-                                                model.camera,
-                                                model.camera.with_focal_mm(50.).unwrap(),
-                                            ],
+                                            &poses,
                                         )
                                     } else {
                                         self.photography.start(
@@ -1258,28 +1309,17 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                         )
                                     };
                                     match test {
-                                        Ok(job) => view.shot = Some(job),
+                                        Ok(job) => {
+                                            view.shot = Some(job);
+                                            self.shot_probe.started(view, self.rt_frames);
+                                            return;
+                                        }
                                         Err(e) => return self.fail(el, e),
                                     }
                                 }
-                                // 出图期间视口镜头变更不能混入当前相机快照，也不应终止长任务。
-                                if self.rt_frames == start + 11
-                                    && std::env::var_os("RAYWEFT_TEST_NAVIGATE").is_some()
-                                {
-                                    model.camera.rotate(30., 12.);
-                                }
-                                let cancel_tick = std::env::var("RAYWEFT_TEST_CANCEL").ok().map(|v| {
-                                    if v == "page" { start + 35 } else { start + 11 }
-                                });
-                                if let Some(at) = cancel_tick.filter(|at| self.rt_frames >= *at) {
-                                    if self.rt_frames == at && view.shot.is_some() {
-                                        println!("photo_cancel_stage={:?}",view.session.page_progress());
-                                        view.cancel_shot("验收取消");
-                                        return;
-                                    }
-                                    if view.shot.is_some()
+                                if std::env::var_os("RAYWEFT_TEST_CANCEL").is_some() {
+                                    if !self.shot_probe.cancelled
                                         || PathBuf::from(path).exists()
-                                        || self.rt_frames != at + 1
                                         || view.session.paging()
                                         || !view.session.latest().is_ok_and(|r| r.stamp.task == 0 && !r.stamp.complete)
                                     {
@@ -1291,37 +1331,41 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     el.exit();
                                     return;
                                 }
-                                if view.shot.is_some() {
-                                    view.window.request_redraw();
-                                    return;
-                                }
                                 let batch = std::env::var_os("RAYWEFT_TEST_BATCH").is_some();
                                 let path = PathBuf::from(path);
                                 if let Some(audit) = view.audit.as_mut() {
-                                    if let Err(e) = view.session.latest().and_then(|r|audit.verify(r,self.frames)) {
-                                        return self.fail(el,e);
-                                    }
-                                    if self.frames == 1 { model.camera.rotate(30.,12.); }
-                                    if self.frames < 5 {
-                                        self.frames += 1;
-                                        view.window.request_redraw();
-                                        return;
-                                    }
-                                    if !view.writer.busy() { return self.fail(el,anyhow::anyhow!("旧图编码未按计划挂起")); }
-                                    let target = if batch { path.join("view-002.png") } else { path.clone() };
-                                    if target.exists() { return self.fail(el,anyhow::anyhow!("编码开始前已有输出")); }
-                                    if let Some(next) = audit.switch.clone() {
-                                        self.frames = 6;
-                                        self.open(next);
+                                    use result_audit::Action;
+                                    let target = if self.shot_probe.pressure {
+                                        path.join("view-003.png")
+                                    } else if batch {
+                                        path.join("view-002.png")
                                     } else {
-                                        if let Err(e) = view.session.latest().and_then(|r|audit.release(r)) { return self.fail(el,e); }
-                                        self.frames = 7;
+                                        path
+                                    };
+                                    let next = view.session.latest().and_then(|result| {
+                                        audit.after_present(result, view.writer.busy(), &target)
+                                    });
+                                    match next {
+                                        Ok(Action::Redraw) => view.window.request_redraw(),
+                                        Ok(Action::Rotate) => {
+                                            model.camera.rotate(30., 12.);
+                                            view.window.request_redraw();
+                                        }
+                                        Ok(Action::Switch(next)) => self.open(next),
+                                        Ok(Action::Wait) => {}
+                                        Err(e) => return self.fail(el, e),
                                     }
                                     return;
                                 }
                                 if view.writer.busy() { return; }
                                 let expected = if batch { path.join("view-002.png") } else { path };
-                                if !view.session.latest().is_ok_and(|r| r.stamp.complete && r.stamp.step == budget) || !expected.is_file() {
+                                if !view.session.latest().is_ok_and(|r| {
+                                    r.stamp.complete && if self.shot_probe.background {
+                                        self.shot_probe.restored && r.stamp.step > 1
+                                    } else {
+                                        r.stamp.step == budget
+                                    }
+                                }) || !expected.is_file() {
                                     return self.fail(el, anyhow::anyhow!("成片验收失败"));
                                 }
                                 self.frames = 4;
@@ -1367,7 +1411,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                 }
                                 println!("rt_present_submitted={:?}", self.start.elapsed());
                             }
-                            if !view.settled() {
+                            if view.shot.is_none() && !view.settled() {
                                 view.window.request_redraw();
                             }
                             if self.idle_test {
@@ -1497,10 +1541,6 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     }
                                 }
                                 view.window.request_redraw();
-                                return;
-                            }
-                            if std::mem::take(&mut panel.photo.cancel) {
-                                view.cancel_shot("已取消出图");
                                 return;
                             }
                             if let Some(edit) = panel.photo.recall.take() {
@@ -2004,6 +2044,7 @@ photometry:ctx.try_service()?,
         parked: None,
         rt_frames: 0,
         prepare_test_frames: 0,
+        shot_probe: result_audit::ShotProbe::new(rt_smoke),
         frames: 0,
         error: None,
     };
