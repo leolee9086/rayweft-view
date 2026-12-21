@@ -8,55 +8,8 @@ use rayweft_view::{
 use std::{path::Path, time::Instant};
 use wgpu as w;
 
-pub fn readback(
-    device: &w::Device,
-    queue: &w::Queue,
-    mut encoder: w::CommandEncoder,
-    target: &w::Texture,
-) -> Result<image::RgbaImage> {
-    let size = target.size();
-    let stride = (size.width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let read = device.create_buffer(&w::BufferDescriptor {
-        label: Some("capture readback"),
-        size: u64::from(stride) * u64::from(size.height),
-        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    encoder.copy_texture_to_buffer(
-        target.as_image_copy(),
-        w::TexelCopyBufferInfo {
-            buffer: &read,
-            layout: w::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: None,
-            },
-        },
-        size,
-    );
-    queue.submit([encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    read.slice(..).map_async(w::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    device.poll(w::PollType::wait_indefinitely())?;
-    rx.recv()??;
-    let mapped = read.slice(..).get_mapped_range()?;
-    let mut img = image::RgbaImage::new(size.width, size.height);
-    for (dst, src) in img
-        .as_mut()
-        .chunks_exact_mut(size.width as usize * 4)
-        .zip(mapped.chunks_exact(stride as usize))
-    {
-        dst.copy_from_slice(&src[..dst.len()]);
-    }
-    if target.format() == w::TextureFormat::Bgra8UnormSrgb {
-        for p in img.pixels_mut() {
-            p.0.swap(0, 2);
-        }
-    }
-    Ok(img)
-}
+pub use rayweft_view::preview::readback;
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewOptions {
@@ -95,7 +48,7 @@ pub fn export(
 ) -> Result<()> {
     ensure!(!out.try_exists()?, "目标已存在，请使用新文件名");
     let aspect = options.width as f32 / options.height as f32;
-    let ((raster, images, camera), (device, queue, preview)) =
+    let ((raster, images, camera, visibility), (device, queue, preview)) =
         std::thread::scope(|scope| -> Result<_> {
             let graphics = scope.spawn(|| -> Result<_> {
                 use rayweft_view::device::{self, Workload};
@@ -113,13 +66,14 @@ pub fn export(
             let camera = options.view.resolve(doc.views(), raster.min, raster.max, aspect)?;
             println!("geometry_and_textures={:?}", start.elapsed());
             Ok((
-                (raster, doc.images, camera),
+                (raster, doc.images, camera, doc.world.remove_resource::<rayweft_view::clipping::Visibility>()),
                 graphics
                     .join()
                     .map_err(|_| anyhow::anyhow!("GPU initialization failed"))??,
             ))
         })?;
     let mut mesh = Mesh::from_snapshot(&device, &raster)?;
+    mesh.sync_visibility(&device, &queue, &preview, visibility.as_ref(), |_| {})?;
     for (id, img) in images {
         ensure!(
             img.pixels().width().max(img.pixels().height())

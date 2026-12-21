@@ -9,6 +9,7 @@ use wgpu as w;
 
 pub(super) struct Renderer {
     pub(super) format: w::TextureFormat,
+    pub(super) recordings: [u64; 3],
     planes: w::RenderPipeline,
     blockers: w::RenderPipeline,
     resolve: w::ComputePipeline,
@@ -191,6 +192,7 @@ impl Renderer {
             params,
             geometry,
             images: None,
+            recordings: [0; 3],
         }
     }
     pub(super) fn release(&mut self) {
@@ -354,6 +356,7 @@ impl Renderer {
                 if !changed || (!selected && !blockers) {
                     continue;
                 }
+                self.recordings[usize::from(!selected)] += 1;
                 let attachments = [Some(w::RenderPassColorAttachment {
                     view: &im.slopes,
                     resolve_target: None,
@@ -416,6 +419,7 @@ impl Renderer {
         let im = self.images.as_ref().unwrap();
         let [width, height] = im.region.size;
         if resolve {
+            self.recordings[2] += 1;
             let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                 label: Some("selection lines"),
                 ..Default::default()

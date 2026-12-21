@@ -7,6 +7,9 @@ use crate::{
 use glam::{Mat4, Vec3};
 use rayweft_outline::Region;
 
+#[path = "outline_clip.rs"]
+mod clip;
+
 fn node(parent: Option<Entity>, source_index: usize, global: Mat4) -> Node {
     Node {
         source_index,
@@ -211,7 +214,13 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
         mesh.slots.insert(id, (i, m));
         ids.push(id);
     }
-    let meshes = [mesh];
+    use crate::clipping::{ClipVolume, Filter, Placed, Visibility};
+    let mut meshes = [mesh];
+    let section = |x| -> anyhow::Result<_> {
+        let shape = ClipVolume::new([Some(x), None, None], [None; 3])?;
+        Ok(Visibility::new(vec![Placed::new(shape, Mat4::IDENTITY, Filter::default())?]))
+    };
+    let fixed = section(0.)?;
     let single = ids[50_200];
     let mut outline = Outline::default();
     let cam = Orbit::fit(Vec3::splat(-200.), Vec3::splat(200.), 1.8)
@@ -238,6 +247,9 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
             ("drag", single),
             ("orbit", single),
             ("dense", root),
+            ("cut_static", single),
+            ("cut_orbit", single),
+            ("cut_move", single),
         ] {
             let mut frame = |i: u32| -> anyhow::Result<()> {
                 let mut camera = cam;
@@ -245,9 +257,19 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
                     world.get_mut::<Node>(single).unwrap().global =
                         Mat4::from_translation(Vec3::X * i as f32 * 0.1);
                     meshes[0].update_instances(q, &world, &[single], |id, _| outline.moved(id));
-                } else if kind != "static" {
+                } else if matches!(kind, "orbit" | "dense" | "cut_orbit") {
                     camera.rotate(i as f32, 0.);
                 }
+                let moving;
+                let vis = match kind {
+                    "cut_static" | "cut_orbit" => Some(&fixed),
+                    "cut_move" => {
+                        moving = section(i as f32 * 0.01)?;
+                        Some(&moving)
+                    }
+                    _ => None,
+                };
+                meshes[0].sync_visibility(d, q, &preview, vis, |id| outline.visibility_changed(id))?;
                 outline.sync(1, &Trees, &mut world, std::iter::once(root_id), &meshes);
                 let mut encoder = d.create_command_encoder(&Default::default());
                 outline.draw(
@@ -282,6 +304,7 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
             }
             ms.sort_by(f64::total_cmp);
             eprintln!("outline_bytes {size:?} {kind}: {}", outline.bytes());
+            eprintln!("visibility_bytes {kind}: {}", meshes[0].visibility_bytes());
             let pixels = u64::from(size[0]) * u64::from(size[1]);
             if kind == "dense" {
                 assert_eq!(outline.bytes(), pixels * 38);

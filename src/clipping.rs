@@ -164,6 +164,47 @@ impl Visibility {
     }
 }
 
+impl Visibility {
+    pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn boxes(&self) -> &[Placed] {
+        &self.0
+    }
+}
+
+impl Placed {
+    pub(crate) fn unrestricted(&self) -> bool {
+        self.filter.include.is_none() && self.filter.exclude.is_empty()
+    }
+
+    pub(crate) fn applies(&self, id: Entity) -> bool {
+        self.filter.accepts(id)
+    }
+
+    /// 每个局部轴一行，先减原点再做点积。未启用的面由有限浮点极值替代。
+    pub(crate) fn rows(&self) -> [[f32; 4]; 6] {
+        let rows = self.local_from_world.transpose();
+        [
+            self.origin.extend(0.).to_array(),
+            rows.x_axis.extend(0.).to_array(),
+            rows.y_axis.extend(0.).to_array(),
+            rows.z_axis.extend(0.).to_array(),
+            self.shape
+                .min
+                .max(Vec3::splat(f32::MIN))
+                .extend(0.)
+                .to_array(),
+            self.shape
+                .max
+                .min(Vec3::splat(f32::MAX))
+                .extend(0.)
+                .to_array(),
+        ]
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/clipping.rs"]
 mod tests;

@@ -173,6 +173,10 @@ impl Dirty {
 }
 
 impl Layer {
+    /// 实际录制次数（选中层、遮挡层、符号求解），不包含静帧合成。
+    pub fn recordings(&self) -> [u64; 3] {
+        self.gpu.as_ref().map_or([0; 3], |g| g.recordings)
+    }
     pub fn changed(&mut self) {
         self.dirty = Dirty::BOTH;
     }

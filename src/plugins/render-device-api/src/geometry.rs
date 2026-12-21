@@ -64,9 +64,16 @@ pub fn geometry_layout(device: &w::Device) -> w::PipelineLayout {
             w::BindingType::Sampler(w::SamplerBindingType::Filtering),
         ),
     ]);
+    let storage = |binding, visibility| entry(binding, visibility, w::BindingType::Buffer {
+        ty: w::BufferBindingType::Storage { read_only: true },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    });
+    // 实例区间只在顶点取一次。三个通道复用同一组表，不在选区分批时复制。
+    let visibility = group(&[storage(0, vs), storage(1, fs), storage(2, fs)]);
     device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
         label: Some("geometry"),
-        bind_group_layouts: &[Some(&camera), Some(&image)],
+        bind_group_layouts: &[Some(&camera), Some(&image), Some(&visibility)],
         ..Default::default()
     })
 }

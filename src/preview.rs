@@ -3,6 +3,59 @@ use anyhow::{Result, ensure};
 use wgpu::{self as w, util::DeviceExt};
 
 pub mod outline;
+mod visibility;
+pub use visibility::Affected;
+
+/// 导出、视口截图与硬件验收共用同一行跨度及通道次序。
+pub fn readback(
+    device: &w::Device,
+    queue: &w::Queue,
+    mut encoder: w::CommandEncoder,
+    target: &w::Texture,
+) -> Result<image::RgbaImage> {
+    let size = target.size();
+    let stride = (size.width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let read = device.create_buffer(&w::BufferDescriptor {
+        label: Some("capture readback"),
+        size: u64::from(stride) * u64::from(size.height),
+        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        w::TexelCopyBufferInfo {
+            buffer: &read,
+            layout: w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    read.slice(..).map_async(w::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    device.poll(w::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    let mapped = read.slice(..).get_mapped_range()?;
+    let mut img = image::RgbaImage::new(size.width, size.height);
+    for (dst, src) in img
+        .as_mut()
+        .chunks_exact_mut(size.width as usize * 4)
+        .zip(mapped.chunks_exact(stride as usize))
+    {
+        dst.copy_from_slice(&src[..dst.len()]);
+    }
+    if target.format() == w::TextureFormat::Bgra8UnormSrgb {
+        for p in img.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+    }
+    Ok(img)
+}
 
 pub use crate::extract::Vertex;
 use crate::extract::{Batch, RasterData};
@@ -10,6 +63,7 @@ pub struct Mesh {
     vertices: w::Buffer,
     indices: w::Buffer,
     instances: w::Buffer,
+    visibility: visibility::Cache,
     slots: std::collections::HashMap<bevy_ecs::entity::Entity, (usize, [[f32; 4]; 4])>,
     batches: Vec<Batch>,
     pub textures: std::collections::HashMap<usize, w::BindGroup>,
@@ -53,6 +107,7 @@ impl Mesh {
         &mut self,
         ids: &std::collections::HashMap<bevy_ecs::entity::Entity, bevy_ecs::entity::Entity>,
     ) {
+        self.visibility = visibility::Cache::default();
         self.slots = self.slots.drain().map(|(e, s)| (ids[&e], s)).collect();
     }
     /// 只上传变更实例。按原始批次槽位排序，连续区间合并为一次写入。
@@ -134,6 +189,7 @@ impl Mesh {
             )?,
             slots: Default::default(),
             textures: Default::default(),
+            visibility: Default::default(),
         })
     }
 }
@@ -148,6 +204,7 @@ pub struct Preview {
     group: w::BindGroup,
     sampler: w::Sampler,
     white: w::BindGroup,
+    unrestricted: visibility::Binding,
 }
 impl Preview {
     pub fn new(
@@ -202,6 +259,7 @@ impl Preview {
         Self {
             sampler,
             white,
+            unrestricted: visibility::Binding::empty(device, &pipeline),
             pipeline,
             camera,
             group,
@@ -378,6 +436,7 @@ impl Preview {
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), w::IndexFormat::Uint32);
         pass.set_vertex_buffer(1, mesh.instances.slice(..));
+        pass.set_bind_group(2, mesh.visibility_group(self), &[]);
         for batch in batches {
             let group = batch
                 .image

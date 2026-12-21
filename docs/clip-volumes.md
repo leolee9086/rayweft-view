@@ -35,3 +35,24 @@
 几何变化应由公共接口按实例报告，哪一层受影响由描边自己判定。不能只裁颜色或在符号合成后盖遮罩。静止累积帧禁止为裁剪重扫三角、重建分区或重新上传未变缓冲。包围盒只可做保守剔除，跨眼平面或不确定时扩大范围而非漏线。
 
 验收分别覆盖：同源实例过滤、只裁墙后选中物显露、只裁选中物不留残线、恢复后像素一致、连续静帧无重解、镜头跨切面、无选区仍生效、黑天灯板对接收墙照明。手动检查之外应记录每层重录次数、静帧与运动用时及显存。此文为契约，不代表所有通路已完成。
+
+## 已接通的入口和限制
+
+| 操作 | 摄影面板 | 自动化 | 共用数据 |
+| --- | --- | --- | --- |
+| 焦距、垂直视角、近裁 | 三行常显；拖动或点入精确值，视角和近裁分别重置 | `camera_view` 仅传 `document` 查询，设置时另传 `vertical_fov` 或 `focal_mm`，可同时传 `near_clip`；命令行对应 `--vertical-fov`、`--focal-mm`、`--near-clip` | 焦距按 24 mm 片高换算，近裁以米计；导航、记住机位和切换机位不另算相机参数 |
+| 机位 | 记住、取回、移除 | `camera_bookmarks` 的 `list`、`remember`、`recall`、`remove`；后两者需要 `shot`，命令行用 `--shot` | 从 1 编号，移除后重排；书签保存位置、四元数、轨道距离、垂直视角、近面和画幅比 |
+| 保存、重开 | 另存模型，重新打开 | `model_save`、`model_inspect` 或 `--save-model 输入 输出 --views 机位.json`、`--inspect-model 输出` | 标准 USD 相机使用 `clippingRange`，旧机位无近面时沿用默认 0.00001 m；目的文件必须不存在 |
+
+例如 `rayweft-view --export-preview room.usdz view.png --shot 3 --near-clip 1.95 --width 960 --height 540`。这只覆盖本次取景，不改书签和原文件。近面是**光轴深度**，不是眼点周围的球面；裁掉灯板后，它仍能照亮墙壁。
+
+局部框及过滤的求值快照已经接入拾取、光栅预览、视口截图、预览导出和描边。当前供人和代理编辑、保存且已贯通光追的只有镜头单面预设。独立框的文档管理和引用、通用光追裁剪、矢量导出及 PAT 剖面尚未贯通，不应把光栅结果解释为已改变光路。
+
+## 如何复测几何与描边
+
+- `cargo test --locked --release --lib -- clipping picking camera preview::outline::`：检查非均匀缩放、镜像、大偏移、平行射线、过滤、书签与投影等价性。
+- `cargo test --locked --release --lib outline_clip_pixels -- --ignored --nocapture`：用共享网格的前后两个实例，逐像素比较只裁墙、部分和完全裁去选中物、恢复和静止四帧；同时断言选中、遮挡、求线三个录制计数。
+- `cargo test --locked --release --lib outline_gpu_cost -- --ignored --nocapture`：十万实例，预热后取五组、每组八帧的中位数，包含 CPU 编码、变化同步、提交和队列排空。仅计选择层，不等同整帧或光追耗时。
+- `cargo test --locked --release --lib near_plane_keeps_emitter -- --ignored --nocapture`：检查光追首段裁剪后灯板的间接可见性和历史重置。`python tools/check_camera_bookmarks.py` 在发布构建后检查窗口命令、非法参数、另存和重开像素。
+
+在 RTX 4070 上，单个全场框移动时，原先按十万实例生成相同的引用，4K 中位数 7.429 ms。改成所有实例共用一个区间、一次通知后为 0.277 ms，静帧 0.052 ms。该批裁剪表从 1,200,096 字节降至 108 字节，不含深度、覆盖率图和分配对齐。带过滤的框仍需要按实例确定范围，不能套用这个数字。

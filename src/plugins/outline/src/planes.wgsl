@@ -3,10 +3,10 @@
 @fragment fn plane(input: Out) -> @location(0) vec2f {
     let q = input.clip.w;
     let slope = vec2f(dpdxFine(q), dpdyFine(q)) * (2048.0 / q);
-    if textureSample(albedo, filter_mode, input.uv).a < 0.5 { discard; }
+    _ = surface(input);
     return clamp(slope, vec2f(-65504.0), vec2f(65504.0));
 }
 
 @fragment fn blocker(input: Out) {
-    if textureSample(albedo, filter_mode, input.uv).a < 0.5 { discard; }
+    _ = surface(input);
 }

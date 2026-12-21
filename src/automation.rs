@@ -989,15 +989,17 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                                 sync_markers(app);
                             }
                             let view = app.view.as_mut().context("等待窗口")?;
-                            let camera = app.active.as_ref().context("等待模型")?.camera;
+                            let model = app.active.as_ref().context("等待模型")?;
+                            let camera = model.camera;
+                            let world = &model._document.world;
                             if !include_ui {
-                                return view.capture(&camera);
+                                return view.capture(&camera, world);
                             }
                             let ui = Some((
                                 app.lighting.as_ref(),
                                 app.windows.registered("material"),
                             ));
-                            view.capture_frame(&camera, ui)
+                            view.capture_frame(&camera, world, ui)
                         })
                         .await?;
                     tokio::task::spawn_blocking(move || {

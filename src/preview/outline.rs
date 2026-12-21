@@ -63,6 +63,13 @@ impl Outline {
     pub fn textures_changed(&mut self) {
         self.layer.changed();
     }
+    /// 几何可见性变化不改变选区、源几何和保守工作窗。
+    pub fn visibility_changed(&mut self, affected: super::Affected) {
+        match affected {
+            super::Affected::All => self.layer.changed(),
+            super::Affected::Instance(id) => self.layer.moved(self.selected.contains(&id)),
+        }
+    }
     pub fn moved(&mut self, id: Entity) {
         let selected = self.selected.contains(&id);
         self.layer.moved(selected);

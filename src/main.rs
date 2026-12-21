@@ -1119,6 +1119,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                 view.sync_enhancement(&mut model._document.world, model.id, &self.proxy);
                 match view.present(
                     model.id,
+                    &model._document.world,
                     &model.camera,
                     self.lighting.as_ref(),
                     self.windows.registered("material"),
@@ -1446,7 +1447,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                 self.frames += 1;
                                 if self.frames == 1 || self.frames == 17 {
                                     println!("present={} samples={}", self.rt_frames, view.samples);
-                                    let pixels = match view.capture(&model.camera) {
+                                    let pixels = match view.capture(&model.camera, &model._document.world) {
                                         Ok(img) => img,
                                         Err(e) => return self.fail(el, e),
                                     };
@@ -1509,7 +1510,7 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                             {
                                 view.session.latest().and_then(|r| r.save_linear(&path))
                             } else {
-                                view.capture(&model.camera)
+                                view.capture(&model.camera, &model._document.world)
                                     .and_then(|img| save_png(&path, img))
                             };
                             if let Err(e) = captured {
@@ -1641,7 +1642,7 @@ self.windows.refresh("tools");
                                 path = model.path.with_extension(format!("rayweft-{t}.png"));
                             }
                             let status = match view
-                                .capture(&model.camera)
+                                .capture(&model.camera, &model._document.world)
                                 .and_then(|img| save_png(&path, img))
                             {
                                 Ok(()) => format!("Saved {}", path.display()),
@@ -1697,7 +1698,7 @@ self.windows.refresh("tools");
                             if let Some(root) = &self.audit_output {
                                 let target = root.join(format!("{:03}.png", self.switches));
                                 let result = view
-                                    .capture(&model.camera)
+                                    .capture(&model.camera, &model._document.world)
                                     .and_then(|pixels| save_png(&target, pixels));
                                 if let Err(err) = result {
                                     return self.fail(el, err);

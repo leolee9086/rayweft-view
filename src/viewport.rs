@@ -646,6 +646,16 @@ impl Viewport {
         self.window.request_redraw();
     }
     pub fn outline_bytes(&self) -> u64 { self.outline.bytes() }
+    /// 可见性属于场景；没有面板、没有选区、关闭描边时也必须同步。
+    fn sync_visibility(&mut self, world: &bevy_ecs::world::World) -> Result<()> {
+        let snapshot = world.get_resource::<rayweft_view::clipping::Visibility>();
+        for mesh in &mut self.meshes {
+            mesh.sync_visibility(&self.device, &self.queue, &self.preview, snapshot, |affected| {
+                self.outline.visibility_changed(affected);
+            })?;
+        }
+        Ok(())
+    }
     pub(super) fn sync_selection(
         &mut self,
         document: u64,
@@ -695,14 +705,16 @@ impl Viewport {
     }
 
     /// 仅用户请求截图时，使用与窗口相同的渲染通道重画至可读纹理。
-    pub fn capture(&mut self, camera: &Orbit) -> Result<image::RgbaImage> {
-        self.capture_frame(camera, None)
+    pub fn capture(&mut self, camera: &Orbit, world: &bevy_ecs::world::World) -> Result<image::RgbaImage> {
+        self.capture_frame(camera, world, None)
     }
     pub fn capture_frame(
         &mut self,
         camera: &Orbit,
+        world: &bevy_ecs::world::World,
         ui: Option<(Option<&rayweft_view::environment::Lighting>, bool)>,
     ) -> Result<image::RgbaImage> {
+        self.sync_visibility(world)?;
         let size = extent(&self.config);
         let target = self.device.create_texture(&w::TextureDescriptor {
             label: Some("capture"),
@@ -967,10 +979,12 @@ impl Viewport {
     pub fn present(
         &mut self,
         document:u64,
+        world: &bevy_ecs::world::World,
         camera: &Orbit,
         sky: Option<&rayweft_view::environment::Lighting>,
         inspector: bool,
     ) -> Result<bool> {
+        self.sync_visibility(world)?;
         // 只在后台建场时竞争；不能拿着交换链帧等待另一个线程的提交。
         let gate = self.transfer_gate.clone().filter(|_| self.trace.is_none());
         let _lease = match gate.as_ref().map(|gate| gate.try_lock()) {
