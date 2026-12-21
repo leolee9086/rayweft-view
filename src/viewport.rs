@@ -1,4 +1,5 @@
 use crate::present::Presenter;
+use crate::render_session::PageProgress;
 use anyhow::{Context, Result, bail};
 use rayweft_view::trace::Trace;
 use rayweft_view::{
@@ -7,6 +8,7 @@ use rayweft_view::{
     scene::RasterData,
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use threert_render::gpu::Gpu;
 use wgpu::{self as w, CurrentSurfaceTexture as Frame};
 use winit::window::Window;
@@ -34,6 +36,28 @@ pub struct EnhancementSnapshot {
     pub failed: bool,
     pub status: Arc<str>,
 }
+
+// 只在把控制权交回事件循环时检查。没有时间戳表示首帧、整幅发布或新任务。
+fn shot_refresh_due(
+    last: Option<Instant>,
+    now: Instant,
+    previous: Option<PageProgress>,
+    current: Option<PageProgress>,
+) -> bool {
+    let Some(last) = last else { return true };
+    // 预热刚结束就说清现在算的是哪一段，不让上一阶段的读数占着窗口。
+    if matches!(previous, Some(PageProgress::Training(_)))
+        && matches!(current, Some(PageProgress::Rendering { .. }))
+    {
+        return true;
+    }
+    let interval = match current {
+        Some(PageProgress::Rendering { .. }) => Duration::from_millis(50),
+        _ => Duration::from_millis(100),
+    };
+    now.duration_since(last) >= interval
+}
+
 pub struct Viewport {
     pub shot: Option<crate::photography::Shot>,
     pub session: crate::render_session::RenderSession,
@@ -60,7 +84,7 @@ pub struct Viewport {
     last_camera: Option<Orbit>,
     // 批次切换或最小化期间封版，恢复显示时仍应先画出这份结果。
     sealed_for_display: Option<u64>,
-    next_progress: std::time::Instant,
+    last_progress: Option<Instant>,
     pub samples: u32,
     enhancement: Option<Box<dyn FramePass>>,
     // 同一文档只缓存一份。休眠实例不参与任何呈现、截图或调度。
@@ -155,7 +179,7 @@ impl Viewport {
             enabled: gpu.hwrt,
             last_camera: None,
             sealed_for_display: None,
-            next_progress: std::time::Instant::now(),
+            last_progress: None,
             samples: 0,
             gpu: None,
             transfer_gate: None,
@@ -325,6 +349,7 @@ impl Viewport {
             self.session.end_pages(&mut trace.core);
         }
         self.sealed_for_display = None;
+        self.last_progress = None;
         self.session.invalidate("cancelled");
         if let Some(panel) = self.panel.as_mut() {
             panel.photo.cancel = false;
@@ -809,10 +834,8 @@ impl Viewport {
             let job = self.shot.as_mut().expect("当前出图任务");
             job.tick(true);
             // 暂停时也同步最后一次真实进度，不让节流留下过期读数。
-            if let Some(panel) = &mut self.panel {
-                panel.photo.progress = Some(job.progress());
-                panel.photo.page_progress = self.session.page_progress();
-            }
+            self.sync_shot_progress();
+            self.last_progress = None;
             return false;
         }
         // 仅实窗审计需要在指定版本等待读回；普通任务从不等待窗口。
@@ -823,6 +846,30 @@ impl Viewport {
             return false;
         }
         true
+    }
+
+    // 在已有重绘中也取最新值：系统可以把多个请求合成一次呈现。
+    fn sync_shot_progress(&mut self) {
+        if let (Some(panel), Some(job)) = (&mut self.panel, &self.shot) {
+            panel.photo.progress = Some(job.progress());
+            panel.photo.page_progress = self.session.page_progress();
+        }
+    }
+
+    pub fn flush_shot_progress(&mut self) {
+        let Some(job) = &self.shot else { return };
+        let now = Instant::now();
+        let previous = self.panel.as_ref().and_then(|p| p.photo.page_progress);
+        let current = self.session.page_progress();
+        if !shot_refresh_due(self.last_progress, now, previous, current) {
+            return;
+        }
+        self.last_progress = Some(now);
+        if let Some(panel) = &mut self.panel {
+            panel.photo.progress = Some(job.progress());
+            panel.photo.page_progress = current;
+        }
+        self.window.request_redraw();
     }
 
     pub fn advance_shot(&mut self, document: u64) {
@@ -877,20 +924,12 @@ impl Viewport {
             let ready = self.session.advance(&mut trace.core,&job.request,job.done,state,active)?;
             if let Some(next) = ready { job.done = next; }
             job.tick(warming);
-            // 主窗和摄影窗共用快照。分页整幅发布、首帧与终版立即通知。
-            let now = std::time::Instant::now();
-            let notify = now >= self.next_progress
-                || ready.is_some_and(|n| n == 1 || job.finished() || paging.is_some());
-            if notify {
-                self.next_progress = now + std::time::Duration::from_millis(100);
-                if let Some(panel) = &mut self.panel {
-                    panel.photo.progress = Some(job.progress());
-                    panel.photo.page_progress = self.session.page_progress();
-                }
-                self.window.request_redraw();
+            let Some(next) = ready else { return Ok(()) };
+            let finished = job.finished();
+            if next == 1 || paging.is_some() || finished {
+                self.last_progress = None;
             }
-            if ready.is_none() { return Ok(()); }
-            if job.finished() {
+            if finished {
                 let result = self.session.finish(&mut trace.core,job.request.id)?;
                 self.sealed_for_display = Some(result.stamp.version);
                 let mut job = self.shot.take().expect("当前出图任务");
@@ -911,6 +950,8 @@ impl Viewport {
                     panel.photo.paused = false;
                 }
                 if more { self.shot = Some(job); }
+                // 终版可能没有下一份任务，不能依赖时间片末的进度通知。
+                self.window.request_redraw();
             }
         } else {
             let provider = active.as_ref().filter(|_|state == DisplayState::Ready)
@@ -1006,6 +1047,7 @@ impl Viewport {
         } else {
             Activity::Continuous
         };
+        self.sync_shot_progress();
         if let Some(panel) = &mut self.panel {
             let shown = self.session.latest().ok().filter(|_| self.enabled && self.trace.is_some() && !waiting_for_result);
             panel.photo.notice = if waiting_for_result {

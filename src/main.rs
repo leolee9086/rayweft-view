@@ -591,6 +591,7 @@ self.windows.clear();
         {
             let start = Instant::now();
             running = view.shot_ready();
+            let submitted = running;
             for _ in 0..4 {
                 if !running {
                     break;
@@ -603,6 +604,10 @@ self.windows.clear();
                 if start.elapsed() >= std::time::Duration::from_millis(6) {
                     break;
                 }
+            }
+            // 一次时间片只通知一次，读数包含本片最后一次提交。
+            if submitted {
+                view.flush_shot_progress();
             }
             view.collect_enhancement(&mut model._document.world);
             if self.rt_smoke {
@@ -1108,6 +1113,9 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                         view.collect_enhancement(&mut model._document.world);
                     }
                     Ok(true) => {
+                        if self.rt_smoke && let Err(e) = self.shot_probe.presented(view) {
+                            return self.fail(el, e);
+                        }
                         if let Some(p) = &mut self.imports.preview && view.panel.is_some() {
                             p.presented = true;
                         }

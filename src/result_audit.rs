@@ -274,8 +274,48 @@ impl Audit {
 use crate::viewport::Viewport;
 use std::time::{Duration, Instant};
 
+// 只在实窗探针中计时。起点是第一笔尚未呈现的分块提交，终点是主窗
+// 交还交换链帧；被后续提交合并的读数共享起点，不把最新一笔当成等待起点。
+#[derive(Default)]
+struct ProgressProbe {
+    pending: Option<Instant>,
+    waits: Vec<Duration>,
+    submissions: u32,
+    max_slice: u32,
+}
+
+impl ProgressProbe {
+    fn submitted(&mut self, view: &Viewport) {
+        self.submissions += 1;
+        if matches!(
+            view.session.page_progress(),
+            Some(crate::render_session::PageProgress::Rendering { .. })
+        ) {
+            self.pending.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn report(&mut self, stamp: Stamp) -> Result<()> {
+        ensure!(self.max_slice <= 4, "单次时间片超过提交预算");
+        ensure!(!self.waits.is_empty(), "没有呈现分块进度");
+        self.waits.sort_unstable();
+        let n = self.waits.len();
+        println!(
+            "photo_feedback presents={n} median_us={} p95_us={} max_us={} max_slice={} step={} version={}",
+            self.waits[n / 2].as_micros(),
+            self.waits[(n * 95).div_ceil(100) - 1].as_micros(),
+            self.waits[n - 1].as_micros(),
+            self.max_slice,
+            stamp.step,
+            stamp.version,
+        );
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ShotProbe {
+    progress: Option<ProgressProbe>,
     cancel: Option<String>,
     navigate: bool,
     pub cancelled: bool,
@@ -294,6 +334,7 @@ impl ShotProbe {
             return Self::default();
         }
         Self {
+            progress: std::env::var_os("RAYWEFT_TEST_PROGRESS").map(|_| ProgressProbe::default()),
             cancel: std::env::var("RAYWEFT_TEST_CANCEL").ok(),
             navigate: std::env::var_os("RAYWEFT_TEST_NAVIGATE").is_some(),
             background: std::env::var_os("RAYWEFT_TEST_BACKGROUND").is_some(),
@@ -309,11 +350,26 @@ impl ShotProbe {
         }
     }
 
+    pub fn presented(&mut self, view: &Viewport) -> Result<()> {
+        let Some(probe) = &mut self.progress else { return Ok(()) };
+        let Some(since) = probe.pending.take() else { return Ok(()) };
+        let shown = view.panel.as_ref().context("缺少进度面板")?.photo.page_progress;
+        ensure!(shown == view.session.page_progress(), "窗口进度滞后于时间片末次提交");
+        // 若先等到完整版本，此次更新已被成片取代，不算一次分块读数。
+        if matches!(shown, Some(crate::render_session::PageProgress::Rendering { .. })) {
+            probe.waits.push(since.elapsed());
+        }
+        Ok(())
+    }
+
     pub fn after_submission(
         &mut self,
         view: &mut Viewport,
         camera: &mut rayweft_view::camera::Orbit,
     ) {
+        if let Some(probe) = &mut self.progress {
+            probe.submitted(view);
+        }
         if !self.navigate && self.cancel.is_none() && !self.background {
             return;
         }
@@ -347,6 +403,9 @@ impl ShotProbe {
 
     // 让真实事件循环进入等待，定时唤醒后比较时钟和版本，不阻塞主线程。
     pub fn after_slice(&mut self, view: &mut Viewport, running: bool) -> Result<Option<Instant>> {
+        if let Some(probe) = &mut self.progress {
+            probe.max_slice = probe.max_slice.max(std::mem::take(&mut probe.submissions));
+        }
         if self.pressure && !self.blocked && view.writer.full() {
             let third = view.shot.as_ref().context("缺少第三张任务")?;
             ensure!(
@@ -393,6 +452,9 @@ impl ShotProbe {
     }
 
     pub fn encoded(&mut self, view: &Viewport, stamp: Stamp, presents: u32) -> Result<()> {
+        if let Some(probe) = &mut self.progress {
+            probe.report(stamp)?;
+        }
         if self.pressure {
             ensure!(self.blocked, "未形成写入背压");
         }

@@ -3,6 +3,29 @@ use anyhow::Result;
 use bevy_ecs::world::World;
 
 #[test]
+fn shot_progress_coalesces_until_the_slice_deadline() {
+    use super::{PageProgress, shot_refresh_due};
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let page = |done| Some(PageProgress::Rendering { from: 1, to: 4, done, total: 16 });
+    let training = Some(PageProgress::Training(32));
+    let due = |ms, previous, current| {
+        shot_refresh_due(Some(start), start + Duration::from_millis(ms), previous, current)
+    };
+
+    // 新任务或完整版本、预热切换到分块均不等普通通知。
+    assert!(shot_refresh_due(None, start, None, page(3)));
+    assert!(shot_refresh_due(None, start, page(15), None));
+    assert!(due(1, training, page(1)));
+    assert!(!due(49, page(1), page(8)));
+    assert!(due(50, page(1), page(9)));
+    assert!(!due(99, None, None));
+    assert!(due(100, None, None));
+    assert!(!due(99, Some(PageProgress::Training(1)), training));
+}
+
+#[test]
 fn active_and_parked_lights_report_rebind_separately() -> Result<()> {
     let mut w = World::new();
     let mut count = 0;
