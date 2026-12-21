@@ -269,7 +269,8 @@ impl Host {
         let cap = r.frame_limit()?;
         let full = [r.width,r.height];
         let paging = if r.sample_stats { None } else {
-            Paging::select(full,r.tile,r.reverse_tiles,cap,r.budget_ms.is_some())
+            Paging::select(full, r.tile, r.reverse_tiles, cap, r.budget_ms.is_some())
+                .map(Paging::headless)
         };
         let started = Instant::now();
         let mut clock = StageClock::new(started);

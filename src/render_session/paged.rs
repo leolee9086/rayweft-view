@@ -1,17 +1,17 @@
 //! 分块只改变调度。一次 tick 最多推进一个工作窗的一帧。先导和不完整的一轮
 //! 不会分配成片版本号；摄影只能让已经覆盖全幅的版本停止收敛。
 use super::*;
-use threert_render::live::{NATIVE_EPOCH_FRAMES, NativeEpoch, NativeHistory};
+use threert_render::live::{NATIVE_EPOCH_FRAMES, NativeEpoch, NativeHistory, NativeLayout};
 
 const PILOT: u32 = 32;
-const DEFAULT_EDGE: u32 = 960;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Paging {
-    edge: u32,
+    edge: Option<u32>,
     reverse: bool,
     limit: u32,
     timed: bool,
+    final_only: bool,
 }
 
 impl Paging {
@@ -24,25 +24,39 @@ impl Paging {
         timed: bool,
     ) -> Option<Self> {
         (edge.is_some() || needs_tiles(size)).then_some(Self {
-            edge: edge.unwrap_or(DEFAULT_EDGE),
+            edge,
             reverse,
             limit,
             timed,
+            final_only: false,
         })
     }
 
+    /// 无头固定预算没有中间预览消费者。计时模式仍在每次完整发布后决定是否停止。
+    pub fn headless(mut self) -> Self {
+        self.final_only = !self.timed;
+        self
+    }
+
+    fn needs_output(self, next: u32) -> bool {
+        !self.final_only || next == self.limit
+    }
+
     // 时间模式以完整的一帧为最小预算单位，绝不在一幅图内提前截断。
-    // 固定帧模式至少发布首段、中段和最终段，长任务继续按有界段交换历史。
-    fn segment(self, done: u32) -> u32 {
+    // 固定预算没有预览消费者时直接用容量允许的最长段；显式边长保留原分段用于对照。
+    fn segment(self, done: u32, maximum: u32) -> u32 {
         if self.timed {
             return 1;
+        }
+        if self.final_only && self.edge.is_none() {
+            return (self.limit - done).min(maximum);
         }
         let early = (self.limit / 4).clamp(1, NATIVE_EPOCH_FRAMES);
         let middle = self.limit.div_ceil(2);
         [early, middle, self.limit]
             .into_iter()
             .find(|&n| n > done)
-            .map_or(0, |n| (n - done).min(NATIVE_EPOCH_FRAMES))
+            .map_or(0, |n| (n - done).min(maximum).min(NATIVE_EPOCH_FRAMES))
     }
 }
 
@@ -76,7 +90,10 @@ impl std::fmt::Display for PageProgress {
 pub(super) struct Schedule {
     pilot_frames: u32,
     pilot_size: [u32; 2],
-    edge: u32,
+    // 只有显式指定核心边长时才是等距核心。自动网格由工作尺寸和窗数确定真实交界。
+    edge: Option<u32>,
+    work: [u32; 2],
+    grid: [u32; 2],
     reverse: bool,
     first_frame: u32,
     frames: u32,
@@ -86,14 +103,20 @@ pub(super) struct Pages {
     task: u64,
     mode: Paging,
     pilot: u32,
+    // done 是封存的历史进度，published 才是调用者可以展示和完成的进度。
     done: u32,
+    published: u32,
+    layout: Option<NativeLayout>,
     epoch: Option<NativeEpoch>,
     history: Option<NativeHistory>,
 }
 
 impl Pages {
     pub(super) fn can_finish(&self, task: u64) -> bool {
-        self.task == task && self.epoch.is_none() && self.done > 0
+        self.task == task
+            && self.epoch.is_none()
+            && self.published > 0
+            && self.published == self.done
     }
 }
 
@@ -108,7 +131,7 @@ impl RenderSession {
             let (done, total) = epoch.progress();
             return Some(PageProgress::Rendering {
                 from: p.done + 1,
-                to: p.done + p.mode.segment(p.done),
+                to: p.done + epoch.samples(),
                 done,
                 total,
             });
@@ -186,6 +209,8 @@ impl RenderSession {
                 mode,
                 pilot,
                 done: 0,
+                published: 0,
+                layout: None,
                 epoch: None,
                 history: None,
             });
@@ -197,7 +222,7 @@ impl RenderSession {
         }
         let pages = self.pages.as_mut().unwrap();
         ensure!(
-            pages.task == request.id && pages.mode == mode && pages.done == done,
+            pages.task == request.id && pages.mode == mode && pages.published == done,
             "分页任务被替换"
         );
         if pages.pilot != 0 {
@@ -212,38 +237,60 @@ impl RenderSession {
             }
             return Ok(None);
         }
-        let samples = mode.segment(done);
-        let next = done + samples;
+        let done = pages.done;
         if pages.epoch.is_none() {
             ensure!(
                 Profile::capture(core, None)? == plan.profile,
                 "积分或重建配置在段间改变"
             );
-            let swap = (next < mode.limit)
+            // 先导冻结后再读一次真实余量。整次任务固定分配和相位，不随瞬时负载反复缩放。
+            let layout = match pages.layout {
+                Some(layout) => layout,
+                None => {
+                    let frames = if mode.timed { 1 } else { mode.limit };
+                    let layout = NativeLayout::select(core, plan.size, mode.edge, frames)?;
+                    pages.layout = Some(layout);
+                    layout
+                }
+            };
+            let samples = mode.segment(done, layout.frame_limit());
+            let next = done + samples;
+            let open_swap = || tempfile::tempfile_in(scratch).context("无法创建全幅时域历史");
+            let linear = mode
+                .needs_output(next)
                 .then(|| tempfile::tempfile_in(scratch))
                 .transpose()
-                .context("无法创建全幅时域历史")?;
-            pages.epoch = Some(NativeEpoch::new(
+                .context("无法创建线性成片")?;
+            pages.epoch = Some(layout.begin(
                 core,
-                plan.size,
-                mode.edge,
                 samples,
                 mode.reverse,
                 pages.history.take(),
-                tempfile::tempfile_in(scratch).context("无法创建线性成片")?,
-                swap,
+                linear,
+                (next < mode.limit).then_some(&open_swap),
             )?);
         }
         if !pages.epoch.as_mut().unwrap().step(core)? {
             return Ok(None);
         }
-        let (linear, history) = pages.epoch.take().unwrap().seal()?;
-        pages.history = history;
-        pages.done = next;
+        let epoch = pages.epoch.take().unwrap();
+        let samples = epoch.samples();
+        let next = done + samples;
+        let (work, grid) = epoch.geometry();
         ensure!(
             Profile::capture(core, None)? == plan.profile,
             "工作窗改变了渲染配置"
         );
+        if !mode.needs_output(next) {
+            pages.history = Some(epoch.seal_history()?);
+            pages.done = next;
+            return Ok(None);
+        }
+        let (linear, history) = epoch.seal()?;
+        let first = pages.published == 0;
+        pages.history = history;
+        pages.done = next;
+        pages.published = next;
         let exposure = plan
             .profile
             .optics
@@ -251,7 +298,7 @@ impl RenderSession {
             .context("尚不支持跨块自动曝光")?;
         let frame = next - 1;
         let pixels = disk::Disk::develop(core, plan, linear, frame, exposure, scratch)?;
-        let transition = if done == 0 {
+        let transition = if first {
             Some(
                 self.latest
                     .as_ref()
@@ -265,6 +312,8 @@ impl RenderSession {
             pilot_frames: if core.has_film_cache() { PILOT } else { 0 },
             pilot_size: pilot_size(plan.size),
             edge: mode.edge,
+            work,
+            grid,
             reverse: mode.reverse,
             first_frame: done,
             frames: samples,
@@ -293,13 +342,35 @@ impl RenderSession {
 mod tests {
     use super::*;
     #[test]
-    fn budget_boundaries_are_complete_epochs() {
+    fn publishing_is_not_the_history_clock() {
+        for n in [1, 16, 17, 64, 256] {
+            let desktop = Paging::select([3840, 2160], None, false, n, false).unwrap();
+            let timed = Paging::select([3840, 2160], None, false, n, true)
+                .unwrap()
+                .headless();
+            let batch = desktop.headless();
+            let mut done = 0;
+            let mut versions = 0;
+            while done < n {
+                assert_eq!(batch.segment(done, n), n - done);
+                assert_eq!(timed.segment(done, n), 1);
+                assert!(timed.needs_output(done + 1));
+                done += batch.segment(done, NATIVE_EPOCH_FRAMES);
+                assert!(desktop.needs_output(done));
+                versions += u32::from(batch.needs_output(done));
+            }
+            assert_eq!((done, versions), (n, 1));
+        }
+    }
+
+    #[test]
+    fn desktop_preview_boundaries_are_complete_epochs() {
         for n in [1, 2, 3, 4, 5, 8, 19, 64, 97, 8192] {
             let p = Paging::select([7680, 4320], None, false, n, false).unwrap();
             let mut done = 0;
             let mut versions = 0;
             while done < n {
-                let s = p.segment(done);
+                let s = p.segment(done, NATIVE_EPOCH_FRAMES);
                 assert!((1..=NATIVE_EPOCH_FRAMES).contains(&s));
                 done += s;
                 versions += 1;
@@ -307,5 +378,19 @@ mod tests {
             assert_eq!(done, n);
             assert!(versions >= n.min(3));
         }
+    }
+
+    #[test]
+    fn explicit_edge_keeps_the_reference_clock_and_scarce_memory_respects_the_cap() {
+        let size = [2049, 2048];
+        let p = Paging::select(size, Some(959), true, 16, false)
+            .unwrap()
+            .headless();
+        assert_eq!([0, 4, 8].map(|done| p.segment(done, 16)), [4, 4, 8]);
+        let a = Paging::select(size, None, true, 17, false)
+            .unwrap()
+            .headless();
+        assert_eq!([0, 6, 12].map(|done| a.segment(done, 6)), [6, 6, 5]);
+        assert_eq!(a.segment(0, 17), 17);
     }
 }
