@@ -33,6 +33,26 @@ fn support_plane_and_pointer_round_trip() -> Result<()> {
 }
 
 #[test]
+fn placement_skips_ground_before_clip_and_preserves_off_axis_cursor() -> Result<()> {
+    let cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.)
+        .look_at(Vec3::new(0., 1., 0.), Vec3::new(0., 1., -2.))?;
+    let size = [1000, 650];
+    let pixel = [730., 632.];
+    let dir = Picking::direction(cam, size, pixel)?;
+    let (ground, _, source) = fallback(cam, dir);
+    assert_eq!(source, "ground");
+    let clipped = cam.with_near_clip(3.)?;
+    assert!(project(clipped, size, ground).is_none());
+    assert!(project(clipped, size, cam.eye() - 3. * Vec3::Z).is_some());
+    let (focus, _, source) = fallback(clipped, dir);
+    assert_eq!(source, "focus");
+    assert!(-focus.z > 3.);
+    let pos = project(clipped, size, focus).unwrap();
+    assert!(pos.distance(egui::pos2(pixel[0], pixel[1])) < 0.001);
+    Ok(())
+}
+
+#[test]
 fn exact_bounds_wait_for_release_even_when_hidden() {
     use std::time::Duration;
     let mut p = Preview::new(7, anchor(Vec3::Y));

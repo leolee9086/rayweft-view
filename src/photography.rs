@@ -4,7 +4,7 @@ pub(crate) use writer::{Receipt,Writer};
 use crate::render_session::{RenderResult,RenderSession,Request,Stamp};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
-use rayweft_view::{camera::Orbit,transforms::CameraEdit};
+use rayweft_view::{camera::{Orbit, Views}, transforms::CameraEdit};
 use std::{convert::Infallible, path::PathBuf, sync::Arc};
 
 pub struct Photography;
@@ -50,20 +50,17 @@ pub struct Controls {
     pub batch: bool,
     pub sequence: (usize, usize),
     pub recall: Option<CameraEdit>,
-    // 每次焦距拖动的第一个有效改动开启新事务，按下但未改变数值时不建记录。
-    pub lens_dragging: bool,
+    pub lens_dragging: Option<egui::Id>,
     pub progress: Option<(u64, u64)>,
     pub page_progress: Option<crate::render_session::PageProgress>,
     pub displayed: Option<Stamp>,
     pub display_only: bool,
     pub notice: Option<&'static str>,
-    pub view: Option<(Orbit,[u32;2])>,
     pub ready: bool,
     pub status: String,
     pub write_status: String,
     // 后续成功的回执不得掩盖本批次中先前的失败。错误留到手动确认。
     pub write_failure: Option<String>,
-    pub shots: Vec<Orbit>,
 }
 impl Controls {
     pub fn written(&mut self, message: String, failed: bool) {
@@ -74,26 +71,73 @@ impl Controls {
             self.write_status = message;
         }
     }
-    fn lens(&mut self, camera: Orbit, mm: f32, continuing: bool) {
-        match camera.with_focal_mm(mm) {
-            Ok(cam) => self.recall = Some(CameraEdit::Lens {
-                vertical_fov: cam.vertical_fov(),
-                continuing,
-            }),
-            Err(err) => self.status = err.to_string(),
+    // 只合并同一控件、同一次拖动中真正改变数值的帧。手输回车、预设和重置各自可撤销。
+    fn field(&mut self, response: egui::Response, changed: bool, edit: impl FnOnce(bool) -> CameraEdit) {
+        let id = response.id;
+        if response.drag_started() || (!response.dragged() && self.lens_dragging == Some(id)) {
+            self.lens_dragging = None;
+        }
+        // 输入框正在打字时，文本已经改变，但数值尚未提交。
+        if changed {
+            let continuing = self.lens_dragging == Some(id) && response.dragged();
+            self.lens_dragging = response.dragged().then_some(id);
+            self.recall = Some(edit(continuing));
         }
     }
 
-    pub fn show(&mut self, ui:&mut egui::Ui, view: Option<(Orbit, [u32; 2])>, ready: bool) {
+    fn lens_controls(&mut self, ui: &mut egui::Ui, camera: Orbit) {
+        let lens = |vertical_fov, focal_mm, near_clip, continuing| CameraEdit::Lens {
+            vertical_fov, focal_mm, near_clip, continuing,
+        };
+        // 单击编辑后不改字就离开，也不能把精确镜头四舍五入到拖动步长。
+        let shortest = |value: f64, _: std::ops::RangeInclusive<usize>| (value as f32).to_string();
+        let mut mm = camera.focal_mm();
+        let mut fov = camera.vertical_fov();
+        let mut near = camera.near_clip();
+        egui::Grid::new("photo-lens").num_columns(3).spacing([8., 5.]).show(ui, |ui| {
+            ui.label("焦距").on_hover_text("按 24 mm 片高换算，与垂直视角联动。拖动调节，单击可输入精确值。");
+            let r = ui.add(egui::DragValue::new(&mut mm).speed(0.1).suffix(" mm")
+                .range(Orbit::focal_range()).custom_formatter(shortest).update_while_editing(false));
+            self.field(r, mm != camera.focal_mm(), |c| lens(None, Some(mm), None, c));
+            ui.small("片高 24 mm");
+            ui.end_row();
+            ui.label("垂直视角");
+            let r = ui.add(egui::DragValue::new(&mut fov).speed(0.1).suffix("°")
+                .range(Orbit::FOV_MIN..=Orbit::FOV_MAX).custom_formatter(shortest).update_while_editing(false));
+            self.field(r, fov != camera.vertical_fov(), |c| lens(Some(fov), None, None, c));
+            if ui.small_button("重置视角").on_hover_text("恢复 45°，保留近裁与相机位姿").clicked() {
+                self.recall = Some(lens(Some(Orbit::FOV), None, None, false));
+            }
+            ui.end_row();
+            let help = "从眼点沿光轴量到裁剪平面的距离。只裁掉镜头前景，几何仍参与遮光和反弹。单击可输入精确米数。";
+            ui.label("近裁平面").on_hover_text(help);
+            let r = ui.add(egui::DragValue::new(&mut near).speed(0.01).suffix(" m")
+                .range(Orbit::NEAR..=Orbit::USD_FAR.next_down())
+                .custom_formatter(shortest)
+                .update_while_editing(false)).on_hover_text(help);
+            self.field(r, near != camera.near_clip(), |c| lens(None, None, Some(near), c));
+            if ui.small_button("重置近裁").on_hover_text(format!("恢复 {} m，不改变焦距和位姿", Orbit::NEAR)).clicked() {
+                self.recall = Some(lens(None, None, Some(Orbit::NEAR), false));
+            }
+            ui.end_row();
+        });
+        ui.horizontal_wrapped(|ui| {
+            for preset in [16., 24., 35., 50., 85.] {
+                if ui.button(format!("{preset} mm")).clicked() {
+                    self.recall = Some(lens(None, Some(preset), None, false));
+                }
+            }
+        });
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, view: Option<(Orbit, [u32; 2])>, views: &mut Views) {
+        let ready = self.ready;
 egui::ScrollArea::vertical().show(ui,|ui|{
                 let Some((camera, [w, h])) = view else {
                     ui.label("请先打开模型");
                     return;
                 };
-                ui.strong(format!(
-                    "当前镜头 · {w} × {h} · 垂直视角 {:.1}°",
-                    camera.vertical_fov()
-                ));
+                ui.strong(format!("当前镜头 · {w} × {h}"));
                 if let Some(message) = self.write_failure.as_ref() {
                     ui.colored_label(egui::Color32::LIGHT_RED, message);
                     if ui.small_button("知道了").clicked() { self.write_failure = None; }
@@ -126,61 +170,46 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                     }
                     return;
                 }
-                let mut mm = camera.focal_mm();
-                ui.horizontal(|ui| {
-                    ui.label("焦距（24 mm 片高）");
-                    let response = ui.add(
-                        egui::DragValue::new(&mut mm)
-                            .speed(0.1)
-                            .range(7.0..=274.)
-                            .suffix(" mm"),
-                    );
-                    if response.drag_started() {
-                        self.lens_dragging = false;
-                    }
-                    if response.changed() {
-                        self.lens(camera, mm, self.lens_dragging);
-                        self.lens_dragging = true;
-                    }
-                    if !response.dragged() {
-                        self.lens_dragging = false;
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for mm in [16., 24., 35., 50., 85.] {
-                        if ui.button(format!("{mm} mm")).clicked() {
-                            self.lens(camera, mm, false);
-                        }
-                    }
-                });
-                if ui.button("＋ 记住当前机位").clicked() {
-                    self.shots.push(camera);
+                self.lens_controls(ui, camera);
+                ui.separator();
+                if ui.button("＋ 记住当前机位").clicked()
+                    && let Err(e) = views.remember(camera, w as f32 / h as f32)
+                {
+                    self.status = e.to_string();
                 }
                 let mut remove = None;
                 egui::ScrollArea::vertical()
                     .max_height(115.)
                     .show(ui, |ui| {
-                        for (i, pose) in self.shots.iter().enumerate() {
+                        for (i, frame) in views.shots().iter().enumerate() {
+                            let pose = match frame.restore(camera) {
+                                Ok(pose) => pose,
+                                Err(e) => {
+                                    ui.label(format!("机位 {}：{e}", i + 1));
+                                    continue;
+                                }
+                            };
                             ui.horizontal(|ui| {
                                 if ui
                                     .selectable_label(
-                                        *pose == camera,
-                                        format!("机位 {} · {:.1} mm", i + 1, pose.focal_mm()),
+                                        frame.matches(camera),
+                                        format!("机位 {} · {:.1} mm · {:.2}:1", i + 1, pose.focal_mm(), frame.aspect_ratio),
                                     )
+                                    .on_hover_text(format!("垂直视角 {:.3}° · 近裁 {} m", frame.vertical_fov, frame.near_clip()))
                                     .clicked()
                                 {
-                                    self.recall = Some(CameraEdit::Recall(*pose));
+                                    self.recall = Some(CameraEdit::Recall(pose));
                                 }
                                 if ui.button("移除").clicked() {
-                                    remove = Some(i);
+                                    remove = Some(i + 1);
                                 }
                             });
                         }
                     });
-                if let Some(i) = remove {
-                    self.shots.remove(i);
+                if let Some(i) = remove && let Err(e) = views.remove(i) {
+                    self.status = e.to_string();
                 }
-                ui.small("机位仅在当前模型会话保留，批量使用同一画幅与输出设置。");
+                ui.small("机位随 USD 模型保存。切换时保持垂直视角，批量使用下方统一画幅。");
                 ui.separator();
                 ui.strong("输出画幅");
                 ui.horizontal_wrapped(|ui| {
@@ -276,8 +305,8 @@ egui::ScrollArea::vertical().show(ui,|ui|{
                 }
                 if ui
                     .add_enabled(
-                        ready && valid && !self.shots.is_empty() && self.recall.is_none(),
-                        egui::Button::new(format!("批量渲染已记住的 {} 个机位…", self.shots.len())),
+                        ready && valid && !views.shots().is_empty() && self.recall.is_none(),
+                        egui::Button::new(format!("批量渲染已记住的 {} 个机位…", views.shots().len())),
                     )
                     .clicked()
                 {

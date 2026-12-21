@@ -1,5 +1,5 @@
 use super::*;
-fn tuple<T: std::fmt::Display>(v: &[T]) -> String {
+pub(super) fn tuple<T: std::fmt::Display>(v: &[T]) -> String {
     format!(
         "({})",
         v.iter()
@@ -338,6 +338,8 @@ token visibility = "invisible"
         stack.extend(children[i].iter().rev().copied().map(Some));
     }
     ensure!(count == e.nodes.len(), "场景节点成环");
-    o.push_str("}\n}\n");
+    o.push_str("}\n");
+    cameras::write(&mut o, &e.views)?;
+    o.push_str("}\n");
     Ok(o)
 }

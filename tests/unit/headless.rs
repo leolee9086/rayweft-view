@@ -50,21 +50,81 @@ fn copied_camera() -> Result<()> {
         glam::Quat::from_rotation_z(0.6),
         2.,
     )?;
+    let cam = cam.with_near_clip(1.987654)?;
     let args = format!("rolled {}", cam.frame_args([640, 480]));
+    crate::export::PreviewOptions::parse(args.split_whitespace().skip(1).map(Into::into))?;
     let pose = parse_job(args.split_whitespace().map(str::to_owned))?;
-    assert_eq!(pose.orientation, Some(cam.rotation().to_array()));
-    assert_eq!(pose.orbit_distance, Some(2.));
-    assert!(pose.target.is_none());
+    assert_eq!(pose.view.near_clip, Some(cam.near_clip()));
+    assert_eq!(pose.view.orientation, Some(cam.rotation().to_array()));
+    assert_eq!(pose.view.orbit_distance, Some(2.));
+    assert!(pose.view.target.is_none());
     let r = parse_job(
         "office --eye -1 0 1 --target 0 2 3 --vertical-fov 40 --sample-stats --no-fast-bounce"
             .split_whitespace()
             .map(str::to_owned),
     )?;
-    assert_eq!(r.eye, Some([-1., 0., 1.]));
-    assert_eq!(r.vertical_fov, Some(40.));
+    assert_eq!(r.view.eye, Some([-1., 0., 1.]));
+    assert_eq!(r.view.vertical_fov, Some(40.));
     assert!(r.sample_stats);
     assert_eq!(r.fast_bounce, Some(false));
     assert!(parse_job(["test".into(), "--eye".into()].into_iter()).is_err());
+    Ok(())
+}
+
+#[test]
+fn document_camera_and_overrides() -> Result<()> {
+    let (min, max) = (-glam::Vec3::ONE, glam::Vec3::ONE);
+    let fit = Orbit::fit(min, max, 16. / 9.);
+    let mut views = rayweft_view::camera::Views::default();
+    let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
+    let legacy = job("old --vertical-fov 30")?.camera(&views, min, max)?;
+    assert!(legacy == fit.with_vertical_fov(30.)?.refit(min, max, 16. / 9.));
+    assert!(job("clip --near-clip 0.1")?.camera(&views, min, max)? == fit.with_near_clip(0.1)?);
+    let shot = fit.with_pose(glam::Vec3::Y, glam::Quat::from_rotation_z(0.7), 2.)?.with_near_clip(1.85)?;
+    views.remember(shot, 1.5)?;
+    views.set_active(legacy, 1.5)?;
+    let resolve = |s: &str| job(s)?.camera(&views, min, max);
+    assert!(views.active().unwrap().matches(resolve("open")?));
+    assert!(views.shot(1)?.matches(resolve("by-number --shot 1")?));
+    let zoom = resolve("zoom --shot 1 --vertical-fov 33")?;
+    assert_eq!(zoom.eye(), shot.eye());
+    assert_eq!(zoom.vertical_fov(), 33.);
+    assert_eq!(zoom.near_clip(), 1.85);
+    let changed = resolve("shot --shot 1 --near-clip 2 --focal-mm 35")?;
+    assert_eq!(changed.near_clip(), 2.);
+    assert_eq!(changed.eye(), shot.eye());
+    assert!((changed.focal_mm() - 35.).abs() < 1e-4);
+    assert!(resolve("conflict --focal-mm 35 --vertical-fov 45").is_err());
+    assert!(resolve("invalid --near-clip 0").is_err());
+    assert!(resolve("invalid --near-clip 1000000").is_err());
+    assert_eq!(views.shot(1)?.near_clip(), 1.85);
+    let explicit = resolve("explicit --eye 0 0 2 --target 0 0 0")?;
+    assert_eq!(explicit.vertical_fov(), 30.);
+    assert_eq!(explicit.eye(), 2. * glam::Vec3::Z);
+    assert!(resolve("invalid --shot 0").is_err());
+    assert!(resolve("missing --shot 2").is_err());
+    assert!(resolve("partial --shot 1 --eye 0 0 1").is_err());
+    Ok(())
+}
+
+#[test]
+fn camera_fields_are_strict_and_flat_in_mcp() -> Result<()> {
+    let schema = serde_json::to_value(schemars::schema_for!(Request))?;
+    let mut j = json!({"name":"shot", "width":320, "height":200, "near_clip":0.015});
+    for key in ["near_clip", "vertical_fov", "focal_mm", "orientation", "shot"] {
+        assert!(schema["properties"].get(key).is_some(), "MCP 缺少 {key}");
+    }
+    let r = serde_json::from_value::<Request>(j.clone())?;
+    assert_eq!(r.view.near_clip, Some(0.015));
+    j["near_clpi"] = json!(1.);
+    assert!(serde_json::from_value::<Request>(j).is_err());
+    for flag in ["near-clip", "vertical-fov", "focal-mm", "orbit-distance"] {
+        for bad in ["NaN", "inf", "-inf", "1e120"] {
+            let args = format!("--{flag} {bad}");
+            assert!(parse_job("bad".split_whitespace().chain(args.split_whitespace()).map(str::to_owned)).is_err());
+            assert!(crate::export::PreviewOptions::parse(args.split_whitespace().map(Into::into)).is_err());
+        }
+    }
     Ok(())
 }
 

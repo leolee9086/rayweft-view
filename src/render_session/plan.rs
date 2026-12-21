@@ -130,6 +130,7 @@ impl RenderPlan {
             "scene": self.scene, "size": self.size, "profile":self.profile,
             "eye":self.camera.eye().to_array(), "rotation":self.camera.rotation().to_array(),
             "vertical_fov":self.camera.vertical_fov(), "orbit_distance":self.camera.distance(),
+            "near_clip":self.camera.near_clip(),
         })
     }
 }

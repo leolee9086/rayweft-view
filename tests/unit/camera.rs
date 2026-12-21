@@ -25,6 +25,27 @@ fn rolled_pose_navigation() {
     );
 }
 #[test]
+fn clip_plane_survives_refit_and_is_not_a_sphere() -> anyhow::Result<()> {
+    let base = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.);
+    assert_eq!(base.near_clip(), Orbit::NEAR);
+    for bad in [0., -1., Orbit::NEAR / 2., Orbit::USD_FAR, f32::NAN, f32::INFINITY] {
+        assert!(base.with_near_clip(bad).is_err());
+    }
+    assert!(base.with_near_clip(Orbit::USD_FAR.next_down()).is_ok());
+    let cam = base.with_near_clip(2.)?.look_at(Vec3::ZERO, Vec3::NEG_Z)?;
+    assert_eq!(cam.refit(Vec3::ZERO, Vec3::ONE, 2.).near_clip(), 2.);
+    for x in [0., 0.65] {
+        let d = Vec3::new(x, 0., -1.).normalize();
+        let p = d * cam.ray_min(d).unwrap();
+        let depth = |point| cam.projection(2.).project_point3(point).z;
+        assert!((depth(p) - 1.).abs() < 1e-6);
+        assert!(depth(p * 0.999) > 1. && depth(p * 1.001) < 1.);
+    }
+    assert!(cam.ray_min(Vec3::X).is_none());
+    Ok(())
+}
+
+#[test]
 fn frame_args_roundtrip_after_navigation() {
     let mut cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.5);
     cam.rotate(13., -47.);
@@ -56,6 +77,14 @@ fn lens_changes_projection_not_pose() {
     }
     assert!(cam.with_vertical_fov(f32::NAN).is_err());
     assert!(cam.with_focal_mm(0.).is_err());
+    let limits = Orbit::focal_range();
+    for fov in [Orbit::FOV_MIN, Orbit::FOV_MAX] {
+        let mm = cam.with_vertical_fov(fov).unwrap().focal_mm();
+        assert!(limits.contains(&mm));
+        assert!((cam.with_focal_mm(mm).unwrap().vertical_fov() - fov).abs() < 2e-5);
+    }
+    assert!(cam.with_focal_mm(limits.start().next_down()).is_err());
+    assert!(cam.with_focal_mm(limits.end().next_up()).is_err());
 }
 #[test]
 fn frames_all_corners() {

@@ -10,7 +10,43 @@ impl App {
             .map_err(|_| anyhow::anyhow!("窗口已关闭"))
     }
 }
-pub(super) fn register(ctx: &Context, bus: &Arc<Commands>) -> Result<()> {
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Save {
+    document: u64,
+    /// 新文件的绝对路径，父目录必须存在。
+    path: std::path::PathBuf,
+    /// 保存单个 MaterialX 时指定材质面板行号（从 0 开始）。
+    material_row: Option<usize>,
+}
+
+pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "model_save",
+        "另存当前文档到新 USD/USDA/USDC/USDZ，含当前相机与书签；单材质用 MTLX。不弹框，写入成功后才返回。",
+        SHARED,
+        move |p: Save| {
+            let h = h.clone();
+            async move {
+                let Save { document, path, material_row } = p;
+                ensure!(path.is_absolute(), "请使用绝对路径");
+                let snapshot = h.ask(move |app| {
+                    ensure!(!app.loading, "等待场景就绪");
+                    let model = app.active.as_mut().context("等待文档")?;
+                    ensure!(model.id == document, "文档已切换");
+                    let view = app.view.as_ref().context("等待视口")?;
+                    model.export_snapshot(material_row, &view.window)
+                }).await?;
+                tokio::task::spawn_blocking(move || {
+                    snapshot.save(&path)?;
+                    Ok(Output::Json(json!({"document":document, "path":path, "material_row":material_row})))
+                }).await?
+            }
+        },
+    )?;
     Binding::state(
         "拖动落点",
         PIN,

@@ -118,9 +118,6 @@ impl RenderResult {
         }
         Ok(())
     }
-    pub fn camera(&self) -> Orbit {
-        self.plan.camera
-    }
     pub fn size(&self) -> [u32; 2] {
         self.plan.size
     }

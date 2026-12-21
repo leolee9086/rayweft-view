@@ -18,18 +18,39 @@ pub fn active_camera(w: &World) -> Option<Entity> {
     w.get_resource::<ViewCamera>().map(|c| c.entity)
 }
 
+impl ViewCamera {
+    fn effective(&self, matrix: Mat4) -> Result<Orbit> {
+        if matrix == self.last_world {
+            return Ok(self.last);
+        }
+        let (eye, q) = camera_frame(matrix)?;
+        self.last.with_pose(eye, q, self.last.distance())
+    }
+}
+
+/// 与 pull_camera 一样按当前世界变换导出，但保存不应修改导航、历史或更新游标。
+pub(crate) fn camera_snapshot(w: &World) -> Result<Option<Orbit>> {
+    let Some(state) = w.get_resource::<ViewCamera>() else {
+        return Ok(None);
+    };
+    let matrix = w.get::<Node>(state.entity).context("相机已删除")?.global;
+    state.effective(matrix).map(Some)
+}
+
 pub(crate) fn camera_frame(global: Mat4) -> Result<(Vec3, Quat)> {
     let frame = crate::trace::light_frame(global).context("镜头需要右手世界坐标架")?;
     Ok((frame.w_axis.truncate(), Quat::from_mat4(&frame).normalize()))
 }
 
-/// 一次点击或 MCP 请求自成一条历史；拖动焦距和普通导航分别合并，互不吞并。
+/// 一次点击或 MCP 请求自成一条历史；焦距、近裁和导航各自合并拖动。
 #[derive(Clone, Copy)]
 pub enum CameraEdit {
     Recall(Orbit),
-    /// 快捷焦段与连续拖动均只替换垂直视角；不要把动画预览姿态烘焙进创作基。
+    /// 只提交被编辑的字段。不能把旧成片的其他参数或动画预览姿态烘焙进创作基。
     Lens {
-        vertical_fov: f32,
+        vertical_fov: Option<f32>,
+        focal_mm: Option<f32>,
+        near_clip: Option<f32>,
         continuing: bool,
     },
 }
@@ -38,6 +59,7 @@ pub enum CameraEdit {
 pub(super) enum Gesture {
     Navigation,
     Lens,
+    NearClip,
 }
 
 // 仅相机记录持有附加的镜头数据，普通模型的变换记录不扩容。保留完整 Orbit，
@@ -129,14 +151,21 @@ impl Transforms {
             CameraEdit::Recall(cam) => self.commit_camera(w, cam, None, true),
             CameraEdit::Lens {
                 vertical_fov,
+                focal_mm,
+                near_clip,
                 continuing,
             } => {
                 let cam = w
                     .get_resource::<ViewCamera>()
                     .context("尚未绑定活动相机")?
                     .last
-                    .with_vertical_fov(vertical_fov)?;
-                self.commit_camera(w, cam, Some(Gesture::Lens), !continuing)
+                    .with_lens(vertical_fov, focal_mm, near_clip)?;
+                let gesture = match (vertical_fov.or(focal_mm), near_clip) {
+                    (Some(_), None) => Some(Gesture::Lens),
+                    (None, Some(_)) => Some(Gesture::NearClip),
+                    _ => None, // 同时修改多项的命令必须独立撤销。
+                };
+                self.commit_camera(w, cam, gesture, !continuing)
             }
         }
     }
@@ -219,8 +248,7 @@ impl Transforms {
         let global = w.get::<Node>(id).context("相机已删除")?.global;
         let mut state = w.resource_mut::<ViewCamera>();
         if state.last_world != global {
-            let (eye, q) = camera_frame(global)?;
-            state.last = state.last.with_pose(eye, q, state.last.distance())?;
+            state.last = state.effective(global)?;
             state.last_world = global;
         }
         let changed = *cam != state.last;

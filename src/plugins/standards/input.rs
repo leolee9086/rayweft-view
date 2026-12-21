@@ -100,17 +100,17 @@ pub(in crate::archive) fn material(
     }
     Ok(r)
 }
-fn field(d: &dyn AbstractData, p: &str, k: &str) -> Result<Option<Value>> {
+pub(super) fn field(d: &dyn AbstractData, p: &str, k: &str) -> Result<Option<Value>> {
     let path = sdf::Path::new(p)?;
     if !d.has_spec(&path) {
         return Ok(None);
     }
     Ok(d.try_field(&path, k)?.map(|v| v.into_owned()))
 }
-fn attr(d: &dyn AbstractData, p: &str, n: &str) -> Result<Option<Value>> {
+pub(super) fn attr(d: &dyn AbstractData, p: &str, n: &str) -> Result<Option<Value>> {
     field(d, &format!("{p}.{n}"), "default")
 }
-fn children(d: &dyn AbstractData, p: &str) -> Result<Vec<String>> {
+pub(super) fn children(d: &dyn AbstractData, p: &str) -> Result<Vec<String>> {
     let Some(Value::TokenVec(v)) = field(d, p, "primChildren")? else {
         return Ok(vec![]);
     };
@@ -150,6 +150,7 @@ fn decode(
     textures: &crate::texture_plugins::Snapshot<'_>,
     mut read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<Document> {
+    let views = cameras::read(d)?;
     let mut items = vec![];
     let mut materials = vec![];
     let mut albedos = vec![];
@@ -309,6 +310,7 @@ fn decode(
         }
     }
     let mut doc = crate::native::from_parts(&b, albedos)?;
+    doc.world.insert_resource(views);
     doc.world.insert_resource(Contents {
         enabled: true,
         items,

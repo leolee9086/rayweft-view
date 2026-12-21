@@ -2,6 +2,7 @@
 use super::*;
 use openusd::{sdf, usda, usdc, usdz, vt::Value};
 use std::{fmt::Write as _, fs, io::Cursor};
+mod cameras;
 mod graph;
 mod input;
 mod output;

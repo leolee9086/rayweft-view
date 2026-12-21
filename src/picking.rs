@@ -1,9 +1,10 @@
 //! Cordis 提供拾取服务；共享网格的局部包围盒缓存在文档中，移动实例只改变逆射线。
 use crate::{
     camera::Orbit,
+    clipping::{Interval, Visibility},
     scene::{
         Geometry, Node,
-        bounds::{Bounds, Box3},
+        bounds::Bounds,
     },
 };
 use bevy_ecs::prelude::{Entity, World};
@@ -36,29 +37,6 @@ pub struct Hit {
     pub normal: Vec3,
     pub distance: f32,
 }
-impl Box3 {
-    fn overlaps(self, o: Vec3, d: Vec3, best: f32) -> bool {
-        let Self { min, max } = self;
-        let mut near = 0f32;
-        let mut far = best;
-        for i in 0..3 {
-            if d[i] == 0. {
-                if o[i] < min[i] || o[i] > max[i] {
-                    return false;
-                }
-                continue;
-            }
-            let a = (min[i] - o[i]) / d[i];
-            let b = (max[i] - o[i]) / d[i];
-            near = near.max(a.min(b));
-            far = far.min(a.max(b));
-            if near > far {
-                return false;
-            }
-        }
-        true
-    }
-}
 impl Picking {
     /// 左上原点，物理像素坐标。直接使用镜头旋转，避免极小近裁面逆投影丢精度。
     pub fn pixel(
@@ -69,7 +47,7 @@ impl Picking {
         [x, y]: [f32; 2],
     ) -> anyhow::Result<Option<Hit>> {
         let dir = Self::direction(cam, [width, height], [x, y])?;
-        Ok(self.ray(w, cam.eye(), dir))
+        Ok(self.camera_ray(w, cam, dir))
     }
     pub fn direction(
         cam: Orbit,
@@ -85,10 +63,18 @@ impl Picking {
         Ok(cam.rotation() * Vec3::new((2. * x - a) * k, (b - 2. * y) * k, -1.).normalize())
     }
     pub fn ray(&self, world: &mut World, origin: Vec3, dir: Vec3) -> Option<Hit> {
+        self.ray_interval(world, origin, dir.try_normalize()?, 0.)
+    }
+    /// 和光追首段共用平面语义；局部空间变换后不再归一化，参数仍是眼点起算的米数。
+    pub fn camera_ray(&self, world: &mut World, cam: Orbit, dir: Vec3) -> Option<Hit> {
         let dir = dir.try_normalize()?;
+        self.ray_interval(world, cam.eye(), dir, cam.ray_min(dir)?)
+    }
+    fn ray_interval(&self, world: &mut World, origin: Vec3, dir: Vec3, min: f32) -> Option<Hit> {
         world.init_resource::<Bounds>();
         world.resource_scope(|world, mut bounds: bevy_ecs::prelude::Mut<Bounds>| {
             bounds.prune();
+            let visibility = world.get_resource::<Visibility>().cloned();
             let mut best = f32::INFINITY;
             let mut hit = None;
             for (entity, n, g) in world.query::<(Entity, &Node, &Geometry)>().iter(world) {
@@ -98,7 +84,12 @@ impl Picking {
                 let inv = n.global.inverse();
                 let o = inv.transform_point3(origin);
                 let d = inv.transform_vector3(dir);
-                if bounds.get(g).is_none_or(|b| !b.overlaps(o, d, best)) {
+                let mut range = Interval { start: min, end: best };
+                if let Some(vis) = &visibility {
+                    let Some(clipped) = vis.interval(entity, origin, dir, range) else { continue };
+                    range = clipped;
+                }
+                if bounds.get(g).is_none_or(|b| range.intersect_box(b.min, b.max, o, d).is_none()) {
                     continue;
                 }
                 for p in g.0.iter() {
@@ -123,7 +114,7 @@ impl Picking {
                             continue;
                         }
                         let t = ac.dot(q) / det;
-                        if t > 0. && t < best {
+                        if t > 0. && t >= range.start && t <= range.end && t < best {
                             best = t;
                             // 用逆转置处理非均匀缩放，双面网格统一朝向观察者。
                             let mut normal = glam::Mat3::from_mat4(inv)

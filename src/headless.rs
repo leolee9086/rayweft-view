@@ -90,13 +90,8 @@ struct Request {
     /// 明确给出的表面参数，不通过名字或 alpha 猜测材质类型。
     #[serde(default)]
     surfaces: Vec<SurfaceBinding>,
-    eye: Option<[f32; 3]>,
-    target: Option<[f32; 3]>,
-    /// 世界方向四元数 xyzw，与 target 二选一。
-    orientation: Option<[f32; 4]>,
-    orbit_distance: Option<f32>,
-    /// 垂直视角（度），省略保持原45度构图。
-    vertical_fov: Option<f32>,
+    #[serde(flatten)]
+    view: crate::camera_options::CameraOptions,
     #[serde(default)]
     signals: bool,
     #[serde(default)]
@@ -165,6 +160,11 @@ impl RenderWait {
     }
 }
 impl Request {
+    fn camera(&self, views: &rayweft_view::camera::Views, min: glam::Vec3, max: glam::Vec3) -> Result<Orbit> {
+        let aspect = self.width as f32 / self.height as f32;
+        self.view.resolve(views, min, max, aspect)
+    }
+
     fn validate_product(&self, enhanced: bool) -> Result<()> {
         ensure!(!self.sample_stats || !self.display_only, "原始样本统计与显示成片不能合并请求");
         let paged = self.tile.is_some() || crate::render_session::needs_tiles([self.width,self.height]);
@@ -342,14 +342,7 @@ impl Host {
         let (min, max) = (raster.min, raster.max);
         drop(raster);
         clock.mark("extract");
-        let fit = Orbit::fit(min, max, r.width as f32 / r.height as f32);
-        let fit = if let Some(fov) = r.vertical_fov {
-            fit.with_vertical_fov(fov)?
-                .refit(min, max, r.width as f32 / r.height as f32)
-        } else {
-            fit
-        };
-        let camera = fit.with_world_view(r.eye, r.target, r.orientation, r.orbit_distance)?;
+        let camera = r.camera(document.views(), min, max)?;
         let mut native = document.native_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
         let size = if r.sample_stats { r.tile.map_or(full,|t|[t,t]) } else { full };
@@ -389,6 +382,7 @@ impl Host {
             native.as_ref(),
             light,
         )?;
+        rayweft_view::materials::bind_imported(&mut document.world, &mut trace)?;
         let core = &mut trace.core;
         if r.sample_stats {
             core.enable_static_contact_probe();
@@ -521,7 +515,8 @@ impl Host {
                 }
                 passes.push(json!({"edge":t,"tiles":count,"render_detail_ms":wait.breakdown(pass.stages["render"]),"render_wait_ms":pass.stages["render"],"stage_ms":pass.stages}));
             }
-            let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"vertical_fov":camera.vertical_fov(),"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":cap,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||(camera.eye()-camera.rotation()*glam::Vec3::Z*camera.distance()).to_array()),"orientation":camera.rotation().to_array(),"orbit_distance":camera.distance(),"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":cap,"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            r.view.record(camera, &mut record);
             if let Some(rig) = &self.rig {
                 record["light_rig"] = light_record(rig, r.uniform_sky);
             }
@@ -649,7 +644,8 @@ impl Host {
             published.save_png(&dir.join("display.png"))?;
             clock.mark("png_write");
         }
-        let mut record = json!({"name":r.name,"path":destination,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"eye":camera.eye().to_array(),"target":r.target.unwrap_or_else(||(camera.eye()-camera.rotation()*glam::Vec3::Z*camera.distance()).to_array()),"orientation":camera.rotation().to_array(),"orbit_distance":camera.distance(),"vertical_fov":camera.vertical_fov(),"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats {Some("native-path-mean-before-reconstruction")} else if r.display_only {None} else {Some("live-reconstructed-before-exposure")},"signals":r.signals});
+        let mut record = json!({"name":r.name,"path":destination,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats {Some("native-path-mean-before-reconstruction")} else if r.display_only {None} else {Some("live-reconstructed-before-exposure")},"signals":r.signals});
+        r.view.record(camera, &mut record);
         record["product"] = json!(if r.sample_stats { "raw-path-statistics" } else { "render-result" });
         if let Some(published) = result {
             record["result"] = published.metadata();
@@ -716,6 +712,7 @@ impl Drop for Cancel {
     }
 }
 fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> {
+    crate::model_io::register(ctx, bus, &host.importer, &host.input, &host.root, &host.gate)?;
     let host = host.clone();
     bus.register(
         ctx,
@@ -751,6 +748,10 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
             .context("参数应以 -- 开头")?
             .replace('-', "_");
         let mut take = || args.next().with_context(|| format!("{arg} 缺少参数"));
+        if let Some(value) = crate::camera_options::camera_arg(&key, &mut take)? {
+            job[key] = value;
+            continue;
+        }
         let val = match key.as_str() {
             "signals" | "sample_stats" | "sample_interfaces" | "reverse_tiles" | "verify_order"
             | "guides" | "display_only" | "fast_bounce" => json!(true),
@@ -758,14 +759,9 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
                 job["fast_bounce"] = json!(false);
                 continue;
             }
-            "eye" | "target" | "aperture" | "orientation" => {
-                let n = match key.as_str() {
-                    "aperture" => 10,
-                    "orientation" => 4,
-                    _ => 3,
-                };
+            "aperture" => {
                 let mut v = vec![];
-                for _ in 0..n {
+                for _ in 0..10 {
                     v.push(take()?.parse::<f32>()?);
                 }
                 json!(v)
@@ -774,10 +770,8 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
                 let s = std::fs::read_to_string(take()?)?;
                 serde_json::from_str(s.trim_start_matches('\u{feff}'))?
             }
-            "orbit_distance" | "uniform_sky" | "vertical_fov" => json!(take()?.parse::<f32>()?),
-            "width"
-            | "height"
-            | "frames"
+            "uniform_sky" => json!(take()?.parse::<f32>()?),
+            "frames"
             | "tile"
             | "halo"
             | "compare_tile"

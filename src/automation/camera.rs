@@ -23,27 +23,21 @@ struct View {
     vertical_fov: Option<f32>,
     /// 按 24 mm 片高换算，不能同时指定 vertical_fov。
     focal_mm: Option<f32>,
+    /// 从眼点沿光轴量起的近裁平面（米，≥ 0.00001 且 < 1000000），不移除光照遮挡。
+    near_clip: Option<f32>,
 }
 
 impl View {
     fn edit(&self, camera: Orbit) -> Result<Option<CameraEdit>> {
-        let with_lens = match (self.vertical_fov, self.focal_mm) {
-            (None, None) => camera,
-            (Some(fov), None) => camera.with_vertical_fov(fov)?,
-            (None, Some(mm)) => camera.with_focal_mm(mm)?,
-            _ => anyhow::bail!("请只指定 vertical_fov 或 focal_mm"),
-        };
-        let shot = with_lens.with_world_view(
-            self.eye,
-            self.target,
-            self.orientation,
-            self.orbit_distance,
-        )?;
-        if self.eye.is_some() {
+        if self.eye.is_some() || self.target.is_some() || self.orientation.is_some() || self.orbit_distance.is_some() {
+            let shot = camera.with_lens(self.vertical_fov, self.focal_mm, self.near_clip)?
+                .with_world_view(self.eye, self.target, self.orientation, self.orbit_distance)?;
             Ok(Some(CameraEdit::Recall(shot)))
-        } else if self.vertical_fov.is_some() || self.focal_mm.is_some() {
+        } else if self.vertical_fov.or(self.focal_mm).or(self.near_clip).is_some() {
             Ok(Some(CameraEdit::Lens {
-                vertical_fov: shot.vertical_fov(),
+                vertical_fov: self.vertical_fov,
+                focal_mm: self.focal_mm,
+                near_clip: self.near_clip,
                 continuing: false,
             }))
         } else {
@@ -67,6 +61,7 @@ impl View {
         result["view"] = json!({
             "eye": cam.eye().to_array(), "orientation": cam.rotation().to_array(),
             "orbit_distance": cam.distance(), "vertical_fov": cam.vertical_fov(),
+            "near_clip": cam.near_clip(),
         });
         result["focal_mm"] = json!(cam.focal_mm());
         Ok(Output::Json(result))
@@ -78,14 +73,71 @@ pub(crate) fn submit(app: &mut App, document: u64, edit: CameraEdit) -> Result<O
     execute_transform(app, document, &api, Action::Camera(edit))
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    List,
+    Remember,
+    Recall,
+    Remove,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Bookmarks {
+    document: u64,
+    action: Operation,
+    /// 仅 recall、remove 指定；从 1 开始，移除后连续重排。
+    shot: Option<usize>,
+}
+
+impl Bookmarks {
+    fn run(self, app: &mut App) -> Result<Output> {
+        ensure!(!app.loading, "等待场景就绪");
+        let model = app.active.as_mut().context("等待文档")?;
+        let document = self.document;
+        ensure!(model.id == document, "文档已切换");
+        let views = model._document.views_mut();
+        match (self.action, self.shot) {
+            (Operation::List, None) => {}
+            (Operation::Remember, None) => {
+                let view = app.view.as_ref().context("等待视口")?;
+                views.remember(model.camera, crate::viewport_aspect(&view.window))?;
+            }
+            (Operation::Remove, Some(n)) => views.remove(n)?,
+            (Operation::Recall, Some(n)) => {
+                let pose = views.shot(n)?.restore(model.camera)?;
+                submit(app, document, CameraEdit::Recall(pose))?;
+            }
+            _ => anyhow::bail!("仅取回、移除机位时必须指定 shot，其余操作不接受 shot"),
+        }
+        app.windows.refresh("photo");
+        let model = app.active.as_ref().context("等待文档")?;
+        Ok(Output::Json(json!({
+            "document": document, "shots": model._document.views().shots(),
+        })))
+    }
+}
+
 pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     bus.register(
         ctx,
         "camera_view",
-        "查询或设置当前文档的世界机位和焦距。仅 document 查询；返回的 view 可直接用于无头出图。",
+        "查询或设置世界机位、焦距、垂直视角与近裁（米）。仅 document 查询；返回的 view 可直接用于无头出图。",
         SHARED,
         move |p: View| {
+            let h = h.clone();
+            async move { h.ask(move |app| p.run(app)).await }
+        },
+    )?;
+    let h = host.clone();
+    bus.register(
+        ctx,
+        "camera_bookmarks",
+        "摄影面板的有序机位：list、remember、recall、remove。编号从 1 开始，取回可撤销，随 USD 保存。",
+        SHARED,
+        move |p: Bookmarks| {
             let h = h.clone();
             async move { h.ask(move |app| p.run(app)).await }
         },

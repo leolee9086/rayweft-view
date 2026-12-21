@@ -15,7 +15,7 @@ pub mod operation;
 pub mod modifiers;
 mod camera;
 pub use camera::{CameraEdit, active_camera};
-pub(crate) use camera::camera_frame;
+pub(crate) use camera::{camera_frame, camera_snapshot};
 mod tree;
 pub(crate) use history::Parked;
 mod history;

@@ -30,13 +30,13 @@ impl Anchor {
     ) -> Result<Self> {
         let camera = model.camera;
         let dir = Picking::direction(camera, size, pixel)?;
-        let eye = camera.eye();
-        let (point, normal, source) = match picking.ray(&mut model._document.world, eye, dir) {
+        let (point, normal, source) = match picking.camera_ray(&mut model._document.world, camera, dir) {
             Some(hit) => (hit.position, hit.normal, "surface"),
             None => fallback(camera, dir),
         };
-        let depth = (point - eye).dot(camera.rotation() * Vec3::NEG_Z);
-        ensure!(point.is_finite() && depth > 0., "无效落点");
+        let local = camera.rotation().conjugate() * (point - camera.eye());
+        let depth = -local.z;
+        ensure!(point.is_finite() && camera.clip().contains(local), "无效落点");
         Ok(Self {
             document: model.id,
             point,
@@ -84,10 +84,12 @@ impl Anchor {
 fn fallback(cam: Orbit, dir: Vec3) -> (Vec3, Vec3, &'static str) {
     // 鼠标朝向空白处。近处地面优先，平视、仰视或地平线附近用观察目标深度。
     let eye = cam.eye();
-    let view_t = cam.distance() / dir.dot(cam.rotation() * Vec3::NEG_Z);
+    let forward = dir.dot(cam.rotation() * Vec3::NEG_Z);
+    // 焦点也可能在裁切区内；此时把替代落点放在近平面后，避免新物体恰好被切开。
+    let view_t = cam.distance().max(cam.near_clip() * 1.1) / forward;
     if dir.y.abs() > 1e-5 {
         let t = -eye.y / dir.y;
-        if t > 0. && t <= 4. * view_t {
+        if cam.ray_min(dir).is_some_and(|min| t >= min) && t <= 4. * view_t {
             return (eye + t * dir, Vec3::Y, "ground");
         }
     }
@@ -136,7 +138,7 @@ impl Preview {
 // 不占用上一场景的深度缓冲，也不向 ECS 生成临时实体。所有坐标都由当前镜头重投影。
 fn project(camera: Orbit, [w, h]: [u32; 2], p: Vec3) -> Option<egui::Pos2> {
     let v = camera.rotation().conjugate() * (p - camera.eye());
-    if v.z >= -1e-6 || w == 0 || h == 0 {
+    if !camera.clip().contains(v) || w == 0 || h == 0 {
         return None;
     }
     let f = -0.5 * h as f32 / ((camera.vertical_fov().to_radians() * 0.5).tan() * v.z);

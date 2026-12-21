@@ -150,7 +150,7 @@ struct ModelImport {
     choice:Option<crate::model_queue::Choice>,
 }
 fn import_model(ctx:&Context,bus:&Arc<Commands>,host:&Main)->Result<()>{
-    model_files::register(ctx,bus)?;
+    model_files::register(ctx,bus,host)?;
     let h=host.clone();
     bus.register(ctx,"model_import","模型队列。drop 可传视口物理像素 pixel 指定落点。open 用原坐标打开。choose 按提示选择。reposition 用 ticket 与 pixel 调整加载中定位框。",SHARED,move |p:ModelImport| {
         let h=h.clone();async move{h.ask(move |app|{

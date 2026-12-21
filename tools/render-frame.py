@@ -64,6 +64,11 @@ def run(args):
                 "signals",
                 "eye",
                 "target",
+                "orientation",
+                "orbit_distance",
+                "shot",
+                "near_clip",
+                "focal_mm",
                 "vertical_fov",
                 "uniform_sky",
                 "bounce_cap",
@@ -185,6 +190,11 @@ if __name__ == "__main__":
     parser.add_argument("--signals", action="store_true")
     parser.add_argument("--eye", nargs=3, type=float)
     parser.add_argument("--target", nargs=3, type=float)
+    parser.add_argument("--orientation", nargs=4, type=float, help="相机世界四元数 xyzw")
+    parser.add_argument("--orbit-distance", type=float, help="轨道中心距离（米）")
+    parser.add_argument("--shot", type=int, help="从 1 开始的文档机位")
+    parser.add_argument("--near-clip", type=float, help="沿光轴的近裁距离（米）")
+    parser.add_argument("--focal-mm", type=float, help="焦距（毫米），与 --vertical-fov 二选一")
     parser.add_argument("--uniform-sky", type=float)
     parser.add_argument("--bounce-cap", type=int, choices=range(1, 9))
     parser.add_argument("--sample-stats", action="store_true")

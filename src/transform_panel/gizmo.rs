@@ -39,7 +39,7 @@ impl Frame {
         self.screen(self.to_eye(p))
     }
     fn screen(self, v: Vec3) -> Option<Pos2> {
-        if v.z >= -1e-6 {
+        if !self.cam.clip().contains(v) {
             return None;
         }
         let s = self.center + Vec2::new(v.x, -v.y) * (self.f / -v.z);
@@ -62,7 +62,7 @@ impl Frame {
                     return None;
                 }
                 let t = (r.dot(o) - c * a.dot(o)) / d;
-                return (t > 0.).then_some(a * (t * c - a.dot(o)));
+                return (t >= self.cam.ray_min(r)?).then_some(a * (t * c - a.dot(o)));
             }
             Handle::Plane { u, v } => Vec3::from(u).cross(v.into()),
             Handle::Uniform => return Some(Vec3::new(p.x - p.y, 0., 0.)),
@@ -74,7 +74,7 @@ impl Frame {
             return None;
         }
         let t = n.dot(o) / den;
-        (t > 0.).then_some(t * r - o)
+        (t >= self.cam.ray_min(r)?).then_some(t * r - o)
     }
     // 同一套投影顶点用于绘制和拾取；近乎侧视的控制面省略。
     /// 从按下点重新求总量。杆缩放按屏幕距离指数映射，穿过中心仍为正。

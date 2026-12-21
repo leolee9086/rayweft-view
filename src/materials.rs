@@ -176,6 +176,79 @@ impl Book {
         Ok(previous)
     }
 }
+/// 无编辑器时也必须绑定已导入的多通道材质。纯原生场景不必另建编辑记录。
+pub fn bind_imported(world: &mut World, trace: &mut Trace) -> Result<()> {
+    if world.contains_resource::<Contents>() || world.contains_resource::<Book>() {
+        bind_document(world, trace)?;
+    }
+    Ok(())
+}
+
+/// 在任何出图前将文档配方绑定到新光追场景。面板只订阅结果，不能决定材质是否生效。
+fn bind_document(world: &mut World, trace: &mut Trace) -> Result<()> {
+    let mut layer = Editor.layer(world, trace.core.surface_factors())?;
+    let old = world.get_resource::<Book>();
+    if let Some(previous) = world.get_resource::<Layer>() {
+        // 材质书中的历史和面板选项都按行索引。追加只能在尾部增加行。
+        ensure!(
+            layer
+                .entries
+                .iter()
+                .map(Entry::index)
+                .take(previous.entries.len())
+                .eq(previous.entries.iter().map(Entry::index)),
+            "重建导致原有材质顺序变化"
+        );
+        layer.enabled = previous.enabled;
+    } else if let Some(c) = world.get_resource::<Contents>() {
+        layer.enabled = c.enabled;
+    }
+    let mut book = Book::default();
+    for (i, e) in layer.entries.iter().enumerate() {
+        let mut state = trace.core.surface_state(&e.id)?;
+        let (original, current) = if let Some(r) = old.and_then(|b| b.rows.get(i)) {
+            if layer.enabled && !same(&r.original, &r.current) {
+                trace
+                    .core
+                    .set_coating(&trace.world, &mut state, &coating(&r.current))?;
+            }
+            (r.original.clone(), r.current.clone())
+        } else {
+            let r = recipe(&state.source);
+            (r.clone(), r)
+        };
+        book.rows.push(Row {
+            state,
+            original,
+            current,
+        });
+    }
+    if let Some(contents) = world.get_resource::<Contents>() {
+        let mut changes = vec![];
+        for (index, _, r) in &contents.items {
+            let i = layer
+                .entries
+                .binary_search_by_key(index, Entry::index)
+                .map_err(|_| anyhow::anyhow!("模型材质编号不匹配"))?;
+            let mut imported = r.clone();
+            // 显式标定的光学参数优先，贴图仍来自同一个 USD 材质。
+            if let Some(settings) = trace.surface_overrides.get(index) {
+                imported.settings = settings.clone();
+            }
+            changes.push((i, imported));
+        }
+        book.swap(trace, &changes, layer.enabled)?;
+    }
+    if let Some(previous) = world.remove_resource::<Book>() {
+        book.undo = previous.undo;
+        book.redo = previous.redo;
+    }
+    world.insert_resource(layer);
+    world.insert_resource(book);
+    world.remove_resource::<Contents>();
+    Ok(())
+}
+
 impl Bridge {
     pub fn bind(&self, dispatch: Dispatch) {
         *self.dispatch.write().unwrap() = Some(dispatch);
@@ -214,61 +287,7 @@ impl Bridge {
         }));
     }
     pub fn start(&self, document: u64, world: &mut World, trace: &mut Trace) -> Result<()> {
-        let mut layer = Editor.layer(world, trace.core.surface_factors())?;
-        let old = world.get_resource::<Book>();
-        if let Some(previous) = world.get_resource::<Layer>() {
-            // 材质书中的历史和面板选项都按行索引。追加只能在尾部增加行。
-            ensure!(
-                layer
-                    .entries
-                    .iter()
-                    .map(Entry::index)
-                    .take(previous.entries.len())
-                    .eq(previous.entries.iter().map(Entry::index)),
-                "重建导致原有材质顺序变化"
-            );
-            layer.enabled = previous.enabled;
-        } else if let Some(c) = world.get_resource::<Contents>() {
-            layer.enabled = c.enabled;
-        }
-        let mut book = Book::default();
-        for (i, e) in layer.entries.iter().enumerate() {
-            let mut state = trace.core.surface_state(&e.id)?;
-            let (original, current) = if let Some(r) = old.and_then(|b| b.rows.get(i)) {
-                if layer.enabled && !same(&r.original, &r.current) {
-                    trace
-                        .core
-                        .set_coating(&trace.world, &mut state, &coating(&r.current))?;
-                }
-                (r.original.clone(), r.current.clone())
-            } else {
-                let r = recipe(&state.source);
-                (r.clone(), r)
-            };
-            book.rows.push(Row {
-                state,
-                original,
-                current,
-            });
-        }
-        if let Some(contents) = world.get_resource::<Contents>() {
-            let mut changes = vec![];
-            for (index, _, r) in &contents.items {
-                let i = layer
-                    .entries
-                    .binary_search_by_key(index, Entry::index)
-                    .map_err(|_| anyhow::anyhow!("模型材质编号不匹配"))?;
-                changes.push((i, r.clone()));
-            }
-            book.swap(trace, &changes, layer.enabled)?;
-        }
-        if let Some(previous) = world.remove_resource::<Book>() {
-            book.undo = previous.undo;
-            book.redo = previous.redo;
-        }
-        world.insert_resource(layer);
-        world.insert_resource(book);
-        world.remove_resource::<Contents>();
+        bind_document(world, trace)?;
         self.publish(document, world);
         Ok(())
     }

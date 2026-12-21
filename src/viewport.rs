@@ -1061,7 +1061,6 @@ impl Viewport {
             panel.photo.display_only = shown.is_some_and(|r| !r.has_hdr());
             panel.photo.ready = panel.photo.displayed.is_some() && self.shot.is_none() && !self.writer.full() && !self.enhancement.as_ref().is_some_and(|p|p.pending());
             panel.tools.hdr_ready = panel.photo.ready && !panel.photo.display_only;
-            panel.photo.view = shown.map(|r|(r.camera(),r.size())).or_else(|| self.shot.as_ref().map(|j|(j.request.plan.camera,j.request.plan.size)));
             panel.tools.frame_args = Some((*camera, [self.config.width, self.config.height]));
             panel.paint(
                 &self.window,

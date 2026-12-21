@@ -29,6 +29,7 @@ struct Object {
 }
 pub struct Export {
     contents: Contents,
+    views: crate::camera::Views,
     nodes: Vec<Object>,
     meshes: Vec<Geometry>,
 }
@@ -39,6 +40,7 @@ impl Export {
     pub fn capture(world: &mut World, contents: Contents, model: bool) -> Result<Self> {
         let mut out = Self {
             contents,
+            views: Default::default(),
             nodes: vec![],
             meshes: vec![],
         };
@@ -46,14 +48,25 @@ impl Export {
             ensure!(out.contents.items.len() == 1, "需要一个材质");
             return Ok(out);
         }
+        out.views = crate::camera::Views::read(world).clone();
+        // 活动镜头是视口的叶实体，下方按标准 Camera 单独记录。不得每次重开都多出空节点。
+        let camera = crate::transforms::active_camera(world);
+        if let Some(cam) = crate::transforms::camera_snapshot(world)? {
+            let aspect = out.views.active().map_or(1.5, |v| v.aspect_ratio);
+            out.views.set_active(cam, aspect)?;
+        }
         let mut q = world.query::<(Entity, &Node, Option<&Label>, Option<&Geometry>)>();
         let ids: HashMap<_, _> = q
             .iter(world)
+            .filter(|(id, ..)| Some(*id) != camera)
             .enumerate()
             .map(|(i, (id, ..))| (id, i))
             .collect();
         let mut slots = HashMap::new();
-        for (_, n, label, g) in q.iter(world) {
+        for (id, n, label, g) in q.iter(world) {
+            if Some(id) == camera {
+                continue;
+            }
             let mesh = g.map(|g| {
                 *slots
                     .entry(Arc::as_ptr(&g.0) as *const Primitive)
@@ -76,6 +89,29 @@ impl Export {
         ensure!(!out.meshes.is_empty(), "没有可导出的几何");
         Ok(out)
     }
+    /// 窗口可能刚收到导航输入，下一轮变换同步还未执行；冻结当前实际机位。
+    pub fn set_view(&mut self, camera: crate::camera::Orbit, aspect: f32) -> Result<()> {
+        self.views.set_active(camera, aspect)
+    }
+
+    /// 对照导入与重开结果。纹理按保存器实际共享的像素缓冲计数，而不是只数底色。
+    pub fn summary(&self) -> serde_json::Value {
+        let mut textures = std::collections::HashSet::new();
+        let mut bindings = 0usize;
+        for (_, _, recipe) in &self.contents.items {
+            for image in recipe.maps.iter().flatten() {
+                textures.insert(Arc::as_ptr(image));
+                bindings += 1;
+            }
+        }
+        serde_json::json!({
+            "nodes": self.nodes.len(), "meshes": self.meshes.len(),
+            "instances": self.nodes.iter().filter(|n| n.mesh.is_some()).count(),
+            "materials": self.contents.items.len(), "texture_bindings": bindings,
+            "textures": textures.len(), "views": self.views,
+        })
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         let ext = path
             .extension()
@@ -90,7 +126,7 @@ impl Export {
             },
             "请选择匹配的标准文件扩展名"
         );
-        ensure!(!path.exists(), "目标已存在，请使用新文件名");
+        ensure!(!path.try_exists()?, "目标已存在，请使用新文件名");
         let dir = tempfile::tempdir_in(path.parent().context("目标目录缺失")?)?;
         let mut textures = HashMap::new();
         let mut looks = Vec::new();

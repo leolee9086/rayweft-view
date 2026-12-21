@@ -172,6 +172,7 @@ impl crate::transforms::Transforms {
 pub struct Trace {
     lights: Vec<(u32, Distribution)>,
     bindings: Option<crate::native::InstanceBindings>,
+    pub(crate) surface_overrides: std::collections::HashMap<usize, rayweft_material_api::Settings>,
     pub core: LiveCore,
     pub world: World,
     size: [u32; 2],
@@ -423,7 +424,7 @@ fn studio(
     // 主射线采用与光栅、选区一致的前向近面。描述符要求有限 far，
     // ThreeRT 主射线没有远裁面，使用引擎的无穷距离哨值。
     let lens = from_value(
-        json!({"near": Orbit::NEAR, "far": 3.0e38_f32, "fov": camera.vertical_fov(),
+        json!({"near": camera.near_clip(), "far": 3.0e38_f32, "fov": camera.vertical_fov(),
                "exposure":{"mode":"manual","ev100":0}}),
     )?;
     world.set_object(
@@ -577,6 +578,7 @@ impl Trace {
         Ok(Self {
             lights,
             bindings: native.map(|s| s.bindings.clone()),
+            surface_overrides: native.map(|s| s.surfaces.clone()).unwrap_or_default(),
             core,
             world,
             size,
@@ -615,6 +617,7 @@ impl Trace {
         self.world = world;
         self.lights = lights;
         self.bindings = native.map(|s| s.bindings.clone());
+        self.surface_overrides = native.map(|s| s.surfaces.clone()).unwrap_or_default();
         self.pose = (camera.eye(), camera.rotation());
         self.update(camera, size)
     }
@@ -1049,21 +1052,25 @@ impl Trace {
         }
         let pose = (camera.eye(), camera.rotation());
         let lens = self.world.scene_camera().context("缺少当前相机")?;
-        let changed = lens.fov != camera.vertical_fov();
+        let fov_changed = lens.fov != camera.vertical_fov();
+        let changed = fov_changed || lens.near != camera.near_clip();
         if changed {
             let mut lens = lens.clone();
             lens.fov = camera.vertical_fov();
+            lens.near = camera.near_clip();
             self.world.set_camera_desc(CAMERA, lens)?;
         }
         if changed || pose != self.pose {
-            self.world
-                .set_transform(CAMERA, pose.0, pose.1, Vec3::ONE)?;
+            if pose != self.pose {
+                self.world.set_transform(CAMERA, pose.0, pose.1, Vec3::ONE)?;
+            }
             ensure!(
                 !self.core.commit(&mut self.world)?,
                 "unexpected rebuild on orbit"
             );
             // 大步滚轮和取景跳转容易在细轮廓留下上帧残影；平滑漫游保留时域累积。
-            if changed
+            // 近裁变更由内核按实际提交值清历史，与宿主是否导航无关。
+            if fov_changed
                 || self.pose.1.angle_between(pose.1) > 0.08
                 || self.pose.0.distance(pose.0) > camera.distance() * 0.045
             {

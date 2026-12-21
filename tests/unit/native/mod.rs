@@ -377,6 +377,38 @@ mod animated_emission;
 
 #[test]
 #[ignore = "需要硬件光追"]
+fn near_plane_keeps_emitter_and_resets_history_once() -> Result<()> {
+    let (_doc, _native, camera, mut trace) = lamp_scene()?;
+    // 灯板从墙面向镜头倾斜一米。只留墙前 5 厘米，左侧采样区看不见灯板，
+    // 右侧接收墙在黑天环境仍应得到同等照明，不能用移除网格来实现裁切。
+    let clipped = camera.with_near_clip(camera.distance() - 0.05)?;
+    let mut measure = |cam| -> Result<[f32; 2]> {
+        for expect_reset in [true, false] {
+            trace.update(cam, [160, 160])?;
+            let mut reset = None;
+            trace.core.render_with_inputs(1, None, |_, frame| reset = Some(frame.reset));
+            assert_eq!(reset, Some(expect_reset));
+        }
+        for _ in 2..48 {
+            trace.core.render(1, |_, _| {});
+        }
+        Ok(lamp_regions(&trace.core.read_hdr()?))
+    };
+    let before = measure(camera)?;
+    let cut = measure(clipped)?;
+    let after = measure(camera)?;
+    println!("红通道线性均值 [灯板, 接收墙] 原始={before:?} 近裁={cut:?} 恢复={after:?}");
+    assert!(before[0] > 1. && before[1] > 1e-4);
+    assert!(cut[0].abs() < before[0] * 0.01);
+    assert!((cut[1] / before[1] - 1.).abs() < 0.08);
+    for i in 0..2 {
+        assert!((after[i] / before[i] - 1.).abs() < 0.08);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要硬件光追"]
 fn emission_receiver() -> Result<()> {
     use crate::{materials::Bridge, trace::Trace};
     use rayweft_material_api::{Edit, MaterialService};
@@ -611,6 +643,8 @@ fn standard_roundtrip() -> Result<()> {
         let p = dir.path().join(format!("场景.{ext}"));
         model.save(&p)?;
         let mut reopened = Usd.open(&p)?;
+        assert!(reopened.views().active().is_none());
+        assert!(reopened.views().shots().is_empty());
         let data = reopened.extract()?;
         assert_eq!(data.transforms.len(), 2);
         assert_eq!(data.vertices.len(), 3);
@@ -628,6 +662,63 @@ fn standard_roundtrip() -> Result<()> {
     }
     if let Some(dst) = std::env::var_os("RAYWEFT_TEST_EXPORT_DIR") {
         std::fs::rename(dir.path(), dst)?;
+    }
+    Ok(())
+}
+#[test]
+fn standard_camera_roundtrip() -> Result<()> {
+    use crate::{archive::{Contents, Export, Usd}, camera::Orbit, import::ModelFormat, transforms::Transforms};
+    use glam::{Quat, Vec3};
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let mut doc = decode(&fixture())?;
+    let contents = Contents { enabled: true, items: vec![(0, "墙面".into(), Default::default())] };
+    let fit = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.5);
+    let fit = fit.with_near_clip(1.85)?;
+    let cam = fit.with_pose(Vec3::new(4., 1.2, -2.), Quat::from_rotation_y(0.41) * Quat::from_rotation_z(-0.35), 3.7)?.with_focal_mm(35.)?;
+    let api = Transforms;
+    api.attach_camera(&mut doc.world, cam);
+    for i in 1..=12 {
+        doc.views_mut().remember(cam.with_vertical_fov(5. + (i-1) as f32 * 10.)?, 16./9.)?;
+    }
+    assert!(doc.views_mut().remove(0).is_err());
+    assert!(doc.views().shot(13).is_err());
+    doc.views_mut().remove(12)?;
+    doc.views_mut().remember(cam.with_vertical_fov(120.)?.with_near_clip(0.012345)?, 4./3.)?;
+    let model = Export::capture(&mut doc.world, contents.clone(), true)?;
+    doc.views_mut().remove(1)?; // 快照应独立于后续删除。
+    for ext in ["usda", "usd", "usdc", "usdz"] {
+        let path = dir.path().join(format!("机位.{ext}"));
+        model.save(&path)?;
+        let mut opened = Usd.open(&path)?;
+        let got = opened.views().initial(fit, None)?;
+        assert!(cam.world_matrix().abs_diff_eq(got.world_matrix(), 2e-5));
+        assert!((got.vertical_fov() - cam.vertical_fov()).abs() < 2e-5);
+        assert_eq!(got.distance(), cam.distance());
+        assert_eq!(got.near_clip(), 1.85);
+        assert_eq!(opened.views().shot(12)?.near_clip(), 0.012345);
+        if ext == "usda" {
+            let text = std::fs::read_to_string(&path)?;
+            let missing = text.lines().filter(|line| !line.contains("clippingRange")).collect::<Vec<_>>().join("\n");
+            let legacy = dir.path().join("legacy.usda");
+            std::fs::write(&legacy, missing)?;
+            assert_eq!(Usd.open(&legacy)?.views().shot(12)?.near_clip(), Orbit::NEAR);
+            let invalid = dir.path().join("invalid.usda");
+            std::fs::write(&invalid, text.replace("clippingRange = (1.85, 1000000)", "clippingRange = (2, 1)"))?;
+            assert!(Usd.open(&invalid).is_err());
+        }
+        assert_eq!(opened.views().shots().len(), 12);
+        for (number, fov) in [(1, 5.), (2, 15.), (10, 95.), (12, 120.)] {
+            let shot = opened.views().initial(fit, Some(number))?;
+            assert!((shot.vertical_fov() - fov).abs() < 2e-5);
+        }
+        assert!((opened.views().shot(12)?.aspect_ratio - 4./3.).abs() < 1e-5);
+        let node_count = |world: &mut bevy_ecs::world::World| world.query::<&crate::scene::Node>().iter(world).count();
+        let before = node_count(&mut opened.world);
+        api.attach_camera(&mut opened.world, got);
+        let next = dir.path().join(format!("第二次.{ext}"));
+        Export::capture(&mut opened.world, contents.clone(), true)?.save(&next)?;
+        let mut again = Usd.open(&next)?;
+        assert_eq!(node_count(&mut again.world), before);
     }
     Ok(())
 }

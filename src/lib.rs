@@ -12,6 +12,7 @@ pub mod binding;
 pub mod cache;
 pub mod camera;
 pub mod catalog;
+pub mod clipping;
 pub mod device;
 pub mod environment;
 pub mod extract;

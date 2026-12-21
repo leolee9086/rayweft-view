@@ -232,7 +232,12 @@ fn specs() -> Vec<Spec> {
                 && let Some(p) = &mut v.panel
             {
                 let prev = p.photo.paused;
-                p.photo.show(ui, p.photo.view.or(p.tools.frame_args), p.photo.ready);
+                let Some(model) = a.active.as_mut() else {
+                    ui.label("请先打开模型");
+                    return;
+                };
+                let current = photo_view(v.shot.as_ref(), model.camera, v.window.inner_size());
+                p.photo.show(ui, current, model._document.views_mut());
                 if prev != p.photo.paused
                     || p.photo.start
                     || p.photo.cancel
@@ -301,6 +306,20 @@ fn specs() -> Vec<Spec> {
         }),
     ]
 }
+
+/// 面板和重绘戳用同一来源。已经发布的画面可能落后于当前编辑，不能拿它回填相机。
+fn photo_view(
+    shot: Option<&crate::photography::Shot>,
+    camera: rayweft_view::camera::Orbit,
+    size: winit::dpi::PhysicalSize<u32>,
+) -> Option<(rayweft_view::camera::Orbit, [u32; 2])> {
+    if let Some(task) = shot {
+        let plan = &task.request.plan;
+        return Some((plan.camera, plan.size));
+    }
+    (size.width > 0 && size.height > 0).then_some((camera, [size.width, size.height]))
+}
+
 struct Live {
     win: ToolWindow,
     frames: u64,
@@ -390,7 +409,7 @@ impl App {
                 }
             }
             let stamp = (
-                p.photo.view.or(p.tools.frame_args),
+                self.active.as_ref().and_then(|m| photo_view(v.shot.as_ref(), m.camera, v.window.inner_size())),
                 p.photo.progress,
                 p.photo.page_progress,
                 p.photo.sequence,

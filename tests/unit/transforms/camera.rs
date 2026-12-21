@@ -22,7 +22,9 @@ fn lens_gestures_are_separate_from_navigation_and_presets() -> Result<()> {
         Transforms.edit_camera(
             &mut w,
             CameraEdit::Lens {
-                vertical_fov,
+                vertical_fov: Some(vertical_fov),
+                focal_mm: None,
+                near_clip: None,
                 continuing,
             },
         )?;
@@ -38,6 +40,34 @@ fn lens_gestures_are_separate_from_navigation_and_presets() -> Result<()> {
         assert!(live == expected);
     }
     assert!(Transforms.undo(&mut w).is_err());
+    Ok(())
+}
+
+#[test]
+fn near_drag_only_changes_one_lens_field_and_one_undo_step() -> Result<()> {
+    let (mut w, id, original) = scene()?;
+    let node = w.get::<Node>(id).unwrap().local;
+    let mut live = original;
+    let edit = |focal_mm, near_clip, continuing| CameraEdit::Lens {
+        vertical_fov: None, focal_mm, near_clip, continuing,
+    };
+    Transforms.edit_camera(&mut w, edit(Some(35.), None, false))?;
+    let zoom = original.with_focal_mm(35.)?;
+    for near in [1.2, 2.5] {
+        // 即使第一帧误报 continuing，也不能吞掉前一次焦距拖动。
+        Transforms.edit_camera(&mut w, edit(None, Some(near), true))?;
+        assert!(Transforms.pull_camera(&mut w, &mut live)? && live == zoom.with_near_clip(near)?);
+        assert_eq!(w.get::<Node>(id).unwrap().local, node);
+    }
+    assert!(Transforms.edit_camera(&mut w, edit(Some(50.), Some(-1.), false)).is_err());
+    assert!(!Transforms.pull_camera(&mut w, &mut live)?);
+    assert!(Transforms.undo(&mut w)?.is_empty());
+    assert!(Transforms.pull_camera(&mut w, &mut live)? && live == zoom);
+    assert!(Transforms.redo(&mut w)?.is_empty());
+    assert!(Transforms.pull_camera(&mut w, &mut live)? && live == zoom.with_near_clip(2.5)?);
+    Transforms.undo(&mut w)?;
+    Transforms.undo(&mut w)?;
+    assert!(Transforms.pull_camera(&mut w, &mut live)? && live == original);
     Ok(())
 }
 

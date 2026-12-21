@@ -7,8 +7,10 @@ mod placement;
 mod surface_pick;
 mod automation;
 mod benchmark;
+mod camera_options;
 mod final_denoise;
 mod headless;
+mod model_io;
 mod photography;
 mod render_session;
 mod result_audit;
@@ -112,6 +114,20 @@ struct ActiveModel {
     camera: Orbit,
     min: glam::Vec3,
     max: glam::Vec3,
+}
+impl ActiveModel {
+    // 窗口另存和 MCP 在主线程取同一份快照。导航可能比 ECS 同步早一帧。
+    fn export_snapshot(&mut self, only: Option<usize>, window: &Window) -> Result<rayweft_view::archive::Export> {
+        let mut snapshot = self._document.export_snapshot(only)?;
+        if only.is_none() {
+            snapshot.set_view(self.camera, viewport_aspect(window))?;
+        }
+        Ok(snapshot)
+    }
+}
+fn viewport_aspect(window: &Window) -> f32 {
+    let size = window.inner_size();
+    size.width.max(1) as f32 / size.height.max(1) as f32
 }
 #[derive(Default)]
 struct Pointer {
@@ -521,13 +537,9 @@ self.windows.refresh("environment");
             m.max=m.max.max(raster.max);
             m.title=format!("{} · {} 个模型 · {} triangles — Rayweft View",m.path.file_name().unwrap_or_default().to_string_lossy(),m.files,m.triangles);
         } else {
-        let size = view.window.inner_size();
         let (min, max) = (raster.min, raster.max);
-        let camera = Orbit::fit(
-            min,
-            max,
-            size.width.max(1) as f32 / size.height.max(1) as f32,
-        );
+        let fit = Orbit::fit(min, max, viewport_aspect(&view.window));
+        let camera = document.views().initial(fit, None)?;
         let title = format!(
             "{} · {} triangles — Rayweft View",
             path.file_name().unwrap_or_default().to_string_lossy(),
@@ -820,9 +832,13 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                             self.model_error(el, e);
                             return;
                         }
-                        if let Some(b) = &self.materials.bridge
-                            && let Err(e) = b.start(model.id, &mut model._document.world, &mut trace)
-                        {
+                        let world = &mut model._document.world;
+                        let bound = if let Some(b) = &self.materials.bridge {
+                            b.start(model.id, world, &mut trace)
+                        } else {
+                            rayweft_view::materials::bind_imported(world, &mut trace)
+                        };
+                        if let Err(e) = bound {
                             self.model_error(el, e);
                             return;
                         }
@@ -1519,15 +1535,15 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                         .save_file()
                                 };
                                 if let Some(path) = selected {
-                                    let (pose, dims) = panel.photo.view.unwrap_or((model.camera, [size.width, size.height]));
+                                    // 新任务冻结点击时的活动相机，不复用上一次封版的机位或尺寸。
+                                    let (pose, dims) = (model.camera, [size.width, size.height]);
                                     let task = if panel.photo.batch {
-                                        self.photography.batch(
-                                            &view.session,
-                                            dims,
-                                            settings,
-                                            path,
-                                            &panel.photo.shots,
-                                        )
+                                        model._document.views().shots().iter()
+                                            .map(|s| s.restore(model.camera))
+                                            .collect::<Result<Vec<_>>>()
+                                            .and_then(|poses| self.photography.batch(
+                                                &view.session, dims, settings, path, &poses,
+                                            ))
                                     } else {
                                         self.photography.start(
                                             &view.session,
@@ -1829,6 +1845,9 @@ fn run(
     if first.as_deref() == Some(std::ffi::OsStr::new("--render")) {
         return headless::once(importer, device_provider, args, rig);
     }
+    if let Some(mode @ ("--save-model" | "--inspect-model")) = first.as_deref().and_then(|s| s.to_str()) {
+        return model_io::cli(&importer, mode, args);
+    }
     let stdio = first.as_deref() == Some(std::ffi::OsStr::new("--mcp"));
     if stdio {
         first = args.next();
@@ -1891,6 +1910,7 @@ fn run(
             &importer,
             &path,
             &output,
+            export::PreviewOptions::parse(args)?,
             start,
             device_provider.as_ref().map(|p| p.open),
         );
@@ -2163,7 +2183,7 @@ fn material_file(
         } else {
             None
         };
-        let export=model._document.export_snapshot(only)?;
+        let export = model.export_snapshot(only, window)?;
         window.set_title("正在导出开放标准资产…");
         rayon::spawn(move || {
             let result = export.save(&path);
