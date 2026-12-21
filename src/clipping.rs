@@ -175,6 +175,14 @@ impl Visibility {
 }
 
 impl Placed {
+    pub(crate) fn same_filter(&self, other: &Self) -> bool {
+        self.filter == other.filter
+    }
+
+    pub(crate) fn included(&self) -> Option<&HashSet<Entity>> {
+        self.filter.include.as_ref()
+    }
+
     pub(crate) fn unrestricted(&self) -> bool {
         self.filter.include.is_none() && self.filter.exclude.is_empty()
     }

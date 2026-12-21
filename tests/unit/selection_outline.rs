@@ -216,11 +216,11 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
     }
     use crate::clipping::{ClipVolume, Filter, Placed, Visibility};
     let mut meshes = [mesh];
-    let section = |x| -> anyhow::Result<_> {
+    let section = |x, filter| -> anyhow::Result<_> {
         let shape = ClipVolume::new([Some(x), None, None], [None; 3])?;
-        Ok(Visibility::new(vec![Placed::new(shape, Mat4::IDENTITY, Filter::default())?]))
+        Ok(Visibility::new(vec![Placed::new(shape, Mat4::IDENTITY, filter)?]))
     };
-    let fixed = section(0.)?;
+    let fixed = section(0., Filter::default())?;
     let single = ids[50_200];
     let mut outline = Outline::default();
     let cam = Orbit::fit(Vec3::splat(-200.), Vec3::splat(200.), 1.8)
@@ -250,6 +250,7 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
             ("cut_static", single),
             ("cut_orbit", single),
             ("cut_move", single),
+            ("cut_one", single),
         ] {
             let mut frame = |i: u32| -> anyhow::Result<()> {
                 let mut camera = cam;
@@ -263,8 +264,12 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
                 let moving;
                 let vis = match kind {
                     "cut_static" | "cut_orbit" => Some(&fixed),
-                    "cut_move" => {
-                        moving = section(i as f32 * 0.01)?;
+                    "cut_move" | "cut_one" => {
+                        let filter = Filter {
+                            include: (kind == "cut_one").then(|| [single].into()),
+                            ..Default::default()
+                        };
+                        moving = section(i as f32 * 0.01, filter)?;
                         Some(&moving)
                     }
                     _ => None,

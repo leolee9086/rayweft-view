@@ -132,6 +132,48 @@ impl Mesh {
         match (self.visibility.snapshot.as_ref(), snapshot) {
             (None, None) => return Ok(()),
             (Some(old), Some(new)) if old.same_snapshot(new) => return Ok(()),
+            (Some(old), Some(new))
+                if old.boxes().len() == new.boxes().len()
+                    && old
+                        .boxes()
+                        .iter()
+                        .zip(new.boxes())
+                        .all(|(a, b)| a.same_filter(b)) =>
+            {
+                // 只移动框：沿用全部槽位和引用，按行写入，不为未命中的实例重新筛选。
+                let cache = &mut self.visibility;
+                if let Some(binding) = &cache.binding {
+                    for (i, (row, b)) in cache.table.rows.iter_mut().zip(new.boxes()).enumerate() {
+                        let next = b.rows();
+                        if *row == next {
+                            continue;
+                        }
+                        *row = next;
+                        queue.write_buffer(
+                            &binding.buffers[2],
+                            (i * size_of::<Rows>()) as u64,
+                            bytemuck::bytes_of(row),
+                        );
+                        if b.unrestricted() {
+                            changed(Affected::All);
+                        } else if let Some(ids) = b.included() {
+                            for &id in ids {
+                                if self.slots.contains_key(&id) && b.applies(id) {
+                                    changed(Affected::Instance(id));
+                                }
+                            }
+                        } else {
+                            for &id in self.slots.keys() {
+                                if b.applies(id) {
+                                    changed(Affected::Instance(id));
+                                }
+                            }
+                        }
+                    }
+                }
+                cache.snapshot = Some(new.clone());
+                return Ok(());
+            }
             _ => {}
         }
         let limits = device.limits();
