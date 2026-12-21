@@ -157,6 +157,122 @@ fn selection_center_motion_cost() -> Result<()> {
     Ok(())
 }
 
+/// 同样数量的选中根，分别挂到一个装配、独立装配或文档根。只计 ECS，
+/// 不把建树、渲染同步或还原手势计入连续预览。
+#[test]
+#[ignore = "手动 Release 多选父空间计时"]
+fn parent_space_drag_cost() -> Result<()> {
+    use std::time::Instant;
+
+    const ROOTS: usize = 4096;
+    for parents in [1, ROOTS, 0] {
+        let mut w = World::new();
+        let bases: Vec<_> = (0..parents)
+            .map(|i| {
+                let m = Mat4::from_translation(Vec3::X * (i as f32 * 0.01))
+                    * Mat4::from_rotation_z(0.37)
+                    * Mat4::from_scale(Vec3::new(-1., 2., 0.5));
+                (w.spawn(node(None, m)).id(), m)
+            })
+            .collect();
+        let ids: Vec<_> = (0..ROOTS)
+            .map(|i| {
+                let local = Mat4::from_translation(Vec3::Y * (i as f32 * 0.01));
+                let mut n = node(None, local);
+                if let Some(&(parent, basis)) = bases.get(i % parents.max(1)) {
+                    n.parent = Some(parent);
+                    n.global = basis * local;
+                }
+                w.spawn(n).id()
+            })
+            .collect();
+        let mut setup = Vec::new();
+        let mut frames = Vec::new();
+        for round in 0..10 {
+            let start = Instant::now();
+            Transforms.begin_world(&mut w, &ids)?;
+            if round > 0 {
+                setup.push(start.elapsed().as_micros());
+            }
+            for step in 1..=32 {
+                let delta = Mat4::from_rotation_y(step as f32 * 0.01)
+                    * Mat4::from_translation(Vec3::X * (step as f32 * 0.1));
+                let start = Instant::now();
+                let n = Transforms.preview_world(&mut w, delta, |_, ids| Ok(ids.len()))?;
+                if round > 0 {
+                    frames.push(start.elapsed().as_micros());
+                }
+                assert_eq!(n, ROOTS);
+            }
+            Transforms.preview_world(&mut w, Mat4::IDENTITY, |_, _| Ok(()))?;
+            Transforms.finish_world(&mut w, false)?;
+        }
+        setup.sort_unstable();
+        frames.sort_unstable();
+        println!(
+            "parents={parents} roots={ROOTS} setup_us={} frame_us={} p95_us={}",
+            setup[setup.len() / 2],
+            frames[frames.len() / 2],
+            frames[(frames.len() * 95).div_ceil(100) - 1],
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn world_drag_shares_only_identical_parents_and_keeps_the_last_good_pose() -> Result<()> {
+    let mut w = World::new();
+    // 同值不同实体不能合并；镜像、非均匀缩放和剪切必须保留。
+    let mut basis = Mat4::from_scale(Vec3::new(-2., 4., 0.5));
+    basis.y_axis.x = 0.25;
+    basis.w_axis = Vec3::new(8., 3., 1.).extend(1.);
+    let p = w.spawn(node(None, basis)).id();
+    let q = w.spawn(node(None, basis)).id();
+    let mut spawn = |parent, x| {
+        let mut n = node(Some(parent), Mat4::from_translation(Vec3::X * x));
+        n.global = basis * n.local;
+        w.spawn(n).id()
+    };
+    let ids = [spawn(p, -1.), spawn(p, 0.), spawn(q, 1.)];
+    let initial = ids.map(|e| w.get::<Node>(e).unwrap().global);
+    Transforms.begin_world(&mut w, &ids)?;
+    let drag = w.resource::<History>().world_drag.as_ref().unwrap();
+    assert_eq!(drag.parents.len(), 2);
+    let delta = Mat4::from_translation(Vec3::Y) * Mat4::from_rotation_z(0.37);
+    Transforms.preview_world(&mut w, delta, |_, changed| {
+        assert_eq!(changed.len(), 3);
+        Ok(())
+    })?;
+    let saved = ids.map(|e| w.get::<Node>(e).unwrap().global);
+    for (actual, before) in saved.into_iter().zip(initial) {
+        assert!(actual.abs_diff_eq(delta * before, 1e-5));
+    }
+
+    // 第二帧的同步失败须回到第一帧；另一父级被修改时不能发布任何根。
+    let mut calls = 0;
+    let next = Mat4::from_translation(Vec3::Z);
+    let failed = Transforms.preview_world(&mut w, next, |_, changed| {
+        calls += 1;
+        assert_eq!(changed.len(), 3);
+        ensure!(calls != 1, "模拟渲染同步失败");
+        Ok(())
+    });
+    assert!(failed.is_err());
+    assert_eq!(calls, 2);
+    assert_eq!(ids.map(|e| w.get::<Node>(e).unwrap().global), saved);
+    w.get_mut::<Node>(q).unwrap().global = Mat4::IDENTITY;
+    let conflict = Transforms.preview_world::<()>(&mut w, next, |_, _| panic!("冲突后仍然发布"));
+    assert!(conflict.is_err());
+    assert_eq!(ids.map(|e| w.get::<Node>(e).unwrap().global), saved);
+    w.get_mut::<Node>(q).unwrap().global = basis;
+    Transforms.finish_world(&mut w, true)?;
+    Transforms.undo(&mut w)?;
+    assert_eq!(ids.map(|e| w.get::<Node>(e).unwrap().global), initial);
+    Transforms.redo(&mut w)?;
+    assert_eq!(ids.map(|e| w.get::<Node>(e).unwrap().global), saved);
+    Ok(())
+}
+
 #[test]
 fn drag_many_frames() -> Result<()> {
     let mut w = World::new();

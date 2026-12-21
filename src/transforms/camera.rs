@@ -60,10 +60,10 @@ pub(super) struct Change {
 impl Change {
     // 相机不能有子节点。沿用编辑基写入，镜头单改不触碰 Node 或修改器。
     fn write(w: &mut World, id: Entity, to: Snapshot) {
-        if w.get::<Node>(id).unwrap().local != to.local {
-            modifiers::author(w, id, to.local);
-        }
-        if w.get::<Node>(id).unwrap().global != to.world {
+        let current = w.get::<Node>(id).unwrap();
+        if current.local != to.local {
+            modifiers::author(w, id, to.local, to.world);
+        } else if current.global != to.world {
             w.get_mut::<Node>(id).unwrap().global = to.world;
         }
         let mut state = w.resource_mut::<ViewCamera>();

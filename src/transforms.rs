@@ -260,15 +260,14 @@ impl Drag {
         roots: &[Edit],
         forward: bool,
     ) -> Result<Vec<Entity>> {
-        Self::evaluate(w, order, roots, forward, None)
+        Self::evaluate(w, order, PoseSource::Document(roots), forward)
     }
     // 编辑直接发布局部基，动画只在传播时覆盖采样节点，保留 Node.local 供下次编辑。
     fn evaluate(
         w: &mut World,
         order: &[Step],
-        roots: &[Edit],
+        source: PoseSource<'_>,
         forward: bool,
-        sample: Option<&HashMap<Entity, Mat4>>,
     ) -> Result<Vec<Entity>> {
         let mut globals = Vec::<Mat4>::with_capacity(order.len());
         let mut writes = Vec::with_capacity(order.len());
@@ -276,12 +275,8 @@ impl Drag {
             let (id, parent) = (step.id, step.parent);
             let node = w.get::<Node>(id).context("节点已删除")?;
             ensure!(node.parent == parent, "层级已变化");
-            let m = if let Some(e) = roots.get(index) {
-                let (from, local) = if forward {
-                    (e.before, e.after)
-                } else {
-                    (e.after, e.before)
-                };
+            let edit = source.edit(index, forward);
+            let m = if let Some((from, local)) = edit {
                 ensure!(node.local == from, "变换被其他系统修改");
                 ensure!(
                     local.is_finite() && local.row(3) == glam::Vec4::W,
@@ -289,19 +284,26 @@ impl Drag {
                 );
                 local
             } else {
-                sample
-                    .and_then(|s| s.get(&id))
-                    .copied()
-                    .unwrap_or(node.local)
+                match source {
+                    PoseSource::Animation(sample) => sample.get(&id).copied().unwrap_or(node.local),
+                    _ => node.local,
+                }
             };
             let global = match (step.parent_slot, parent) {
                 (Some(slot), _) => globals[slot] * m,
-                (None, Some(p)) => w.get::<Node>(p).context("父节点已删除")?.global * m,
+                (None, Some(p)) => {
+                    // 森林外的父级只出现在根上。世界拖动已在本次采样前按父级核对。
+                    let basis = match source {
+                        PoseSource::World(drag) => drag.parent_space(index).global,
+                        _ => w.get::<Node>(p).context("父节点已删除")?.global,
+                    };
+                    basis * m
+                }
                 (None, None) => m,
             };
             ensure!(global.is_finite(), "世界变换溢出");
             globals.push(global);
-            if (index < roots.len() && node.local != m) || node.global != global {
+            if (edit.is_some() && node.local != m) || node.global != global {
                 writes.push(index);
             }
         }
@@ -309,19 +311,56 @@ impl Drag {
         let mut changed = Vec::with_capacity(writes.len());
         for i in writes {
             let id = order[i].id;
-            if let Some(e) = roots.get(i) {
-                modifiers::author(w, id, if forward { e.after } else { e.before });
+            if let Some((_, local)) = source.edit(i, forward) {
+                modifiers::author(w, id, local, globals[i]);
+            } else {
+                w.get_mut::<Node>(id).unwrap().global = globals[i];
             }
-            w.get_mut::<Node>(id).unwrap().global = globals[i];
             changed.push(id);
         }
         Ok(changed)
     }
 }
 
+enum PoseSource<'a> {
+    Document(&'a [Edit]),
+    Animation(&'a HashMap<Entity, Mat4>),
+    World(&'a WorldDrag),
+}
+
+impl PoseSource<'_> {
+    // 编辑和回放共用一套冲突检查与传播。拖动只暂存目标局部矩阵，
+    // 不为每个根、每一帧复制实体、父边和两份完整矩阵。
+    fn edit(&self, index: usize, forward: bool) -> Option<(Mat4, Mat4)> {
+        let (a, b) = match self {
+            Self::Document(roots) => {
+                let e = roots.get(index)?;
+                (e.before, e.after)
+            }
+            Self::World(drag) => (drag.roots.get(index)?.after, drag.targets[index]),
+            Self::Animation(_) => return None,
+        };
+        Some(if forward { (a, b) } else { (b, a) })
+    }
+}
+
+// 只存活到这次手势结束。不同实体即使矩阵相等也不能共享冲突检查。
+struct ParentSpace {
+    id: Entity,
+    global: Mat4,
+    inverse: glam::Affine3A,
+}
+
+struct RootBasis {
+    global: Mat4,
+    parent: Option<usize>,
+}
+
 struct WorldDrag {
     roots: Vec<Edit>,
-    bases: Vec<(Mat4, Mat4)>,
+    bases: Vec<RootBasis>,
+    parents: Vec<ParentSpace>,
+    targets: Vec<Mat4>,
     order: Vec<Step>,
 }
 impl History {
@@ -377,13 +416,34 @@ impl WorldDrag {
         ensure!(w.resource::<History>().idle(), "请先结束拖动");
         let mut bases = Vec::new();
         let mut edits = Vec::new();
+        let mut parents = Vec::new();
+        let mut slots = HashMap::new();
         for_each_root(w, ids, |id, n| {
-            let basis = n
-                .parent
-                .map(|p| w.get::<Node>(p).unwrap().global)
-                .unwrap_or(Mat4::IDENTITY);
-            ensure!(basis.inverse().is_finite(), "父级不可逆");
-            bases.push((basis, n.global));
+            let parent = if let Some(p) = n.parent {
+                use std::collections::hash_map::Entry;
+                Some(match slots.entry(p) {
+                    Entry::Occupied(slot) => *slot.get(),
+                    Entry::Vacant(slot) => {
+                        let global = w.get::<Node>(p).context("父节点已删除")?.global;
+                        let inverse = glam::Affine3A::from_mat4(global).inverse();
+                        ensure!(inverse.is_finite(), "父级不可逆");
+                        let index = parents.len();
+                        parents.push(ParentSpace {
+                            id: p,
+                            global,
+                            inverse,
+                        });
+                        slot.insert(index);
+                        index
+                    }
+                })
+            } else {
+                None
+            };
+            bases.push(RootBasis {
+                global: n.global,
+                parent,
+            });
             edits.push(Edit {
                 id,
                 parent: n.parent,
@@ -397,13 +457,20 @@ impl WorldDrag {
         Ok(Self {
             roots: edits,
             bases,
+            parents,
+            targets: Vec::new(),
             order,
         })
     }
+
+    fn parent_space(&self, index: usize) -> &ParentSpace {
+        &self.parents[self.bases[index].parent.expect("有外部父节点的选中根")]
+    }
+
     fn center(&self) -> Result<[f32; 3]> {
         let mut bounds = OriginBounds::new();
-        for &(_, global) in &self.bases {
-            bounds.include(global)?;
+        for basis in &self.bases {
+            bounds.include(basis.global)?;
         }
         Ok(bounds.center())
     }
@@ -430,46 +497,42 @@ impl WorldDrag {
             delta.is_finite() && delta.row(3) == glam::Vec4::W && delta.inverse().is_finite(),
             "需要可逆仿射增量"
         );
-        let mut edits = Vec::with_capacity(self.roots.len());
-        for (root, &(basis, global)) in self.roots.iter().zip(&self.bases) {
-            if let Some(p) = root.parent {
-                ensure!(
-                    w.get::<Node>(p).map(|n| n.global) == Some(basis),
-                    "拖动期间父级已变化"
-                );
-            }
+        for space in &self.parents {
+            ensure!(
+                w.get::<Node>(space.id).map(|n| n.global) == Some(space.global),
+                "拖动期间父级已变化"
+            );
+        }
+        self.targets.clear();
+        self.targets.reserve(self.roots.len());
+        for (root, basis) in self.roots.iter().zip(&self.bases) {
             let after = if delta == Mat4::IDENTITY {
                 root.before
-            } else if root.parent.is_none() {
-                delta * global
+            } else if let Some(slot) = basis.parent {
+                // 保留原先的乘法顺序，避免在大坐标或镜像装配中改变舍入。
+                let target = glam::Affine3A::from_mat4(delta * basis.global);
+                Mat4::from(self.parents[slot].inverse * target)
             } else {
-                Mat4::from(
-                    glam::Affine3A::from_mat4(basis).inverse()
-                        * glam::Affine3A::from_mat4(delta * global),
-                )
+                delta * basis.global
             };
             ensure!(
                 after.is_finite() && after.inverse().is_finite(),
                 "世界变换不可逆"
             );
-            edits.push(Edit {
-                before: root.after,
-                after,
-                ..*root
-            });
+            self.targets.push(after);
         }
         let order = &self.order;
-        let changed = Drag::propagate(w, order, &edits, true)?;
+        let changed = Drag::evaluate(w, order, PoseSource::World(self), true)?;
         let status = match sync(w, &changed) {
             Ok(v) => v,
             Err(err) => {
-                Drag::propagate(w, order, &edits, false)?;
+                Drag::evaluate(w, order, PoseSource::World(self), false)?;
                 sync(w, &changed)?;
                 return Err(err);
             }
         };
-        for (root, edit) in self.roots.iter_mut().zip(edits) {
-            root.after = edit.after;
+        for (root, &after) in self.roots.iter_mut().zip(&self.targets) {
+            root.after = after;
         }
         Ok(status)
     }
@@ -637,7 +700,7 @@ impl Transforms {
                 .all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs().max(1.)),
             "父级已变化或重挂精度不足"
         );
-        modifiers::author(w, e.id, local);
+        modifiers::author(w, e.id, local, n.global);
         w.get_mut::<Node>(e.id).unwrap().parent = parent;
         w.init_resource::<HierarchyRevision>();
         let mut revision = w.resource_mut::<HierarchyRevision>();

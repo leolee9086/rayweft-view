@@ -1,6 +1,6 @@
 //! 编辑层保存可撤销的创作姿态。插件只贡献局部矩阵求值器，不能直接写文档或 GPU。
 //! 求值顺序为导入基 → 手工变换 → 按挂载顺序采样 → 父子传播 → 渲染提取。
-use super::{Drag, Entry, History, Node, Step, Transforms, WorldDrag};
+use super::{Drag, Entry, History, Node, PoseSource, Step, Transforms, WorldDrag};
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::prelude::{Component, Entity, Resource, World};
 use cordis::{Context, Service};
@@ -26,24 +26,24 @@ impl TransformModifier {
     }
 }
 /// 只有编辑根写入修改器。被父节点带动的子项只更新世界变换。
-pub(super) fn author(w: &mut World, id: Entity, output: Mat4) {
+pub(super) fn author(w: &mut World, id: Entity, output: Mat4, global: Mat4) {
     let mut entity = w.entity_mut(id);
-    let input = entity.get::<TransformModifier>().map_or_else(
-        || entity.get::<Node>().unwrap().local,
-        TransformModifier::input,
-    );
-    let local = if input == output {
-        entity.remove::<TransformModifier>();
-        input
-    } else {
-        if let Some(mut m) = entity.get_mut::<TransformModifier>() {
-            m.output = output;
+    if let Some(mut modifier) = entity.get_mut::<TransformModifier>() {
+        if modifier.input == output {
+            entity.remove::<TransformModifier>();
         } else {
+            modifier.output = output;
+        }
+    } else {
+        let input = entity.get::<Node>().unwrap().local;
+        if input != output {
             entity.insert(TransformModifier { input, output });
         }
-        entity.get::<TransformModifier>().unwrap().output()
-    };
-    entity.get_mut::<Node>().unwrap().local = local;
+    }
+    // 插入或移除组件可能改变实体所在表，最后一次借用同时写回局部和世界位姿。
+    let mut node = entity.get_mut::<Node>().unwrap();
+    node.local = output;
+    node.global = global;
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -382,7 +382,7 @@ impl Modifiers {
                     sample.insert(*id, m);
                 }
             }
-            let changed = Drag::evaluate(w, &p.order, &[], true, Some(&sample))?;
+            let changed = Drag::evaluate(w, &p.order, PoseSource::Animation(&sample), true)?;
             match sync(w, &changed) {
                 Ok(status) => {
                     p.seconds = seconds;
@@ -391,7 +391,7 @@ impl Modifiers {
                     Ok(status)
                 }
                 Err(err) => {
-                    Drag::evaluate(w, &p.order, &[], true, Some(&p.sample))?;
+                    Drag::evaluate(w, &p.order, PoseSource::Animation(&p.sample), true)?;
                     sync(w, &changed)?;
                     Err(err)
                 }
