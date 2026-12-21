@@ -57,6 +57,8 @@ class Dedicated:
 
 def measured(command, log, cwd, env):
     gpu = Dedicated()
+    # 物理盘计数包含其他进程及异步写回，不归因到当前进程；与卷空间变化分开。
+    disk_start = psutil.disk_io_counters(perdisk=True, nowrap=False)
     start = time.perf_counter()
     peak_rss = peak_gpu = samples = 0
     free = floor = shutil.disk_usage(cwd).free
@@ -82,7 +84,14 @@ def measured(command, log, cwd, env):
         gpu.close()
     if not peak_gpu or not peak_rss:
         raise RuntimeError("没有获得实际 GPU 或进程内存计数")
-    return dict(seconds=time.perf_counter()-start, observations=samples,
+    elapsed = time.perf_counter() - start
+    disks = {}
+    for drive, end in psutil.disk_io_counters(perdisk=True, nowrap=False).items():
+        if drive in disk_start:
+            before = disk_start[drive]
+            if end.read_bytes >= before.read_bytes and end.write_bytes >= before.write_bytes:
+                disks[drive] = dict(read=end.read_bytes-before.read_bytes, write=end.write_bytes-before.write_bytes)
+    return dict(seconds=elapsed, observations=samples, system_disk_bytes=disks,
                 peak_working_set=peak_rss, sampled_dedicated=peak_gpu,
                 volume_delta_bytes=free-floor)
 
@@ -115,6 +124,42 @@ def read_linear(path, size, meta):
         exr.close()
 
 
+def cut_positions(size, paging):
+    """仅测真实工作窗之间的边界，合并到同一工作窗的核心不再算接缝。"""
+    if not paging:
+        return [[], []]
+    edge = paging["edge"]
+    if "grid" not in paging:  # 旧版基准仍可独立重放。
+        return [list(range(edge, n, edge)) for n in size]
+    result = []
+    for n, work, count in zip(size, paging["work"], paging["grid"], strict=True):
+        assert 0 < work <= n and (n-work) % 8 == 0 and 0 < count <= n
+        if edge is not None:
+            halo = 80 + 16*paging["frames"]
+            origins = [min(max(0, x-halo)//8*8, n-work) for x in range(0, n, edge)]
+            cuts = [i*edge for i in range(1, len(origins)) if origins[i] != origins[i-1]]
+        elif count == 1:
+            assert work == n
+            cuts = []
+        else:
+            origins = [8*(i*((n-work)//8)//(count-1)) for i in range(count)]
+            assert origins[-1] + work == n and len(set(origins)) == count
+            cuts = [(a+work+b)//2 for a, b in zip(origins, origins[1:])]
+            for a, b, cut in zip(origins, origins[1:], cuts):
+                assert min(cut-b, a+work-cut) >= 80 + 16*paging["frames"]
+        assert len(cuts)+1 == count and cuts == sorted(set(cuts))
+        result.append(cuts)
+    return result
+
+
+def cut_distance(length, positions):
+    distance = np.full(length, 5, dtype=np.int8)
+    for p in positions:
+        lo, hi = max(1, p-4), min(length, p+5)
+        distance[lo:hi] = np.minimum(distance[lo:hi], np.abs(np.arange(lo, hi)-p))
+    return distance
+
+
 def check_pngs(directory, size, meta):
     w, h = size
     # 只提升到本次本地生成的精确像素数，不全局关闭 Pillow 的炸弹保护。
@@ -126,7 +171,8 @@ def check_pngs(directory, size, meta):
                 assert image.mode == "RGB" and image.size == (w, h)
                 assert json.loads(image.info["Rayweft"]) == meta
                 image.load()
-            edge = meta["paging"]["edge"] if meta["paging"] else max(w, h)
+            cuts = cut_positions(size, meta["paging"])
+            distances = [cut_distance(n, c) for n, c in zip(size, cuts)]
             # 相邻变化受真实物体边缘影响；同时报告附近 ±4 像素的平均变化。
             # 不能替代锁定世界缓存下的整帧、倒序逐像素验收。
             sums = np.zeros((2, 2, 2), dtype=np.float64)
@@ -144,16 +190,14 @@ def check_pngs(directory, size, meta):
                 prev = src[-1:].copy()
                 for axis, data, start in [(0, rows, max(1, y)), (1, src, 1)]:
                     pair = np.swapaxes(data, axis, 0)
-                    pos = np.arange(start, start+len(pair)-1)
-                    distance = np.abs(pos - np.rint(pos/edge)*edge)
-                    inside = (pos >= edge-4) & (pos <= ((size[1-axis]-1)//edge)*edge+4)
+                    distance = distances[1-axis][start:start+len(pair)-1]
                     for kind, selected in enumerate([distance == 0, (distance > 0) & (distance <= 4)]):
-                        ii = np.flatnonzero(inside & selected)
+                        ii = np.flatnonzero(selected)
                         jump = np.abs(pair[ii+1] - pair[ii])
                         sums[axis, kind] += [jump.sum(dtype=np.float64), jump.size]
             assert diff_count == max_diff == 0, (diff_count, max_diff)
             jumps = np.divide(sums[...,0], sums[...,1], out=np.zeros((2,2)), where=sums[...,1]>0)
-            return dict(mean_rgb=(total/(w*h)).tolist(), different_pixels=diff_count,
+            return dict(mean_rgb=(total/(w*h)).tolist(), different_pixels=diff_count, cuts=cuts,
                         max_difference=max_diff, row_cut_near=jumps[0].tolist(), col_cut_near=jumps[1].tolist())
     finally:
         Image.MAX_IMAGE_PIXELS = old
@@ -207,6 +251,8 @@ def main():
         if args.budget_ms is not None:
             assert paging["frames"] == 1
             assert record["budget_checks"] == record["frames"] == meta["stamp"]["version"]
+        elif "grid" in paging:
+            assert meta["stamp"]["version"] == 1
         assert paging["pilot_frames"] == record["pilot_frames"]
         if meta["plan"]["profile"]["cache"]:
             assert record["transport"]["radiance_cache"] == "frozen"
