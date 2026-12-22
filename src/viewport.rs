@@ -570,11 +570,17 @@ impl Viewport {
     ) -> Result<(usize, bool)> {
         anyhow::ensure!(!self.meshes.is_empty(), "文档没有光栅快照");
         let mut lights = Vec::new();
+        // 裁剪框没有网格实例槽。活跃框变换会替换可见性快照，必须和网格一样唤醒视口。
+        let has_clips = w.contains_resource::<rayweft_view::clipping::Visibility>();
         let mut unbound = 0;
         for &id in ids {
             let node = w
                 .get::<rayweft_view::scene::Node>(id)
                 .context("失效的变换实体")?;
+            if has_clips && rayweft_view::transforms::clips::clip(w, id).is_some_and(|c| c.enabled)
+            {
+                unbound += 1;
+            }
             if self.trace.is_none()
                 && self.detached.is_none()
                 && let Some(light) = w.get::<rayweft_view::light_rig::Photometry>(id)

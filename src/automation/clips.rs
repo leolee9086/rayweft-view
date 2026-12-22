@@ -1,0 +1,86 @@
+//! 只定义 MCP 参数与回执；读写由拥有该文档的线程执行。
+use super::{SHARED, documents::EntityAccess};
+use anyhow::{Context as _, Result};
+use cordis::Context;
+use cordis_commands::{Commands, Output};
+use rayweft_view::transforms::{
+    clip_edit::{Edit, Targets},
+    clips::clip,
+    operation::Target,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Create {
+    document: u64,
+    name: String,
+    #[serde(default)]
+    position: [f32; 3],
+    config: Edit,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Query {
+    document: u64,
+    entity: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Configure {
+    document: u64,
+    entity: String,
+    edit: Edit,
+}
+
+pub(super) fn register<D: EntityAccess>(
+    ctx: &Context,
+    bus: &Arc<Commands>,
+    host: &D,
+) -> Result<()> {
+    let docs = host.clone();
+    bus.register(
+        ctx, "clip_create",
+        "创建独立裁剪根节点，返回 entity。position 世界位置（米），默认原点。config 默认启用、全场、六面关闭。lower/upper 各为局部 XYZ 米数，null 关闭该面。filter.include 缺省或 null 为全部，[] 为空，exclude 优先。",
+        SHARED, move |q: Create| {
+            let docs = docs.clone();
+            async move { docs.submit(q.document, q.config.create(q.name, q.position)).await }
+        },
+    )?;
+    let docs = host.clone();
+    bus.register(
+        ctx,
+        "clip_get",
+        "读取裁剪框的开关、局部六面与冻结的实例句柄。位姿由 transform_list 提供。",
+        SHARED,
+        move |Query { document, entity }| {
+            let docs = docs.clone();
+            async move {
+                docs.read(document, entity, move |w, id| {
+                    let config = clip(w, id).context("请选择裁剪框")?;
+                    let (lower, upper) = config.shape.bounds();
+                    Ok(Output::Json(json!({
+                        "document": document, "entity": id.to_bits().to_string(),
+                        "enabled": config.enabled, "lower": lower, "upper": upper,
+                        "filter": Targets::snapshot(&config.filter),
+                    })))
+                })
+                .await
+            }
+        },
+    )?;
+    let docs = host.clone();
+    bus.register(
+        ctx, "clip_edit",
+        "一次撤销。edit 只改给出的 enabled、lower、upper、filter；每侧按局部 XYZ 米整体写入，元素 null 关闭该面。filter 整组替换，include 缺省或 null 为全部，[] 为空，exclude 优先。",
+        SHARED, move |q: Configure| {
+            let docs = docs.clone();
+            async move { docs.submit(q.document, q.edit.on(Target::Handle(q.entity))).await }
+        },
+    )
+}

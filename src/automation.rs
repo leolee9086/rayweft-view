@@ -6,6 +6,7 @@ pub(crate) mod navigation;
 mod sky;
 use crate::input::{Binding, Scope, Trigger, key, mouse};
 use winit::{event::MouseButton as M, keyboard::KeyCode as K};
+mod clips;
 mod documents;
 mod lights;
 mod material;
@@ -943,7 +944,7 @@ pub(super) fn execute_transform(
         Action::Delete(_) | Action::History(_) | Action::Operation(_) => {
             use rayweft_view::transforms::SceneChange;
             let mut publish = |w: &mut bevy_ecs::world::World, change| {
-                refresh_pose |= !matches!(change, SceneChange::Light(_));
+                refresh_pose |= !matches!(change, SceneChange::Light(_) | SceneChange::Clip(_));
                 match change {
                     SceneChange::Renamed(_) => Ok((0, false)),
                     SceneChange::Clip(_) => Ok((1, false)),
@@ -989,7 +990,14 @@ pub(super) fn execute_transform(
                     api.delete_branch(w, id, publish)?
                 }
                 Action::History(redo) => api.replay_with(w, redo, publish)?,
-                Action::Operation(operation) => operation.run(api, w, &mut publish)?,
+                Action::Operation(operation) => {
+                    let outcome = operation.execute(api, w, &mut publish)?;
+                    created = outcome.created;
+                    if let Some(id) = created {
+                        app.trees.select(w, id)?;
+                    }
+                    outcome.update
+                }
                 _ => unreachable!(),
             }
         }
@@ -1228,13 +1236,20 @@ pub(super) async fn install(
             .await?,
         );
     }
-    handles.push(
-        ctx.spawn(PreparedPlugin::from_input(
-            Provider(lights::register),
-            (bus.clone(), documents::Documents::new(main.clone())),
-        ))
-        .await?,
-    );
+    let documents = documents::Documents::new(main.clone());
+    for register in [
+        lights::register::<documents::Documents>
+            as fn(&Context, &Arc<Commands>, &documents::Documents) -> Result<()>,
+        clips::register,
+    ] {
+        handles.push(
+            ctx.spawn(PreparedPlugin::from_input(
+                Provider(register),
+                (bus.clone(), documents.clone()),
+            ))
+            .await?,
+        );
+    }
     handles.extend(install_materials(ctx, &bus, &main, materials).await?);
     if stdio {
         handles.push(

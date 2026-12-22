@@ -1,0 +1,165 @@
+#usda 1.0
+(
+    defaultPrim = "Model"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "Model"
+{
+    def Scope "Looks"
+    {
+        def Material "M0" (
+            displayName = "默认材质"
+        )
+        {
+            token outputs:mtlx:surface.connect = </Model/Looks/M0/MX_Surface.outputs:out>
+            token outputs:surface.connect = </Model/Looks/M0/Preview.outputs:surface>
+            custom double rayweft:ao = 1
+            custom double[] rayweft:base = [1, 1, 1, 1]
+            custom double rayweft:coat = 0
+            custom double rayweft:coat_rough = 0
+            custom double rayweft:cutoff = 0
+            custom double rayweft:degrees = 0
+            custom bool rayweft:double = 0
+            custom double[] rayweft:emission = [1, 1, 1]
+            custom double rayweft:intensity = 0
+            custom double rayweft:ior = 1
+            custom double rayweft:metal = 0
+            custom double rayweft:normal = 1
+            custom double[] rayweft:offset = [0, 0]
+            custom bool rayweft:planar = 0
+            custom double[] rayweft:repeat = [1, 1]
+            custom double rayweft:rough = 1
+            custom double rayweft:spec = 0.5
+            custom bool rayweft:thin = 0
+            custom double rayweft:transmission = 0
+
+            def Shader "MX_Coords"
+            {
+                uniform token info:id = "ND_texcoord_vector2"
+                float2 outputs:out
+            }
+
+            def Shader "MX_Tiling"
+            {
+                uniform token info:id = "ND_multiply_vector2"
+                float2 inputs:in1.connect = </Model/Looks/M0/MX_Coords.outputs:out>
+                float2 inputs:in2 = (1, 1)
+                float2 outputs:out
+            }
+
+            def Shader "MX_Rotation"
+            {
+                uniform token info:id = "ND_rotate2d_vector2"
+                float inputs:amount = 0
+                float2 inputs:in.connect = </Model/Looks/M0/MX_Tiling.outputs:out>
+                float2 outputs:out
+            }
+
+            def Shader "MX_Offset"
+            {
+                uniform token info:id = "ND_add_vector2"
+                float2 inputs:in1.connect = </Model/Looks/M0/MX_Rotation.outputs:out>
+                float2 inputs:in2 = (0, 0)
+                float2 outputs:out
+            }
+
+            def Shader "MX_Surface"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color = (1, 1, 1)
+                float inputs:base_metalness = 0
+                float inputs:coat_roughness = 0
+                float inputs:coat_weight = 0
+                color3f inputs:emission_color = (1, 1, 1)
+                float inputs:emission_luminance = 0
+                float inputs:geometry_opacity = 1
+                bool inputs:geometry_thin_walled = 0
+                float inputs:specular_ior = 1
+                float inputs:specular_roughness = 1
+                float inputs:specular_weight = 0.5
+                float inputs:transmission_weight = 0
+                token outputs:out
+            }
+
+            def Shader "Preview"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                float inputs:clearcoat = 0
+                float inputs:clearcoatRoughness = 0
+                color3f inputs:diffuseColor = (1, 1, 1)
+                color3f inputs:emissiveColor = (0, 0, 0)
+                float inputs:ior = 1
+                float inputs:metallic = 0
+                float inputs:occlusion = 1
+                float inputs:opacity = 1
+                float inputs:opacityThreshold = 0
+                float inputs:roughness = 1
+                token outputs:surface
+            }
+        }
+    }
+
+    def Scope "Geometry"
+    {
+        token visibility = "invisible"
+
+        def Xform "G0"
+        {
+            def Material "M0" (
+                references = </Model/Looks/M0>
+            )
+            {
+            }
+
+            def Mesh "Part0" (
+                prepend apiSchemas = ["MaterialBindingAPI"]
+            )
+            {
+                bool doubleSided = 0
+                int[] faceVertexCounts = [3, 3]
+                int[] faceVertexIndices = [0, 1, 2, 3, 4, 5]
+                rel material:binding = </Model/Geometry/G0/M0>
+                normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (
+                    interpolation = "vertex"
+                )
+                point3f[] points = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, -1, 0), (1, 1, 0), (-1, 1, 0)]
+                uniform token subdivisionScheme = "none"
+            }
+        }
+    }
+
+    def Scope "Nodes"
+    {
+        def Xform "N0" (
+            displayName = "同名墙板"
+        )
+        {
+            matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (-1.15, 0, 0, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+
+            def Xform "Shape" (
+                instanceable = true
+                references = </Model/Geometry/G0>
+            )
+            {
+            }
+        }
+
+        def Xform "N1" (
+            displayName = "同名墙板"
+        )
+        {
+            matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (1.15, 0, 0, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+
+            def Xform "Shape" (
+                instanceable = true
+                references = </Model/Geometry/G0>
+            )
+            {
+            }
+        }
+    }
+}
