@@ -54,7 +54,7 @@ impl MotionRun {
             );
         }
         // 相邻两次使用同一轨迹，交替先开和先关，避免系统负荷缓慢变化偏向一侧。
-        let overlay = self.second != (self.case % 2 == 0);
+        let overlay = self.second != self.case.is_multiple_of(2);
         let bytes = view.outline_bytes();
         let fps = view.overlay.fps();
         let presented = view.overlay.count();
@@ -129,11 +129,11 @@ impl MotionRun {
         }
         if self.step == 1 {
             view.overlay
-                .set_enabled(self.second != (self.case % 2 == 0));
+                .set_enabled(self.second != self.case.is_multiple_of(2));
             let panel = view.panel.as_mut().context("缺少视口界面")?;
             let style = &mut panel.tools.selection;
             *style = Default::default();
-            if self.case % 2 == 0 {
+            if self.case.is_multiple_of(2) {
                 style.contour = 0.;
                 style.crease = 0.;
             }

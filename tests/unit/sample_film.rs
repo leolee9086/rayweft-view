@@ -62,7 +62,10 @@ fn reuse_disjoint_sequences() -> Result<()> {
     // 错误的目标计数必须被拒绝；即使校验失败，下一次复制也不能写进仍被映射的缓冲。
     assert!(film.read(d, q, 2).is_err());
     let second = film.read(d, q, 1)?;
-    for (i, rgb) in second[0].1.chunks_exact(3).enumerate() {
+    let (pixels, tail) = second[0].1.as_chunks::<3>();
+    assert!(tail.is_empty());
+    assert_eq!(pixels.len(), (size[0] * size[1]) as usize);
+    for (i, &rgb) in pixels.iter().enumerate() {
         assert_eq!(rgb, [11., 0.75, i as f32]);
     }
     sequence(&gpu, &film, &[2., 6.]);

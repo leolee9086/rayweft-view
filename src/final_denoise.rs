@@ -178,7 +178,7 @@ fn luma(p: &[f32]) -> f32 {
 // 与前期 RTXDI 稳态观看实验相同：以原图 80–95 分位区间的亮度为曝光依据。
 fn meter(rgb: &[f32]) -> f32 {
     let mut bins = [0u64; 257];
-    for p in rgb.chunks_exact(3) {
+    for p in rgb.as_chunks::<3>().0 {
         let t = ((luma(p).max(0.).log2() + 10.) / 14.).clamp(0., 1.) * 255.;
         let i = t as usize;
         let w = (t.fract() * 64.) as u64;

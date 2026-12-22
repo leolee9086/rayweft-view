@@ -75,7 +75,7 @@ fn reprojected_coverage() {
         d.poll(w::PollType::wait_indefinitely()).unwrap();
         let data = read.slice(..).get_mapped_range().unwrap();
         // 两个输出像素共用一条追踪射线。直接检查 RGBA16F 的第四分量。
-        for (i, pixel) in data[256..320].chunks_exact(8).enumerate() {
+        for (i, pixel) in data[256..320].as_chunks::<8>().0.iter().enumerate() {
             let g = guides[i / 2];
             let expected = if g[2] == 0. && g[3] == 0. { 0 } else { 0x3c00 };
             assert_eq!(

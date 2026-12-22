@@ -98,7 +98,7 @@ impl Disk {
                     if pw == w {
                         dst.copy_from_slice(src);
                     } else {
-                        for (x, out) in dst.chunks_exact_mut(4).enumerate() {
+                        for (x, out) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                             let j = source(x as u32, pw, w) as usize * 4;
                             out.copy_from_slice(&src[j..j + 4]);
                         }

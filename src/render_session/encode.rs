@@ -35,8 +35,10 @@ pub(super) fn png(
             "显示成片的行不连续或超过画幅"
         );
         for line in bytes.chunks_exact(stride) {
-            for (rgb, old) in row.chunks_exact_mut(3).zip(line.chunks_exact(4)) {
-                rgb.copy_from_slice(&[old[2], old[1], old[0]]);
+            // 输入已按整行校验，目标按宽度精确分配；每次转换一个完整 BGRA 像素。
+            let rgb = row.as_chunks_mut::<3>().0;
+            for (dst, &[b, g, r, _]) in rgb.iter_mut().zip(line.as_chunks::<4>().0) {
+                *dst = [r, g, b];
             }
             stream.write_all(&row)?;
             next += 1;
