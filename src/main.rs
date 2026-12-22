@@ -265,7 +265,7 @@ impl App {
         }
         if let Some(w) = &self.window {
             w.set_instance_title(&format!(
-                "Rayweft View · {} · {:.0}° · {:+.1} EV · Sun {:.1}",
+                "Rayweft View · {} · {:.0}° · 照明亮度 {:+.1} 档 · Sun {:.1}",
                 next.map.name, next.yaw, next.ev, next.key
             ));
         }

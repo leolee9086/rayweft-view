@@ -169,7 +169,9 @@ impl Panel {
             card(ui, |ui| {
                 ui.strong("环境光照");
                 dirty |= ui.add(parameter("旋转", Slider::new(&mut l.yaw, 0.0..=360.).suffix("°"), Ramp::Amount)).changed();
-                dirty |= ui.add(parameter("曝光", Slider::new(&mut l.ev, -12.0..=12.).suffix(" EV"), Ramp::Light)).changed();
+                dirty |= ui.add(parameter("照明亮度", Slider::new(&mut l.ev, -12.0..=12.).suffix(" 档"), Ramp::Light))
+                    .on_hover_text("0 档使用天球原始亮度。每提高 1 档，天球光强加倍。")
+                    .changed();
                 dirty |= ui.checkbox(&mut l.visible, "显示环境背景").changed();
                 dirty |= ui.add_enabled(l.visible, parameter("背景补偿", Slider::new(&mut l.background_ev, -8.0..=8.0).suffix(" EV"), Ramp::Light))
                     .on_hover_text("只改变相机看到的天球亮度，保留模型受光与反射").changed();

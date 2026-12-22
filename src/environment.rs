@@ -19,6 +19,7 @@ pub struct Panorama {
 pub struct Lighting {
     pub map: Panorama,
     pub yaw: f32,
+    /// HDR 天球的照明亮度，相对原图每提高一档，光强加倍。与相机曝光无关。
     pub ev: f32,
     /// 相对环境光的相机背景补偿，仅影响直接看见的天空。
     pub background_ev: f32,

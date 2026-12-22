@@ -38,13 +38,13 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, _: &Main) -> Result<(
     for (name, title, keys, sign) in [
         (
             "sky_darker",
-            "降低环境曝光",
+            "降低照明亮度",
             vec![key(K::Minus), key(K::NumpadSubtract)],
             -1.,
         ),
         (
             "sky_brighter",
-            "提高环境曝光",
+            "提高照明亮度",
             vec![key(K::Equal), key(K::Equal).with(SHIFT), key(K::NumpadAdd)],
             1.,
         ),
@@ -95,3 +95,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, _: &Main) -> Result<(
     )
     .mount(ctx, bus, "sky_light")
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/automation/sky.rs"]
+mod tests;
