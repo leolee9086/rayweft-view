@@ -255,13 +255,16 @@ impl Modifiers {
     }
 }
 
+// 同一实体的求值器与参数按挂载顺序绑定，播放时直接遍历。
+type PlaybackTrack = (Entity, Vec<(Arc<Evaluate>, Vec<f32>)>);
+
 /// 首帧解析一次层级与插件。只要预览存在，文档就禁止并发改动编辑基或挂载关系。
 /// 停止时用同一传播顺序恢复，避免通过逆动画累积数值误差。
 #[derive(Resource)]
 struct Playback {
     revision: u64,
     order: Vec<Step>,
-    tracks: Vec<(Entity, Vec<(Arc<Evaluate>, Vec<f32>)>)>,
+    tracks: Vec<PlaybackTrack>,
     sample: HashMap<Entity, Mat4>,
     seconds: f64,
     clock: Option<(Instant, f64)>,

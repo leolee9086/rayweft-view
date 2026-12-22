@@ -213,6 +213,14 @@ pub(crate) struct InstanceBindings {
     pub(crate) objects: Arc<HashMap<bevy_ecs::entity::Entity, usize>>,
     pub(crate) ancestors: Arc<std::collections::HashSet<bevy_ecs::entity::Entity>>,
 }
+// 几何、世界变换、名称和可选的网格库引用共同描述快照中的一个实例。
+type SnapshotInstance = (
+    Geometry,
+    Mat4,
+    Arc<str>,
+    Option<crate::mesh_library::MeshRef>,
+);
+
 // 仅在导入线程提取共享引用；后台 RT 不持有 ECS 锁，也不再打开源文件。
 #[derive(Clone)]
 pub struct Snapshot {
@@ -221,14 +229,7 @@ pub struct Snapshot {
     pub(crate) surfaces: HashMap<usize, rayweft_material_api::Settings>,
     pub(crate) images: HashMap<usize, crate::texture::Texture>,
     pub(crate) libraries: crate::mesh_library::Libraries,
-    pub(crate) instances: Arc<
-        [(
-            Geometry,
-            Mat4,
-            Arc<str>,
-            Option<crate::mesh_library::MeshRef>,
-        )],
-    >,
+    pub(crate) instances: Arc<[SnapshotInstance]>,
 }
 impl Snapshot {
     /// 绑定本次快照中的物理表面。名称只是防止材质表重排后覆盖错误对象，不推断光学参数。

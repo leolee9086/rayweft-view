@@ -258,9 +258,9 @@ impl crate::native::InstanceBindings {
         }
     }
     pub(crate) fn object_id(index: usize) -> anyhow::Result<u32> {
-        Ok(u32::try_from(index)?
+        u32::try_from(index)?
             .checked_add(4)
-            .context("渲染对象编号已满")?)
+            .context("渲染对象编号已满")
     }
     pub(crate) fn stage(
         &self,

@@ -417,10 +417,10 @@ impl Detector {
     }
 }
 fn bits(m: ModifiersState) -> u8 {
-    u8::from(m.control_key()) * CTRL
-        | u8::from(m.shift_key()) * SHIFT
-        | u8::from(m.alt_key()) * ALT
-        | u8::from(m.super_key()) * WIN
+    (u8::from(m.control_key()) * CTRL)
+        | (u8::from(m.shift_key()) * SHIFT)
+        | (u8::from(m.alt_key()) * ALT)
+        | (u8::from(m.super_key()) * WIN)
 }
 
 #[cfg(test)]
