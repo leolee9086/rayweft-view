@@ -110,7 +110,15 @@ pub(super) fn read(
                 );
                 return Ok(vec![]);
             };
-            let items = op.explicit_items();
+            // 当前读取单层存档。显式关系直接借用；列表编辑先按 USD 规则求值，
+            // 再用最终路径核对计数，不能把 prepend / append 当作空关系。
+            let targets;
+            let items = if op.is_explicit() {
+                op.explicit_items()
+            } else {
+                targets = op.flatten();
+                &targets
+            };
             ensure!(items.len() == count, "裁剪关系项数不符 {rel}");
             let mut result = Vec::with_capacity(count);
             let mut seen = HashSet::new();

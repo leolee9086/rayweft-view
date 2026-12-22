@@ -46,10 +46,17 @@
 
 例如 `rayweft-view --export-preview room.usdz view.png --shot 3 --near-clip 1.95 --width 960 --height 540`。这只覆盖本次取景，不改书签和原文件。近面是**光轴深度**，不是眼点周围的球面；裁掉灯板后，它仍能照亮墙壁。
 
-局部框及过滤的求值快照已经接入拾取、光栅预览、视口截图、预览导出和描边。当前供人和代理编辑、保存且已贯通光追的只有镜头单面预设。独立框的文档管理和引用、通用光追裁剪、矢量导出及 PAT 剖面尚未贯通，不应把光栅结果解释为已改变光路。
+局部框及过滤的求值快照已经接入拾取、光栅预览、视口截图、预览导出和描边。独立框可以随模型保存、打开和追加。窗口与命令还不能直接编辑独立框，镜头近裁仍是已贯通光追的单面预设。通用光追裁剪、矢量导出和 PAT 剖面另行验收。
+
+## 独立框存档
+
+`/Model/Clips` 下的每条记录用 `rayweft:node` 指向框的变换节点。`include`、`exclude` 也用完整节点路径，所以能区分同名、共用网格的两个实例。追加同一文件时，每个框只引用本批导入的节点。
+
+读取单层 USD 时，先求出关系列表编辑（如 `prepend`、`append`、`add`）的最终目标，再核对 `rayweft:counts` 和路径。包含数 `-1` 表示全部，`0` 表示空集，排除优先。外部编辑若改变目标数，需同步更新计数；仅改变关系写法则无需修改。这里不涉及跨层组合。
 
 ## 如何复测几何与描边
 
+- `cargo test --locked --release --test formats -- clip_archive --nocapture`：分别从 USDA、USD、USDC、USDZ 启动独立进程另存，核对重开后的实例、拾取、停用和撤销；另测列表编辑、删除后空集、追加隔离和失效路径。
 - `cargo test --locked --release --lib -- clipping picking camera preview::outline::`：检查非均匀缩放、镜像、大偏移、平行射线、过滤、书签与投影等价性。
 - `cargo test --locked --release --lib outline_clip_pixels -- --ignored --nocapture`：用共享网格的前后两个实例，逐像素比较只裁墙、部分和完全裁去选中物、恢复和静止四帧；同时断言选中、遮挡、求线三个录制计数。
 - `cargo test --locked --release --lib outline_gpu_cost -- --ignored --nocapture`：十万实例，预热后取五组、每组八帧的中位数，包含 CPU 编码、变化同步、提交和队列排空。仅计选择层，不等同整帧或光追耗时。

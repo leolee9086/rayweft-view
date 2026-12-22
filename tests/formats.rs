@@ -1,6 +1,10 @@
 //! 自生成模型，不将本地项目素材放入仓库。
 use rayweft_view::import::{Gltf, Importers, ModelFormat, Obj, Ply, Stl};
 use std::fs;
+
+#[path = "formats/clip_archive.rs"]
+mod clip_archive;
+
 fn dir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
 }
