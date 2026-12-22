@@ -14,7 +14,7 @@ pub(super) enum Entry {
     Camera(Arc<super::camera::Change>),
     // 保存创建时的根位姿，用于拒绝外部未登记的覆盖。普通位姿记录无需为矩阵留空间。
     Created(Arc<(Entity, Mat4)>),
-    Branch(Arc<[Entity]>, bool),
+    Branch(Arc<[Entity]>, bool, Arc<[super::clips::Change]>),
     Label(Entity, Option<Arc<str>>, Arc<str>),
     Modifier(Arc<super::modifiers::StackEdit>),
     Light(Arc<super::lights::Change>),
@@ -68,7 +68,7 @@ impl History {
     // 可能刚被新分支再次删除，此时它由新分支持有，必须保留供撤销。
     fn discard(w: &mut World, entries: Vec<Entry>, redo: bool) {
         for entry in entries {
-            if let Entry::Branch(ids, created) = &entry
+            if let Entry::Branch(ids, created, _) = &entry
                 && *created == redo
             {
                 for &id in ids.iter() {
@@ -167,8 +167,8 @@ impl Transforms {
                     }
                 }
             }
-            Entry::Branch(ids, created) => {
-                super::tree::publish(w, ids.clone(), *created == redo, &mut sync)?
+            Entry::Branch(ids, created, changes) => {
+                super::tree::publish_branch(w, ids.clone(), *created == redo, changes, &mut sync)?
             }
             Entry::Label(id, before, after) => {
                 let (from, to) = if redo {

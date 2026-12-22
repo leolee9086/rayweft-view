@@ -74,7 +74,36 @@ fn instance_filters_and_history_publish_only_after_validation() -> Result<()> {
     assert!(first.same_snapshot(w.resource::<Visibility>()));
     assert_eq!(clip(&w, a), Some(&only(near)));
     assert!(Transforms.configure_clip(&mut w, a, only(a), ok).is_err());
-    assert!(Transforms.delete_branch(&mut w, near, ok).is_err());
+    let before_delete = clip(&w, a).unwrap().clone();
+    let snapshot_before_delete = w.resource::<Visibility>().clone();
+    Transforms.delete_branch(&mut w, near, reject).unwrap_err();
+    assert_eq!(clip(&w, a), Some(&before_delete));
+    assert!(snapshot_before_delete.same_snapshot(w.resource::<Visibility>()));
+    Transforms.delete_branch(&mut w, near, ok)?;
+    assert_eq!(
+        clip(&w, a).unwrap().filter.include,
+        Some(Default::default())
+    );
+    assert_eq!(hit(&mut w), Some(far));
+    assert!(Transforms.replay_with(&mut w, false, reject).is_err());
+    assert_eq!(
+        clip(&w, a).unwrap().filter.include,
+        Some(Default::default())
+    );
+    Transforms.replay_with(&mut w, false, ok)?;
+    assert_eq!(clip(&w, a), Some(&before_delete));
+    assert_eq!(hit(&mut w), Some(far));
+    let snapshot_before_failed_redo = w.resource::<Visibility>().clone();
+    assert!(Transforms.replay_with(&mut w, true, reject).is_err());
+    assert_eq!(clip(&w, a), Some(&before_delete));
+    assert!(snapshot_before_failed_redo.same_snapshot(w.resource::<Visibility>()));
+    Transforms.replay_with(&mut w, true, ok)?;
+    assert_eq!(
+        clip(&w, a).unwrap().filter.include,
+        Some(Default::default())
+    );
+    Transforms.replay_with(&mut w, false, ok)?;
+    assert_eq!(clip(&w, a), Some(&before_delete));
     assert_eq!(hit(&mut w), Some(far));
     let mut off = only(near);
     off.enabled = false;
@@ -116,6 +145,43 @@ fn instance_filters_and_history_publish_only_after_validation() -> Result<()> {
     assert_eq!(hit(&mut w), Some(far));
     Transforms.replay_with(&mut w, false, ok)?;
     assert_eq!(hit(&mut w), None);
+    Ok(())
+}
+
+#[test]
+fn deleting_clip_branch_removes_and_restores_visibility() -> Result<()> {
+    let (mut w, near, far) = setup();
+    let parent = Transforms.group(&mut w, None, "裁剪框组")?;
+    let config = only(near);
+    let (frame, ()) =
+        Transforms.create_clip(&mut w, "裁剪框", Mat4::IDENTITY, config.clone(), ok)?;
+    Transforms.reparent(&mut w, frame, Some(parent))?;
+    let before_delete = w.resource::<Visibility>().clone();
+    assert_eq!(before_delete.boxes().len(), 1);
+    assert_eq!(hit(&mut w), Some(far));
+
+    // 失败删除须保留分支、活动框与原有快照；随后成功删除应移除最后一个框。
+    assert!(Transforms.delete_branch(&mut w, parent, reject).is_err());
+    assert!(w.get::<Node>(frame).is_some());
+    assert_eq!(clip(&w, frame), Some(&config));
+    assert!(before_delete.same_snapshot(w.resource::<Visibility>()));
+    Transforms.delete_branch(&mut w, parent, ok)?;
+    assert!(clip(&w, frame).is_none());
+    assert!(!w.contains_resource::<Visibility>());
+    assert_eq!(hit(&mut w), Some(near));
+
+    // 撤销复活分支后再恢复框；重做恢复空快照，且失败重做不得发布中间状态。
+    Transforms.replay_with(&mut w, false, ok)?;
+    assert_eq!(clip(&w, frame), Some(&config));
+    assert_eq!(w.resource::<Visibility>().boxes().len(), 1);
+    assert_eq!(hit(&mut w), Some(far));
+    let before_failed_redo = w.resource::<Visibility>().clone();
+    assert!(Transforms.replay_with(&mut w, true, reject).is_err());
+    assert_eq!(clip(&w, frame), Some(&config));
+    assert!(before_failed_redo.same_snapshot(w.resource::<Visibility>()));
+    Transforms.replay_with(&mut w, true, ok)?;
+    assert!(clip(&w, frame).is_none());
+    assert!(!w.contains_resource::<Visibility>());
     Ok(())
 }
 
@@ -187,6 +253,47 @@ fn parent_drag_rejects_singular_frame_and_rolls_back_sync() -> Result<()> {
     assert!(!w.contains_resource::<Visibility>());
     Transforms.replay_with(&mut w, false, ok)?;
     assert_eq!(hit(&mut w), Some(far));
-    assert!(Transforms.delete_branch(&mut w, near, ok).is_err());
+    let before_delete = clip(&w, id).unwrap().clone();
+    let mut off = before_delete.clone();
+    off.enabled = false;
+    Transforms.configure_clip(&mut w, id, off.clone(), ok)?;
+    let group = Transforms.group(&mut w, None, "停放目标组")?;
+    Transforms.reparent(&mut w, near, Some(group))?;
+    Transforms.reparent(&mut w, far, Some(group))?;
+    let exclude = Clip {
+        shape: ClipVolume::behind(5.),
+        filter: Arc::new(Filter {
+            exclude: [near].into(),
+            ..Default::default()
+        }),
+        enabled: true,
+    };
+    let (exclude_frame, ()) =
+        Transforms.create_clip(&mut w, "排除框", Mat4::IDENTITY, exclude.clone(), ok)?;
+    let snapshot = w.resource::<Visibility>().clone();
+    assert!(Transforms.delete_branch(&mut w, group, reject).is_err());
+    assert_eq!(clip(&w, id), Some(&off));
+    assert_eq!(clip(&w, exclude_frame), Some(&exclude));
+    assert!(snapshot.same_snapshot(w.resource::<Visibility>()));
+    Transforms.delete_branch(&mut w, group, ok)?;
+    let empty = clip(&w, id).unwrap();
+    assert_eq!(empty.filter.include, Some(Default::default()));
+    assert!(!empty.enabled);
+    assert!(clip(&w, exclude_frame).unwrap().filter.exclude.is_empty());
+    Transforms.replay_with(&mut w, false, ok)?;
+    let mut restored = before_delete;
+    restored.enabled = false;
+    assert_eq!(clip(&w, id), Some(&restored));
+    assert_eq!(
+        clip(&w, exclude_frame).unwrap().filter.exclude,
+        [near].into()
+    );
+    Transforms.replay_with(&mut w, true, ok)?;
+    assert_eq!(
+        clip(&w, id).unwrap().filter.include,
+        Some(Default::default())
+    );
+    Transforms.replay_with(&mut w, false, ok)?;
+    assert_eq!(clip(&w, id), Some(&restored));
     Ok(())
 }

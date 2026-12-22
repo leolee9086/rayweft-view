@@ -8,7 +8,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bevy_ecs::prelude::{Component, Entity, World};
 use glam::Mat4;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// 大范围筛选只在改名单时分配，变换、历史与帧快照都共享同一份。
 #[derive(Clone, Debug, PartialEq)]
@@ -38,7 +41,7 @@ impl Clip {
         {
             ensure!(
                 w.get::<Node>(id).is_some() && w.get::<Geometry>(id).is_some(),
-                "裁剪过滤需要活动的几何实例 {}，删除前请先解除引用",
+                "裁剪过滤引用的几何实例不可用 {}",
                 id.to_bits()
             );
         }
@@ -108,7 +111,16 @@ pub(super) fn publish<T>(
     ids: &[Entity],
     sync: impl FnOnce(&mut World) -> Result<T>,
 ) -> Result<T> {
-    if !ids.iter().any(|&id| w.get::<Mounted>(id).is_some()) {
+    publish_inner(w, ids, false, sync)
+}
+
+fn publish_inner<T>(
+    w: &mut World,
+    ids: &[Entity],
+    refresh: bool,
+    sync: impl FnOnce(&mut World) -> Result<T>,
+) -> Result<T> {
+    if !refresh && !ids.iter().any(|&id| w.get::<Mounted>(id).is_some()) {
         // 停放的实例仍持有 Geometry。不能让删除把 Some(集合) 悄悄扩大到全场。
         if w.contains_resource::<Visibility>()
             && ids
@@ -133,10 +145,114 @@ pub(super) fn publish<T>(
     }
 }
 
+/// 删除分支前只记录存活框的过滤交集。包含空集保持为空集，停用的框也保留其设置。
+pub(super) fn detach_plan(w: &mut World, removed: &HashSet<Entity>) -> Vec<Change> {
+    let mut changes = Vec::new();
+    for (id, Mounted(before)) in w.query::<(Entity, &Mounted)>().iter(w) {
+        if removed.contains(&id)
+            || (before
+                .filter
+                .include
+                .as_ref()
+                .is_none_or(|set| set.is_disjoint(removed))
+                && before.filter.exclude.is_disjoint(removed))
+        {
+            continue;
+        }
+        let mut filter = (*before.filter).clone();
+        if let Some(include) = &mut filter.include {
+            include.retain(|target| !removed.contains(target));
+        }
+        filter.exclude.retain(|target| !removed.contains(target));
+        changes.push(Change {
+            id,
+            before: before.clone(),
+            after: Clip {
+                filter: Arc::new(filter),
+                ..before.clone()
+            },
+        });
+    }
+    changes
+}
+
+/// 发布整组删除和过滤变更。先校验整批，再改变配置；任何失败都恢复配置和节点状态。
+pub(super) fn publish_branch<T>(
+    w: &mut World,
+    ids: &[Entity],
+    changes: &[Change],
+    forward: bool,
+    transition: impl FnOnce(&mut World) -> Result<()>,
+    rollback: impl FnOnce(&mut World) -> Result<()>,
+    sync: impl FnOnce(&mut World) -> Result<T>,
+) -> Result<T> {
+    let refresh = !changes.is_empty() || ids.iter().any(|&id| w.get::<Mounted>(id).is_some());
+    for change in changes {
+        ensure!(
+            clip(w, change.id) == Some(change.pair(forward).0),
+            "裁剪框已被其他操作修改"
+        );
+    }
+    for change in changes {
+        if forward {
+            let (_, to) = change.pair(true);
+            w.get_mut::<Mounted>(change.id).unwrap().0 = to.clone();
+        }
+    }
+    if let Err(err) = transition(w) {
+        if forward {
+            for change in changes {
+                let (from, _) = change.pair(true);
+                w.get_mut::<Mounted>(change.id).unwrap().0 = from.clone();
+            }
+        }
+        return Err(err);
+    }
+    if !forward {
+        for change in changes {
+            let (_, to) = change.pair(false);
+            w.get_mut::<Mounted>(change.id).unwrap().0 = to.clone();
+        }
+    }
+    let result = publish_inner(w, ids, refresh, sync);
+    match result {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let rollback_result = if forward {
+                rollback(w)
+            } else {
+                for change in changes {
+                    let (from, _) = change.pair(false);
+                    w.get_mut::<Mounted>(change.id).unwrap().0 = from.clone();
+                }
+                rollback(w)
+            };
+            if forward {
+                for change in changes {
+                    let (from, _) = change.pair(true);
+                    w.get_mut::<Mounted>(change.id).unwrap().0 = from.clone();
+                }
+            }
+            rollback_result?;
+            Err(err)
+        }
+    }
+}
+
 pub(super) struct Change {
     id: Entity,
     before: Clip,
     after: Clip,
+}
+
+impl Change {
+    fn pair(&self, forward: bool) -> (&Clip, &Clip) {
+        if forward {
+            (&self.before, &self.after)
+        } else {
+            (&self.after, &self.before)
+        }
+    }
 }
 
 impl Change {

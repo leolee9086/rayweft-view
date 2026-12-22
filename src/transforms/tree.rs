@@ -79,20 +79,25 @@ fn presence(w: &mut World, ids: &[Entity], present: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn publish<T>(
+/// 分支的停放状态与过滤解绑作为一个结构事务共同发布。
+pub(super) fn publish_branch<T>(
     w: &mut World,
     ids: Arc<[Entity]>,
     present: bool,
+    changes: &[super::clips::Change],
     mut sync: impl FnMut(&mut World, SceneChange) -> Result<T>,
 ) -> Result<T> {
-    presence(w, &ids, present)?;
-    match super::clips::publish(w, &ids, |w| sync(w, SceneChange::Branch(ids.clone(), present))) {
-        Ok(result) => Ok(result),
-        Err(err) => {
-            presence(w, &ids, !present)?;
-            Err(err)
-        }
-    }
+    // 删除时先让过滤失效再停放目标；撤销时先恢复目标再恢复过滤引用。
+    let forward = !present;
+    super::clips::publish_branch(
+        w,
+        &ids,
+        changes,
+        forward,
+        |w| presence(w, &ids, present),
+        |w| presence(w, &ids, !present),
+        |w| sync(w, SceneChange::Branch(ids.clone(), present)),
+    )
 }
 
 impl Transforms {
@@ -118,7 +123,7 @@ impl Transforms {
                 label,
             ))
             .id();
-        History::push(w, Entry::Branch(Arc::from([id]), true));
+        History::push(w, Entry::Branch(Arc::from([id]), true, Arc::from([])));
         Ok(id)
     }
     pub fn rename(&self, w: &mut World, id: Entity, value: &str) -> Result<()> {
@@ -152,8 +157,10 @@ impl Transforms {
             i += 1;
         }
         let ids: Arc<[Entity]> = ids.into();
-        let status = publish(w, ids.clone(), false, sync)?;
-        History::push(w, Entry::Branch(ids, false));
+        let removed: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let changes: Arc<[super::clips::Change]> = super::clips::detach_plan(w, &removed).into();
+        let status = publish_branch(w, ids.clone(), false, &changes, sync)?;
+        History::push(w, Entry::Branch(ids, false, changes));
         Ok(status)
     }
 }
