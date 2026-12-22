@@ -8,6 +8,27 @@ use rayweft_render_device_api::{FramePass, Pipelines, Sources};
 use std::{collections::VecDeque, path::PathBuf};
 use wgpu::{self as w, hal::api::Vulkan};
 
+// output.wgsl 每个像素写一个 u32，按行紧排。只在互操作自检时读回，正常出图不经过这里。
+fn check_bgra(size: [u32; 2], bytes: &[u8], expected: [u8; 4]) -> Result<()> {
+    let [width, height] = size;
+    let (pixels, tail) = bytes.as_chunks::<4>();
+    anyhow::ensure!(
+        tail.is_empty() && pixels.len() as u64 == u64::from(width) * u64::from(height),
+        "{size:?} BGRA 回读长度不符：{} 字节",
+        bytes.len()
+    );
+    if let Some(i) = pixels.iter().position(|pixel| *pixel != expected) {
+        let width = width as usize;
+        anyhow::bail!(
+            "{size:?} 像素 ({}, {}) 期望 BGRA {expected:?}，实际 {:?}",
+            i % width,
+            i / width,
+            pixels[i]
+        );
+    }
+    Ok(())
+}
+
 /// 在同一设备上覆盖首次分配、连续帧、奇数尺寸和尺寸变化。仅用于集成测试。
 /// # Safety
 /// session 必须完成 probe 且未绑定模型，pipelines 和 q 必须是该会话独占的设备与队列。
@@ -59,15 +80,9 @@ pub unsafe fn check_interop(session: &Session, pipelines: &Pipelines, q: &w::Que
             d.poll(w::PollType::wait_indefinitely())?;
             rx.recv()??;
             let expected = [rgba[2], rgba[1], rgba[0], rgba[3]];
-            {
-                let bytes = read.slice(..).get_mapped_range()?;
-                anyhow::ensure!(
-                    bytes.chunks_exact(4).all(|pixel| pixel == expected),
-                    "{size:?} 期望 BGRA {expected:?}，首像素 {:?}",
-                    &bytes[..4]
-                );
-            }
+            let result = check_bgra(size, &read.slice(..).get_mapped_range()?, expected);
             read.unmap();
+            result?;
         }
     }
     Ok(())
@@ -447,5 +462,33 @@ impl FramePass for Pass {
             .as_ref()
             .filter(|_| self.ready)
             .map(|t| &t.display)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_bgra;
+
+    #[test]
+    fn readback_uses_the_entire_packed_image() {
+        let bgra = [249, 113, 19, 255];
+        let frame = [bgra; 7];
+        let bytes = frame.as_flattened();
+        check_bgra([3, 2], &bytes[..24], bgra).unwrap();
+        // 各个完整像素的颜色都正确，只有长度能区分整帧和截断、残尾、多余像素。
+        for len in [0, 20, 23, 25, 28] {
+            assert!(check_bgra([3, 2], &bytes[..len], bgra).is_err(), "{len}");
+        }
+    }
+
+    #[test]
+    fn readback_reports_first_mismatch_instead_of_first_pixel() {
+        let bgra = [249, 113, 19, 255];
+        let mut frame = [bgra; 6];
+        frame[4].swap(0, 2);
+        frame[5][3] = 0;
+        let err = check_bgra([3, 2], frame.as_flattened(), bgra).unwrap_err();
+        assert!(err.to_string().contains("(1, 1)"), "{err}");
+        assert!(err.to_string().contains("[19, 113, 249, 255]"), "{err}");
     }
 }

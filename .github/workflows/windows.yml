@@ -33,6 +33,6 @@ jobs:
       - name: 运行主库、桌面单元测试和离线集成测试
         run: cargo +stable test --locked --release --lib --bin rayweft-view --test glb --test formats --test commands --test material_api --test materials --test messages
       - name: 从主工程锁验证增强插件的设备契约
-        run: cargo +stable test --locked --release -p rayweft-open-dlss-nr --test device
+        run: cargo +stable test --locked --release -p rayweft-open-dlss-nr --lib --test device
       - name: 独立验证 Calibur 集合代数
         run: cargo +stable test --locked --manifest-path src/plugins/calibur-rs/Cargo.toml
