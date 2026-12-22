@@ -1,17 +1,27 @@
 # 在仓库根目录运行。使用当前锁定的依赖树，同时收集第三方声明。
-param([string]$OutputDir="target", [switch]$StandaloneSkp)
+param(
+    [string]$OutputDir="target",
+    [switch]$StandaloneSkp,
+    # 历史检查点固定原提交；同一 Cargo 版本下用附加序号区分发行标签。
+    [ValidateRange(0, 2147483647)][int]$Checkpoint=0,
+    # 允许独立构建目录复用已下载的 OIDN、已编译的 NR 与许可原文。
+    [string]$RuntimeDir="target",
+    [string]$LicenseDir
+)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $meta=cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
 $app=$meta.packages | Where-Object name -eq 'rayweft-view'
 $tag="v$($app.version)"
+if ($Checkpoint) { $tag += ".$Checkpoint" }
+$RuntimeDir=(Resolve-Path -LiteralPath $RuntimeDir).Path
 $name="rayweft-view-$tag-windows-x64"
 $dest=Join-Path $OutputDir $name
 New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -LiteralPath 'target/release/rayweft-view.exe','LICENSE','README.md' -Destination $dest
 Copy-Item -LiteralPath 'presets','third-party' -Destination $dest -Recurse
 $docs=New-Item -ItemType Directory -Path "$dest/docs"
-Copy-Item -LiteralPath 'docs/texture-plugins.md','docs/transform-commands.md','docs/emission-receiver.md','docs/enhanced-tiles.md','docs/render-results.md' -Destination $docs.FullName
+Copy-Item -LiteralPath 'docs/texture-plugins.md','docs/transform-commands.md','docs/emission-receiver.md','docs/enhanced-tiles.md','docs/render-results.md','docs/clip-volumes.md' -Destination $docs.FullName
 
 # 原生桥是可移除插件，不分发 SketchUp 的专有 DLL。
 $skpDir=New-Item -ItemType Directory -Path "$dest/plugins/sketchup"
@@ -23,13 +33,13 @@ Copy-Item -LiteralPath 'LICENSE' -Destination "$($skpDir.FullName)/LICENSE"
 if ($StandaloneSkp) {
     Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "$OutputDir/rayweft-skp-$tag-windows-x64.zip"
 }
-& "$PSScriptRoot/stage-oidn.ps1" -Destination "$dest/plugins/oidn"
+& "$PSScriptRoot/stage-oidn.ps1" -Destination "$dest/plugins/oidn" -CacheDir $RuntimeDir
 # 只打包运行库和开源内核产物；模型由首次主动开启的实例下载。
 $nr=(New-Item -ItemType Directory -Path "$dest/plugins/open-dlss-nr").FullName
-$build='target/OpenDLSS-NR/build'
+$build=Join-Path $RuntimeDir 'OpenDLSS-NR/build'
 $plugin='src/plugins/open-dlss-nr'
 go build -trimpath -o "$nr/nr-install.exe" "$plugin/installer/main.go"
-Copy-Item -LiteralPath "$build/rayweft_nr.dll","$plugin/README.md","target/OpenDLSS-NR/LICENSE" -Destination $nr
+Copy-Item -LiteralPath "$build/rayweft_nr.dll","$plugin/README.md","$RuntimeDir/OpenDLSS-NR/LICENSE" -Destination $nr
 foreach($dir in 'ptx','shaders','sm_89') {
     $sub=(New-Item -ItemType Directory -Path "$nr/$dir").FullName
     $ext=@{ptx='*.ptx';shaders='*.spv';sm_89='*.bin'}[$dir]
@@ -62,8 +72,15 @@ foreach($p in ($meta.packages | Sort-Object name,version)){
     $entry | Add-Content -LiteralPath $notices -Encoding utf8
 }
 foreach($repo in 'dshbox/cordis-rs','DelSkayn/rquickjs','sourcefrog/cargo-mutants','ufbx/ufbx','ufbx/ufbx-rust'){
-    $text=gh api "repos/$repo/license" -H 'Accept: application/vnd.github.raw+json'
-    $text | Set-Content -LiteralPath "$dest/third-party/$(Split-Path $repo -Leaf)-LICENSE.txt" -Encoding utf8
+    $leaf="$(Split-Path $repo -Leaf)-LICENSE.txt"
+    $output=Join-Path "$dest/third-party" $leaf
+    if ($LicenseDir) {
+        Copy-Item -LiteralPath (Join-Path $LicenseDir $leaf) -Destination $output
+    } else {
+        $text=gh api "repos/$repo/license" -H 'Accept: application/vnd.github.raw+json'
+        $text | Set-Content -LiteralPath $output -Encoding utf8
+    }
+    if (!(Get-Item -LiteralPath $output).Length) { throw "许可文件为空：$leaf" }
 }
 # 阻止旧插件缓存或辅助脚本重新混入成品。
 $unexpected = Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object Name -Match '^(pythonw?[0-9.]*|libpython.*)\.(exe|dll|zip|pyd|lib)$|\.(py|pyc|pyo|pyw|pyd|whl|pyz)$'
