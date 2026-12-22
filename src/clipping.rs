@@ -104,11 +104,15 @@ pub struct Placed {
     shape: ClipVolume,
     origin: Vec3,
     local_from_world: Mat3,
-    filter: Filter,
+    filter: Arc<Filter>,
 }
 
 impl Placed {
     pub fn new(shape: ClipVolume, world: Mat4, filter: Filter) -> Result<Self> {
+        Self::shared(shape, world, Arc::new(filter))
+    }
+
+    pub(crate) fn shared(shape: ClipVolume, world: Mat4, filter: Arc<Filter>) -> Result<Self> {
         ensure!(
             world.is_finite() && world.transpose().w_axis == Vec4::W,
             "裁剪框变换必须是有限仿射变换"
@@ -165,6 +169,10 @@ impl Visibility {
 }
 
 impl Visibility {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -176,7 +184,7 @@ impl Visibility {
 
 impl Placed {
     pub(crate) fn same_filter(&self, other: &Self) -> bool {
-        self.filter == other.filter
+        Arc::ptr_eq(&self.filter, &other.filter) || self.filter == other.filter
     }
 
     pub(crate) fn included(&self) -> Option<&HashSet<Entity>> {

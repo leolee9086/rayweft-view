@@ -12,7 +12,7 @@ use bevy_ecs::{
 use glam::Mat4;
 use std::sync::Arc;
 
-fn name(value: &str) -> Result<Arc<str>> {
+pub(super) fn name(value: &str) -> Result<Arc<str>> {
     let value = value.trim();
     ensure!(
         !value.is_empty() && !value.chars().any(char::is_control),
@@ -86,7 +86,7 @@ pub(super) fn publish<T>(
     mut sync: impl FnMut(&mut World, SceneChange) -> Result<T>,
 ) -> Result<T> {
     presence(w, &ids, present)?;
-    match sync(w, SceneChange::Branch(ids.clone(), present)) {
+    match super::clips::publish(w, &ids, |w| sync(w, SceneChange::Branch(ids.clone(), present))) {
         Ok(result) => Ok(result),
         Err(err) => {
             presence(w, &ids, !present)?;

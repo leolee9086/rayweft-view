@@ -13,6 +13,7 @@ use std::{
 pub mod lights;
 pub mod operation;
 pub mod modifiers;
+pub mod clips;
 mod camera;
 pub use camera::{CameraEdit, active_camera};
 pub(crate) use camera::{camera_frame, camera_snapshot};
@@ -307,6 +308,7 @@ impl Drag {
                 writes.push(index);
             }
         }
+        let visibility = clips::moving(w, &writes, order, &globals)?;
         // 数值与层级全部通过后才写回。后代只需要更新世界矩阵。
         let mut changed = Vec::with_capacity(writes.len());
         for i in writes {
@@ -317,6 +319,9 @@ impl Drag {
                 w.get_mut::<Node>(id).unwrap().global = globals[i];
             }
             changed.push(id);
+        }
+        if let Some(next) = visibility {
+            w.insert_resource(next);
         }
         Ok(changed)
     }

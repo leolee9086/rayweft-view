@@ -891,6 +891,7 @@ pub(super) fn execute_transform(
                 refresh_pose |= !matches!(change, SceneChange::Light(_));
                 match change {
                     SceneChange::Renamed(_)=>Ok((0,false)),
+                    SceneChange::Clip(_) => Ok((1, false)),
                     SceneChange::Light(id) => {
                         let (rebuilt, caution) = view.sync_light(w, id)?;
                         warning = caution;
@@ -906,8 +907,13 @@ pub(super) fn execute_transform(
                     SceneChange::Poses(ids) => view.sync_nodes(w, &ids, native),
                     SceneChange::Inserted(id) | SceneChange::Removed(id) => {
                         let present = matches!(change, SceneChange::Inserted(_));
-                        let (rebuilt, caution) = view.sync_ies(w, id, present)?;
-                        warning = caution;
+                        let rebuilt = if w.get::<rayweft_view::light_rig::Photometry>(id).is_some() {
+                            let (rebuilt, caution) = view.sync_ies(w, id, present)?;
+                            warning = caution;
+                            rebuilt
+                        } else {
+                            view.sync_branch(w, &[id], present, native)?.1
+                        };
                         if !present && let Some(panel) = &mut view.panel {
                             panel.transform.forget(id);
                         }

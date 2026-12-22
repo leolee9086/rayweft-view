@@ -18,6 +18,7 @@ pub(super) enum Entry {
     Label(Entity, Option<Arc<str>>, Arc<str>),
     Modifier(Arc<super::modifiers::StackEdit>),
     Light(Arc<super::lights::Change>),
+    Clip(Arc<super::clips::Change>),
 }
 
 /// 渲染桥按变更类型消费，不把移除节点误交给仍需读取 Node 的位姿更新。
@@ -28,6 +29,7 @@ pub enum SceneChange {
     Branch(Arc<[Entity]>, bool),
     Renamed(Entity),
     Light(Entity),
+    Clip(Entity),
 }
 
 // 保留同一代次的实体和插件组件，重做不需要重新读文件，也不必改写未来记录中的句柄。
@@ -113,7 +115,7 @@ impl Transforms {
                 "需要活动的根节点"
             );
             let local = node.local;
-            let status = bind(w, id)?;
+            let status = super::clips::publish(w, &[id], |w| bind(w, id))?;
             History::push(w, Entry::Created(Arc::new((id, local))));
             Ok((id, status))
         })();
@@ -144,6 +146,7 @@ impl Transforms {
             .context("暂无可用记录")?
             .clone();
         let result = match &entry {
+            Entry::Clip(edit) => edit.apply(w, redo, &mut sync)?,
             Entry::Light(edit) => {
                 let id = edit.apply(w, redo)?;
                 match sync(w, SceneChange::Light(id)) {
@@ -189,7 +192,7 @@ impl Transforms {
             Entry::Created(item) => {
                 let (id, initial) = **item;
                 let change = set_present(w, id, initial, redo)?;
-                match sync(w, change) {
+                match super::clips::publish(w, &[id], |w| sync(w, change)) {
                     Ok(result) => result,
                     Err(err) => {
                         set_present(w, id, initial, !redo)?;
