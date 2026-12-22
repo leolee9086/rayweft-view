@@ -98,6 +98,8 @@ impl crate::transforms::Transforms {
             || w.get::<crate::light_rig::Photometry>(e).is_some()
         {
             "light"
+        } else if crate::transforms::clips::clip(w, e).is_some() {
+            "clip"
         } else if w.get::<crate::scene::Geometry>(e).is_some() {
             "mesh"
         } else {

@@ -149,6 +149,95 @@ fn instance_filters_and_history_publish_only_after_validation() -> Result<()> {
 }
 
 #[test]
+fn queued_clip_operations_keep_history_and_visibility_atomic() -> Result<()> {
+    use crate::transforms::{
+        clip_edit::{Edit, Targets},
+        operation::Target,
+    };
+    let (mut w, near, far) = setup();
+    let handles = |ids: &[Entity]| ids.iter().map(|id| id.to_bits().to_string()).collect();
+    let edit = Edit {
+        upper: Some([None, None, Some(-5.)]),
+        filter: Some(Targets {
+            include: Some(handles(&[near, far])),
+            exclude: handles(&[far]),
+        }),
+        ..Default::default()
+    };
+    let create = || edit.clone().create("剖切".into(), [0.; 3]);
+    let mut reject = |_: &mut World, _| anyhow::bail!("同步失败");
+    assert!(create().execute(&Transforms, &mut w, &mut reject).is_err());
+    assert!(!w.contains_resource::<Visibility>());
+    assert_eq!(w.query::<&Node>().iter(&w).count(), 2);
+    let created = create().execute(&Transforms, &mut w, &mut |w, change| {
+        assert!(matches!(change, SceneChange::Inserted(_)));
+        assert_eq!(hit(w), Some(far));
+        Ok((1, false))
+    })?;
+    let id = created.created.unwrap();
+    assert_eq!(created.update, (1, false));
+    assert_eq!(Transforms.transform_row(&w, id).unwrap().kind, "clip");
+    let world = w.id();
+    let toggle = |enabled| {
+        Edit {
+            enabled: Some(enabled),
+            ..Default::default()
+        }
+        .on(Target::Local(world, id))
+    };
+    let mut sync = |_: &mut World, change| {
+        assert!(matches!(change, SceneChange::Clip(e) if e == id));
+        Ok((1, false))
+    };
+    let snapshot = w.resource::<Visibility>().clone();
+    assert!(toggle(false).run(&Transforms, &mut w, &mut reject).is_err());
+    assert!(snapshot.same_snapshot(w.resource::<Visibility>()));
+    assert_eq!(hit(&mut w), Some(far));
+    let queued = toggle(false);
+    // 后排的开关只改 enabled，须保留先到达的面和名单。
+    let bound = Edit {
+        upper: Some([None, None, Some(-3.)]),
+        ..Default::default()
+    };
+    bound
+        .on(Target::Handle(id.to_bits().to_string()))
+        .run(&Transforms, &mut w, &mut sync)?;
+    queued.run(&Transforms, &mut w, &mut sync)?;
+    assert_eq!(hit(&mut w), Some(near));
+    assert_eq!(clip(&w, id).unwrap().shape.bounds().1[2], Some(-3.));
+    Transforms.replay_with(&mut w, false, ok)?;
+    assert_eq!(hit(&mut w), Some(far));
+    assert_eq!(
+        toggle(true).run(&Transforms, &mut w, &mut reject)?,
+        (0, false)
+    );
+    let bad = Edit {
+        filter: Some(Targets {
+            include: Some(handles(&[id])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .on(Target::Local(world, id));
+    assert!(bad.validate(&Transforms, &w).is_err());
+    assert!(bad.run(&Transforms, &mut w, &mut sync).is_err());
+    Transforms.replay_with(&mut w, true, ok)?;
+    assert_eq!(hit(&mut w), Some(near));
+    for _ in 0..3 {
+        Transforms.replay_with(&mut w, false, ok)?;
+    }
+    assert!(toggle(true).validate(&Transforms, &w).is_err());
+    assert!(!w.contains_resource::<Visibility>());
+    Transforms.replay_with(&mut w, true, ok)?;
+    assert_eq!(hit(&mut w), Some(far));
+    assert_eq!(
+        Targets::snapshot(&clip(&w, id).unwrap().filter).exclude,
+        handles(&[far])
+    );
+    Ok(())
+}
+
+#[test]
 fn deleting_clip_branch_removes_and_restores_visibility() -> Result<()> {
     let (mut w, near, far) = setup();
     let parent = Transforms.group(&mut w, None, "裁剪框组")?;

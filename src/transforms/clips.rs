@@ -31,7 +31,7 @@ pub fn clip(w: &World, id: Entity) -> Option<&Clip> {
 }
 
 impl Clip {
-    fn check_targets(&self, w: &World) -> Result<()> {
+    pub(super) fn check_targets(&self, w: &World) -> Result<()> {
         for &id in self
             .filter
             .include
