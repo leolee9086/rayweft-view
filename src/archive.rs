@@ -32,6 +32,7 @@ pub struct Export {
     views: crate::camera::Views,
     nodes: Vec<Object>,
     meshes: Vec<Geometry>,
+    clips: Vec<crate::transforms::clips::Record>,
 }
 #[path = "plugins/standards/mod.rs"]
 mod standards;
@@ -43,6 +44,7 @@ impl Export {
             views: Default::default(),
             nodes: vec![],
             meshes: vec![],
+            clips: vec![],
         };
         if !model {
             ensure!(out.contents.items.len() == 1, "需要一个材质");
@@ -86,6 +88,7 @@ impl Export {
                 parent,
             });
         }
+        out.clips = crate::transforms::clips::records(world, &ids)?;
         ensure!(!out.meshes.is_empty(), "没有可导出的几何");
         Ok(out)
     }
@@ -106,6 +109,7 @@ impl Export {
         }
         serde_json::json!({
             "nodes": self.nodes.len(), "meshes": self.meshes.len(),
+            "clip_volumes": self.clips.len(),
             "instances": self.nodes.iter().filter(|n| n.mesh.is_some()).count(),
             "materials": self.contents.items.len(), "texture_bindings": bindings,
             "textures": textures.len(), "views": self.views,

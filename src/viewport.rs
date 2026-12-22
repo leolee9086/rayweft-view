@@ -126,7 +126,9 @@ fn publish_light<T>(
 
 impl Viewport {
     pub fn new(
-        window: Arc<Window>, gpu: Graphics, overlay: rayweft_status_overlay::Overlay,
+        window: Arc<Window>,
+        gpu: Graphics,
+        overlay: rayweft_status_overlay::Overlay,
         layer: rayweft_outline::Layer,
         notify: impl Fn(crate::photography::Receipt) + Send + 'static,
     ) -> Result<Self> {
@@ -229,7 +231,8 @@ impl Viewport {
         }
         // 失败仍保留所要求的配置，只有显式重试或确认关闭才能解锁输出。
         self.enhancement_blocked = settings.failure.is_some();
-        let active = settings.requested && !self.enhancement_blocked && self.enabled && self.trace.is_some();
+        let active =
+            settings.requested && !self.enhancement_blocked && self.enabled && self.trace.is_some();
         if active != self.enhancement.is_some() {
             self.switch_started = Some(std::time::Instant::now());
             if active {
@@ -366,7 +369,9 @@ impl Viewport {
         anyhow::ensure!(self.shot.is_none(), "正在出图");
         anyhow::ensure!(!rt || !self.raster_only(), "单体模型没有逐节点光追绑定");
         anyhow::ensure!(!rt || self.trace.is_some(), "光追尚不可用");
-        if !rt { self.park_trace()?; }
+        if !rt {
+            self.park_trace()?;
+        }
         self.enabled = rt;
         self.invalidate();
         let mode = if rt { "RT" } else { "Preview" };
@@ -436,11 +441,12 @@ impl Viewport {
         if self.shot.is_some() {
             return self.shot_waiting();
         }
-        self.session.held() || self.samples >= 128
-            && !self
-                .enhancement
-                .as_ref()
-                .is_some_and(|pass| pass.completed())
+        self.session.held()
+            || self.samples >= 128
+                && !self
+                    .enhancement
+                    .as_ref()
+                    .is_some_and(|pass| pass.completed())
     }
     pub fn preparing_enhancement(&self) -> bool {
         self.enhancement.as_ref().is_some_and(|p| p.pending())
@@ -453,9 +459,14 @@ impl Viewport {
         }
         if let Some(trace) = self.trace.as_mut().or(self.detached.as_mut()) {
             trace.park_targets()?;
-            if !self.session.held() { self.session.invalidate("parked"); self.presenter.release(); }
+            if !self.session.held() {
+                self.session.invalidate("parked");
+                self.presenter.release();
+            }
             self.samples = 0;
-            if let Some(pass) = &mut self.enhancement { pass.suspend(); }
+            if let Some(pass) = &mut self.enhancement {
+                pass.suspend();
+            }
         }
         Ok(())
     }
@@ -463,7 +474,9 @@ impl Viewport {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
             self.outline.release();
-            if let Err(err) = self.park_trace() { eprintln!("释放最小化窗口的帧资源失败：{err:#}"); }
+            if let Err(err) = self.park_trace() {
+                eprintln!("释放最小化窗口的帧资源失败：{err:#}");
+            }
             return;
         }
         if size.width != self.config.width || size.height != self.config.height {
@@ -630,7 +643,9 @@ impl Viewport {
         }
         self.trace = Some(t);
         self.reconcile_model();
-        if !self.enabled || self.window.is_minimized() == Some(true) { self.park_trace()?; }
+        if !self.enabled || self.window.is_minimized() == Some(true) {
+            self.park_trace()?;
+        }
         Ok(())
     }
     pub fn prepare_mesh(&self, data: &RasterData) -> Result<Mesh> {
@@ -645,14 +660,22 @@ impl Viewport {
         self.dirty.clear();
         self.window.request_redraw();
     }
-    pub fn outline_bytes(&self) -> u64 { self.outline.bytes() }
+    pub fn outline_bytes(&self) -> u64 {
+        self.outline.bytes()
+    }
     /// 可见性属于场景；没有面板、没有选区、关闭描边时也必须同步。
     fn sync_visibility(&mut self, world: &bevy_ecs::world::World) -> Result<()> {
         let snapshot = world.get_resource::<rayweft_view::clipping::Visibility>();
         for mesh in &mut self.meshes {
-            mesh.sync_visibility(&self.device, &self.queue, &self.preview, snapshot, |affected| {
-                self.outline.visibility_changed(affected);
-            })?;
+            mesh.sync_visibility(
+                &self.device,
+                &self.queue,
+                &self.preview,
+                snapshot,
+                |affected| {
+                    self.outline.visibility_changed(affected);
+                },
+            )?;
         }
         Ok(())
     }
@@ -705,7 +728,11 @@ impl Viewport {
     }
 
     /// 仅用户请求截图时，使用与窗口相同的渲染通道重画至可读纹理。
-    pub fn capture(&mut self, camera: &Orbit, world: &bevy_ecs::world::World) -> Result<image::RgbaImage> {
+    pub fn capture(
+        &mut self,
+        camera: &Orbit,
+        world: &bevy_ecs::world::World,
+    ) -> Result<image::RgbaImage> {
         self.capture_frame(camera, world, None)
     }
     pub fn capture_frame(
@@ -729,7 +756,8 @@ impl Viewport {
         let color = target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if self.trace.is_some() && self.enabled {
-            self.presenter.draw(&self.device, &mut encoder, self.session.latest()?, &color);
+            self.presenter
+                .draw(&self.device, &mut encoder, self.session.latest()?, &color);
         } else {
             self.preview.update_camera(
                 &self.queue,
@@ -815,7 +843,15 @@ impl Viewport {
         Self::clear_pending(&mut encoder, &color);
         self.queue.submit([encoder.finish()]);
         if let Some(panel) = &mut self.panel {
-            panel.paint(&self.window, &self.device, &self.queue, &color, None, false, None);
+            panel.paint(
+                &self.window,
+                &self.device,
+                &self.queue,
+                &color,
+                None,
+                false,
+                None,
+            );
         }
         self.window.pre_present_notify();
         self.queue.present(frame);
@@ -826,7 +862,10 @@ impl Viewport {
     fn shot_waiting(&self) -> bool {
         self.writer.full()
             || self.panel.as_ref().is_some_and(|p| p.photo.paused)
-            || self.enhancement.as_ref().is_some_and(|p| p.pending() && !p.completed())
+            || self
+                .enhancement
+                .as_ref()
+                .is_some_and(|p| p.pending() && !p.completed())
     }
 
     // 在提交之间判定就绪，片尾也检查一次，避免进入背压后仍轮询。
@@ -834,7 +873,11 @@ impl Viewport {
         if self.shot.is_none() {
             return false;
         }
-        if self.panel.as_mut().is_some_and(|p| std::mem::take(&mut p.photo.cancel)) {
+        if self
+            .panel
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.photo.cancel))
+        {
             self.cancel_shot("已取消出图");
             return false;
         }
@@ -885,7 +928,13 @@ impl Viewport {
     }
 
     pub fn advance_shot(&mut self, document: u64) {
-        let camera = self.shot.as_ref().expect("已就绪的出图任务").request.plan.camera;
+        let camera = self
+            .shot
+            .as_ref()
+            .expect("已就绪的出图任务")
+            .request
+            .plan
+            .camera;
         if let Err(err) = self.render_next(document, camera) {
             self.render_failed(&err);
         }
@@ -904,21 +953,28 @@ impl Viewport {
 
     fn render_next(&mut self, document: u64, pose: Orbit) -> Result<()> {
         let trace = self.trace.as_mut().context("未准备场景")?;
-        let dim = self.shot.as_ref().map_or([self.config.width, self.config.height], |job| job.request.plan.size);
+        let dim = self
+            .shot
+            .as_ref()
+            .map_or([self.config.width, self.config.height], |job| {
+                job.request.plan.size
+            });
         let paging = self.shot.as_ref().and_then(|j| j.request.mode());
         if paging.is_some() {
-            anyhow::ensure!(self.enhancement.is_none(),"增强插件没有可交换的跨块历史");
-            if !self.session.paging() { trace.update(pose,crate::render_session::pilot_size(dim))?; }
+            anyhow::ensure!(self.enhancement.is_none(), "增强插件没有可交换的跨块历史");
+            if !self.session.paging() {
+                trace.update(pose, crate::render_session::pilot_size(dim))?;
+            }
         } else {
             if self.shot.as_ref().is_some_and(|job| job.done == 0) {
-                anyhow::ensure!(trace.core.g.view_fits(dim[0],dim[1]),"设备不支持这个画幅");
+                anyhow::ensure!(trace.core.g.view_fits(dim[0], dim[1]), "设备不支持这个画幅");
             }
             trace.update(pose, dim)?;
         }
         if let Some(pass) = self.enhancement.as_mut() {
-            pass.prepare(&self.pipelines,dim)?;
+            pass.prepare(&self.pipelines, dim)?;
         }
-        let waiting = self.enhancement.as_ref().is_some_and(|pass|pass.pending());
+        let waiting = self.enhancement.as_ref().is_some_and(|pass| pass.pending());
         if waiting && let Some(job) = self.shot.as_mut() {
             // 仅重绘已发布的版本；等待过程既不采样也不占时间预算。
             job.tick(true);
@@ -926,15 +982,24 @@ impl Viewport {
         }
         use crate::render_session::DisplayState;
         let active = self.enhancement.as_mut().filter(|_| !waiting);
-        let state = if self.enhancement_blocked { DisplayState::Failed }
-            else if waiting { DisplayState::Preparing }
-            else if active.as_ref().is_some_and(|p|p.input_only()) { DisplayState::InputProbe }
-            else { DisplayState::Ready };
+        let state = if self.enhancement_blocked {
+            DisplayState::Failed
+        } else if waiting {
+            DisplayState::Preparing
+        } else if active.as_ref().is_some_and(|p| p.input_only()) {
+            DisplayState::InputProbe
+        } else {
+            DisplayState::Ready
+        };
         if let Some(job) = self.shot.as_mut() {
             let warming = self.session.warming(&job.request);
             job.begin_tick(warming);
-            let ready = self.session.advance(&mut trace.core,&job.request,job.done,state,active)?;
-            if let Some(next) = ready { job.done = next; }
+            let ready =
+                self.session
+                    .advance(&mut trace.core, &job.request, job.done, state, active)?;
+            if let Some(next) = ready {
+                job.done = next;
+            }
             job.tick(warming);
             let Some(next) = ready else { return Ok(()) };
             let finished = job.finished();
@@ -942,35 +1007,40 @@ impl Viewport {
                 self.last_progress = None;
             }
             if finished {
-                let result = self.session.finish(&mut trace.core,job.request.id)?;
+                let result = self.session.finish(&mut trace.core, job.request.id)?;
                 self.sealed_for_display = Some(result.stamp.version);
                 let mut job = self.shot.take().expect("当前出图任务");
                 let gate = self.audit.as_mut().map(|a| a.delay());
-                let saved = self.writer.photo(document,&job,result,gate);
+                let saved = self.writer.photo(document, &job, result, gate);
                 let more = saved.is_ok() && job.advance();
                 let failed = saved.is_err();
                 let message = match saved {
-                    Ok(()) => format!("版本 {} 已封版，正在后台写入",result.stamp.version),
-                    Err(err) => format!("版本 {} 无法开始写入：{err:#}",result.stamp.version),
+                    Ok(()) => format!("版本 {} 已封版，正在后台写入", result.stamp.version),
+                    Err(err) => format!("版本 {} 无法开始写入：{err:#}", result.stamp.version),
                 };
                 if let Some(panel) = self.panel.as_mut() {
                     panel.photo.written(message, failed);
                     panel.photo.status.clear();
-                    panel.photo.progress = more.then(||job.progress());
+                    panel.photo.progress = more.then(|| job.progress());
                     panel.photo.page_progress = None;
                     panel.photo.sequence = job.sequence();
                     panel.photo.paused = false;
                 }
-                if more { self.shot = Some(job); }
+                if more {
+                    self.shot = Some(job);
+                }
                 // 终版可能没有下一份任务，不能依赖时间片末的进度通知。
                 self.window.request_redraw();
             }
         } else {
-            let provider = active.as_ref().filter(|_|state == DisplayState::Ready)
-                .and_then(|_| self.provider.as_ref().map(|p|p.label));
-            let plan = self.session.plan(&trace.core,pose,dim,provider)?;
+            let provider = active
+                .as_ref()
+                .filter(|_| state == DisplayState::Ready)
+                .and_then(|_| self.provider.as_ref().map(|p| p.label));
+            let plan = self.session.plan(&trace.core, pose, dim, provider)?;
             let request = crate::render_session::Request::interactive(plan);
-            self.session.advance(&mut trace.core,&request,0,state,active)?;
+            self.session
+                .advance(&mut trace.core, &request, 0, state, active)?;
         }
         self.samples = self.session.latest()?.stamp.accumulated;
         Ok(())
@@ -978,7 +1048,7 @@ impl Viewport {
 
     pub fn present(
         &mut self,
-        document:u64,
+        document: u64,
         world: &bevy_ecs::world::World,
         camera: &Orbit,
         sky: Option<&rayweft_view::environment::Lighting>,
@@ -1002,21 +1072,29 @@ impl Viewport {
         let color = frame.texture.create_view(&Default::default());
         let moved = self.last_camera != Some(*camera);
         let sealed = self.sealed_for_display.is_some_and(|version| {
-            self.session.latest().is_ok_and(|r| r.stamp.version == version)
+            self.session
+                .latest()
+                .is_ok_and(|r| r.stamp.version == version)
         });
         if moved {
             self.last_camera = Some(*camera);
-            if self.shot.is_none() && !sealed { self.samples = 0; }
+            if self.shot.is_none() && !sealed {
+                self.samples = 0;
+            }
         }
         let selection = self.selection_scene(*camera);
         let mut waiting_for_result = false;
         let requested = self.shot.as_ref().map(|job| job.request.id);
         if self.enabled && self.trace.is_some() {
             // 交换链只驱动交互预览。出图已经在事件循环推进，重绘时读取完整版本。
-            if self.shot.is_none() && !sealed && (moved || !self.settled())
+            if self.shot.is_none()
+                && !sealed
+                && (moved || !self.settled())
                 && let Err(err) = self.render_next(document, *camera)
             {
-                if self.enhancement.is_none() { return Err(err); }
+                if self.enhancement.is_none() {
+                    return Err(err);
+                }
                 self.render_failed(&err);
                 return Ok(false);
             }
@@ -1025,12 +1103,13 @@ impl Viewport {
             waiting_for_result = !sealed && requested.is_some_and(|task| task != result.stamp.task);
             let mut encoder = self.device.create_command_encoder(&Default::default());
             if waiting_for_result {
-                Self::clear_pending(&mut encoder,&color);
+                Self::clear_pending(&mut encoder, &color);
                 self.queue.submit([encoder.finish()]);
             } else {
-                self.presenter.draw(&self.device, &mut encoder, result, &color);
+                self.presenter
+                    .draw(&self.device, &mut encoder, result, &color);
                 if let Some(audit) = &mut self.audit {
-                    audit.submit(&self.device,&self.queue,encoder,&frame.texture,result)?;
+                    audit.submit(&self.device, &self.queue, encoder, &frame.texture, result)?;
                 } else {
                     self.queue.submit([encoder.finish()]);
                 }
@@ -1063,17 +1142,28 @@ impl Viewport {
         };
         self.sync_shot_progress();
         if let Some(panel) = &mut self.panel {
-            let shown = self.session.latest().ok().filter(|_| self.enabled && self.trace.is_some() && !waiting_for_result);
+            let shown = self
+                .session
+                .latest()
+                .ok()
+                .filter(|_| self.enabled && self.trace.is_some() && !waiting_for_result);
             panel.photo.notice = if waiting_for_result {
                 Some("等待当前任务的第一份成片")
             } else if self.writer.full() {
                 Some("前两张成片正在写入")
             } else {
-                shown.map_or(Some("光栅预览 · 非光追成片"), |r|r.state.notice())
+                shown.map_or(Some("光栅预览 · 非光追成片"), |r| {
+                    r.state.notice()
+                })
             };
-            panel.photo.displayed = shown.filter(|r| r.state == crate::render_session::DisplayState::Ready).map(|r|r.stamp);
+            panel.photo.displayed = shown
+                .filter(|r| r.state == crate::render_session::DisplayState::Ready)
+                .map(|r| r.stamp);
             panel.photo.display_only = shown.is_some_and(|r| !r.has_hdr());
-            panel.photo.ready = panel.photo.displayed.is_some() && self.shot.is_none() && !self.writer.full() && !self.enhancement.as_ref().is_some_and(|p|p.pending());
+            panel.photo.ready = panel.photo.displayed.is_some()
+                && self.shot.is_none()
+                && !self.writer.full()
+                && !self.enhancement.as_ref().is_some_and(|p| p.pending());
             panel.tools.hdr_ready = panel.photo.ready && !panel.photo.display_only;
             panel.tools.frame_args = Some((*camera, [self.config.width, self.config.height]));
             panel.paint(

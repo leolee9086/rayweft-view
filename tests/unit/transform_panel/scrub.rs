@@ -41,7 +41,9 @@ fn start(frame: &Frame, editor: &mut Editor, text: &str) -> Pos2 {
 
 fn send(editor: &mut Editor, api: &Gizmos, w: &mut World) -> anyhow::Result<()> {
     match editor.pending.take().expect("应当发出手势") {
-        Action::StartDrag(ids, name, pivot, mode) => api.begin_with_pivot(w, ids, name, false, pivot, mode),
+        Action::StartDrag(ids, name, pivot, mode) => {
+            api.begin_with_pivot(w, ids, name, false, pivot, mode)
+        }
         Action::Drag(raw, end) => api.sample(w, None, Some(raw), end, |_, _| Ok(())),
         _ => panic!("数值拖动不能绕开手柄事务"),
     }
@@ -59,7 +61,10 @@ fn follow_selection_center(
     let point = |w: &World, id| w.get::<Node>(id).unwrap().global.w_axis.truncate();
     let before = [1.5, 0.5, 0.];
     let after = [2.5, 0.5, 0.];
-    editor.set_center(Transforms.selection_center_handles(w, &editor.marked), PivotMode::SelectionCenter);
+    editor.set_center(
+        Transforms.selection_center_handles(w, &editor.marked),
+        PivotMode::SelectionCenter,
+    );
     assert_eq!(editor.pivot, before);
     let start_x = start(frame, editor, "↔ X");
     send(editor, api, w)?;

@@ -17,8 +17,14 @@ pub struct Frame {
     pub aspect_ratio: f32,
 }
 
-fn serialize_near<S: serde::Serializer>(clip: &crate::clipping::ClipVolume, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_f32(clip.projection_near().ok_or_else(|| serde::ser::Error::custom("该裁剪框无法表示为相机近面"))?)
+fn serialize_near<S: serde::Serializer>(
+    clip: &crate::clipping::ClipVolume,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_f32(
+        clip.projection_near()
+            .ok_or_else(|| serde::ser::Error::custom("该裁剪框无法表示为相机近面"))?,
+    )
 }
 
 impl Frame {
@@ -43,11 +49,13 @@ impl Frame {
 
     /// 只继承当前模型的导航尺度。不得从 yaw/pitch 重建带滚转的镜头。
     pub fn restore(self, base: Orbit) -> Result<Orbit> {
-        base.with_vertical_fov(self.vertical_fov)?.with_clip(self.clip).with_pose(
-            self.eye.into(),
-            Quat::from_array(self.orientation),
-            self.orbit_distance,
-        )
+        base.with_vertical_fov(self.vertical_fov)?
+            .with_clip(self.clip)
+            .with_pose(
+                self.eye.into(),
+                Quat::from_array(self.orientation),
+                self.orbit_distance,
+            )
     }
 
     pub(crate) fn matrix(self) -> Mat4 {

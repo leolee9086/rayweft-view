@@ -27,11 +27,16 @@ pub(crate) struct CameraOptions {
 impl CameraOptions {
     pub fn resolve(&self, views: &Views, min: Vec3, max: Vec3, aspect: f32) -> Result<Orbit> {
         let fit = Orbit::fit(min, max, aspect);
-        let mut camera = views.initial(fit, self.shot)?
-            .with_lens(self.vertical_fov, self.focal_mm, self.near_clip)?;
+        let mut camera = views.initial(fit, self.shot)?.with_lens(
+            self.vertical_fov,
+            self.focal_mm,
+            self.near_clip,
+        )?;
         // 仅无文档相机、也未指定世界位置时，视角变化才随模型重新取景。
         if self.vertical_fov.or(self.focal_mm).is_some()
-            && self.shot.is_none() && views.active().is_none() && self.eye.is_none()
+            && self.shot.is_none()
+            && views.active().is_none()
+            && self.eye.is_none()
         {
             camera = camera.refit(min, max, aspect);
         }
@@ -46,13 +51,17 @@ impl CameraOptions {
         record["eye"] = json!(camera.eye().to_array());
         record["orientation"] = json!(camera.rotation().to_array());
         record["orbit_distance"] = json!(camera.distance());
-        record["target"] = json!(self.target.unwrap_or_else(||
-            (camera.eye() - camera.rotation() * Vec3::Z * camera.distance()).to_array()));
+        record["target"] = json!(self.target.unwrap_or_else(|| {
+            (camera.eye() - camera.rotation() * Vec3::Z * camera.distance()).to_array()
+        }));
     }
 }
 
 /// 两种 CLI 都能原样粘贴视口复制的命令。禁止非有限浮点被 JSON 转成 null 后悄悄继承。
-pub(crate) fn camera_arg(key: &str, mut take: impl FnMut() -> Result<String>) -> Result<Option<Value>> {
+pub(crate) fn camera_arg(
+    key: &str,
+    mut take: impl FnMut() -> Result<String>,
+) -> Result<Option<Value>> {
     let mut number = || -> Result<f32> {
         let x = take()?.parse::<f32>()?;
         ensure!(x.is_finite(), "{key} 必须是有限数");

@@ -1,6 +1,8 @@
 //! 离屏任务宿主。模型和写入根目录由启动者指定，不让 MCP 客户端任意选择文件系统路径。
 //! 默认输出与视口共用成片会话；显式路径统计只产生诊断数据，不输出视觉成片。
-use crate::render_session::{DisplayState, Paging, pilot_size, RenderSession, Request as RenderRequest};
+use crate::render_session::{
+    DisplayState, Paging, RenderSession, Request as RenderRequest, pilot_size,
+};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, PreparedPlugin};
 use cordis_commands::{CommandPlugin, Commands, Output, Source};
@@ -160,22 +162,41 @@ impl RenderWait {
     }
 }
 impl Request {
-    fn camera(&self, views: &rayweft_view::camera::Views, min: glam::Vec3, max: glam::Vec3) -> Result<Orbit> {
+    fn camera(
+        &self,
+        views: &rayweft_view::camera::Views,
+        min: glam::Vec3,
+        max: glam::Vec3,
+    ) -> Result<Orbit> {
         let aspect = self.width as f32 / self.height as f32;
         self.view.resolve(views, min, max, aspect)
     }
 
     fn validate_product(&self, enhanced: bool) -> Result<()> {
-        ensure!(!self.sample_stats || !self.display_only, "原始样本统计与显示成片不能合并请求");
-        let paged = self.tile.is_some() || crate::render_session::needs_tiles([self.width,self.height]);
+        ensure!(
+            !self.sample_stats || !self.display_only,
+            "原始样本统计与显示成片不能合并请求"
+        );
+        let paged =
+            self.tile.is_some() || crate::render_session::needs_tiles([self.width, self.height]);
         if !self.sample_stats {
-            ensure!(!enhanced || !paged, "当前增强插件没有可交换的跨块历史，不能静默改用原生重建");
-            ensure!(self.cache_pilot == 0 && self.halo == 0 && self.compare_tile.is_none() && !self.verify_order,
-                "先导帧数、保护带与原始分块验证开关仅适用于 --sample-stats");
+            ensure!(
+                !enhanced || !paged,
+                "当前增强插件没有可交换的跨块历史，不能静默改用原生重建"
+            );
+            ensure!(
+                self.cache_pilot == 0
+                    && self.halo == 0
+                    && self.compare_tile.is_none()
+                    && !self.verify_order,
+                "先导帧数、保护带与原始分块验证开关仅适用于 --sample-stats"
+            );
             ensure!(!paged || !self.signals, "分页成片尚不提供诊断分量");
         }
-        ensure!(!enhanced || self.display_only || self.sample_stats,
-            "增强只提供显示成片，请指定 --display-only，不能把显示图当作 HDR");
+        ensure!(
+            !enhanced || self.display_only || self.sample_stats,
+            "增强只提供显示成片，请指定 --display-only，不能把显示图当作 HDR"
+        );
         Ok(())
     }
 
@@ -267,8 +288,10 @@ impl Host {
         let provider = self.provider.as_ref().filter(|p| p.start_enabled);
         r.validate_product(provider.is_some())?;
         let cap = r.frame_limit()?;
-        let full = [r.width,r.height];
-        let paging = if r.sample_stats { None } else {
+        let full = [r.width, r.height];
+        let paging = if r.sample_stats {
+            None
+        } else {
             Paging::select(full, r.tile, r.reverse_tiles, cap, r.budget_ms.is_some())
                 .map(Paging::headless)
         };
@@ -345,8 +368,16 @@ impl Host {
         let camera = r.camera(document.views(), min, max)?;
         let mut native = document.native_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
-        let size = if r.sample_stats { r.tile.map_or(full,|t|[t,t]) } else { full };
-        let initial_size = if paging.is_some() { pilot_size(full) } else { size };
+        let size = if r.sample_stats {
+            r.tile.map_or(full, |t| [t, t])
+        } else {
+            full
+        };
+        let initial_size = if paging.is_some() {
+            pilot_size(full)
+        } else {
+            size
+        };
         clock.mark("camera_materials");
         let previous = self
             .gpu
@@ -405,9 +436,11 @@ impl Host {
         let scene_details = core.load_timings().to_vec();
         clock.mark("scene_build_sync");
         // 先完成整个目录，再一次发布；取消、编码失败时 TempDir 自动清理。
-        let stage = tempfile::Builder::new().prefix(".render-").tempdir_in(&self.root)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".render-")
+            .tempdir_in(&self.root)?;
         let dir = stage.path();
-        if let Some(t) = r.tile.filter(|_|r.sample_stats) {
+        if let Some(t) = r.tile.filter(|_| r.sample_stats) {
             core.path_film = true;
             let d = core.g.device.clone();
             ensure!(
@@ -586,7 +619,8 @@ impl Host {
             } else {
                 let task = task.as_ref().context("缺少成片请求")?;
                 let warming = session.warming(task);
-                let ready = session.advance(core, task, frames, DisplayState::Ready, pass.as_mut())?;
+                let ready =
+                    session.advance(core, task, frames, DisplayState::Ready, pass.as_mut())?;
                 if warming {
                     pilot_frames += 1;
                     if !session.warming(task) {
@@ -646,7 +680,11 @@ impl Host {
         }
         let mut record = json!({"name":r.name,"path":destination,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats {Some("native-path-mean-before-reconstruction")} else if r.display_only {None} else {Some("live-reconstructed-before-exposure")},"signals":r.signals});
         r.view.record(camera, &mut record);
-        record["product"] = json!(if r.sample_stats { "raw-path-statistics" } else { "render-result" });
+        record["product"] = json!(if r.sample_stats {
+            "raw-path-statistics"
+        } else {
+            "render-result"
+        });
         if let Some(published) = result {
             record["result"] = published.metadata();
         }
@@ -677,7 +715,10 @@ impl Host {
 }
 /// 仅无头任务需要等待。窗口用同一个插件的重绘通知，不阻塞事件循环。
 fn prepare_pass(
-    provider: &DeviceProvider, gpu: &Gpu, size: [u32;2], stop: &std::sync::atomic::AtomicBool,
+    provider: &DeviceProvider,
+    gpu: &Gpu,
+    size: [u32; 2],
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Box<dyn rayweft_render_device_api::FramePass>> {
     let mut pass = (provider.create)();
     ensure!(!pass.input_only(), "增强输入探针不会输出成片");
@@ -690,18 +731,29 @@ fn prepare_pass(
             anyhow::bail!("已取消");
         }
         pass.prepare(&pipelines, size)?;
-        if !pass.pending() { return Ok(pass); }
+        if !pass.pending() {
+            return Ok(pass);
+        }
         if !pass.completed() {
             std::thread::park_timeout(std::time::Duration::from_millis(100));
         }
     }
 }
 
-fn publish_directory(stage:&tempfile::TempDir, dst:&Path, stop:&std::sync::atomic::AtomicBool) -> Result<()> {
+fn publish_directory(
+    stage: &tempfile::TempDir,
+    dst: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
     ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
     ensure!(!dst.try_exists()?, "任务名已使用");
-    std::fs::rename(stage.path(), dst)
-        .with_context(|| format!("发布成片目录 {} → {}", stage.path().display(), dst.display()))?;
+    std::fs::rename(stage.path(), dst).with_context(|| {
+        format!(
+            "发布成片目录 {} → {}",
+            stage.path().display(),
+            dst.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -712,7 +764,14 @@ impl Drop for Cancel {
     }
 }
 fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> {
-    crate::model_io::register(ctx, bus, &host.importer, &host.input, &host.root, &host.gate)?;
+    crate::model_io::register(
+        ctx,
+        bus,
+        &host.importer,
+        &host.input,
+        &host.root,
+        &host.gate,
+    )?;
     let host = host.clone();
     bus.register(
         ctx,

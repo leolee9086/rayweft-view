@@ -48,13 +48,17 @@ fn shared_mesh_nearest_and_move() -> anyhow::Result<()> {
     assert!(hit.position.abs_diff_eq(Vec3::NEG_Z * 2., 1e-5));
     assert!(hit.normal.abs_diff_eq(Vec3::Z, 1e-5));
     let clipped = cam.with_near_clip(3.)?;
-    let hit = Picking.pixel(&mut w, clipped, [800, 600], [400., 300.])?.unwrap();
+    let hit = Picking
+        .pixel(&mut w, clipped, [800, 600], [400., 300.])?
+        .unwrap();
     assert_eq!(hit.entity, far);
     assert!((hit.distance - 4.).abs() < 1e-5);
     // x/z = 0.1 时前片距眼点 2.009975 米，但前向深度仍为 2 米。球形裁切会选错。
     let dir = Vec3::new(0.1, 0., -1.);
     assert_eq!(Picking.ray(&mut w, cam.eye(), dir).unwrap().entity, near);
-    let hit = Picking.camera_ray(&mut w, cam.with_near_clip(2.005)?, dir).unwrap();
+    let hit = Picking
+        .camera_ray(&mut w, cam.with_near_clip(2.005)?, dir)
+        .unwrap();
     assert_eq!(hit.entity, far);
     assert!(hit.position.abs_diff_eq(dir * 4., 1e-5));
     assert!((hit.distance - 4. * dir.length()).abs() < 1e-5);
@@ -63,12 +67,18 @@ fn shared_mesh_nearest_and_move() -> anyhow::Result<()> {
     assert_eq!(back.entity, near);
     // 同一源网格两个实例：对前片筛选，后片仍可点选；反向上界也必须参与。
     use crate::clipping::{ClipVolume, Filter, Placed, Visibility};
-    let only = |id| Filter { include: Some([id].into()), ..Default::default() };
+    let only = |id| Filter {
+        include: Some([id].into()),
+        ..Default::default()
+    };
     let cut = Placed::new(ClipVolume::behind(3.), Mat4::IDENTITY, only(near))?;
     w.insert_resource(Visibility::new(vec![cut.clone()]));
     assert_eq!(center(&mut w).entity, far);
     let cap = ClipVolume::new([None, None, Some(-3.)], [None; 3])?;
-    w.insert_resource(Visibility::new(vec![cut, Placed::new(cap, Mat4::IDENTITY, only(far))?]));
+    w.insert_resource(Visibility::new(vec![
+        cut,
+        Placed::new(cap, Mat4::IDENTITY, only(far))?,
+    ]));
     assert!(Picking.camera_ray(&mut w, cam, Vec3::NEG_Z).is_none());
     w.remove_resource::<Visibility>();
     assert_eq!(center(&mut w).entity, near);

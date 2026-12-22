@@ -104,7 +104,13 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     let mut w = bevy_ecs::world::World::new();
     let [a, b] = [-1., 1.].map(|x| {
         let m = glam::Mat4::from_translation(Vec3::X * x);
-        w.spawn(Node { parent: None, local: m, global: m, source_index: 0 }).id()
+        w.spawn(Node {
+            parent: None,
+            local: m,
+            global: m,
+            source_index: 0,
+        })
+        .id()
     });
     let mut e = Editor::default();
     e.focus_entity(Transforms.transform_row(&w, a));
@@ -128,7 +134,11 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
         time.set(time.get() + 0.3);
         let mut redraw = false;
         let out = panel.run_ui(
-            egui::RawInput { events, time: Some(time.get()), ..Default::default() },
+            egui::RawInput {
+                events,
+                time: Some(time.get()),
+                ..Default::default()
+            },
             |ui| {
                 redraw |= e.show(ui, |marked| {
                     reads.set(reads.get() + 1);
@@ -140,7 +150,10 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
         (out, redraw)
     };
     let button = |pos, pressed| Event::PointerButton {
-        pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Default::default(),
     };
     let click = |e: &mut Editor, label: &str| {
         let pos = label_center(&draw(e, vec![]).0, label);
@@ -169,8 +182,10 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     assert!(!draw(&mut e, vec![]).1);
     paint(&mut e);
     assert!(e.begin_handle(f.center));
-    assert!(matches!(e.pending.take(), Some(Action::StartDrag(ids, _, Some(p), super::super::PivotMode::Fixed))
-        if ids.len() == 2 && p == [0.; 3]));
+    assert!(
+        matches!(e.pending.take(), Some(Action::StartDrag(ids, _, Some(p), super::super::PivotMode::Fixed))
+        if ids.len() == 2 && p == [0.; 3])
+    );
     e.abort_input();
 
     paint(&mut e);
@@ -180,14 +195,21 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     draw(&mut e, vec![Event::PointerMoved(pos), button(pos, true)]);
     let end = pos + Vec2::new(40., 0.);
     draw(&mut e, vec![Event::PointerMoved(end)]);
-    assert!(matches!(e.pending.take(), Some(Action::StartDrag(ids, name, Some(p), super::super::PivotMode::Fixed))
-        if ids.len() == 2 && name == "rotate_z" && p == [0.; 3]));
+    assert!(
+        matches!(e.pending.take(), Some(Action::StartDrag(ids, name, Some(p), super::super::PivotMode::Fixed))
+        if ids.len() == 2 && name == "rotate_z" && p == [0.; 3])
+    );
     draw(&mut e, vec![button(end, false)]);
-    assert!(matches!(e.pending.take(), Some(Action::Drag(_, Some(true)))));
+    assert!(matches!(
+        e.pending.take(),
+        Some(Action::Drag(_, Some(true)))
+    ));
     e.turn[2] = 90.;
     assert!(click(&mut e, "应用世界增量"));
-    assert!(matches!(e.pending.take(), Some(Action::World(ids, edit, super::super::PivotMode::Fixed))
-        if ids.len() == 2 && edit.pivot == Some([0.; 3]) && edit.rotate_deg == Some([0., 0., 90.])));
+    assert!(
+        matches!(e.pending.take(), Some(Action::World(ids, edit, super::super::PivotMode::Fixed))
+        if ids.len() == 2 && edit.pivot == Some([0.; 3]) && edit.rotate_deg == Some([0., 0., 90.]))
+    );
     assert_eq!(reads.get(), 2);
     assert!(click(&mut e, "跟随选集中心"));
     assert_eq!(reads.get(), 3);
@@ -199,13 +221,23 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     assert_eq!(e.pivot, [0.; 3]);
     assert_eq!(reads.get(), 5);
     assert!(click(&mut e, "应用世界增量"));
-    assert!(matches!(e.pending.take(), Some(Action::World(_, edit, super::super::PivotMode::SelectionCenter))
-        if edit.pivot.is_none()));
+    assert!(
+        matches!(e.pending.take(), Some(Action::World(_, edit, super::super::PivotMode::SelectionCenter))
+        if edit.pivot.is_none())
+    );
     // 新手势不能把显示坐标作为显式 pivot 发回执行器。
     assert!(click(&mut e, "移动"));
     paint(&mut e);
     assert!(e.begin_handle(f.center));
-    assert!(matches!(e.pending.take(), Some(Action::StartDrag(_, _, None, super::super::PivotMode::SelectionCenter))));
+    assert!(matches!(
+        e.pending.take(),
+        Some(Action::StartDrag(
+            _,
+            _,
+            None,
+            super::super::PivotMode::SelectionCenter
+        ))
+    ));
     e.abort_input();
     assert!(click(&mut e, "跟随选集中心"));
     assert_eq!(e.pivot, [0.; 3]);

@@ -231,7 +231,9 @@ impl FramePass for Pass {
             .load(Ordering::Acquire)
             .then_some("首次启用：下载并校验模型（约 180 MiB）")
     }
-    fn input_only(&self) -> bool { self.probe }
+    fn input_only(&self) -> bool {
+        self.probe
+    }
     fn pending(&self) -> bool {
         self.preparing.is_some()
     }

@@ -21,8 +21,11 @@ fn play(w: &mut World, redo: bool) -> Result<SceneChange> {
 fn creation_reuses_handle_and_orders_pose_parent_and_navigation() -> Result<()> {
     let mut w = World::new();
     let parent = w.spawn(root()).id();
-    let start = crate::camera::Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.)
-        .with_pose(Vec3::ZERO, glam::Quat::IDENTITY, 2.)?;
+    let start = crate::camera::Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.).with_pose(
+        Vec3::ZERO,
+        glam::Quat::IDENTITY,
+        2.,
+    )?;
     Transforms.attach_camera(&mut w, start);
     let camera = super::super::active_camera(&w).unwrap();
     let move_camera = |w: &mut World, x| -> Result<bool> {

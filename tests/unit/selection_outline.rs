@@ -218,7 +218,11 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
     let mut meshes = [mesh];
     let section = |x, filter| -> anyhow::Result<_> {
         let shape = ClipVolume::new([Some(x), None, None], [None; 3])?;
-        Ok(Visibility::new(vec![Placed::new(shape, Mat4::IDENTITY, filter)?]))
+        Ok(Visibility::new(vec![Placed::new(
+            shape,
+            Mat4::IDENTITY,
+            filter,
+        )?]))
     };
     let fixed = section(0., Filter::default())?;
     let single = ids[50_200];
@@ -274,7 +278,8 @@ fn outline_gpu_cost() -> anyhow::Result<()> {
                     }
                     _ => None,
                 };
-                meshes[0].sync_visibility(d, q, &preview, vis, |id| outline.visibility_changed(id))?;
+                meshes[0]
+                    .sync_visibility(d, q, &preview, vis, |id| outline.visibility_changed(id))?;
                 outline.sync(1, &Trees, &mut world, std::iter::once(root_id), &meshes);
                 let mut encoder = d.create_command_encoder(&Default::default());
                 outline.draw(

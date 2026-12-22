@@ -64,8 +64,14 @@ impl Document {
             m.image = m.image.map(image).transpose()?;
             native.push((material(i)?, m));
         }
-        let mut originals=src.world.remove_resource::<crate::materials::Originals>().unwrap_or_default();
-        let originals=std::mem::take(&mut originals.0).into_iter().map(|(id,r)|Ok((material(id)?,r))).collect::<Result<Vec<_>>>()?;
+        let mut originals = src
+            .world
+            .remove_resource::<crate::materials::Originals>()
+            .unwrap_or_default();
+        let originals = std::mem::take(&mut originals.0)
+            .into_iter()
+            .map(|(id, r)| Ok((material(id)?, r)))
+            .collect::<Result<Vec<_>>>()?;
         let mut contents = src.world.remove_resource::<Contents>();
         if let Some(c) = &mut contents {
             for (i, _, _) in &mut c.items {
@@ -104,6 +110,7 @@ impl Document {
                 .all(|(_, n, _, _)| n.parent.is_none_or(|e| indices.contains_key(&e))),
             "追加的模型缺少父节点"
         );
+        let clips = crate::transforms::clips::records(&mut src.world, &indices)?;
         // 先收回源世界持有的所有 Arc，再按唯一网格改写一次。正常导入无需复制顶点数组。
         let mut unique = HashMap::new();
         let mut parts = HashMap::new();
@@ -125,6 +132,10 @@ impl Document {
             .into_keys()
             .map(|id| (id, world.spawn_empty().id()))
             .collect();
+        let mut added = Vec::new();
+        if !clips.is_empty() {
+            added.extend(nodes.iter().map(|(id, ..)| ids[id]));
+        }
         for (id, mut n, label, mesh) in nodes {
             n.parent = n.parent.map(|p| ids[&p]);
             let mut e = world.entity_mut(ids[&id]);
@@ -136,8 +147,17 @@ impl Document {
                 e.insert(mesh);
             }
         }
+        if let Err(err) = crate::transforms::clips::restore(world, clips, &added) {
+            for id in added {
+                world.despawn(id);
+            }
+            return Err(err);
+        }
         world.insert_resource(MaterialCount(end));
-        world.get_resource_or_init::<crate::materials::Originals>().0.extend(originals);
+        world
+            .get_resource_or_init::<crate::materials::Originals>()
+            .0
+            .extend(originals);
         world
             .get_resource_or_init::<Names>()
             .0

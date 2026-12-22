@@ -168,8 +168,10 @@ impl App {
             });
         let prompt = if busy { None } else { self.prompt() };
         // 快速连拖时首个模型可能刚被安装，主窗口尚未来得及构建交互层。
-        if !self.imports.items.is_empty() && self.active.is_some()
-            && let Some(view) = &mut self.view && view.panel.is_none()
+        if !self.imports.items.is_empty()
+            && self.active.is_some()
+            && let Some(view) = &mut self.view
+            && view.panel.is_none()
         {
             view.toggle_panel(true);
             if let Some(panel) = &mut view.panel {

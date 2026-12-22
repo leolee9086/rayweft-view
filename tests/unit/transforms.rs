@@ -149,7 +149,10 @@ fn selection_center_motion_cost() -> Result<()> {
             frames[mode].sort_unstable();
             println!(
                 "roots={count} follow={} setup_us={} frame_us={} p95_us={} readback_us={}",
-                mode == 1, setup[mode][3], frames[mode][60], frames[mode][113],
+                mode == 1,
+                setup[mode][3],
+                frames[mode][60],
+                frames[mode][113],
                 if mode == 1 { readback[3] } else { 0 },
             );
         }
@@ -447,7 +450,10 @@ fn selection_roots_share_paths_without_leaking_across_edits() -> Result<()> {
         Ok(())
     };
     Transforms.world_batch(&mut w, &mixed, Mat4::from_translation(Vec3::Y), sync)?;
-    assert_eq!(w.get::<Node>(leaf).unwrap().global.w_axis.truncate(), Vec3::Y);
+    assert_eq!(
+        w.get::<Node>(leaf).unwrap().global.w_axis.truncate(),
+        Vec3::Y
+    );
     assert_eq!(w.get::<Node>(leaf).unwrap().local, Mat4::IDENTITY);
     Transforms.undo(&mut w)?;
     assert_eq!(w.get::<Node>(leaf).unwrap().global, Mat4::IDENTITY);
@@ -465,9 +471,13 @@ fn covered_cycles_and_missing_ancestors_abort_before_publish() -> Result<()> {
         assert!(Transforms.selection_center(w, ids).is_err());
         assert!(Transforms.begin_centered(w, ids).is_err());
         assert!(Transforms.editing_idle(w));
-        assert!(Transforms.world_batch(w, ids, Mat4::IDENTITY, |_, _| -> Result<()> {
-            panic!("异常层级不能发布到渲染器")
-        }).is_err());
+        assert!(
+            Transforms
+                .world_batch(w, ids, Mat4::IDENTITY, |_, _| -> Result<()> {
+                    panic!("异常层级不能发布到渲染器")
+                })
+                .is_err()
+        );
     };
     w.get_mut::<Node>(a).unwrap().parent = Some(b);
     reject(&mut w, &[ok, a, b, leaf]);
@@ -484,10 +494,15 @@ fn covered_cycles_and_missing_ancestors_abort_before_publish() -> Result<()> {
 #[test]
 fn center_handles_extremes_and_rejects_invalid_selection() -> Result<()> {
     let mut w = World::new();
-    let a = w.spawn(node(None, Mat4::from_translation(Vec3::splat(f32::MAX)))).id();
-    let b = w.spawn(node(None, Mat4::from_translation(Vec3::new(
-        f32::MAX, -f32::MAX, 0.,
-    )))).id();
+    let a = w
+        .spawn(node(None, Mat4::from_translation(Vec3::splat(f32::MAX))))
+        .id();
+    let b = w
+        .spawn(node(
+            None,
+            Mat4::from_translation(Vec3::new(f32::MAX, -f32::MAX, 0.)),
+        ))
+        .id();
     assert_eq!(
         Transforms.selection_center(&w, &[a, b])?,
         [f32::MAX, 0., f32::MAX / 2.]
@@ -501,21 +516,36 @@ fn center_handles_extremes_and_rejects_invalid_selection() -> Result<()> {
     assert!(Transforms.selection_center(&w, &[a]).is_err());
     w.despawn(b);
     assert!(Transforms.selection_center(&w, &[a]).is_err());
-    assert!(Transforms.selection_center_handles(&w, [b.to_bits().to_string()]).is_err());
+    assert!(
+        Transforms
+            .selection_center_handles(&w, [b.to_bits().to_string()])
+            .is_err()
+    );
     Ok(())
 }
 
 #[test]
 fn centered_world_edit_samples_again_after_translation() -> Result<()> {
     let mut w = World::new();
-    let [a, b] = [1., 5.].map(|x| w.spawn(node(None, Mat4::from_translation(Vec3::X * x))).id());
-    let child = w.spawn(node(Some(a), Mat4::from_translation(Vec3::Y * 9.))).id();
+    let [a, b] = [1., 5.].map(|x| {
+        w.spawn(node(None, Mat4::from_translation(Vec3::X * x)))
+            .id()
+    });
+    let child = w
+        .spawn(node(Some(a), Mat4::from_translation(Vec3::Y * 9.)))
+        .id();
     w.get_mut::<Node>(child).unwrap().global = Mat4::from_translation(Vec3::new(1., 9., 0.));
     let ids = [child, b, a, b];
     let center = PivotMode::SelectionCenter;
     let sync = |_: &World, changed: &[Entity]| Ok(changed.len());
-    let shift = WorldEdit { translation: Some([2., 3., 0.]), ..Default::default() };
-    let turn = WorldEdit { rotate_deg: Some([0., 0., 90.]), ..Default::default() };
+    let shift = WorldEdit {
+        translation: Some([2., 3., 0.]),
+        ..Default::default()
+    };
+    let turn = WorldEdit {
+        rotate_deg: Some([0., 0., 90.]),
+        ..Default::default()
+    };
     assert_eq!(Transforms.world_edit(&mut w, &ids, shift, center, sync)?, 3);
     let pivot = Transforms.selection_center(&w, &ids)?;
     assert_eq!(pivot, [5., 3., 0.]);
@@ -525,10 +555,24 @@ fn centered_world_edit_samples_again_after_translation() -> Result<()> {
     assert!(pos(&w, child).abs_diff_eq(Vec3::new(-4., 1., 0.), 1e-5));
     assert!(pos(&w, b).abs_diff_eq(Vec3::new(5., 5., 0.), 1e-5));
     Transforms.undo(&mut w)?;
-    let conflict = WorldEdit { pivot: Some([0.; 3]), ..turn };
-    assert!(Transforms.world_edit(&mut w, &ids, conflict, center, sync).is_err());
-    let invalid = WorldEdit { scale_by: Some([0.; 3]), ..turn };
-    assert!(Transforms.world_edit(&mut w, &ids, invalid, center, sync).is_err());
+    let conflict = WorldEdit {
+        pivot: Some([0.; 3]),
+        ..turn
+    };
+    assert!(
+        Transforms
+            .world_edit(&mut w, &ids, conflict, center, sync)
+            .is_err()
+    );
+    let invalid = WorldEdit {
+        scale_by: Some([0.; 3]),
+        ..turn
+    };
+    assert!(
+        Transforms
+            .world_edit(&mut w, &ids, invalid, center, sync)
+            .is_err()
+    );
     assert_eq!(pos(&w, a), Vec3::new(3., 3., 0.));
     Transforms.redo(&mut w)?;
     assert!(pos(&w, b).abs_diff_eq(Vec3::new(5., 5., 0.), 1e-5));

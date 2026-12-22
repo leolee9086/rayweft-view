@@ -2,10 +2,7 @@
 use crate::{
     camera::Orbit,
     clipping::{Interval, Visibility},
-    scene::{
-        Geometry, Node,
-        bounds::Bounds,
-    },
+    scene::{Geometry, Node, bounds::Bounds},
 };
 use bevy_ecs::prelude::{Entity, World};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
@@ -84,12 +81,20 @@ impl Picking {
                 let inv = n.global.inverse();
                 let o = inv.transform_point3(origin);
                 let d = inv.transform_vector3(dir);
-                let mut range = Interval { start: min, end: best };
+                let mut range = Interval {
+                    start: min,
+                    end: best,
+                };
                 if let Some(vis) = &visibility {
-                    let Some(clipped) = vis.interval(entity, origin, dir, range) else { continue };
+                    let Some(clipped) = vis.interval(entity, origin, dir, range) else {
+                        continue;
+                    };
                     range = clipped;
                 }
-                if bounds.get(g).is_none_or(|b| range.intersect_box(b.min, b.max, o, d).is_none()) {
+                if bounds
+                    .get(g)
+                    .is_none_or(|b| range.intersect_box(b.min, b.max, o, d).is_none())
+                {
                     continue;
                 }
                 for p in g.0.iter() {

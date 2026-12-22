@@ -351,12 +351,27 @@ impl ShotProbe {
     }
 
     pub fn presented(&mut self, view: &Viewport) -> Result<()> {
-        let Some(probe) = &mut self.progress else { return Ok(()) };
-        let Some(since) = probe.pending.take() else { return Ok(()) };
-        let shown = view.panel.as_ref().context("缺少进度面板")?.photo.page_progress;
-        ensure!(shown == view.session.page_progress(), "窗口进度滞后于时间片末次提交");
+        let Some(probe) = &mut self.progress else {
+            return Ok(());
+        };
+        let Some(since) = probe.pending.take() else {
+            return Ok(());
+        };
+        let shown = view
+            .panel
+            .as_ref()
+            .context("缺少进度面板")?
+            .photo
+            .page_progress;
+        ensure!(
+            shown == view.session.page_progress(),
+            "窗口进度滞后于时间片末次提交"
+        );
         // 若先等到完整版本，此次更新已被成片取代，不算一次分块读数。
-        if matches!(shown, Some(crate::render_session::PageProgress::Rendering { .. })) {
+        if matches!(
+            shown,
+            Some(crate::render_session::PageProgress::Rendering { .. })
+        ) {
             probe.waits.push(since.elapsed());
         }
         Ok(())

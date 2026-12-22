@@ -80,7 +80,9 @@ fn document_camera_and_overrides() -> Result<()> {
     let legacy = job("old --vertical-fov 30")?.camera(&views, min, max)?;
     assert!(legacy == fit.with_vertical_fov(30.)?.refit(min, max, 16. / 9.));
     assert!(job("clip --near-clip 0.1")?.camera(&views, min, max)? == fit.with_near_clip(0.1)?);
-    let shot = fit.with_pose(glam::Vec3::Y, glam::Quat::from_rotation_z(0.7), 2.)?.with_near_clip(1.85)?;
+    let shot = fit
+        .with_pose(glam::Vec3::Y, glam::Quat::from_rotation_z(0.7), 2.)?
+        .with_near_clip(1.85)?;
     views.remember(shot, 1.5)?;
     views.set_active(legacy, 1.5)?;
     let resolve = |s: &str| job(s)?.camera(&views, min, max);
@@ -111,7 +113,13 @@ fn document_camera_and_overrides() -> Result<()> {
 fn camera_fields_are_strict_and_flat_in_mcp() -> Result<()> {
     let schema = serde_json::to_value(schemars::schema_for!(Request))?;
     let mut j = json!({"name":"shot", "width":320, "height":200, "near_clip":0.015});
-    for key in ["near_clip", "vertical_fov", "focal_mm", "orientation", "shot"] {
+    for key in [
+        "near_clip",
+        "vertical_fov",
+        "focal_mm",
+        "orientation",
+        "shot",
+    ] {
         assert!(schema["properties"].get(key).is_some(), "MCP 缺少 {key}");
     }
     let r = serde_json::from_value::<Request>(j.clone())?;
@@ -121,8 +129,19 @@ fn camera_fields_are_strict_and_flat_in_mcp() -> Result<()> {
     for flag in ["near-clip", "vertical-fov", "focal-mm", "orbit-distance"] {
         for bad in ["NaN", "inf", "-inf", "1e120"] {
             let args = format!("--{flag} {bad}");
-            assert!(parse_job("bad".split_whitespace().chain(args.split_whitespace()).map(str::to_owned)).is_err());
-            assert!(crate::export::PreviewOptions::parse(args.split_whitespace().map(Into::into)).is_err());
+            assert!(
+                parse_job(
+                    "bad"
+                        .split_whitespace()
+                        .chain(args.split_whitespace())
+                        .map(str::to_owned)
+                )
+                .is_err()
+            );
+            assert!(
+                crate::export::PreviewOptions::parse(args.split_whitespace().map(Into::into))
+                    .is_err()
+            );
         }
     }
     Ok(())
@@ -133,12 +152,32 @@ fn visual_and_raw_are_distinct_contracts() -> Result<()> {
     let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
     assert!(job("normal")?.validate_product(false).is_ok());
     assert!(job("enhanced")?.validate_product(true).is_err());
-    assert!(job("enhanced --display-only")?.validate_product(true).is_ok());
-    assert!(job("raw --sample-stats --display-only")?.validate_product(false).is_err());
+    assert!(
+        job("enhanced --display-only")?
+            .validate_product(true)
+            .is_ok()
+    );
+    assert!(
+        job("raw --sample-stats --display-only")?
+            .validate_product(false)
+            .is_err()
+    );
     assert!(job("large --tile 511")?.validate_product(false).is_ok());
-    assert!(job("large --tile 511 --display-only")?.validate_product(true).is_err());
-    assert!(job("large --tile 511 --halo 16")?.validate_product(false).is_err());
-    assert!(job("raw --tile 511 --sample-stats")?.validate_product(false).is_ok());
+    assert!(
+        job("large --tile 511 --display-only")?
+            .validate_product(true)
+            .is_err()
+    );
+    assert!(
+        job("large --tile 511 --halo 16")?
+            .validate_product(false)
+            .is_err()
+    );
+    assert!(
+        job("raw --tile 511 --sample-stats")?
+            .validate_product(false)
+            .is_ok()
+    );
     Ok(())
 }
 

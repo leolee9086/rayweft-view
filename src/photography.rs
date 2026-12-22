@@ -1,11 +1,14 @@
 //! 摄像出图：只调度额外的采样工作并分发已发布的成片。
 mod writer;
-pub(crate) use writer::{Receipt,Writer};
-use crate::render_session::{RenderResult,RenderSession,Request,Stamp};
+use crate::render_session::{RenderResult, RenderSession, Request, Stamp};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
-use rayweft_view::{camera::{Orbit, Views}, transforms::CameraEdit};
+use rayweft_view::{
+    camera::{Orbit, Views},
+    transforms::CameraEdit,
+};
 use std::{convert::Infallible, path::PathBuf, sync::Arc};
+pub(crate) use writer::{Receipt, Writer};
 
 pub struct Photography;
 pub struct PhotographyPlugin;
@@ -32,11 +35,17 @@ pub struct Settings {
     pub seconds: u32,
     pub frames: u32,
     pub exr: bool,
-    pub resolution: Option<[u32;2]>,
+    pub resolution: Option<[u32; 2]>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { timed:false, seconds:60, frames:256, exr:false, resolution:None }
+        Self {
+            timed: false,
+            seconds: 60,
+            frames: 256,
+            exr: false,
+            resolution: None,
+        }
     }
 }
 
@@ -72,7 +81,12 @@ impl Controls {
         }
     }
     // 只合并同一控件、同一次拖动中真正改变数值的帧。手输回车、预设和重置各自可撤销。
-    fn field(&mut self, response: egui::Response, changed: bool, edit: impl FnOnce(bool) -> CameraEdit) {
+    fn field(
+        &mut self,
+        response: egui::Response,
+        changed: bool,
+        edit: impl FnOnce(bool) -> CameraEdit,
+    ) {
         let id = response.id;
         if response.drag_started() || (!response.dragged() && self.lens_dragging == Some(id)) {
             self.lens_dragging = None;
@@ -87,7 +101,10 @@ impl Controls {
 
     fn lens_controls(&mut self, ui: &mut egui::Ui, camera: Orbit) {
         let lens = |vertical_fov, focal_mm, near_clip, continuing| CameraEdit::Lens {
-            vertical_fov, focal_mm, near_clip, continuing,
+            vertical_fov,
+            focal_mm,
+            near_clip,
+            continuing,
         };
         // 单击编辑后不改字就离开，也不能把精确镜头四舍五入到拖动步长。
         let shortest = |value: f64, _: std::ops::RangeInclusive<usize>| (value as f32).to_string();
@@ -132,7 +149,7 @@ impl Controls {
 
     pub fn show(&mut self, ui: &mut egui::Ui, view: Option<(Orbit, [u32; 2])>, views: &mut Views) {
         let ready = self.ready;
-egui::ScrollArea::vertical().show(ui,|ui|{
+        egui::ScrollArea::vertical().show(ui,|ui|{
                 let Some((camera, [w, h])) = view else {
                     ui.label("请先打开模型");
                     return;
@@ -327,35 +344,67 @@ pub struct Shot {
     pub request: Request,
     pub done: u32,
     index: usize,
-    pending: std::collections::VecDeque<(Orbit,PathBuf)>,
+    pending: std::collections::VecDeque<(Orbit, PathBuf)>,
     settings: Settings,
     path: PathBuf,
 }
 
 impl Photography {
-    pub fn batch(&self, session: &RenderSession, size:[u32;2], settings: Settings, dir: PathBuf, poses: &[Orbit]) -> Result<Shot> {
+    pub fn batch(
+        &self,
+        session: &RenderSession,
+        size: [u32; 2],
+        settings: Settings,
+        dir: PathBuf,
+        poses: &[Orbit],
+    ) -> Result<Shot> {
         let ext = if settings.exr { "exr" } else { "png" };
         let mut jobs = std::collections::VecDeque::new();
         for (i, camera) in poses.iter().enumerate() {
-            let path = dir.join(format!("view-{:03}.{ext}", i+1));
-            ensure!(!path.try_exists()?, "{} 已存在，换一个目录",path.display());
-            jobs.push_back((*camera,path));
+            let path = dir.join(format!("view-{:03}.{ext}", i + 1));
+            ensure!(!path.try_exists()?, "{} 已存在，换一个目录", path.display());
+            jobs.push_back((*camera, path));
         }
-        let (camera,path) = jobs.pop_front().context("没有机位")?;
-        let mut shot = self.start(session,camera,size,settings,path)?;
+        let (camera, path) = jobs.pop_front().context("没有机位")?;
+        let mut shot = self.start(session, camera, size, settings, path)?;
         shot.pending = jobs;
         Ok(shot)
     }
 
-    pub fn start(&self, session:&RenderSession, camera: Orbit, size:[u32;2], settings:Settings, path:PathBuf) -> Result<Shot> {
+    pub fn start(
+        &self,
+        session: &RenderSession,
+        camera: Orbit,
+        size: [u32; 2],
+        settings: Settings,
+        path: PathBuf,
+    ) -> Result<Shot> {
         ensure!(!path.try_exists()?, "文件已存在，请换一个名称");
-        ensure!((1..=1<<24).contains(&settings.frames) && (!settings.timed || settings.seconds>0), "采样帧数或时间超出范围");
+        ensure!(
+            (1..=1 << 24).contains(&settings.frames) && (!settings.timed || settings.seconds > 0),
+            "采样帧数或时间超出范围"
+        );
         let size = settings.resolution.unwrap_or(size);
-        let plan = session.output_plan(size,settings.exr)?.retarget(camera,size);
-        let limit = if settings.timed { 1 << 24 } else { settings.frames };
-        let paging = crate::render_session::Paging::select(size,None,false,limit,settings.timed);
-        let request = Request::new(plan,paging,path.parent().context("没有目标目录")?);
-        Ok(Shot { request,index:1,pending:Default::default(),clock:ShotClock::default(),done:0,settings,path })
+        let plan = session
+            .output_plan(size, settings.exr)?
+            .retarget(camera, size);
+        let limit = if settings.timed {
+            1 << 24
+        } else {
+            settings.frames
+        };
+        let paging =
+            crate::render_session::Paging::select(size, None, false, limit, settings.timed);
+        let request = Request::new(plan, paging, path.parent().context("没有目标目录")?);
+        Ok(Shot {
+            request,
+            index: 1,
+            pending: Default::default(),
+            clock: ShotClock::default(),
+            done: 0,
+            settings,
+            path,
+        })
     }
 }
 
@@ -396,22 +445,30 @@ impl Shot {
             self.done >= self.settings.frames
         }
     }
-    pub fn sequence(&self) -> (usize,usize) {
-        (self.index,self.index+self.pending.len())
+    pub fn sequence(&self) -> (usize, usize) {
+        (self.index, self.index + self.pending.len())
     }
-    pub fn progress(&self) -> (u64,u64) {
-        if self.settings.timed { (self.clock.ms,u64::from(self.settings.seconds)*1000) }
-        else { (self.done.into(),self.settings.frames.into()) }
+    pub fn progress(&self) -> (u64, u64) {
+        if self.settings.timed {
+            (self.clock.ms, u64::from(self.settings.seconds) * 1000)
+        } else {
+            (self.done.into(), self.settings.frames.into())
+        }
     }
     pub fn advance(&mut self) -> bool {
-        let Some((pose,path))=self.pending.pop_front() else { return false; };
+        let Some((pose, path)) = self.pending.pop_front() else {
+            return false;
+        };
         // 批次创建时已确保所有相机共用目标目录和预算。
-        self.request = Request::new(self.request.plan.retarget(pose,self.request.plan.size),
-            self.request.mode(), path.parent().expect("批次目标目录"));
-        self.index+=1;
-        self.done=0;
-        self.clock=ShotClock::default();
-        self.path=path;
+        self.request = Request::new(
+            self.request.plan.retarget(pose, self.request.plan.size),
+            self.request.mode(),
+            path.parent().expect("批次目标目录"),
+        );
+        self.index += 1;
+        self.done = 0;
+        self.clock = ShotClock::default();
+        self.path = path;
         true
     }
 }

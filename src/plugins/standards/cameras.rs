@@ -119,10 +119,9 @@ fn read_one(d: &dyn AbstractData, path: &str) -> Result<Frame> {
         }
         _ => anyhow::bail!("无效的 {path}.clippingRange 类型"),
     };
-    let camera = base.with_vertical_fov(fov.clamp(Orbit::FOV_MIN, Orbit::FOV_MAX))?.with_near_clip(near)?.with_pose(
-        eye,
-        q,
-        scalar("rayweft:orbitDistance")?,
-    )?;
+    let camera = base
+        .with_vertical_fov(fov.clamp(Orbit::FOV_MIN, Orbit::FOV_MAX))?
+        .with_near_clip(near)?
+        .with_pose(eye, q, scalar("rayweft:orbitDistance")?)?;
     Frame::capture(camera, aspect)
 }

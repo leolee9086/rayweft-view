@@ -29,8 +29,15 @@ pub(crate) struct Material {
     pub cutoff: Option<f32>,
 }
 impl Material {
-    pub(crate) fn settings(&self)->rayweft_material_api::Settings{
-        rayweft_material_api::Settings{base:self.color,metal:0.,rough:0.8,double:self.double,cutoff:self.cutoff.unwrap_or_default(),..Default::default()}
+    pub(crate) fn settings(&self) -> rayweft_material_api::Settings {
+        rayweft_material_api::Settings {
+            base: self.color,
+            metal: 0.,
+            rough: 0.8,
+            double: self.double,
+            cutoff: self.cutoff.unwrap_or_default(),
+            ..Default::default()
+        }
     }
 }
 #[derive(Resource, Default)]
@@ -271,7 +278,7 @@ impl Document {
             None => return None,
         };
         let mut objects = HashMap::new();
-        let mut instances:Vec<_> = self
+        let mut instances: Vec<_> = self
             .world
             .query::<(
                 bevy_ecs::entity::Entity,
@@ -288,11 +295,20 @@ impl Document {
             })
             .collect();
         // 追加时给被删除的几何保留槽位。恢复历史沿用原实体，不重载资产。
-        use bevy_ecs::{entity_disabling::Disabled,prelude::{With,Entity}};
-        let mut hidden=self.world.query_filtered::<(Entity,&Geometry,&crate::transforms::Parked,&Label,Option<&MeshRef>),With<Disabled>>();
-        for (id,g,n,l,mesh) in hidden.iter(&self.world){
-            objects.insert(id,instances.len());
-            instances.push((g.clone(),n.0.global,l.0.clone(),mesh.copied()));
+        use bevy_ecs::{
+            entity_disabling::Disabled,
+            prelude::{Entity, With},
+        };
+        let mut hidden = self.world.query_filtered::<(
+            Entity,
+            &Geometry,
+            &crate::transforms::Parked,
+            &Label,
+            Option<&MeshRef>,
+        ), With<Disabled>>();
+        for (id, g, n, l, mesh) in hidden.iter(&self.world) {
+            objects.insert(id, instances.len());
+            instances.push((g.clone(), n.0.global, l.0.clone(), mesh.copied()));
         }
         let ancestors = ancestors(&self.world, objects.keys().copied());
         Some(Snapshot {

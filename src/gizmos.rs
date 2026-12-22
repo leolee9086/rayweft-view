@@ -332,7 +332,12 @@ impl Gizmos {
             PivotMode::SelectionCenter => self.api.begin_centered(w, &ids)?,
             PivotMode::Fixed => {
                 let p = pivot.unwrap_or_else(|| {
-                    w.get::<crate::scene::Node>(ids[0]).unwrap().global.w_axis.truncate().to_array()
+                    w.get::<crate::scene::Node>(ids[0])
+                        .unwrap()
+                        .global
+                        .w_axis
+                        .truncate()
+                        .to_array()
                 });
                 ensure!(p.iter().all(|x| x.is_finite()), "枢轴必须有限");
                 self.api.begin_world(w, &ids)?;

@@ -1,8 +1,8 @@
 //! 文档级非破坏性材质覆盖。插件只提供命令和状态，不拥有窗口、设备或渲染循环。
 mod document;
-pub(crate) use document::Originals;
 use bevy_ecs::prelude::{Resource, World};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
+pub(crate) use document::Originals;
 use std::{convert::Infallible, sync::Arc};
 use threert_render::live::{SurfaceFactors, SurfaceId};
 
@@ -292,7 +292,7 @@ impl Bridge {
         Ok(())
     }
     pub fn export(&self, world: &World, only: Option<usize>) -> Result<Contents> {
-        document::edited_contents(world,only)
+        document::edited_contents(world, only)
     }
     pub fn execute(
         &self,

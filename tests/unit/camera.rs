@@ -28,7 +28,14 @@ fn rolled_pose_navigation() {
 fn clip_plane_survives_refit_and_is_not_a_sphere() -> anyhow::Result<()> {
     let base = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.);
     assert_eq!(base.near_clip(), Orbit::NEAR);
-    for bad in [0., -1., Orbit::NEAR / 2., Orbit::USD_FAR, f32::NAN, f32::INFINITY] {
+    for bad in [
+        0.,
+        -1.,
+        Orbit::NEAR / 2.,
+        Orbit::USD_FAR,
+        f32::NAN,
+        f32::INFINITY,
+    ] {
         assert!(base.with_near_clip(bad).is_err());
     }
     assert!(base.with_near_clip(Orbit::USD_FAR.next_down()).is_ok());

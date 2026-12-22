@@ -141,12 +141,7 @@ pub fn develop(
     } else {
         None
     };
-    let (pixels, backend) = filter_guided(
-        raw.as_raw().clone(),
-        [w, h],
-        out,
-        guides,
-    )?;
+    let (pixels, backend) = filter_guided(raw.as_raw().clone(), [w, h], out, guides)?;
     let denoise_ms = start.elapsed().as_secs_f64() * 1000.;
     let filtered = Rgb32FImage::from_raw(w, h, pixels).context("降噪画幅不符")?;
     let publish = |image: DynamicImage, name: &str, format: ImageFormat| -> Result<()> {

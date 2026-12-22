@@ -119,12 +119,22 @@ fn gizmo_extension_lifecycle() -> Result<()> {
     let mut triangle = ids.clone();
     for p in [glam::Vec3::X * 4., glam::Vec3::Y * 2.] {
         let m = glam::Mat4::from_translation(p);
-        let node = crate::scene::Node { source_index: 0, parent: None, local: m, global: m };
+        let node = crate::scene::Node {
+            source_index: 0,
+            parent: None,
+            local: m,
+            global: m,
+        };
         triangle.push(w.spawn(node).id().to_bits().to_string());
     }
     let centered = |w: &mut World, point| {
         api.begin_with_pivot(
-            w, triangle.clone(), "rotate_z".into(), false, point, PivotMode::SelectionCenter,
+            w,
+            triangle.clone(),
+            "rotate_z".into(),
+            false,
+            point,
+            PivotMode::SelectionCenter,
         )
     };
     assert!(centered(&mut w, Some([0.; 3])).is_err());

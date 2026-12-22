@@ -8,10 +8,22 @@ fn shot_progress_coalesces_until_the_slice_deadline() {
     use std::time::{Duration, Instant};
 
     let start = Instant::now();
-    let page = |done| Some(PageProgress::Rendering { from: 1, to: 4, done, total: 16 });
+    let page = |done| {
+        Some(PageProgress::Rendering {
+            from: 1,
+            to: 4,
+            done,
+            total: 16,
+        })
+    };
     let training = Some(PageProgress::Training(32));
     let due = |ms, previous, current| {
-        shot_refresh_due(Some(start), start + Duration::from_millis(ms), previous, current)
+        shot_refresh_due(
+            Some(start),
+            start + Duration::from_millis(ms),
+            previous,
+            current,
+        )
     };
 
     // 新任务或完整版本、预热切换到分块均不等普通通知。

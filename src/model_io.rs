@@ -31,12 +31,13 @@ struct Pose {
 
 impl Pose {
     fn camera(&self, base: Orbit) -> Result<Orbit> {
-        base.with_lens(Some(self.vertical_fov), None, self.near_clip)?.with_world_view(
-            Some(self.eye),
-            self.target,
-            self.orientation,
-            self.orbit_distance,
-        )
+        base.with_lens(Some(self.vertical_fov), None, self.near_clip)?
+            .with_world_view(
+                Some(self.eye),
+                self.target,
+                self.orientation,
+                self.orbit_distance,
+            )
     }
 }
 

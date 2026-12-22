@@ -29,11 +29,21 @@ struct View {
 
 impl View {
     fn edit(&self, camera: Orbit) -> Result<Option<CameraEdit>> {
-        if self.eye.is_some() || self.target.is_some() || self.orientation.is_some() || self.orbit_distance.is_some() {
-            let shot = camera.with_lens(self.vertical_fov, self.focal_mm, self.near_clip)?
+        if self.eye.is_some()
+            || self.target.is_some()
+            || self.orientation.is_some()
+            || self.orbit_distance.is_some()
+        {
+            let shot = camera
+                .with_lens(self.vertical_fov, self.focal_mm, self.near_clip)?
                 .with_world_view(self.eye, self.target, self.orientation, self.orbit_distance)?;
             Ok(Some(CameraEdit::Recall(shot)))
-        } else if self.vertical_fov.or(self.focal_mm).or(self.near_clip).is_some() {
+        } else if self
+            .vertical_fov
+            .or(self.focal_mm)
+            .or(self.near_clip)
+            .is_some()
+        {
             Ok(Some(CameraEdit::Lens {
                 vertical_fov: self.vertical_fov,
                 focal_mm: self.focal_mm,

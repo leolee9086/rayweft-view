@@ -5,9 +5,10 @@ macro_rules! diagnostic { ($($t:tt)*)=>{{
     static STDIO:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     if *STDIO.get_or_init(||std::env::args_os().skip(1).any(|arg|arg=="--mcp")){eprintln!($($t)*);}else{std::println!($($t)*);}
 }} }
+pub mod animation;
 mod append;
 pub mod archive;
-#[path="input/binding.rs"]
+#[path = "input/binding.rs"]
 pub mod binding;
 pub mod cache;
 pub mod camera;
@@ -18,14 +19,13 @@ pub mod environment;
 pub mod extract;
 mod fbx;
 mod formats;
-pub mod animation;
 pub mod gizmos;
 pub mod hierarchy;
 pub mod ies;
 pub mod import;
 pub mod light_rig;
-mod mesh_library;
 pub mod materials;
+mod mesh_library;
 pub mod native;
 pub mod picking;
 pub mod preview;

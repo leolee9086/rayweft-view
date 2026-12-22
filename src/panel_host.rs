@@ -186,14 +186,19 @@ fn specs() -> Vec<Spec> {
                 let camera = rayweft_view::transforms::active_camera(&m._document.world);
                 let tree = a.trees.get(&mut m._document.world);
                 let click = a.outliner.model.show(ui, tree, camera);
-                let status=if let Some(id)=click{a.select_node(id).map(drop)}
-                else if let Some(action)=a.outliner.model.action.take(){
-                    let api=a.transforms.clone();
-                    crate::automation::execute_transform(a,document,&api,action).map(drop)
-                }else{return};
-                a.outliner.model.error=status.err().map(|e|e.to_string());
+                let status = if let Some(id) = click {
+                    a.select_node(id).map(drop)
+                } else if let Some(action) = a.outliner.model.action.take() {
+                    let api = a.transforms.clone();
+                    crate::automation::execute_transform(a, document, &api, action).map(drop)
+                } else {
+                    return;
+                };
+                a.outliner.model.error = status.err().map(|e| e.to_string());
                 ui.ctx().request_repaint();
-                if let Some(v)=&a.view{v.window.request_redraw();}
+                if let Some(v) = &a.view {
+                    v.window.request_redraw();
+                }
             },
         },
         Spec {
@@ -220,7 +225,8 @@ fn specs() -> Vec<Spec> {
                     && p.transform.show(ui, |marked| {
                         ensure!(!a.loading, "等待场景就绪");
                         let model = a.active.as_ref().context("等待文档")?;
-                        a.transforms.selection_center_handles(&model._document.world, marked)
+                        a.transforms
+                            .selection_center_handles(&model._document.world, marked)
                     })
                 {
                     v.window.request_redraw();
@@ -256,9 +262,6 @@ fn specs() -> Vec<Spec> {
                     && let Some(p) = &mut v.panel
                 {
                     p.browser.show(ui);
-                    if p.browser.request.is_some() {
-                        v.window.request_redraw();
-                    }
                 }
             }
         ),
@@ -277,9 +280,13 @@ fn specs() -> Vec<Spec> {
                 let selection = p.tools.selection;
                 let old_status = v.overlay.enabled();
                 p.tools.show(ui, &mut v.overlay);
-                if old_status != v.overlay.enabled() || selection != p.tools.selection
-                    || p.tools.fullscreen || p.tools.direction.is_some()
-                    || p.tools.export_hdr || p.tools.export_svg {
+                if old_status != v.overlay.enabled()
+                    || selection != p.tools.selection
+                    || p.tools.fullscreen
+                    || p.tools.direction.is_some()
+                    || p.tools.export_hdr
+                    || p.tools.export_svg
+                {
                     v.window.request_redraw();
                 }
             }
@@ -409,7 +416,9 @@ impl App {
                 }
             }
             let stamp = (
-                self.active.as_ref().and_then(|m| photo_view(v.shot.as_ref(), m.camera, v.window.inner_size())),
+                self.active
+                    .as_ref()
+                    .and_then(|m| photo_view(v.shot.as_ref(), m.camera, v.window.inner_size())),
                 p.photo.progress,
                 p.photo.page_progress,
                 p.photo.sequence,
@@ -431,7 +440,9 @@ impl App {
         self.windows.live.retain(|k, _| specs.contains_key(k));
         for s in specs.values() {
             if !(s.visible)(self) {
-                if s.key=="shortcuts" && self.windows.open(s.key) {self.input.close_settings();}
+                if s.key == "shortcuts" && self.windows.open(s.key) {
+                    self.input.close_settings();
+                }
                 self.windows.live.remove(s.key);
                 continue;
             }
@@ -471,7 +482,10 @@ impl App {
         }
         if key == "properties" {
             let signal = self.input.tools.event(&event);
-            if self.view.as_ref().and_then(|v| v.panel.as_ref())
+            if self
+                .view
+                .as_ref()
+                .and_then(|v| v.panel.as_ref())
                 .is_some_and(|p| p.transform.numeric_dragging())
                 && let Some(r) = self.input.local(crate::transform_panel::NUMERIC, signal)
             {
@@ -501,10 +515,26 @@ impl App {
             l.frames += 1;
         }
         self.windows.live.insert(key, l);
+        let requests = if key == "browser" {
+            self.view
+                .as_mut()
+                .and_then(|v| v.panel.as_mut())
+                .map(|panel| panel.browser.take_requests())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for request in requests {
+            self.request(request);
+        }
         // 等 egui 完成整帧（可能有多次布局）并归还窗口，再消费属性操作。
         // 不等待主视口下一帧，避免快速调节覆盖上一个值，也能立即回显提交错误。
-        if key == "properties" && matches!(result, Ok(true))
-            && self.view.as_ref().and_then(|v| v.panel.as_ref())
+        if key == "properties"
+            && matches!(result, Ok(true))
+            && self
+                .view
+                .as_ref()
+                .and_then(|v| v.panel.as_ref())
                 .is_some_and(|p| p.transform.pending.is_some())
         {
             crate::automation::sync_properties(self);

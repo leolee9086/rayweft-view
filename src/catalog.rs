@@ -48,6 +48,22 @@ pub struct Entry {
     pub search: String,
     thumb: Option<String>,
 }
+impl Entry {
+    /// 创建在线目录条目，供目录解析与浏览器状态测试共享。
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        search: impl Into<String>,
+        thumbnail_url: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            search: search.into(),
+            thumb: thumbnail_url,
+        }
+    }
+}
 #[derive(Deserialize)]
 struct FileInfo {
     url: String,
@@ -148,12 +164,7 @@ fn parse(bytes: &[u8]) -> Result<Vec<Entry>> {
                 m.tags.unwrap_or_default().join(" ")
             )
             .to_lowercase();
-            Entry {
-                id,
-                name: m.name,
-                thumb: m.thumbnail_url,
-                search,
-            }
+            Entry::new(id, m.name, search, m.thumbnail_url)
         })
         .collect();
     ensure!(!list.is_empty(), "目录为空");
@@ -190,12 +201,14 @@ impl Catalog {
         let (w, h) = image::ImageDecoder::dimensions(&decoder);
         ensure!(w <= 1024 && h <= 1024, "缩略图尺寸超限");
         let img = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
+        // 在线面板只显示 66px 预览，保留 2 倍像素供高 DPI 使用；缩放留在请求线程，减轻工具窗上传。
+        let preview = image::imageops::thumbnail(&img, 132, 132);
         if cached.is_none() {
             save(&path, &bytes)?;
         }
         Ok(egui::ColorImage::from_rgba_unmultiplied(
-            [w as usize, h as usize],
-            &img,
+            [preview.width() as usize, preview.height() as usize],
+            preview.as_raw(),
         ))
     }
     pub fn load(&self, id: &str, res: &str) -> Result<Panorama> {

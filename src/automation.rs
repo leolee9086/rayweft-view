@@ -1,20 +1,20 @@
 //! 贡献者之间没有调用依赖。仅宿主桥负责把工作送回拥有 ECS 和 GPU 的线程。
 pub(crate) mod camera;
-pub(crate) mod navigation;
 pub(crate) mod inspector;
-mod sky;
 pub(crate) mod model_files;
-use crate::input::{Binding,Scope,Trigger,key,mouse};
-use winit::{event::MouseButton as M,keyboard::KeyCode as K};
+pub(crate) mod navigation;
+mod sky;
+use crate::input::{Binding, Scope, Trigger, key, mouse};
+use winit::{event::MouseButton as M, keyboard::KeyCode as K};
 mod documents;
 mod lights;
 mod material;
 mod modifiers;
-pub(crate) use modifiers::stop as stop_animation;
 use super::{App, Message};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, FiberHandle, Plugin, PreparedPlugin};
 use cordis_commands::{CommandPlugin, Commands, Output, Source};
+pub(crate) use modifiers::stop as stop_animation;
 use rayweft_material_api::Edit;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -96,7 +96,10 @@ struct PickNode {
 fn pick_node(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     let pick = Binding::on(
-        "选择场景实体", navigation::SCENE, Trigger::Click, [mouse(M::Left)],
+        "选择场景实体",
+        navigation::SCENE,
+        Trigger::Click,
+        [mouse(M::Left)],
         |app: &mut App, _| {
             if let (Some(pos), Some(m)) = (app.pointer.last, &app.active) {
                 app.pick_node(m.id, [pos.x as f32, pos.y as f32], true, true)?;
@@ -137,21 +140,26 @@ struct WindowCommand {
     key: Option<String>,
     open: Option<bool>,
 }
-#[derive(Deserialize,JsonSchema)]
-#[serde(rename_all="snake_case")]
-enum ModelAction { Drop,Open,Choose,Reposition }
-#[derive(Deserialize,JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ModelAction {
+    Drop,
+    Open,
+    Choose,
+    Reposition,
+}
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ModelImport {
-    action:ModelAction,
-    path:Option<std::path::PathBuf>,
-    pixel: Option<[f32;2]>,
-    ticket:Option<u64>,
-    choice:Option<crate::model_queue::Choice>,
+    action: ModelAction,
+    path: Option<std::path::PathBuf>,
+    pixel: Option<[f32; 2]>,
+    ticket: Option<u64>,
+    choice: Option<crate::model_queue::Choice>,
 }
-fn import_model(ctx:&Context,bus:&Arc<Commands>,host:&Main)->Result<()>{
-    model_files::register(ctx,bus,host)?;
-    let h=host.clone();
+fn import_model(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    model_files::register(ctx, bus, host)?;
+    let h = host.clone();
     bus.register(ctx,"model_import","模型队列。drop 可传视口物理像素 pixel 指定落点。open 用原坐标打开。choose 按提示选择。reposition 用 ticket 与 pixel 调整加载中定位框。",SHARED,move |p:ModelImport| {
         let h=h.clone();async move{h.ask(move |app|{
         match (p.action,p.path,p.ticket,p.choice,p.pixel) {
@@ -171,7 +179,7 @@ fn import_model(ctx:&Context,bus:&Arc<Commands>,host:&Main)->Result<()>{
     })
 }
 fn windows(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
-    crate::panel_host::register_inputs(ctx,bus)?;
+    crate::panel_host::register_inputs(ctx, bus)?;
     let h = host.clone();
     bus.register(
         ctx,
@@ -184,7 +192,8 @@ fn windows(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                 h.ask(|a| {
                     a.refresh_inputs();
                     Ok(Output::Json(a.input.describe()))
-                }).await
+                })
+                .await
             }
         },
     )?;
@@ -203,17 +212,20 @@ fn windows(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         },
     )
 }
-#[derive(Deserialize,JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct TreeCommand { document:u64, edit:crate::outliner::TreeEdit }
+struct TreeCommand {
+    document: u64,
+    edit: crate::outliner::TreeEdit,
+}
 fn hierarchy(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let api = ctx.try_service::<rayweft_view::hierarchy::Trees>()?;
-    let h=host.clone();
+    let h = host.clone();
     bus.register(ctx,"entity_edit","场景树编辑。create 创建组合，rename 改名，delete 删除整枝，reparent 改挂，省略父节点表示根层",SHARED,move|p:TreeCommand|{
         let h=h.clone();
         async move{h.ask(move|app|{let api=app.transforms.clone(); execute_transform(app,p.document,&api,p.edit.action())}).await}
     })?;
-    let h=host.clone();
+    let h = host.clone();
     bus.register(ctx,"entity_tree","独立树窗：open 申请开关，parent 查询直接子节点，search 按中文名称或编号递归查询，select 定位实体，offset 分页",SHARED,move|p:TreeQuery|{let h=h.clone();
 let api=api.clone();async move{h.ask(move|app|{let m=app.active.as_mut().context("等待场景")?;ensure!(m.id==p.document,"文档已切换");
 let t=api.get(&mut m._document.world);
@@ -232,7 +244,9 @@ let o=&mut app.outliner;if let Some(open)=p.open{o.open=open;}Ok(Output::Json(js
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct OverlaySwitch { enabled: bool }
+struct OverlaySwitch {
+    enabled: bool,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SelectionSvg {
@@ -261,9 +275,12 @@ h.ask(move|app|Ok(Output::Json(app.insert_ies(p.document,p.path,profile,p.positi
 }
 fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
-    bus.register(ctx, "viewer_export_selection_svg",
+    bus.register(
+        ctx,
+        "viewer_export_selection_svg",
         "导出当前选中模型及子层级的七视图 SVG（绝对新路径，不覆写；只计算几何遮挡）",
-        SHARED, move |args: SelectionSvg| {
+        SHARED,
+        move |args: SelectionSvg| {
             let h = h.clone();
             async move {
                 let SelectionSvg { document, path } = args;
@@ -276,32 +293,48 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                     "triangles":report.triangles, "segments":report.segments
                 })))
             }
-        })?;
+        },
+    )?;
     let h = host.clone();
-    bus.register(ctx, "viewer_status_overlay", "显示或隐藏主视口的帧率读数", SHARED, move |args: OverlaySwitch| {
-        let h = h.clone();
-        async move { h.ask(move |app| {
-            let view = app.view.as_mut().context("等待主视口")?;
-            ensure!(view.panel.is_some(), "当前没有视口界面");
-            if view.overlay.enabled() != args.enabled {
-                view.overlay.set_enabled(args.enabled);
-                view.window.request_redraw();
-                app.windows.refresh("tools");
+    bus.register(
+        ctx,
+        "viewer_status_overlay",
+        "显示或隐藏主视口的帧率读数",
+        SHARED,
+        move |args: OverlaySwitch| {
+            let h = h.clone();
+            async move {
+                h.ask(move |app| {
+                    let view = app.view.as_mut().context("等待主视口")?;
+                    ensure!(view.panel.is_some(), "当前没有视口界面");
+                    if view.overlay.enabled() != args.enabled {
+                        view.overlay.set_enabled(args.enabled);
+                        view.window.request_redraw();
+                        app.windows.refresh("tools");
+                    }
+                    Ok(Output::Json(json!({"enabled":args.enabled})))
+                })
+                .await
             }
-            Ok(Output::Json(json!({"enabled":args.enabled})))
-        }).await }
-    })?;
+        },
+    )?;
     let h = host.clone();
     bus.register_local(
         ctx,
         "viewer_render_mode",
         "切换当前文档的光栅或光追显示，不改变实体编辑权限",
         SHARED,
-        Binding::on("切换光追与光栅", Scope::VIEW, Trigger::Press, [key(K::KeyR)], |a: &mut App, _| {
-            let v = a.view.as_mut().context("等待窗口")?;
-            v.set_display(!v.enabled, &a.active.as_ref().context("等待文档")?.title)?;
-            Ok(())
-        }),
+        Binding::on(
+            "切换光追与光栅",
+            Scope::VIEW,
+            Trigger::Press,
+            [key(K::KeyR)],
+            |a: &mut App, _| {
+                let v = a.view.as_mut().context("等待窗口")?;
+                v.set_display(!v.enabled, &a.active.as_ref().context("等待文档")?.title)?;
+                Ok(())
+            },
+        ),
         move |p: RenderMode| {
             let h = h.clone();
             async move {
@@ -433,7 +466,7 @@ struct DragStatus {
     document: u64,
 }
 fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
-    crate::transform_panel::register_inputs(ctx,bus)?;
+    crate::transform_panel::register_inputs(ctx, bus)?;
     let api = ctx.try_service::<Gizmos>()?;
     let h = host.clone();
     bus.register(
@@ -522,9 +555,11 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                 h.ask(move |app| {
                     let model = app.active.as_mut().context("等待文档")?;
                     let offset = p.offset.unwrap_or(0);
-                    if !rayweft_view::transforms::modifiers::Modifiers::active(&model._document.world){
-                    app.transforms
-                        .navigation(&mut model._document.world, model.camera)?;
+                    if !rayweft_view::transforms::modifiers::Modifiers::active(
+                        &model._document.world,
+                    ) {
+                        app.transforms
+                            .navigation(&mut model._document.world, model.camera)?;
                     }
                     let mut nodes = app
                         .transforms
@@ -552,10 +587,9 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                     ensure!(!app.loading, "等待场景就绪");
                     let model = app.active.as_ref().context("等待文档")?;
                     ensure!(model.id == p.document, "文档已切换");
-                    let pivot = app.transforms.selection_center_handles(
-                        &model._document.world,
-                        &p.entities,
-                    )?;
+                    let pivot = app
+                        .transforms
+                        .selection_center_handles(&model._document.world, &p.entities)?;
                     Ok(Output::Json(json!({"document": model.id, "pivot": pivot})))
                 })
                 .await
@@ -702,8 +736,12 @@ fn sync_markers(app: &mut App) {
     {
         let world = &mut model._document.world;
         view.sync_selection(model.id, &app.trees, world);
-        let Some(panel) = &mut view.panel else { return; };
-        panel.transform.sync_markers(&app.gizmos, world, app.trees.selected(world));
+        let Some(panel) = &mut view.panel else {
+            return;
+        };
+        panel
+            .transform
+            .sync_markers(&app.gizmos, world, app.trees.selected(world));
     }
 }
 
@@ -773,12 +811,21 @@ pub(super) fn execute_transform(
     action: Action,
 ) -> Result<Output> {
     ensure!(!app.loading, "等待场景就绪");
-    if let Action::Playback(control)=action {
-        ensure!(app.active.as_ref().is_some_and(|m|m.id==document),"文档已切换");
-        let (updated,rebuilt)=modifiers::run(app,control)?;
-        let playback=rayweft_view::transforms::modifiers::Modifiers::state(&app.active.as_ref().unwrap()._document.world);
-        if let Some(view)=&app.view{view.window.request_redraw();}
-        return Ok(Output::Json(json!({"document":document,"updated":updated,"rebuilt":rebuilt,"playback":playback})));
+    if let Action::Playback(control) = action {
+        ensure!(
+            app.active.as_ref().is_some_and(|m| m.id == document),
+            "文档已切换"
+        );
+        let (updated, rebuilt) = modifiers::run(app, control)?;
+        let playback = rayweft_view::transforms::modifiers::Modifiers::state(
+            &app.active.as_ref().unwrap()._document.world,
+        );
+        if let Some(view) = &app.view {
+            view.window.request_redraw();
+        }
+        return Ok(Output::Json(
+            json!({"document":document,"updated":updated,"rebuilt":rebuilt,"playback":playback}),
+        ));
     }
     let model = app.active.as_ref().context("等待文档")?;
     ensure!(model.id == document, "文档已切换");
@@ -827,37 +874,45 @@ pub(super) fn execute_transform(
         action,
         Action::StartDrag(..) | Action::Drag(_, None) | Action::RemoteSample(_, _, None)
     );
-    let mut created=None;
-    let old_revision=app.trees.revision(w);
+    let mut created = None;
+    let old_revision = app.trees.revision(w);
     let mut warning = None;
     // 插件操作和历史回放由实际发布的变更决定是否需要重载位姿。
     // 调灯和空操作都不能清掉尚未应用的旋转、缩放输入。
     let mut refresh_pose = !matches!(action, Action::Operation(_) | Action::History(_));
     let (updated, rebuilt) = match action {
-        Action::Playback(_)=>unreachable!(),
+        Action::Playback(_) => unreachable!(),
         Action::Camera(edit) => {
             // 与实体回放相同，末尾统一 pull_camera、失效旧画面并更新面板。
             api.edit_camera(w, edit)?;
             (0, false)
         }
-        Action::Modifier(handle,edit)=>{
+        Action::Modifier(handle, edit) => {
             use crate::transform_panel::ModifierEdit;
-            let id=api.resolve(w,&handle)?;
+            let id = api.resolve(w, &handle)?;
             match edit {
-                ModifierEdit::Set{layer}=>{app.modifiers.configure(w,id,layer)?;(0,false)}
-                ModifierEdit::Remove{kind}=>{app.modifiers.remove(w,id,&kind)?;(0,false)}
-                ModifierEdit::Reset=>app.modifiers.reset(w,id,&mut sync)?,
+                ModifierEdit::Set { layer } => {
+                    app.modifiers.configure(w, id, layer)?;
+                    (0, false)
+                }
+                ModifierEdit::Remove { kind } => {
+                    app.modifiers.remove(w, id, &kind)?;
+                    (0, false)
+                }
+                ModifierEdit::Reset => app.modifiers.reset(w, id, &mut sync)?,
             }
         }
         Action::RemoteStart(ids, rule, pivot, mode) => {
-            app.gizmos.begin_with_pivot(w, ids, rule, true, pivot, mode)?;
+            app.gizmos
+                .begin_with_pivot(w, ids, rule, true, pivot, mode)?;
             let s = w.resource::<Gesture>();
             return Ok(Output::Json(
                 json!({"document":document,"session":s.session,"constraint":s.constraint,"mode":s.mode,"pivot":s.pivot}),
             ));
         }
         Action::StartDrag(ids, rule, pivot, mode) => {
-            app.gizmos.begin_with_pivot(w, ids, rule, false, pivot, mode)?;
+            app.gizmos
+                .begin_with_pivot(w, ids, rule, false, pivot, mode)?;
             (0, false)
         }
         Action::Drag(d, end) => app.gizmos.sample(w, None, Some(d), end, &mut sync)?,
@@ -873,33 +928,37 @@ pub(super) fn execute_transform(
             api.reparent_handles(w, &entity, parent.as_deref())?;
             (0, false)
         }
-        Action::Group(name,parent)=>{
-            let parent=parent.map(|s|api.resolve(w,&s)).transpose()?;
-            let id=api.group(w,parent,&name)?;
-            app.trees.select(w,id)?;
-            created=Some(id);
-            (0,false)
+        Action::Group(name, parent) => {
+            let parent = parent.map(|s| api.resolve(w, &s)).transpose()?;
+            let id = api.group(w, parent, &name)?;
+            app.trees.select(w, id)?;
+            created = Some(id);
+            (0, false)
         }
-        Action::Rename(entity,name)=>{
-            let id=api.resolve(w,&entity)?;
-            api.rename(w,id,&name)?;
-            (0,false)
+        Action::Rename(entity, name) => {
+            let id = api.resolve(w, &entity)?;
+            api.rename(w, id, &name)?;
+            (0, false)
         }
         Action::Delete(_) | Action::History(_) | Action::Operation(_) => {
             use rayweft_view::transforms::SceneChange;
             let mut publish = |w: &mut bevy_ecs::world::World, change| {
                 refresh_pose |= !matches!(change, SceneChange::Light(_));
                 match change {
-                    SceneChange::Renamed(_)=>Ok((0,false)),
+                    SceneChange::Renamed(_) => Ok((0, false)),
                     SceneChange::Clip(_) => Ok((1, false)),
                     SceneChange::Light(id) => {
                         let (rebuilt, caution) = view.sync_light(w, id)?;
                         warning = caution;
                         Ok((1, rebuilt))
                     }
-                    SceneChange::Branch(ids,present)=>{
-                        let status=view.sync_branch(w,&ids,present,native)?;
-                        if !present && let Some(panel)=&mut view.panel{for &id in ids.iter(){panel.transform.forget(id);}}
+                    SceneChange::Branch(ids, present) => {
+                        let status = view.sync_branch(w, &ids, present, native)?;
+                        if !present && let Some(panel) = &mut view.panel {
+                            for &id in ids.iter() {
+                                panel.transform.forget(id);
+                            }
+                        }
                         app.windows.refresh("material");
                         Ok(status)
                     }
@@ -907,7 +966,8 @@ pub(super) fn execute_transform(
                     SceneChange::Poses(ids) => view.sync_nodes(w, &ids, native),
                     SceneChange::Inserted(id) | SceneChange::Removed(id) => {
                         let present = matches!(change, SceneChange::Inserted(_));
-                        let rebuilt = if w.get::<rayweft_view::light_rig::Photometry>(id).is_some() {
+                        let rebuilt = if w.get::<rayweft_view::light_rig::Photometry>(id).is_some()
+                        {
                             let (rebuilt, caution) = view.sync_ies(w, id, present)?;
                             warning = caution;
                             rebuilt
@@ -923,11 +983,14 @@ pub(super) fn execute_transform(
                     }
                 }
             };
-            match action{
-                Action::Delete(entity)=>{let id=api.resolve(w,&entity)?;api.delete_branch(w,id,publish)?},
-                Action::History(redo)=>api.replay_with(w,redo,publish)?,
+            match action {
+                Action::Delete(entity) => {
+                    let id = api.resolve(w, &entity)?;
+                    api.delete_branch(w, id, publish)?
+                }
+                Action::History(redo) => api.replay_with(w, redo, publish)?,
                 Action::Operation(operation) => operation.run(api, w, &mut publish)?,
-                _=>unreachable!(),
+                _ => unreachable!(),
             }
         }
     };
@@ -962,19 +1025,31 @@ pub(super) fn execute_transform(
         panel.transform.warning = warning.clone();
     }
     let mut result = json!({"document":document,"updated":updated,"rebuilt":rebuilt});
-    if let Some(id)=created {result["entity"]=json!(id.to_bits().to_string());}
-    if app.trees.revision(w)!=old_revision || created.is_some(){view.window.request_redraw();app.sync_tree();}
-    if let Some(msg) = warning { result["warning"] = json!(msg); }
+    if let Some(id) = created {
+        result["entity"] = json!(id.to_bits().to_string());
+    }
+    if app.trees.revision(w) != old_revision || created.is_some() {
+        view.window.request_redraw();
+        app.sync_tree();
+    }
+    if let Some(msg) = warning {
+        result["warning"] = json!(msg);
+    }
     Ok(Output::Json(result))
 }
 fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
-    Binding::on("保存视口截图", Scope::VIEW, Trigger::Press,
-        [key(K::KeyS).with(crate::input::CTRL)], |a: &mut App, _| {
+    Binding::on(
+        "保存视口截图",
+        Scope::VIEW,
+        Trigger::Press,
+        [key(K::KeyS).with(crate::input::CTRL)],
+        |a: &mut App, _| {
             ensure!(a.active.is_some(), "等待模型");
             a.capture = true;
             Ok(())
         },
-    ).mount(ctx, bus, "frame_save")?;
+    )
+    .mount(ctx, bus, "frame_save")?;
     use cordis_commands::Space;
     // 两个分支共享同一份工具契约，视口截图分支不会进入 UI 绘制。
     for include_ui in [false, true] {
@@ -1001,10 +1076,8 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                             if !include_ui {
                                 return view.capture(&camera, world);
                             }
-                            let ui = Some((
-                                app.lighting.as_ref(),
-                                app.windows.registered("material"),
-                            ));
+                            let ui =
+                                Some((app.lighting.as_ref(), app.windows.registered("material")));
                             view.capture_frame(&camera, world, ui)
                         })
                         .await?;
@@ -1094,11 +1167,24 @@ pub(super) async fn install(
         ))
         .await?,
     );
-    handles.push(ctx.spawn(PreparedPlugin::from_input(crate::gizmos::AffineHandles, ())).await?);
-    handles.push(ctx.spawn(PreparedPlugin::from_input(
-        crate::transform_panel::lamp_markers::LampMarkers, (),
-    )).await?);
-    handles.push(ctx.spawn(PreparedPlugin::from_input(rayweft_view::animation::Oscillation, ())).await?);
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(crate::gizmos::AffineHandles, ()))
+            .await?,
+    );
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(
+            crate::transform_panel::lamp_markers::LampMarkers,
+            (),
+        ))
+        .await?,
+    );
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(
+            rayweft_view::animation::Oscillation,
+            (),
+        ))
+        .await?,
+    );
     handles.push(
         ctx.spawn(PreparedPlugin::from_input(
             rayweft_view::hierarchy::TreePlugin,

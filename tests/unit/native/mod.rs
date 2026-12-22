@@ -386,7 +386,9 @@ fn near_plane_keeps_emitter_and_resets_history_once() -> Result<()> {
         for expect_reset in [true, false] {
             trace.update(cam, [160, 160])?;
             let mut reset = None;
-            trace.core.render_with_inputs(1, None, |_, frame| reset = Some(frame.reset));
+            trace
+                .core
+                .render_with_inputs(1, None, |_, frame| reset = Some(frame.reset));
             assert_eq!(reset, Some(expect_reset));
         }
         for _ in 2..48 {
@@ -667,23 +669,41 @@ fn standard_roundtrip() -> Result<()> {
 }
 #[test]
 fn standard_camera_roundtrip() -> Result<()> {
-    use crate::{archive::{Contents, Export, Usd}, camera::Orbit, import::ModelFormat, transforms::Transforms};
+    use crate::{
+        archive::{Contents, Export, Usd},
+        camera::Orbit,
+        import::ModelFormat,
+        transforms::Transforms,
+    };
     use glam::{Quat, Vec3};
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
     let mut doc = decode(&fixture())?;
-    let contents = Contents { enabled: true, items: vec![(0, "墙面".into(), Default::default())] };
+    let contents = Contents {
+        enabled: true,
+        items: vec![(0, "墙面".into(), Default::default())],
+    };
     let fit = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.5);
     let fit = fit.with_near_clip(1.85)?;
-    let cam = fit.with_pose(Vec3::new(4., 1.2, -2.), Quat::from_rotation_y(0.41) * Quat::from_rotation_z(-0.35), 3.7)?.with_focal_mm(35.)?;
+    let cam = fit
+        .with_pose(
+            Vec3::new(4., 1.2, -2.),
+            Quat::from_rotation_y(0.41) * Quat::from_rotation_z(-0.35),
+            3.7,
+        )?
+        .with_focal_mm(35.)?;
     let api = Transforms;
     api.attach_camera(&mut doc.world, cam);
     for i in 1..=12 {
-        doc.views_mut().remember(cam.with_vertical_fov(5. + (i-1) as f32 * 10.)?, 16./9.)?;
+        doc.views_mut()
+            .remember(cam.with_vertical_fov(5. + (i - 1) as f32 * 10.)?, 16. / 9.)?;
     }
     assert!(doc.views_mut().remove(0).is_err());
     assert!(doc.views().shot(13).is_err());
     doc.views_mut().remove(12)?;
-    doc.views_mut().remember(cam.with_vertical_fov(120.)?.with_near_clip(0.012345)?, 4./3.)?;
+    doc.views_mut().remember(
+        cam.with_vertical_fov(120.)?.with_near_clip(0.012345)?,
+        4. / 3.,
+    )?;
     let model = Export::capture(&mut doc.world, contents.clone(), true)?;
     doc.views_mut().remove(1)?; // 快照应独立于后续删除。
     for ext in ["usda", "usd", "usdc", "usdz"] {
@@ -698,12 +718,22 @@ fn standard_camera_roundtrip() -> Result<()> {
         assert_eq!(opened.views().shot(12)?.near_clip(), 0.012345);
         if ext == "usda" {
             let text = std::fs::read_to_string(&path)?;
-            let missing = text.lines().filter(|line| !line.contains("clippingRange")).collect::<Vec<_>>().join("\n");
+            let missing = text
+                .lines()
+                .filter(|line| !line.contains("clippingRange"))
+                .collect::<Vec<_>>()
+                .join("\n");
             let legacy = dir.path().join("legacy.usda");
             std::fs::write(&legacy, missing)?;
-            assert_eq!(Usd.open(&legacy)?.views().shot(12)?.near_clip(), Orbit::NEAR);
+            assert_eq!(
+                Usd.open(&legacy)?.views().shot(12)?.near_clip(),
+                Orbit::NEAR
+            );
             let invalid = dir.path().join("invalid.usda");
-            std::fs::write(&invalid, text.replace("clippingRange = (1.85, 1000000)", "clippingRange = (2, 1)"))?;
+            std::fs::write(
+                &invalid,
+                text.replace("clippingRange = (1.85, 1000000)", "clippingRange = (2, 1)"),
+            )?;
             assert!(Usd.open(&invalid).is_err());
         }
         assert_eq!(opened.views().shots().len(), 12);
@@ -711,8 +741,10 @@ fn standard_camera_roundtrip() -> Result<()> {
             let shot = opened.views().initial(fit, Some(number))?;
             assert!((shot.vertical_fov() - fov).abs() < 2e-5);
         }
-        assert!((opened.views().shot(12)?.aspect_ratio - 4./3.).abs() < 1e-5);
-        let node_count = |world: &mut bevy_ecs::world::World| world.query::<&crate::scene::Node>().iter(world).count();
+        assert!((opened.views().shot(12)?.aspect_ratio - 4. / 3.).abs() < 1e-5);
+        let node_count = |world: &mut bevy_ecs::world::World| {
+            world.query::<&crate::scene::Node>().iter(world).count()
+        };
         let before = node_count(&mut opened.world);
         api.attach_camera(&mut opened.world, got);
         let next = dir.path().join(format!("第二次.{ext}"));

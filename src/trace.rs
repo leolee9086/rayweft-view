@@ -1,8 +1,8 @@
 //! Native ThreeRT scene with a studio sky and the same orbit as the preview.
 use crate::camera::Orbit;
-use crate::transforms::{active_camera, camera_frame};
-use crate::transforms::lights::Lamp;
 use crate::light_rig::Distribution;
+use crate::transforms::lights::Lamp;
+use crate::transforms::{active_camera, camera_frame};
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3};
 use serde_json::{from_value, json};
@@ -42,7 +42,9 @@ fn bind_lights(
         let local = glam::Mat4::from_rotation_translation(o.rotation, o.position);
         if let Some(&entity) = existing.get(&index) {
             ecs.get_mut::<RigLight>(entity).unwrap().object = id;
-            if ecs.get::<crate::transforms::Parked>(entity).is_some(){continue;}
+            if ecs.get::<crate::transforms::Parked>(entity).is_some() {
+                continue;
+            }
             // 同文档重建光追世界时，编辑后的 ECS 位姿优先于灯组初值。
             if ecs.get::<Node>(entity).context("灯具缺少变换")?.global != o.matrix.unwrap_or(local)
             {
@@ -50,7 +52,9 @@ fn bind_lights(
             }
             continue;
         }
-        let Kind::Light(source) = &o.kind else { anyhow::bail!("灯组中包含非灯光对象") };
+        let Kind::Light(source) = &o.kind else {
+            anyhow::bail!("灯组中包含非灯光对象")
+        };
         ecs.spawn((
             Lamp::new(source),
             distribution.clone(),
@@ -151,9 +155,15 @@ impl crate::transforms::Transforms {
         let e = self.resolve(w, handle)?;
         let local = w.get::<crate::scene::Node>(e).context("节点已移除")?.local;
         let next = edit.matrix(local)?;
-        self.edit_local(w,e,next,sync)
+        self.edit_local(w, e, next, sync)
     }
-    pub(crate) fn edit_local<T>(&self,w:&mut bevy_ecs::world::World,e:bevy_ecs::entity::Entity,next:glam::Mat4,mut sync:impl FnMut(&bevy_ecs::world::World,&[bevy_ecs::entity::Entity])->Result<T>)->Result<T>{
+    pub(crate) fn edit_local<T>(
+        &self,
+        w: &mut bevy_ecs::world::World,
+        e: bevy_ecs::entity::Entity,
+        next: glam::Mat4,
+        mut sync: impl FnMut(&bevy_ecs::world::World, &[bevy_ecs::entity::Entity]) -> Result<T>,
+    ) -> Result<T> {
         self.begin(w, e)?;
         let result = self.preview(w, next).and_then(|ids| sync(w, &ids));
         match result {
@@ -418,7 +428,7 @@ fn studio(
     camera: Orbit,
     native: Option<&Snapshot>,
     light: Illumination,
-) -> Result<(World, Vec<(u32,Distribution)>)> {
+) -> Result<(World, Vec<(u32, Distribution)>)> {
     let mut world = World::default();
     let mut lights = Vec::new();
     // 主射线采用与光栅、选区一致的前向近面。描述符要求有限 far，
@@ -522,9 +532,8 @@ fn commit_light(
         Ok(rebuilt) => Ok(rebuilt),
         Err(err) => {
             world.set_light(object, original)?;
-            commit(world).with_context(|| {
-                format!("灯光更新失败（{err:#}），恢复渲染状态也失败")
-            })?;
+            commit(world)
+                .with_context(|| format!("灯光更新失败（{err:#}），恢复渲染状态也失败"))?;
             Err(err)
         }
     }
@@ -677,34 +686,65 @@ impl Trace {
         if lights.peek().is_none() {
             return Ok(false);
         }
-        self.commit_presence(ecs,self.world.clone(),false)
+        self.commit_presence(ecs, self.world.clone(), false)
     }
     /// 子树的可见性和本次恢复时需要重绑的配光灯共用一次提交。
-    pub fn sync_presence(&mut self,ecs:&mut bevy_ecs::world::World,ids:&[bevy_ecs::entity::Entity],present:bool)->Result<bool>{
-        use crate::{light_rig::Photometry,scene::Node};
-        if !ids.iter().any(|&id|ecs.get::<RigLight>(id).is_some() || ecs.get::<Photometry>(id).is_some() || ecs.get::<crate::scene::Geometry>(id).is_some()){return Ok(false);}
-        let b=self.bindings.as_ref().context("当前资产缺少实体映射")?;
-        ensure!(b.world==ecs.id(),"渲染绑定来自其他文档");
-        let mut next=self.world.clone();
-        let mut changed=false;
+    pub fn sync_presence(
+        &mut self,
+        ecs: &mut bevy_ecs::world::World,
+        ids: &[bevy_ecs::entity::Entity],
+        present: bool,
+    ) -> Result<bool> {
+        use crate::{light_rig::Photometry, scene::Node};
+        if !ids.iter().any(|&id| {
+            ecs.get::<RigLight>(id).is_some()
+                || ecs.get::<Photometry>(id).is_some()
+                || ecs.get::<crate::scene::Geometry>(id).is_some()
+        }) {
+            return Ok(false);
+        }
+        let b = self.bindings.as_ref().context("当前资产缺少实体映射")?;
+        ensure!(b.world == ecs.id(), "渲染绑定来自其他文档");
+        let mut next = self.world.clone();
+        let mut changed = false;
         for &entity in ids {
-            let object=if let Some(light)=ecs.get::<RigLight>(entity){light.object}
-                else if let Some(index)=b.objects.get(&entity){crate::native::InstanceBindings::object_id(*index)?}
-                else{ensure!(ecs.get::<crate::scene::Geometry>(entity).is_none(),"几何绑定尚未完成"); continue};
-            next.set_visible(object,present)?; changed=true;
+            let object = if let Some(light) = ecs.get::<RigLight>(entity) {
+                light.object
+            } else if let Some(index) = b.objects.get(&entity) {
+                crate::native::InstanceBindings::object_id(*index)?
+            } else {
+                ensure!(
+                    ecs.get::<crate::scene::Geometry>(entity).is_none(),
+                    "几何绑定尚未完成"
+                );
+                continue;
+            };
+            next.set_visible(object, present)?;
+            changed = true;
             // 跨追加的恢复可能带回已移动的灯具，灯组快照只包含导入时的位姿。
-            if present {let node=ecs.get::<Node>(entity).context("恢复时缺少变换")?;
-                let matrix=if ecs.get::<RigLight>(entity).is_some(){light_frame(node.global)?}else{node.global};
-                next.set_matrix(object,matrix)?;
+            if present {
+                let node = ecs.get::<Node>(entity).context("恢复时缺少变换")?;
+                let matrix = if ecs.get::<RigLight>(entity).is_some() {
+                    light_frame(node.global)?
+                } else {
+                    node.global
+                };
+                next.set_matrix(object, matrix)?;
             }
         }
-        self.commit_presence(ecs,next,changed)
+        self.commit_presence(ecs, next, changed)
     }
-    fn commit_presence(&mut self,ecs:&mut bevy_ecs::world::World,mut next:World,changed:bool)->Result<bool>{
-        use crate::{light_rig::Photometry,native::Label,scene::Node};
-        use bevy_ecs::prelude::{Entity,Without};
-        let mut pending=ecs.query_filtered::<(Entity,&Node,&Label,&Photometry),Without<RigLight>>();
-        let lights=pending.iter(ecs);
+    fn commit_presence(
+        &mut self,
+        ecs: &mut bevy_ecs::world::World,
+        mut next: World,
+        changed: bool,
+    ) -> Result<bool> {
+        use crate::{light_rig::Photometry, native::Label, scene::Node};
+        use bevy_ecs::prelude::{Entity, Without};
+        let mut pending =
+            ecs.query_filtered::<(Entity, &Node, &Label, &Photometry), Without<RigLight>>();
+        let lights = pending.iter(ecs);
         let mut added = Vec::new();
         let mut id = next.objects.keys().next_back().copied().unwrap_or(0).max(3);
         for (entity, node, label, profile) in lights {
@@ -714,7 +754,11 @@ impl Trace {
                 id,
                 label.0.to_string(),
                 None,
-                Kind::Light(ecs.get::<Lamp>(entity).context("配光灯缺少参数")?.output(&profile.light)?),
+                Kind::Light(
+                    ecs.get::<Lamp>(entity)
+                        .context("配光灯缺少参数")?
+                        .output(&profile.light)?,
+                ),
                 true,
                 false,
             )?;
@@ -726,7 +770,9 @@ impl Trace {
             )?;
             added.push((entity, id));
         }
-        if added.is_empty() && !changed {return Ok(false);}
+        if added.is_empty() && !changed {
+            return Ok(false);
+        }
         let rebuilt = self.core.commit(&mut next)?;
         self.world = next;
         self.core.reset_history();
@@ -751,9 +797,16 @@ impl Trace {
         let binding = ecs.get::<RigLight>(id).context("找不到光度灯渲染绑定")?;
         ensure!(binding.slot.is_none(), "仅运行时配光灯支持单独移除");
         let object = binding.object;
-        let light = self.world.objects.get(&object).context("光度灯渲染对象已移除")?;
+        let light = self
+            .world
+            .objects
+            .get(&object)
+            .context("光度灯渲染对象已移除")?;
         ensure!(
-            matches!(light.kind, Kind::Light(threert_render::desc::Light::Photometric { .. })),
+            matches!(
+                light.kind,
+                Kind::Light(threert_render::desc::Light::Photometric { .. })
+            ),
             "灯具绑定与渲染对象不匹配"
         );
         let mut next = self.world.clone();
@@ -796,20 +849,30 @@ impl Trace {
             self.sync_transforms(ecs, &restore)?;
         }
         // 追加模型会从原灯组重新生成光源。包括停放的灯，恢复其参数后再恢复可见性。
-        let mut edited=false;
+        let mut edited = false;
         for (binding,lamp) in ecs.query_filtered::<(&RigLight,&Lamp),bevy_ecs::query::Allow<bevy_ecs::entity_disabling::Disabled>>().iter(ecs) {
             if binding.slot.is_none() || !lamp.changed() {continue;}
             let Kind::Light(source)=&self.world.objects.get(&binding.object).context("新场景缺少启动灯具")?.kind else {anyhow::bail!("新场景灯具类型错误")};
             self.world.set_light(binding.object,lamp.output(source)?)?;
             edited=true;
         }
-        if edited { self.core.commit(&mut self.world)?; }
+        if edited {
+            self.core.commit(&mut self.world)?;
+        }
         self.restore_visibility(ecs)
     }
-    fn restore_visibility(&mut self,ecs:&mut bevy_ecs::world::World)->Result<()> {
-        use bevy_ecs::{entity_disabling::Disabled,prelude::{With,Entity}};
-        let hidden=ecs.query_filtered::<Entity,(With<Disabled>,With<crate::transforms::Parked>)>().iter(ecs).collect::<Vec<_>>();
-        if !hidden.is_empty(){self.sync_presence(ecs,&hidden,false)?;}
+    fn restore_visibility(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
+        use bevy_ecs::{
+            entity_disabling::Disabled,
+            prelude::{Entity, With},
+        };
+        let hidden = ecs
+            .query_filtered::<Entity, (With<Disabled>, With<crate::transforms::Parked>)>()
+            .iter(ecs)
+            .collect::<Vec<_>>();
+        if !hidden.is_empty() {
+            self.sync_presence(ecs, &hidden, false)?;
+        }
         Ok(())
     }
     /// 单选、属性刷新直接读组件；分页仅用于外部枚举。
@@ -1043,9 +1106,11 @@ impl Trace {
         }
         Ok(())
     }
-    pub fn parked(&self) -> bool { self.parked }
+    pub fn parked(&self) -> bool {
+        self.parked
+    }
     pub fn update(&mut self, camera: Orbit, size: [u32; 2]) -> Result<()> {
-        if self.parked || self.size != size || [self.core.w,self.core.h] != size {
+        if self.parked || self.size != size || [self.core.w, self.core.h] != size {
             self.core.resize(size[0], size[1])?;
             self.size = size;
             self.parked = false;
@@ -1062,7 +1127,8 @@ impl Trace {
         }
         if changed || pose != self.pose {
             if pose != self.pose {
-                self.world.set_transform(CAMERA, pose.0, pose.1, Vec3::ONE)?;
+                self.world
+                    .set_transform(CAMERA, pose.0, pose.1, Vec3::ONE)?;
             }
             ensure!(
                 !self.core.commit(&mut self.world)?,

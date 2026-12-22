@@ -1,22 +1,22 @@
 // stdio 会话独占 stdout，普通启动保留基准脚本依赖的输出。
 macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
-mod input;
-mod window_input;
-mod model_queue;
-mod placement;
-mod surface_pick;
 mod automation;
 mod benchmark;
 mod camera_options;
 mod final_denoise;
 mod headless;
+mod input;
 mod model_io;
+mod model_queue;
 mod photography;
+mod placement;
 mod render_session;
 mod result_audit;
 mod sample_film;
 mod status;
+mod surface_pick;
 mod tiled_exr;
+mod window_input;
 use rayweft_view::view_tools::{ViewTools, ViewToolsPlugin};
 fn fullscreen(window: &Window) {
     let next = window
@@ -26,8 +26,8 @@ fn fullscreen(window: &Window) {
     window.set_fullscreen(next);
 }
 mod browser;
-mod ies_drop;
 mod export;
+mod ies_drop;
 mod selection_svg;
 use rayweft_albedo_drop::{DropPlugin, ImageDrop};
 use rayweft_material_api::{Edit as MaterialEdit, Materials};
@@ -39,13 +39,13 @@ struct MaterialServices {
     panel: Option<Arc<PanelClient>>,
     dropper: Option<Arc<ImageDrop>>,
 }
-mod panel;
 mod outliner;
-mod tool_window;
+mod panel;
 mod panel_host;
+mod tool_window;
 mod window_group;
-use window_group::InstanceTitle;
 use rayweft_view::gizmos;
+use window_group::InstanceTitle;
 mod transform_panel;
 use rayweft_view::environment::{Lighting, Panorama};
 use rayweft_view::materials::{Bridge, MaterialPlugin};
@@ -95,7 +95,7 @@ enum Message {
     ImportStage(u64, &'static str),
     ImportBounds(u64, glam::Vec3),
     Texture(u64, usize, rayweft_view::preview::Albedo),
-    Browser(Result<browser::Reply>),
+    Browser(u64, Result<browser::Reply>),
     Sky(u64, Result<Panorama>),
     Traced(u64, Result<Box<Trace>>),
     Device(viewport::Graphics),
@@ -104,9 +104,9 @@ enum Message {
 }
 struct ActiveModel {
     id: u64,
-    render:u64,
-    files:usize,
-    triangles:u64,
+    render: u64,
+    files: usize,
+    triangles: u64,
     path: PathBuf,
     title: String,
     _document: Document,
@@ -117,7 +117,11 @@ struct ActiveModel {
 }
 impl ActiveModel {
     // 窗口另存和 MCP 在主线程取同一份快照。导航可能比 ECS 同步早一帧。
-    fn export_snapshot(&mut self, only: Option<usize>, window: &Window) -> Result<rayweft_view::archive::Export> {
+    fn export_snapshot(
+        &mut self,
+        only: Option<usize>,
+        window: &Window,
+    ) -> Result<rayweft_view::archive::Export> {
         let mut snapshot = self._document.export_snapshot(only)?;
         if only.is_none() {
             snapshot.set_view(self.camera, viewport_aspect(window))?;
@@ -133,31 +137,74 @@ fn viewport_aspect(window: &Window) -> f32 {
 struct Pointer {
     last: Option<PhysicalPosition<f64>>,
 }
-impl App{fn sync_tree(&mut self){let Some(v)=self.view.as_mut()else{return};let o=&mut self.outliner;if v.panel.as_mut().is_some_and(|p|std::mem::take(&mut p.tree_request)){o.open=!o.open;}
-let stamp=self.active.as_ref().map(|m|(m.id,self.trees.revision(&m._document.world)));
-if o.stamp!=stamp{
-    if o.stamp.map(|s|s.0)!=stamp.map(|s|s.0){o.model=Default::default();}
-    o.model.invalidate();o.stamp=stamp;
-    // 重挂可能把当前节点移入折叠的组合。只在结构变化后重新展开路径。
-    if let Some(m)=&mut self.active{
-        let w=&mut m._document.world;
-        if let Some(id)=self.trees.selected(w){o.model.reveal(self.trees.get(w),id);}else{o.model.selected=None;}
-        if let Some(p)=&mut v.panel{p.transform.refresh=p.transform.open;}
+impl App {
+    fn sync_tree(&mut self) {
+        let Some(v) = self.view.as_mut() else { return };
+        let o = &mut self.outliner;
+        if v.panel
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.tree_request))
+        {
+            o.open = !o.open;
+        }
+        let stamp = self
+            .active
+            .as_ref()
+            .map(|m| (m.id, self.trees.revision(&m._document.world)));
+        if o.stamp != stamp {
+            if o.stamp.map(|s| s.0) != stamp.map(|s| s.0) {
+                o.model = Default::default();
+            }
+            o.model.invalidate();
+            o.stamp = stamp;
+            // 重挂可能把当前节点移入折叠的组合。只在结构变化后重新展开路径。
+            if let Some(m) = &mut self.active {
+                let w = &mut m._document.world;
+                if let Some(id) = self.trees.selected(w) {
+                    o.model.reveal(self.trees.get(w), id);
+                } else {
+                    o.model.selected = None;
+                }
+                if let Some(p) = &mut v.panel {
+                    p.transform.refresh = p.transform.open;
+                }
+            }
+            self.windows.refresh("tree");
+        }
     }
-self.windows.refresh("tree");
-}}
-fn select_node(&mut self,id:bevy_ecs::entity::Entity)->anyhow::Result<bool>{
-let (Some(v),Some(m))=(&mut self.view,&mut self.active)else{return Ok(false)};let w=&mut m._document.world;anyhow::ensure!(!w.contains_resource::<gizmos::Gesture>(),"请先结束拖动");
-self.trees.select(w,id)?;let tree=self.trees.get(w);let o=&mut self.outliner;if o.stamp!=Some((m.id,tree.revision)){o.model.invalidate();o.stamp=Some((m.id,tree.revision));}o.model.reveal(tree,id);self.windows.refresh("tree");
-let row=self.transforms.transform_row(w,id);let editable=row.is_some();if let Some(p)=&mut v.panel{p.transform.focus_entity(row);self.windows.refresh("properties");v.window.request_redraw();}Ok(editable)}
+    fn select_node(&mut self, id: bevy_ecs::entity::Entity) -> anyhow::Result<bool> {
+        let (Some(v), Some(m)) = (&mut self.view, &mut self.active) else {
+            return Ok(false);
+        };
+        let w = &mut m._document.world;
+        anyhow::ensure!(!w.contains_resource::<gizmos::Gesture>(), "请先结束拖动");
+        self.trees.select(w, id)?;
+        let tree = self.trees.get(w);
+        let o = &mut self.outliner;
+        if o.stamp != Some((m.id, tree.revision)) {
+            o.model.invalidate();
+            o.stamp = Some((m.id, tree.revision));
+        }
+        o.model.reveal(tree, id);
+        self.windows.refresh("tree");
+        let row = self.transforms.transform_row(w, id);
+        let editable = row.is_some();
+        if let Some(p) = &mut v.panel {
+            p.transform.focus_entity(row);
+            self.windows.refresh("properties");
+            v.window.request_redraw();
+        }
+        Ok(editable)
+    }
 }
 struct App {
-    picking:Arc<rayweft_view::picking::Picking>,
-    trees:Arc<rayweft_view::hierarchy::Trees>,outliner:outliner::Outliner,
-windows:panel_host::Host,
-    modifiers:Arc<rayweft_view::transforms::modifiers::Modifiers>,
+    picking: Arc<rayweft_view::picking::Picking>,
+    trees: Arc<rayweft_view::hierarchy::Trees>,
+    outliner: outliner::Outliner,
+    windows: panel_host::Host,
+    modifiers: Arc<rayweft_view::transforms::modifiers::Modifiers>,
     gizmos: Arc<gizmos::Gizmos>,
-photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
+    photometry: Arc<rayweft_view::light_rig::PhotometricLights>,
     transforms: Arc<rayweft_view::transforms::Transforms>,
     status: Arc<status::Status>,
     start: Instant,
@@ -188,7 +235,7 @@ photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
     lighting: Option<Lighting>,
     rig: Option<Arc<rayweft_view::light_rig::Rig>>,
     loading: bool,
-    imports:model_queue::Queue,
+    imports: model_queue::Queue,
     stress: Vec<PathBuf>,
     audit_output: Option<PathBuf>,
     audit_fixed_frames: Option<std::num::NonZeroU32>,
@@ -204,9 +251,9 @@ photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
     frozen: Option<image::RgbaImage>,
     benchmark: Option<benchmark::OrbitRun>,
     motion_bench: Option<benchmark::selection::MotionRun>,
-    input:input::Input,
-    navigation:automation::navigation::Navigation,
-    clock:automation::navigation::Clock,
+    input: input::Input,
+    navigation: automation::navigation::Navigation,
+    clock: automation::navigation::Clock,
     capture: bool,
     smoke_output: Option<PathBuf>,
     tracing: bool,
@@ -220,30 +267,30 @@ photometry:Arc<rayweft_view::light_rig::PhotometricLights>,
 impl App {
     fn request(&mut self, request: browser::Request) {
         use browser::{Reply, Request};
-        if matches!(request, Request::Apply(..)) {
+        if matches!(&request, Request::Apply { .. }) {
             self.sky_id += 1;
         }
         let sky_id = self.sky_id;
-        let work =
-            matches!(request, Request::Apply(..)).then(|| self.status.begin("获取 HDR 天球"));
+        let request_id = request.id();
         let provider = self.catalog.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let _work = work;
             let r = match request {
-                Request::List(refresh) => provider.list(refresh).map(Reply::List),
-                Request::Thumb(entry) => provider
-                    .thumbnail(&entry)
-                    .map(|img| Reply::Thumb(entry.id, img)),
-                Request::Apply(id, res) => provider.load(&id, &res).map(|map| {
+                Request::List { refresh, .. } => provider.list(refresh).map(Reply::List),
+                Request::Thumb { entry, .. } => provider.thumbnail(&entry).map(Reply::Thumb),
+                Request::Apply {
+                    name, resolution, ..
+                } => provider.load(&name, &resolution).map(|map| {
                     let _ = proxy.send_event(Message::Sky(sky_id, Ok(map)));
                     Reply::Applied
                 }),
             };
-            let _ = proxy.send_event(Message::Browser(r));
+            let _ = proxy.send_event(Message::Browser(request_id, r));
         });
     }
     fn set_lighting(&mut self, next: Lighting) {
+        // 后到的天球下载不得覆盖用户此刻新提交的灯光调整。
+        self.sky_id += 1;
         if let Some(view) = &mut self.view
             && let Some(trace) = &mut view.trace
         {
@@ -252,7 +299,8 @@ impl App {
                 if let Some(previous) = &self.lighting {
                     let _ = trace.environment(previous);
                 }
-                view.window.set_instance_title(&format!("Rayweft View · HDR: {e}"));
+                view.window
+                    .set_instance_title(&format!("Rayweft View · HDR: {e}"));
                 return;
             }
             if matches!(changed, Ok(true))
@@ -270,7 +318,7 @@ impl App {
             ));
         }
         self.lighting = Some(next);
-self.windows.refresh("environment");
+        self.windows.refresh("environment");
     }
     fn open(&mut self, path: PathBuf) {
         if Panorama::accepts(&path) {
@@ -285,9 +333,9 @@ self.windows.refresh("environment");
             });
             return;
         }
-        self.enqueue(path,true);
+        self.enqueue(path, true);
     }
-    fn start_import(&mut self,path:PathBuf){
+    fn start_import(&mut self, path: PathBuf) {
         self.generation += 1;
         self.load_started = Instant::now();
         self.import_task = Some(self.status.begin("读取模型与材质"));
@@ -304,7 +352,7 @@ self.windows.refresh("environment");
         self.pending = None;
         self.loading = true;
         let generation = self.generation;
-        let append=self.imports.append;
+        let append = self.imports.append;
         let placement = self.imports.preview.is_some();
         let proxy = self.proxy.clone();
         let importer = self.importer.clone();
@@ -314,10 +362,16 @@ self.windows.refresh("environment");
         }
         std::thread::spawn(move || {
             let load = || -> Result<Loaded> {
-                let bounds = |size| {let _=proxy.send_event(Message::ImportBounds(generation,size));};
-                let mut document = importer.open_progressive(&path, &|label| {
-                    let _ = proxy.send_event(Message::ImportStage(generation, label));
-                }, placement.then_some(&bounds))?;
+                let bounds = |size| {
+                    let _ = proxy.send_event(Message::ImportBounds(generation, size));
+                };
+                let mut document = importer.open_progressive(
+                    &path,
+                    &|label| {
+                        let _ = proxy.send_event(Message::ImportStage(generation, label));
+                    },
+                    placement.then_some(&bounds),
+                )?;
                 let extraction = Instant::now();
                 let raster = document.extract()?;
                 println!(
@@ -331,7 +385,11 @@ self.windows.refresh("environment");
                 );
                 Ok(Loaded {
                     image_count: document.images.len(),
-                    native: if append {None}else{document.native_snapshot()},
+                    native: if append {
+                        None
+                    } else {
+                        document.native_snapshot()
+                    },
                     path,
                     document,
                     raster,
@@ -340,7 +398,10 @@ self.windows.refresh("environment");
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("invalid model: decoder failed")));
             // 导入阶段已解析全部纹理。这里仅移交底色上传句柄，文档继续持有其资源。
-            let images = result.as_ref().ok().map(|model| model.document.images.clone());
+            let images = result
+                .as_ref()
+                .ok()
+                .map(|model| model.document.images.clone());
             // 先将计数和场景入队，再派发每张图；同一事件队列内的消费者始终先建立代次。
             if proxy
                 .send_event(Message::Loaded(generation, Box::new(result)))
@@ -353,7 +414,9 @@ self.windows.refresh("environment");
             };
             for (key, img) in images {
                 if latest.load(std::sync::atomic::Ordering::Acquire) != generation
-                    || proxy.send_event(Message::Texture(generation, key, img)).is_err()
+                    || proxy
+                        .send_event(Message::Texture(generation, key, img))
+                        .is_err()
                 {
                     break;
                 }
@@ -465,7 +528,10 @@ self.windows.refresh("environment");
                 }
                 work.stage("保存管线缓存");
                 drop(batch);
-                println!("rt_build={constructed:?} persist={:?}", started.elapsed() - constructed);
+                println!(
+                    "rt_build={constructed:?} persist={:?}",
+                    started.elapsed() - constructed
+                );
                 Ok(trace)
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare))
@@ -481,7 +547,12 @@ self.windows.refresh("environment");
             return;
         }
         if let Some(p) = self.imports.preview
-            && !p.can_commit(self.imports.ready_at.map(|t| t.elapsed()).unwrap_or_default())
+            && !p.can_commit(
+                self.imports
+                    .ready_at
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default(),
+            )
         {
             return;
         }
@@ -500,7 +571,9 @@ self.windows.refresh("environment");
         }
     }
     fn activate(&mut self) -> Result<()> {
-        if self.imports.append && self.pending.is_some() {automation::stop_animation(self)?;}
+        if self.imports.append && self.pending.is_some() {
+            automation::stop_animation(self)?;
+        }
         // GPU 与文件解析并行完成。新网格成功上传后再替换当前文档。
         let Some(view) = &mut self.view else {
             return Ok(());
@@ -518,69 +591,85 @@ self.windows.refresh("environment");
         self.import_task = None;
         if let Some(p) = self.imports.preview {
             anyhow::ensure!(
-                self.active.as_ref().is_some_and(|m| m.id == p.anchor.document),
+                self.active
+                    .as_ref()
+                    .is_some_and(|m| m.id == p.anchor.document),
                 "放置目标场景已切换"
             );
             p.anchor.place(&mut document, &mut raster)?;
         }
-        let mut mesh=view.prepare_mesh(&raster)?;
-        let append=self.imports.append;
+        let mut mesh = view.prepare_mesh(&raster)?;
+        let append = self.imports.append;
         if append {
-            let m=self.active.as_mut().context("追加需要已有文档")?;
-            let ids=m._document.append(document)?;
+            let m = self.active.as_mut().context("追加需要已有文档")?;
+            let ids = m._document.append(document)?;
             mesh.rekey(&ids);
-            m.native=m._document.native_snapshot();
-            m.render=self.generation;
-            m.files+=1;
-            m.triangles+=raster.triangles;
-            m.min=m.min.min(raster.min);
-            m.max=m.max.max(raster.max);
-            m.title=format!("{} · {} 个模型 · {} triangles — Rayweft View",m.path.file_name().unwrap_or_default().to_string_lossy(),m.files,m.triangles);
+            m.native = m._document.native_snapshot();
+            m.render = self.generation;
+            m.files += 1;
+            m.triangles += raster.triangles;
+            m.min = m.min.min(raster.min);
+            m.max = m.max.max(raster.max);
+            m.title = format!(
+                "{} · {} 个模型 · {} triangles — Rayweft View",
+                m.path.file_name().unwrap_or_default().to_string_lossy(),
+                m.files,
+                m.triangles
+            );
         } else {
-        let (min, max) = (raster.min, raster.max);
-        let fit = Orbit::fit(min, max, viewport_aspect(&view.window));
-        let camera = document.views().initial(fit, None)?;
-        let title = format!(
-            "{} · {} triangles — Rayweft View",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            raster.triangles
-        );
-        if let Some(panel) = &mut view.panel {
-            panel.material = Default::default();
-            panel.photo = Default::default();
-            panel.transform = Default::default();
+            let (min, max) = (raster.min, raster.max);
+            let fit = Orbit::fit(min, max, viewport_aspect(&view.window));
+            let camera = document.views().initial(fit, None)?;
+            let title = format!(
+                "{} · {} triangles — Rayweft View",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                raster.triangles
+            );
+            if let Some(panel) = &mut view.panel {
+                panel.material = Default::default();
+                panel.photo = Default::default();
+                panel.transform = Default::default();
+            }
+            if let Some(b) = &self.materials.bridge {
+                b.clear();
+            }
+            self.transforms.attach_camera(&mut document.world, camera);
+            self.active = Some(ActiveModel {
+                render: self.generation,
+                files: 1,
+                triangles: raster.triangles,
+                id: self.generation,
+                path: path.clone(),
+                title,
+                _document: document,
+                native,
+                camera,
+                min,
+                max,
+            });
+            self.imports.remembered = false;
         }
-        if let Some(b) = &self.materials.bridge {
-            b.clear();
+        view.install_mesh(mesh, append);
+        for (key, img) in self.textures.drain(..) {
+            view.texture(key, &img)?;
         }
-self.transforms.attach_camera(&mut document.world,camera);
-        self.active = Some(ActiveModel {
-            render:self.generation, files:1, triangles:raster.triangles,
-            id: self.generation,
-            path: path.clone(),
-            title,
-            _document: document,
-            native,
-            camera,
-            min,
-            max,
-        });
-            self.imports.remembered=false;
-        }
-        view.install_mesh(mesh,append);
-        for (key,img) in self.textures.drain(..){view.texture(key,&img)?;}
-        self.first=true;
-        self.rt_frames=0;
+        self.first = true;
+        self.rt_frames = 0;
         view.cancel_shot("模型已切换");
-        if let Some(old) = view.trace.take().or_else(||view.detached.take()) {self.parked=Some(old);}
+        if let Some(old) = view.trace.take().or_else(|| view.detached.take()) {
+            self.parked = Some(old);
+        }
         view.invalidate();
-        if let Some(m)=self.active.as_ref(){view.window.set_instance_title(&format!("{} · Preview",m.title));}
+        if let Some(m) = self.active.as_ref() {
+            view.window
+                .set_instance_title(&format!("{} · Preview", m.title));
+        }
         Ok(())
     }
 }
 impl ApplicationHandler<Message> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
-self.windows.clear();
+        self.windows.clear();
         // 此时事件线程仍可操作原生窗口。不要等 Cordis 服务和 GPU 驱动析构完才响应关闭。
         if let Some(window) = self.window.take() {
             window.set_visible(false);
@@ -634,11 +723,17 @@ self.windows.clear();
         let busy = self.status.busy();
         let now = Instant::now();
         if busy && now >= self.progress_tick {
-            if let Some(view) = &self.view { view.window.request_redraw(); }
+            if let Some(view) = &self.view {
+                view.window.request_redraw();
+            }
             self.progress_tick = now + std::time::Duration::from_millis(100);
         }
         use winit::event_loop::ControlFlow;
-        let deadline = busy.then_some(self.progress_tick).into_iter().chain(probe_wake).min();
+        let deadline = busy
+            .then_some(self.progress_tick)
+            .into_iter()
+            .chain(probe_wake)
+            .min();
         el.set_control_flow(if running {
             ControlFlow::Poll
         } else {
@@ -669,30 +764,53 @@ self.windows.clear();
         }
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
-if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(..)|Message::Traced(..)){self.windows.refresh("material");}
+        if matches!(
+            &event,
+            Message::Saved(..)
+                | Message::DropError(..)
+                | Message::Material(..)
+                | Message::Traced(..)
+        ) {
+            self.windows.refresh("material");
+        }
         match event {
             Message::Execute(work) => {
                 work(self);
                 return;
             }
             Message::EnhancementReady => {
-                if let Some(view) = &self.view { view.window.request_redraw(); }
+                if let Some(view) = &self.view {
+                    view.window.request_redraw();
+                }
                 return;
             }
             Message::Encoded(receipt) => {
-                let Some(view) = &mut self.view else { return; };
+                let Some(view) = &mut self.view else {
+                    return;
+                };
                 view.writer.acknowledge();
-                let same = self.active.as_ref().is_some_and(|m| m.id == receipt.document);
+                let same = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|m| m.id == receipt.document);
                 if self.rt_smoke {
-                    println!("audit_encoded={} same_document={same}", receipt.stamp.version);
-                    if receipt.failed { return self.fail(el, anyhow::anyhow!(receipt.message)); }
+                    println!(
+                        "audit_encoded={} same_document={same}",
+                        receipt.stamp.version
+                    );
+                    if receipt.failed {
+                        return self.fail(el, anyhow::anyhow!(receipt.message));
+                    }
                     if let Err(e) = self.shot_probe.encoded(view, receipt.stamp, self.rt_frames) {
                         return self.fail(el, e);
                     }
                     if let Some(audit) = &view.audit
-                        && audit.encoding() && !view.writer.busy()
+                        && audit.encoding()
+                        && !view.writer.busy()
                     {
-                        if let Err(e) = audit.finish(receipt.stamp) { return self.fail(el, e); }
+                        if let Err(e) = audit.finish(receipt.stamp) {
+                            return self.fail(el, e);
+                        }
                         self.frames = 4;
                         el.exit();
                         return;
@@ -704,7 +822,7 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                         panel.tools.message = Some(receipt.message);
                         self.windows.refresh("tools");
                     } else {
-                        panel.photo.written(receipt.message,receipt.failed);
+                        panel.photo.written(receipt.message, receipt.failed);
                         self.windows.refresh("photo");
                     }
                 }
@@ -741,8 +859,7 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                 return;
             }
             Message::Material(id, cmd) => {
-                if let (Some(view), Some(model)) =
-                    (&mut self.view, &mut self.active)
+                if let (Some(view), Some(model)) = (&mut self.view, &mut self.active)
                     && model.id == id
                 {
                     #[cfg(windows)]
@@ -755,9 +872,13 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                             | MaterialEdit::LoadMaterial(_)
                             | MaterialEdit::PickMap(_, _)
                     ) {
-                        if let Err(e) =
-                            material_file(model, cmd, &view.window, self.proxy.clone(), self.importer.textures.clone())
-                        {
+                        if let Err(e) = material_file(
+                            model,
+                            cmd,
+                            &view.window,
+                            self.proxy.clone(),
+                            self.importer.textures.clone(),
+                        ) {
                             view.window.set_instance_title(&e.to_string());
                             if let Some(p) = &mut view.panel {
                                 p.material.error = Some(e.to_string());
@@ -769,9 +890,15 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                         MaterialEdit::Albedo { index, .. } => Some(*index),
                         _ => None,
                     };
-                    let err = self.materials.bridge.as_ref().zip(view.trace.as_mut())
+                    let err = self
+                        .materials
+                        .bridge
+                        .as_ref()
+                        .zip(view.trace.as_mut())
                         .context("材质编辑需要已就绪的渲染材质服务")
-                        .and_then(|(b,trace)|b.execute(id,&mut model._document.world,trace,cmd))
+                        .and_then(|(b, trace)| {
+                            b.execute(id, &mut model._document.world, trace, cmd)
+                        })
                         .err()
                         .map(|e| e.to_string());
                     if let Some(msg) = &err {
@@ -789,12 +916,12 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                 }
                 return;
             }
-            Message::Browser(r) => {
+            Message::Browser(id, r) => {
                 if let Some(view) = &mut self.view
                     && let Some(panel) = &mut view.panel
                 {
-                    panel.browser.reply(self.windows.context("browser"),r);self.windows.refresh("browser");
-                    view.window.request_redraw();
+                    panel.browser.reply(self.windows.context("browser"), id, r);
+                    self.windows.refresh("browser");
                 }
                 return;
             }
@@ -826,8 +953,14 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                         }
                         if let Err(e) = trace
                             .attach_lights(&mut model._document.world)
-                            .and_then(|_| trace.attach_camera(&mut model._document.world, model.camera))
-                            .and_then(|_|trace.attach_photometry(&mut model._document.world).map(drop))
+                            .and_then(|_| {
+                                trace.attach_camera(&mut model._document.world, model.camera)
+                            })
+                            .and_then(|_| {
+                                trace
+                                    .attach_photometry(&mut model._document.world)
+                                    .map(drop)
+                            })
                         {
                             self.model_error(el, e);
                             return;
@@ -842,10 +975,21 @@ if matches!(&event,Message::Saved(..)|Message::DropError(..)|Message::Material(.
                             self.model_error(el, e);
                             return;
                         }
-if let Err(e)=view.attach_scene(trace,&model._document.world,model.native.is_some()){self.model_error(el,e);return;}
-if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模型未绑定节点，光追出图已停用");view.invalidate();return;}
-                        if let Some(panel)=&mut view.panel {
-                            panel.transform.refresh=panel.transform.open;
+                        if let Err(e) =
+                            view.attach_scene(trace, &model._document.world, model.native.is_some())
+                        {
+                            self.model_error(el, e);
+                            return;
+                        }
+                        if view.raster_only() {
+                            view.window.set_instance_title(
+                                "光栅预览 · 单体模型未绑定节点，光追出图已停用",
+                            );
+                            view.invalidate();
+                            return;
+                        }
+                        if let Some(panel) = &mut view.panel {
+                            panel.transform.refresh = panel.transform.open;
                         }
                         view.invalidate();
                         if let Some(lighting) = self.lighting.clone() {
@@ -853,7 +997,8 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                             return;
                         }
                         if view.enabled {
-                            view.window.set_instance_title(&format!("{} · RT", model.title));
+                            view.window
+                                .set_instance_title(&format!("{} · RT", model.title));
                         }
                         view.window.request_redraw();
                     }
@@ -889,16 +1034,18 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 return;
             }
             Message::Device(gpu) => {
-                let view = self
-                    .window
-                    .clone()
-                    .context("window missing")
-                    .and_then(|w| {
-                        let proxy = self.proxy.clone();
-                        Viewport::new(w, gpu, self.overlays.for_window(), self.outlines.layer(),move |receipt| {
+                let view = self.window.clone().context("window missing").and_then(|w| {
+                    let proxy = self.proxy.clone();
+                    Viewport::new(
+                        w,
+                        gpu,
+                        self.overlays.for_window(),
+                        self.outlines.layer(),
+                        move |receipt| {
                             let _ = proxy.send_event(Message::Encoded(receipt));
-                        })
-                    });
+                        },
+                    )
+                });
                 match view {
                     Ok(mut v) => {
                         if self.lighting.is_some() {
@@ -911,7 +1058,7 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 println!("device+surface={:?}", self.start.elapsed());
             }
             Message::Texture(id, key, img) => {
-                if id != self.generation || self.remaining==0 {
+                if id != self.generation || self.remaining == 0 {
                     return;
                 }
                 self.remaining -= 1;
@@ -938,7 +1085,10 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 return;
             }
             Message::ImportBounds(id, size) => {
-                if id == self.generation && self.loading && let Some(p) = &mut self.imports.preview {
+                if id == self.generation
+                    && self.loading
+                    && let Some(p) = &mut self.imports.preview
+                {
                     p.dimensions(size, false);
                     if let Some(v) = &self.view {
                         v.window.request_redraw();
@@ -954,7 +1104,9 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 }
             }
             Message::Loaded(id, result) => {
-                if id != self.generation {return;}
+                if id != self.generation {
+                    return;
+                }
                 match *result {
                     Ok(model) => {
                         if let Some(p) = &mut self.imports.preview {
@@ -974,9 +1126,12 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                         self.pending = Some(model);
                     }
                     Err(e) => {
-                        self.loading=false; self.imports.preview=None;
-                        if let Some(panel)=self.view.as_mut().and_then(|v|v.panel.as_mut()){panel.placement=None;}
-                        self.imports.failed=Some(format!("{e:#}"));
+                        self.loading = false;
+                        self.imports.preview = None;
+                        if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+                            panel.placement = None;
+                        }
+                        self.imports.failed = Some(format!("{e:#}"));
                         self.import_task = None;
                         return self.model_error(el, e);
                     }
@@ -988,18 +1143,34 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         // 工具窗事件必须先按窗口分流，尤其是关闭、焦点及缩放。
-        if self.window.as_ref().is_none_or(|main|main.id()!=id){if let Err(e)=self.tool_event(id,event){eprintln!("工具窗: {e}");}return;}
+        if self.window.as_ref().is_none_or(|main| main.id() != id) {
+            if let Err(e) = self.tool_event(id, event) {
+                eprintln!("工具窗: {e}");
+            }
+            return;
+        }
         // 自动取证窗口的镜头由脚本驱动；物理鼠标和按键留给正常的交互窗口。
-        if self.rt_smoke && self.view.as_ref().is_some_and(|v| v.audit.is_some())
-            && matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. }
-                | WindowEvent::MouseWheel { .. } | WindowEvent::KeyboardInput { .. })
+        if self.rt_smoke
+            && self.view.as_ref().is_some_and(|v| v.audit.is_some())
+            && matches!(
+                event,
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::KeyboardInput { .. }
+            )
         {
             return;
         }
         match self.route_input(&event) {
-            Ok(true)=>return,
-            Ok(false)=>{},
-            Err(e)=>{if let Some(w)=&self.window {w.set_instance_title(&format!("操作失败：{e:#}"));} return;}
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                if let Some(w) = &self.window {
+                    w.set_instance_title(&format!("操作失败：{e:#}"));
+                }
+                return;
+            }
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -1007,13 +1178,24 @@ if view.raster_only(){view.window.set_instance_title("光栅预览 · 单体模�
                 return;
             }
             WindowEvent::DroppedFile(path) => {
-if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=self.drop_ies(path) && let Some(win)=&self.window{win.set_instance_title(&format!("IES：{e:#}"));}return;}
+                if path
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("ies"))
+                {
+                    if let Err(e) = self.drop_ies(path)
+                        && let Some(win) = &self.window
+                    {
+                        win.set_instance_title(&format!("IES：{e:#}"));
+                    }
+                    return;
+                }
                 if let Some(plugin) = self.materials.dropper.clone()
                     && self.importer.textures.accepts_path(&path)
                 {
                     if let (Some(view), Some(model)) = (&self.view, &mut self.active) {
                         if view.trace.is_none() || self.loading {
-                            view.window.set_instance_title("请等待光追材质就绪再拖放图片");
+                            view.window
+                                .set_instance_title("请等待光追材质就绪再拖放图片");
                             return;
                         }
                         let size = view.window.inner_size();
@@ -1050,7 +1232,10 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                     }
                     return;
                 }
-                let pixel = self.view.as_ref().and_then(|v| drop_position(&v.window, self.pointer.last));
+                let pixel = self
+                    .view
+                    .as_ref()
+                    .and_then(|v| drop_position(&v.window, self.pointer.last));
                 let anchor = match (self.active.is_some(), pixel) {
                     (true, Some((x, y))) => match self.anchor([x, y]) {
                         Ok(a) => Some(a),
@@ -1069,7 +1254,9 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
             }
             _ => {}
         }
-        if matches!(event,WindowEvent::RedrawRequested) {automation::panel_tick(self);}
+        if matches!(event, WindowEvent::RedrawRequested) {
+            automation::panel_tick(self);
+        }
         if matches!(event, WindowEvent::RedrawRequested)
             && let Some(view) = &mut self.view
         {
@@ -1105,12 +1292,19 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                 if self.measure_open && self.tracing {
                     println!("preview_begin={:?}", self.start.elapsed());
                 }
-                if self.rt_smoke && self.rt_frames == 0 && view.trace.is_some()
+                if self.rt_smoke
+                    && self.rt_frames == 0
+                    && view.trace.is_some()
                     && let Ok(json) = std::env::var("RAYWEFT_TEST_CAMERA")
                 {
                     let pose = serde_json::from_str::<([f32; 3], [f32; 3], f32)>(&json)
                         .map_err(anyhow::Error::from)
-                        .and_then(|(eye, target, fov)| model.camera.look_at(eye.into(), target.into())?.with_vertical_fov(fov));
+                        .and_then(|(eye, target, fov)| {
+                            model
+                                .camera
+                                .look_at(eye.into(), target.into())?
+                                .with_vertical_fov(fov)
+                        });
                     match pose {
                         Ok(camera) => model.camera = camera,
                         Err(err) => return self.fail(el, err),
@@ -1130,10 +1324,14 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                         view.collect_enhancement(&mut model._document.world);
                     }
                     Ok(true) => {
-                        if self.rt_smoke && let Err(e) = self.shot_probe.presented(view) {
+                        if self.rt_smoke
+                            && let Err(e) = self.shot_probe.presented(view)
+                        {
                             return self.fail(el, e);
                         }
-                        if let Some(p) = &mut self.imports.preview && view.panel.is_some() {
+                        if let Some(p) = &mut self.imports.preview
+                            && view.panel.is_some()
+                        {
                             p.presented = true;
                         }
                         view.collect_enhancement(&mut model._document.world);
@@ -1263,7 +1461,9 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                             if self.rt_smoke
                                 && let Some(path) = std::env::var_os("RAYWEFT_TEST_PHOTO")
                             {
-                                if view.shot.is_some() { return; }
+                                if view.shot.is_some() {
+                                    return;
+                                }
                                 let start = if let Some(audit) = view.audit.as_mut() {
                                     // 预热必须积满 128 帧并被实际读回。窗口重绘次数只用于普通冒烟。
                                     if audit.warming() {
@@ -1275,7 +1475,9 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     self.rt_frames == 1
                                 };
                                 let budget = std::env::var("RAYWEFT_TEST_FRAMES")
-                                    .ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(8);
+                                    .ok()
+                                    .and_then(|v| v.parse::<u32>().ok())
+                                    .unwrap_or(8);
                                 if start {
                                     let path = PathBuf::from(&path);
                                     let settings = photography::Settings {
@@ -1298,11 +1500,19 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                             }),
                                     };
                                     if std::env::var_os("RAYWEFT_TEST_RAW").is_some() {
-                                        return self.fail(el, anyhow::anyhow!("原始均值请使用 --render --sample-stats"));
+                                        return self.fail(
+                                            el,
+                                            anyhow::anyhow!(
+                                                "原始均值请使用 --render --sample-stats"
+                                            ),
+                                        );
                                     }
                                     if std::env::var_os("RAYWEFT_TEST_ENHANCED").is_some()
                                         && !view.session.latest().is_ok_and(|r| !r.has_hdr())
-                                    { return self.fail(el,anyhow::anyhow!("没有所要求的增强成片")); }
+                                    {
+                                        return self
+                                            .fail(el, anyhow::anyhow!("没有所要求的增强成片"));
+                                    }
                                     if std::env::var_os("RAYWEFT_TEST_SIDE").is_some() {
                                         model.camera = model
                                             .camera
@@ -1313,7 +1523,10 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                             .unwrap();
                                     }
                                     let test = if std::env::var_os("RAYWEFT_TEST_BATCH").is_some() {
-                                        let mut poses = vec![model.camera, model.camera.with_focal_mm(50.).unwrap()];
+                                        let mut poses = vec![
+                                            model.camera,
+                                            model.camera.with_focal_mm(50.).unwrap(),
+                                        ];
                                         if self.shot_probe.pressure {
                                             poses.push(model.camera.with_focal_mm(35.).unwrap());
                                         }
@@ -1346,7 +1559,10 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     if !self.shot_probe.cancelled
                                         || PathBuf::from(path).exists()
                                         || view.session.paging()
-                                        || !view.session.latest().is_ok_and(|r| r.stamp.task == 0 && !r.stamp.complete)
+                                        || !view
+                                            .session
+                                            .latest()
+                                            .is_ok_and(|r| r.stamp.task == 0 && !r.stamp.complete)
                                     {
                                         return self
                                             .fail(el, anyhow::anyhow!("取消后残留任务或输出"));
@@ -1382,15 +1598,23 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     }
                                     return;
                                 }
-                                if view.writer.busy() { return; }
-                                let expected = if batch { path.join("view-002.png") } else { path };
+                                if view.writer.busy() {
+                                    return;
+                                }
+                                let expected = if batch {
+                                    path.join("view-002.png")
+                                } else {
+                                    path
+                                };
                                 if !view.session.latest().is_ok_and(|r| {
-                                    r.stamp.complete && if self.shot_probe.background {
-                                        self.shot_probe.restored && r.stamp.step > 1
-                                    } else {
-                                        r.stamp.step == budget
-                                    }
-                                }) || !expected.is_file() {
+                                    r.stamp.complete
+                                        && if self.shot_probe.background {
+                                            self.shot_probe.restored && r.stamp.step > 1
+                                        } else {
+                                            r.stamp.step == budget
+                                        }
+                                }) || !expected.is_file()
+                                {
                                     return self.fail(el, anyhow::anyhow!("成片验收失败"));
                                 }
                                 self.frames = 4;
@@ -1447,10 +1671,11 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                 self.frames += 1;
                                 if self.frames == 1 || self.frames == 17 {
                                     println!("present={} samples={}", self.rt_frames, view.samples);
-                                    let pixels = match view.capture(&model.camera, &model._document.world) {
-                                        Ok(img) => img,
-                                        Err(e) => return self.fail(el, e),
-                                    };
+                                    let pixels =
+                                        match view.capture(&model.camera, &model._document.world) {
+                                            Ok(img) => img,
+                                            Err(e) => return self.fail(el, e),
+                                        };
                                     if let Some(before) = self.frozen.take() {
                                         if pixels != before {
                                             println!(
@@ -1521,7 +1746,10 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                         if let Some(panel) = &mut view.panel {
                             #[cfg(windows)]
                             if std::mem::take(&mut panel.photo.start)
-                                && panel.photo.ready && view.enabled && view.trace.is_some() && view.shot.is_none()
+                                && panel.photo.ready
+                                && view.enabled
+                                && view.trace.is_some()
+                                && view.shot.is_none()
                             {
                                 let settings = panel.photo.settings;
                                 let ext = if settings.exr { "exr" } else { "png" };
@@ -1539,12 +1767,22 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     // 新任务冻结点击时的活动相机，不复用上一次封版的机位或尺寸。
                                     let (pose, dims) = (model.camera, [size.width, size.height]);
                                     let task = if panel.photo.batch {
-                                        model._document.views().shots().iter()
+                                        model
+                                            ._document
+                                            .views()
+                                            .shots()
+                                            .iter()
                                             .map(|s| s.restore(model.camera))
                                             .collect::<Result<Vec<_>>>()
-                                            .and_then(|poses| self.photography.batch(
-                                                &view.session, dims, settings, path, &poses,
-                                            ))
+                                            .and_then(|poses| {
+                                                self.photography.batch(
+                                                    &view.session,
+                                                    dims,
+                                                    settings,
+                                                    path,
+                                                    &poses,
+                                                )
+                                            })
                                     } else {
                                         self.photography.start(
                                             &view.session,
@@ -1571,7 +1809,8 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                             if let Some(edit) = panel.photo.recall.take() {
                                 let document = model.id;
                                 if let Err(err) = automation::camera::submit(self, document, edit)
-                                    && let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut())
+                                    && let Some(p) =
+                                        self.view.as_mut().and_then(|v| v.panel.as_mut())
                                 {
                                     p.photo.status = format!("切换镜头失败：{err}");
                                     self.windows.refresh("photo");
@@ -1586,7 +1825,9 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                             }
                             #[cfg(windows)]
                             if std::mem::take(&mut panel.tools.export_hdr)
-                                && panel.tools.hdr_ready && view.enabled && view.trace.is_some()
+                                && panel.tools.hdr_ready
+                                && view.enabled
+                                && view.trace.is_some()
                             {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .set_parent(view.window.as_ref())
@@ -1595,11 +1836,15 @@ if path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ies")){if let Err(e)=
                                     .save_file()
                                 {
                                     let path = path.with_extension("exr");
-                                    panel.tools.message = Some(match view.session.latest().and_then(|r| view.writer.export(model.id, r, path.clone())) {
-                                        Ok(()) => format!("正在写入 {}", path.display()),
-                                        Err(e) => format!("无法开始写入：{e}"),
-                                    });
-self.windows.refresh("tools");
+                                    panel.tools.message = Some(
+                                        match view.session.latest().and_then(|r| {
+                                            view.writer.export(model.id, r, path.clone())
+                                        }) {
+                                            Ok(()) => format!("正在写入 {}", path.display()),
+                                            Err(e) => format!("无法开始写入：{e}"),
+                                        },
+                                    );
+                                    self.windows.refresh("tools");
                                 }
                                 view.window.request_redraw();
                                 return;
@@ -1610,10 +1855,6 @@ self.windows.refresh("tools");
                             }
                             if std::mem::take(&mut panel.tools.fullscreen) {
                                 fullscreen(&view.window);
-                            }
-                            if let Some(req) = panel.browser.request.take() {
-                                self.request(req);
-                                return;
                             }
                             if let Some(lighting) = panel.pending.take() {
                                 self.set_lighting(lighting);
@@ -1652,9 +1893,14 @@ self.windows.refresh("tools");
                                 .set_title(&format!("{} · {status}", model.title));
                         }
                         if let Some(bench) = &mut self.motion_bench {
-                            if self.rt_frames == 0 || self.remaining > 0 { return; }
+                            if self.rt_frames == 0 || self.remaining > 0 {
+                                return;
+                            }
                             match bench.tick(model, view, &self.trees, &self.gizmos) {
-                                Ok(true) => { self.frames = self.rt_frames; el.exit(); }
+                                Ok(true) => {
+                                    self.frames = self.rt_frames;
+                                    el.exit();
+                                }
                                 Ok(false) => {}
                                 Err(err) => self.fail(el, err),
                             }
@@ -1846,7 +2092,9 @@ fn run(
     if first.as_deref() == Some(std::ffi::OsStr::new("--render")) {
         return headless::once(importer, device_provider, args, rig);
     }
-    if let Some(mode @ ("--save-model" | "--inspect-model")) = first.as_deref().and_then(|s| s.to_str()) {
+    if let Some(mode @ ("--save-model" | "--inspect-model")) =
+        first.as_deref().and_then(|s| s.to_str())
+    {
         return model_io::cli(&importer, mode, args);
     }
     let stdio = first.as_deref() == Some(std::ffi::OsStr::new("--mcp"));
@@ -2009,13 +2257,14 @@ fn run(
         }));
     }
     let mut app = App {
-        picking:ctx.try_service()?,
-        trees:ctx.try_service()?,outliner:Default::default(),
-windows:panel_host::Host::new(ctx.try_service()?),
-photometry:ctx.try_service()?,
-        modifiers:ctx.try_service()?,
-        gizmos:ctx.try_service::<gizmos::Gizmos>()?,
-        transforms:ctx.try_service::<rayweft_view::transforms::Transforms>()?,
+        picking: ctx.try_service()?,
+        trees: ctx.try_service()?,
+        outliner: Default::default(),
+        windows: panel_host::Host::new(ctx.try_service()?),
+        photometry: ctx.try_service()?,
+        modifiers: ctx.try_service()?,
+        gizmos: ctx.try_service::<gizmos::Gizmos>()?,
+        transforms: ctx.try_service::<rayweft_view::transforms::Transforms>()?,
         status,
         start,
         proxy: events.create_proxy(),
@@ -2045,7 +2294,7 @@ photometry:ctx.try_service()?,
         lighting: None,
         rig,
         loading: false,
-        imports:Default::default(),
+        imports: Default::default(),
         stress: models,
         audit_output,
         audit_fixed_frames,
@@ -2061,8 +2310,9 @@ photometry:ctx.try_service()?,
         frozen: None,
         benchmark: bench.then(benchmark::OrbitRun::default),
         motion_bench: motion_bench.then(benchmark::selection::MotionRun::default),
-        input:input::Input::new(ctx.try_service()?),
-        navigation:Default::default(),clock:Default::default(),
+        input: input::Input::new(ctx.try_service()?),
+        navigation: Default::default(),
+        clock: Default::default(),
         capture: false,
         smoke_output: if smoke {
             args.next().map(PathBuf::from)
@@ -2089,7 +2339,10 @@ photometry:ctx.try_service()?,
     let proxy = events.create_proxy();
     let input_watch = runtime.spawn(async move {
         while changes.changed().await.is_ok() {
-            if proxy.send_event(Message::Execute(Box::new(App::refresh_inputs))).is_err() {
+            if proxy
+                .send_event(Message::Execute(Box::new(App::refresh_inputs)))
+                .is_err()
+            {
                 break;
             }
         }
@@ -2168,9 +2421,7 @@ fn material_file(
             ))
             .save_file()
     } else if matches!(cmd, MaterialEdit::PickMap(..)) {
-        dialog
-            .add_filter("贴图", &catalog.suffixes())
-            .pick_file()
+        dialog.add_filter("贴图", &catalog.suffixes()).pick_file()
     } else {
         dialog.add_filter("MaterialX", &["mtlx"]).pick_file()
     };
@@ -2254,7 +2505,8 @@ fn main() -> Result<(), BoxError> {
         .build()?;
     let ctx = Context::new();
     let _transforms = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
-        rayweft_view::transforms::TransformPlugin, (),
+        rayweft_view::transforms::TransformPlugin,
+        (),
     )))?;
     #[cfg(windows)]
     let shm = if std::env::var_os("RAYWEFT_NO_SHM").is_none() {
@@ -2292,10 +2544,12 @@ fn main() -> Result<(), BoxError> {
         runtime.block_on(ctx.spawn(PreparedPlugin::from_input(status::StatusPlugin, ())))?;
     let views = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(ViewToolsPlugin, ())))?;
     let overlays = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
-        rayweft_status_overlay::StatusOverlayPlugin, (),
+        rayweft_status_overlay::StatusOverlayPlugin,
+        (),
     )))?;
     let outlines = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
-        rayweft_outline::OutlinePlugin, (),
+        rayweft_outline::OutlinePlugin,
+        (),
     )))?;
     let photos = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
         photography::PhotographyPlugin,

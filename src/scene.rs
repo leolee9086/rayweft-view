@@ -73,7 +73,9 @@ impl Document {
             vec![gltf::buffer::Data(gltf.blob.context("缺少几何数据")?)],
             textures.into_iter().map(|t| t.pixels).collect(),
         );
-        result.world.insert_resource(crate::materials::Originals::from_gltf(&data)?);
+        result
+            .world
+            .insert_resource(crate::materials::Originals::from_gltf(&data)?);
         if rigid {
             result
                 .world

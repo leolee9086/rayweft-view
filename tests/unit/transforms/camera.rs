@@ -49,7 +49,10 @@ fn near_drag_only_changes_one_lens_field_and_one_undo_step() -> Result<()> {
     let node = w.get::<Node>(id).unwrap().local;
     let mut live = original;
     let edit = |focal_mm, near_clip, continuing| CameraEdit::Lens {
-        vertical_fov: None, focal_mm, near_clip, continuing,
+        vertical_fov: None,
+        focal_mm,
+        near_clip,
+        continuing,
     };
     Transforms.edit_camera(&mut w, edit(Some(35.), None, false))?;
     let zoom = original.with_focal_mm(35.)?;
@@ -59,7 +62,11 @@ fn near_drag_only_changes_one_lens_field_and_one_undo_step() -> Result<()> {
         assert!(Transforms.pull_camera(&mut w, &mut live)? && live == zoom.with_near_clip(near)?);
         assert_eq!(w.get::<Node>(id).unwrap().local, node);
     }
-    assert!(Transforms.edit_camera(&mut w, edit(Some(50.), Some(-1.), false)).is_err());
+    assert!(
+        Transforms
+            .edit_camera(&mut w, edit(Some(50.), Some(-1.), false))
+            .is_err()
+    );
     assert!(!Transforms.pull_camera(&mut w, &mut live)?);
     assert!(Transforms.undo(&mut w)?.is_empty());
     assert!(Transforms.pull_camera(&mut w, &mut live)? && live == zoom);

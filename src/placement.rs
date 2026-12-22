@@ -30,13 +30,17 @@ impl Anchor {
     ) -> Result<Self> {
         let camera = model.camera;
         let dir = Picking::direction(camera, size, pixel)?;
-        let (point, normal, source) = match picking.camera_ray(&mut model._document.world, camera, dir) {
-            Some(hit) => (hit.position, hit.normal, "surface"),
-            None => fallback(camera, dir),
-        };
+        let (point, normal, source) =
+            match picking.camera_ray(&mut model._document.world, camera, dir) {
+                Some(hit) => (hit.position, hit.normal, "surface"),
+                None => fallback(camera, dir),
+            };
         let local = camera.rotation().conjugate() * (point - camera.eye());
         let depth = -local.z;
-        ensure!(point.is_finite() && camera.clip().contains(local), "无效落点");
+        ensure!(
+            point.is_finite() && camera.clip().contains(local),
+            "无效落点"
+        );
         Ok(Self {
             document: model.id,
             point,
@@ -244,7 +248,7 @@ impl App {
         Ok(())
     }
 
-    pub fn placement_event(&mut self,event:&WindowEvent,gesture:crate::input::Gesture)->bool {
+    pub fn placement_event(&mut self, event: &WindowEvent, gesture: crate::input::Gesture) -> bool {
         let (Some(p), Some(v), Some(m)) = (self.imports.preview.as_mut(), &self.view, &self.active)
         else {
             return false;
@@ -262,7 +266,7 @@ impl App {
                     return true;
                 }
             }
-            WindowEvent::MouseInput{..} if gesture==crate::input::Gesture::Start=>{
+            WindowEvent::MouseInput { .. } if gesture == crate::input::Gesture::Start => {
                 let mouse = self.imports.cursor.or(self.pointer.last);
                 let pin = project(m.camera, [size.width, size.height], p.anchor.point);
                 if let (Some(mouse), Some(pin)) = (mouse, pin)
@@ -275,7 +279,9 @@ impl App {
                     return true;
                 }
             }
-            _ if p.dragging && (gesture==crate::input::Gesture::Release || matches!(event,WindowEvent::Focused(false)))=>
+            _ if p.dragging
+                && (gesture == crate::input::Gesture::Release
+                    || matches!(event, WindowEvent::Focused(false))) =>
             {
                 p.dragging = false;
                 self.pointer = Default::default();

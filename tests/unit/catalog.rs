@@ -11,6 +11,30 @@ fn metadata_search() {
     assert!(v[0].search.contains("soft"));
 }
 #[test]
+fn thumbnail_is_downsampled_for_the_browser_panel() -> Result<()> {
+    let cache = tempfile::tempdir_in("target")?;
+    let source = image::RgbaImage::from_pixel(512, 256, image::Rgba([1, 2, 3, 255]));
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(source).write_to(&mut encoded, image::ImageFormat::Png)?;
+    std::fs::write(
+        cache.path().join("thumb-preview.webp"),
+        encoded.into_inner(),
+    )?;
+    let catalog = Catalog {
+        cache: Some(cache.path().to_owned()),
+    };
+
+    let preview = catalog.thumbnail(&Entry::new("preview", "Preview", "preview", None))?;
+
+    assert!(
+        preview
+            .size
+            .iter()
+            .all(|&dimension| (1..=132).contains(&dimension))
+    );
+    Ok(())
+}
+#[test]
 #[ignore = "访问官方 API，下载一张 1K 天球"]
 fn live_catalog() -> Result<()> {
     let cache = tempfile::tempdir_in("target")?;

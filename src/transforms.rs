@@ -10,11 +10,11 @@ use std::{
     convert::Infallible,
     sync::Arc,
 };
-pub mod lights;
-pub mod operation;
-pub mod modifiers;
-pub mod clips;
 mod camera;
+pub mod clips;
+pub mod lights;
+pub mod modifiers;
+pub mod operation;
 pub use camera::{CameraEdit, active_camera};
 pub(crate) use camera::{camera_frame, camera_snapshot};
 mod tree;
@@ -99,7 +99,9 @@ impl OriginBounds {
     }
     fn center(self) -> [f32; 3] {
         // 非空、无环的选集必有根。同号极值直接相加会溢出，双精度求中点后再转回场景精度。
-        ((self.min.as_dvec3() + self.max.as_dvec3()) * 0.5).as_vec3().to_array()
+        ((self.min.as_dvec3() + self.max.as_dvec3()) * 0.5)
+            .as_vec3()
+            .to_array()
     }
 }
 
@@ -560,7 +562,10 @@ impl Transforms {
         w: &World,
         handles: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Vec<Entity>> {
-        handles.into_iter().map(|s| self.resolve(w, s.as_ref())).collect()
+        handles
+            .into_iter()
+            .map(|s| self.resolve(w, s.as_ref()))
+            .collect()
     }
 
     pub fn selection_center_handles(

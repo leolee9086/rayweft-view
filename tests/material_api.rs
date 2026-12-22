@@ -128,10 +128,7 @@ fn gpu_albedo() -> anyhow::Result<()> {
     assert!((values[3] - orig).abs() < delta / 3);
     assert!((values[4] - values[2]).abs() < delta / 3);
     assert!((values[5] - orig).abs() < delta / 3);
-    use rayweft_view::{
-        archive::Usd,
-        import::ModelFormat,
-    };
+    use rayweft_view::{archive::Usd, import::ModelFormat};
     let mut r = b.snapshot().unwrap().entries[0].recipe.clone();
     r.settings.transmission = 0.8;
     r.settings.thin = true;

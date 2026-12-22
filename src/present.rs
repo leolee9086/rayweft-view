@@ -36,7 +36,9 @@ impl Presenter {
             binding: None,
         }
     }
-    pub fn release(&mut self) { self.binding = None; }
+    pub fn release(&mut self) {
+        self.binding = None;
+    }
 
     pub fn draw(
         &mut self,
@@ -47,8 +49,8 @@ impl Presenter {
     ) {
         let output = result.display();
         let dest = color.texture().size();
-        let [width,height] = result.preview_size();
-        let dims = [width,height,dest.width,dest.height];
+        let [width, height] = result.preview_size();
+        let dims = [width, height, dest.width, dest.height];
         if self
             .binding
             .as_ref()

@@ -24,7 +24,10 @@ impl PreviewOptions {
         let mut args = args.map(|s| s.to_string_lossy().into_owned());
         let mut values = serde_json::json!({"width":1100,"height":720});
         while let Some(arg) = args.next() {
-            let key = arg.strip_prefix("--").context("预览参数应以 -- 开头")?.replace('-', "_");
+            let key = arg
+                .strip_prefix("--")
+                .context("预览参数应以 -- 开头")?
+                .replace('-', "_");
             let take = || args.next().with_context(|| format!("{arg} 缺少参数"));
             values[key.as_str()] = crate::camera_options::camera_arg(&key, take)?
                 .with_context(|| format!("无效预览参数 {arg}"))?;
@@ -63,10 +66,18 @@ pub fn export(
             });
             let mut doc = importer.open(path)?;
             let raster = doc.extract()?;
-            let camera = options.view.resolve(doc.views(), raster.min, raster.max, aspect)?;
+            let camera = options
+                .view
+                .resolve(doc.views(), raster.min, raster.max, aspect)?;
             println!("geometry_and_textures={:?}", start.elapsed());
             Ok((
-                (raster, doc.images, camera, doc.world.remove_resource::<rayweft_view::clipping::Visibility>()),
+                (
+                    raster,
+                    doc.images,
+                    camera,
+                    doc.world
+                        .remove_resource::<rayweft_view::clipping::Visibility>(),
+                ),
                 graphics
                     .join()
                     .map_err(|_| anyhow::anyhow!("GPU initialization failed"))??,
@@ -110,6 +121,9 @@ pub fn export(
     println!("preview_readback={:?}", start.elapsed());
     crate::save_png(out, img)?;
     println!("png_ready={:?}", start.elapsed());
-    println!("{}", serde_json::json!({"shot":options.view.shot, "view":Frame::capture(camera, aspect)?}));
+    println!(
+        "{}",
+        serde_json::json!({"shot":options.view.shot, "view":Frame::capture(camera, aspect)?})
+    );
     Ok(())
 }

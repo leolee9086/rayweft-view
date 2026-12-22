@@ -69,7 +69,9 @@ pub trait FramePass {
     fn suspend(&mut self);
     fn pending(&self) -> bool;
     /// 仅编码输入的自检插件不会交付显示图，不能被当成就绪的成片来源。
-    fn input_only(&self) -> bool { false }
+    fn input_only(&self) -> bool {
+        false
+    }
     fn preparation_status(&self) -> Option<&'static str> {
         None
     }

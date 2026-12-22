@@ -278,6 +278,76 @@ impl Change {
     }
 }
 
+/// 只在文档交换边界使用的节点表下标，离开表之前必须重新绑定。
+pub(crate) struct Record {
+    pub node: usize,
+    pub enabled: bool,
+    pub shape: ClipVolume,
+    pub include: Option<Vec<usize>>,
+    pub exclude: Vec<usize>,
+}
+
+pub(crate) fn records(w: &mut World, ids: &HashMap<Entity, usize>) -> Result<Vec<Record>> {
+    let index = |e: &Entity| ids.get(e).copied().context("裁剪框引用了未导出的节点");
+    let indices = |set: &std::collections::HashSet<Entity>| -> Result<Vec<usize>> {
+        let mut v = set.iter().map(index).collect::<Result<Vec<_>>>()?;
+        v.sort_unstable();
+        Ok(v)
+    };
+    let mut result = Vec::new();
+    for (id, Mounted(config), node) in w.query::<(Entity, &Mounted, &Node)>().iter(w) {
+        config.check_targets(w)?;
+        Placed::shared(config.shape, node.global, config.filter.clone())?;
+        result.push(Record {
+            node: index(&id)?,
+            enabled: config.enabled,
+            shape: config.shape,
+            include: config.filter.include.as_ref().map(indices).transpose()?,
+            exclude: indices(&config.filter.exclude)?,
+        });
+    }
+    result.sort_unstable_by_key(|r| r.node);
+    Ok(result)
+}
+
+/// 打开和追加都在发布文档前调用。每条记录只允许指向本批新节点，不进入撤销栈。
+pub(crate) fn restore(w: &mut World, records: Vec<Record>, nodes: &[Entity]) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let entity = |i: usize| nodes.get(i).copied().context("裁剪框节点越界");
+    let targets = |v: Vec<usize>| v.into_iter().map(entity).collect::<Result<_>>();
+    let mut staged = HashMap::new();
+    for r in records {
+        let id = entity(r.node)?;
+        ensure!(
+            w.get::<Node>(id).is_some()
+                && w.get::<Geometry>(id).is_none()
+                && w.get::<Mounted>(id).is_none(),
+            "裁剪框需要独立的变换节点"
+        );
+        let config = Clip {
+            enabled: r.enabled,
+            shape: r.shape,
+            filter: Arc::new(Filter {
+                include: r.include.map(targets).transpose()?,
+                exclude: targets(r.exclude)?,
+            }),
+        };
+        ensure!(
+            staged.insert(id, Mounted(config)).is_none(),
+            "同一节点重复绑定裁剪框"
+        );
+    }
+    for (id, mounted) in staged {
+        w.entity_mut(id).insert(mounted);
+    }
+    // 失败时由导入器放弃本批新节点；已有框和旧快照不变。
+    let visibility = evaluate(w, &HashMap::new())?;
+    install(w, visibility);
+    Ok(())
+}
+
 impl Transforms {
     pub fn create_clip<T>(
         &self,

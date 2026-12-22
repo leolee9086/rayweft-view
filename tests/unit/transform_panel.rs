@@ -57,13 +57,17 @@ fn sampling_preserves_numeric_draft() -> anyhow::Result<()> {
 #[test]
 fn outlines_follow_the_effective_drag_set_instead_of_the_focused_row() {
     let mut world = bevy_ecs::world::World::new();
-    let [a,b,c] = std::array::from_fn(|_| world.spawn_empty().id());
+    let [a, b, c] = std::array::from_fn(|_| world.spawn_empty().id());
     let mut editor = Editor::default();
     assert!(editor.outline_roots(None).next().is_none());
     assert_eq!(editor.outline_roots(Some(a)).collect::<Vec<_>>(), [a]);
-    editor.marked.extend([b, c].map(|id| id.to_bits().to_string()));
-    let ids = editor.outline_roots(Some(a)).collect::<std::collections::HashSet<_>>();
-    assert_eq!(ids, [b,c].into());
+    editor
+        .marked
+        .extend([b, c].map(|id| id.to_bits().to_string()));
+    let ids = editor
+        .outline_roots(Some(a))
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids, [b, c].into());
 }
 
 #[test]
@@ -81,18 +85,31 @@ fn selection_center_only_tracks_navigation_for_a_marked_camera() -> anyhow::Resu
     assert!(Transforms.navigation(&mut w, cam)?);
     assert!(!editor.refresh_center(&Transforms, &w));
 
-    let camera = Transforms.transform_page(&mut w, 0).into_iter().find(|r| r.kind == "camera").unwrap();
+    let camera = Transforms
+        .transform_page(&mut w, 0)
+        .into_iter()
+        .find(|r| r.kind == "camera")
+        .unwrap();
     editor.focus_entity(Some(camera));
     let ctx = egui::Context::default();
     let mut draw = |events| {
-        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-            editor.world_controls(ui, |marked| Transforms.selection_center_handles(&w, marked));
-        })
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                editor.world_controls(ui, |marked| Transforms.selection_center_handles(&w, marked));
+            },
+        )
     };
     let _ = draw(vec![]);
     let p = label_center(&draw(vec![]), "加入 / 移出当前项");
     let button = |pressed| egui::Event::PointerButton {
-        pos: p, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+        pos: p,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Default::default(),
     };
     let _ = draw(vec![egui::Event::PointerMoved(p), button(true)]);
     let _ = draw(vec![button(false)]);
@@ -101,7 +118,10 @@ fn selection_center_only_tracks_navigation_for_a_marked_camera() -> anyhow::Resu
     cam.pan(12., 0., 240.);
     assert!(Transforms.navigation(&mut w, cam)?);
     assert!(editor.refresh_center(&Transforms, &w));
-    assert_eq!(editor.pivot, Transforms.selection_center_handles(&w, &editor.marked)?);
+    assert_eq!(
+        editor.pivot,
+        Transforms.selection_center_handles(&w, &editor.marked)?
+    );
     assert!(!editor.refresh_center(&Transforms, &w));
     Ok(())
 }

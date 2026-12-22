@@ -97,7 +97,10 @@ fn click(at: Pos2) -> Vec<Event> {
 
 #[test]
 fn photography_lens_fields_commit_exact_values_and_independent_gestures() -> Result<()> {
-    use rayweft_view::{camera::{Orbit, Views}, transforms::CameraEdit};
+    use rayweft_view::{
+        camera::{Orbit, Views},
+        transforms::CameraEdit,
+    };
     let ctx = ui_context();
     let mut photo = crate::photography::Controls::default();
     let mut views = Views::default();
@@ -111,19 +114,37 @@ fn photography_lens_fields_commit_exact_values_and_independent_gestures() -> Res
     draw(cam, vec![]);
     let (out, idle) = draw(cam, vec![]);
     assert!(idle.is_none());
-    for title in ["焦距", "垂直视角", "近裁平面", "重置近裁", "重置视角", "85 mm"] {
+    for title in [
+        "焦距",
+        "垂直视角",
+        "近裁平面",
+        "重置近裁",
+        "重置视角",
+        "85 mm",
+    ] {
         let rect = label(&out, title);
         assert!(rect.right() < 320., "窄窗控件越界：{title}");
     }
     let enter = || Event::Key {
-        key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
     };
     let near = label(&out, "0.00001").center();
     draw(cam, click(near));
     assert!(draw(cam, vec![Event::Text("1.950123".into())]).1.is_none());
     let (_, edit) = draw(cam, vec![enter()]);
-    assert!(matches!(edit, Some(CameraEdit::Lens { near_clip: Some(1.950123),
-        vertical_fov: None, focal_mm: None, continuing: false })));
+    assert!(matches!(
+        edit,
+        Some(CameraEdit::Lens {
+            near_clip: Some(1.950123),
+            vertical_fov: None,
+            focal_mm: None,
+            continuing: false
+        })
+    ));
     let cam = cam.with_near_clip(1.950123)?;
     let (out, _) = draw(cam, vec![]);
     let start = label(&out, "1.950123").center();
@@ -133,16 +154,32 @@ fn photography_lens_fields_commit_exact_values_and_independent_gestures() -> Res
     let end = start + vec2(36., 0.);
     for (x, continuing) in [(18., false), (36., true)] {
         let (_, edit) = draw(cam, vec![Event::PointerMoved(start + vec2(x, 0.))]);
-        assert!(matches!(edit, Some(CameraEdit::Lens { near_clip: Some(n), continuing: c, .. }) if c == continuing && n > 1.95));
+        assert!(
+            matches!(edit, Some(CameraEdit::Lens { near_clip: Some(n), continuing: c, .. }) if c == continuing && n > 1.95)
+        );
     }
     draw(cam, vec![click(end).pop().unwrap()]);
     let (out, _) = draw(cam, vec![]);
     let (_, reset) = draw(cam, click(label(&out, "重置近裁").center()));
-    assert!(matches!(reset, Some(CameraEdit::Lens { near_clip: Some(Orbit::NEAR),
-        vertical_fov: None, focal_mm: None, continuing: false })));
+    assert!(matches!(
+        reset,
+        Some(CameraEdit::Lens {
+            near_clip: Some(Orbit::NEAR),
+            vertical_fov: None,
+            focal_mm: None,
+            continuing: false
+        })
+    ));
     let (_, preset) = draw(cam, click(label(&out, "35 mm").center()));
-    assert!(matches!(preset, Some(CameraEdit::Lens { focal_mm: Some(35.),
-        near_clip: None, vertical_fov: None, continuing: false })));
+    assert!(matches!(
+        preset,
+        Some(CameraEdit::Lens {
+            focal_mm: Some(35.),
+            near_clip: None,
+            vertical_fov: None,
+            continuing: false
+        })
+    ));
     draw(cam, click(label(&out, "＋ 记住当前机位").center()));
     assert!(views.shot(1)?.matches(cam));
     Ok(())

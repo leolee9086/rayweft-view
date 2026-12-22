@@ -57,7 +57,11 @@ impl App {
         let m = self.active.as_mut().context("等待模型")?;
         ensure!(p.material.picking && !self.loading, "请先启用吸管");
         let hit = m
-            .pick_surface(&self.picking, v.window.inner_size(), [pos.x as f32, pos.y as f32])?
+            .pick_surface(
+                &self.picking,
+                v.window.inner_size(),
+                [pos.x as f32, pos.y as f32],
+            )?
             .and_then(|surface| surface.material_row);
         self.windows.refresh("material");
         v.window.request_redraw();

@@ -1,10 +1,10 @@
 //! 中文环境面板；场景截图仅含模型和天空，UI 在呈现前独立叠加。
 use egui::{FontData, FontDefinitions, FontFamily, Slider};
 mod theme;
-pub(crate) use theme::tool_panel;
-use rayweft_ui::{card, parameter, Ramp};
 use egui_wgpu::{Renderer, ScreenDescriptor};
+use rayweft_ui::{Ramp, card, parameter};
 use rayweft_view::environment::Lighting;
+pub(crate) use theme::tool_panel;
 use winit::{event::WindowEvent, window::Window};
 
 use rayweft_view::view_tools::Direction;
@@ -76,15 +76,15 @@ impl ToolPanel {
 }
 pub struct Panel {
     pub tasks: Vec<crate::status::Row>,
-    pub shortcuts:bool,
-    pub save_model:bool,
-    pub navigation:crate::automation::navigation::Navigation,
-    pub request_nav:Option<crate::automation::navigation::Navigation>,
-    pub boost:bool,
+    pub shortcuts: bool,
+    pub save_model: bool,
+    pub navigation: crate::automation::navigation::Navigation,
+    pub request_nav: Option<crate::automation::navigation::Navigation>,
+    pub boost: bool,
     pub material: rayweft_material_panel::MaterialPanel,
-    pub prompt:Option<crate::model_queue::Prompt>,
+    pub prompt: Option<crate::model_queue::Prompt>,
     pub placement: Option<crate::placement::Preview>,
-    pub decision:Option<(u64,crate::model_queue::Choice)>,
+    pub decision: Option<(u64, crate::model_queue::Choice)>,
     pub loading_only: bool,
     pub texture_plugins: Option<std::sync::Arc<rayweft_view::texture_plugins::Catalog>>,
     pub plugins_visible: bool,
@@ -168,24 +168,56 @@ impl Panel {
             let mut dirty = false;
             card(ui, |ui| {
                 ui.strong("环境光照");
-                dirty |= ui.add(parameter("旋转", Slider::new(&mut l.yaw, 0.0..=360.).suffix("°"), Ramp::Amount)).changed();
-                dirty |= ui.add(parameter("照明亮度", Slider::new(&mut l.ev, -12.0..=12.).suffix(" 档"), Ramp::Light))
+                dirty |= ui
+                    .add(parameter(
+                        "旋转",
+                        Slider::new(&mut l.yaw, 0.0..=360.).suffix("°"),
+                        Ramp::Amount,
+                    ))
+                    .changed();
+                dirty |= ui
+                    .add(parameter(
+                        "照明亮度",
+                        Slider::new(&mut l.ev, -12.0..=12.).suffix(" 档"),
+                        Ramp::Light,
+                    ))
                     .on_hover_text("0 档使用天球原始亮度。每提高 1 档，天球光强加倍。")
                     .changed();
                 dirty |= ui.checkbox(&mut l.visible, "显示环境背景").changed();
-                dirty |= ui.add_enabled(l.visible, parameter("背景补偿", Slider::new(&mut l.background_ev, -8.0..=8.0).suffix(" EV"), Ramp::Light))
-                    .on_hover_text("只改变相机看到的天球亮度，保留模型受光与反射").changed();
+                dirty |= ui
+                    .add_enabled(
+                        l.visible,
+                        parameter(
+                            "背景补偿",
+                            Slider::new(&mut l.background_ev, -8.0..=8.0).suffix(" EV"),
+                            Ramp::Light,
+                        ),
+                    )
+                    .on_hover_text("只改变相机看到的天球亮度，保留模型受光与反射")
+                    .changed();
             });
             card(ui, |ui| {
                 ui.strong("太阳与阴影");
-                dirty |= ui.add(parameter("主光倍率", Slider::new(&mut l.key, 0.0..=8.), Ramp::Light)).changed();
+                dirty |= ui
+                    .add(parameter(
+                        "主光倍率",
+                        Slider::new(&mut l.key, 0.0..=8.),
+                        Ramp::Light,
+                    ))
+                    .changed();
                 dirty |= ui.checkbox(&mut l.linked, "方位跟随天球旋转").changed();
                 for (title, value, range) in [
                     ("方位角", &mut l.azimuth, 0.0..=360.),
                     ("高度角", &mut l.elevation, 0.0..=90.),
                     ("太阳角直径", &mut l.diameter, 0.1..=30.),
                 ] {
-                    dirty |= ui.add(parameter(title, Slider::new(value, range).suffix("°"), Ramp::Amount)).changed();
+                    dirty |= ui
+                        .add(parameter(
+                            title,
+                            Slider::new(value, range).suffix("°"),
+                            Ramp::Amount,
+                        ))
+                        .changed();
                 }
                 ui.weak("角直径越大，阴影边缘越柔和");
             });
@@ -201,8 +233,11 @@ impl Panel {
     pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let state = egui_state(window);
         Self {
-            save_model:false,
-            shortcuts:false,navigation:Default::default(),request_nav:None,boost:false,
+            save_model: false,
+            shortcuts: false,
+            navigation: Default::default(),
+            request_nav: None,
+            boost: false,
             tree_request: false,
             state,
             renderer: Renderer::new(device, format, Default::default()),
@@ -220,16 +255,24 @@ impl Panel {
             photo: Default::default(),
             transform: Default::default(),
             tasks: Vec::new(),
-            placement:None,
-            prompt:None,decision:None,
+            placement: None,
+            prompt: None,
+            decision: None,
             loading_only: false,
             browser: Default::default(),
         }
     }
-    pub fn event(&mut self,window:&Window,event:&WindowEvent,gesture:crate::input::Gesture)->bool {
-        if self.prompt.is_some(){
-            let r=self.state.on_window_event(window,event);
-            if r.repaint && !matches!(event,WindowEvent::RedrawRequested){window.request_redraw();}
+    pub fn event(
+        &mut self,
+        window: &Window,
+        event: &WindowEvent,
+        gesture: crate::input::Gesture,
+    ) -> bool {
+        if self.prompt.is_some() {
+            let r = self.state.on_window_event(window, event);
+            if r.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+                window.request_redraw();
+            }
             return true;
         }
         if self.transform.handle_event(
@@ -242,7 +285,7 @@ impl Panel {
             return true;
         }
         let response = self.state.on_window_event(window, event);
-        if self.material.picking && matches!(event,WindowEvent::Focused(false)) {
+        if self.material.picking && matches!(event, WindowEvent::Focused(false)) {
             self.material.cancel();
             window.request_redraw();
             return true;
@@ -270,7 +313,10 @@ impl Panel {
         color: &wgpu::TextureView,
         _sky: Option<&Lighting>,
         material_ready: bool,
-        mut overlay: Option<(&mut rayweft_status_overlay::Overlay, rayweft_status_overlay::Activity)>,
+        mut overlay: Option<(
+            &mut rayweft_status_overlay::Overlay,
+            rayweft_status_overlay::Activity,
+        )>,
     ) {
         let raw = self.state.take_egui_input(window);
         let ctx = self.state.egui_ctx().clone();
@@ -308,8 +354,10 @@ impl Panel {
                         });
                     });
             }
-            if let Some(prompt)=&self.prompt {
-                if let Some(choice)=prompt.show(root.ctx()) {self.decision=Some((prompt.ticket,choice));}
+            if let Some(prompt) = &self.prompt {
+                if let Some(choice) = prompt.show(root.ctx()) {
+                    self.decision = Some((prompt.ticket, choice));
+                }
                 return;
             }
             if self.loading_only {
@@ -321,20 +369,42 @@ impl Panel {
                 .movable(false)
                 .show(root.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_max_width((root.ctx().content_rect().width()-52.).max(260.));
+                        ui.set_max_width((root.ctx().content_rect().width() - 52.).max(260.));
                         ui.horizontal_wrapped(|ui| {
                             if let Some(notice) = self.photo.notice {
                                 ui.colored_label(egui::Color32::LIGHT_YELLOW, notice);
-                            } else if let Some(version) = self.photo.displayed.filter(|v|v.task != 0) {
-                                ui.small(format!("任务 {} · v{} · 新增 {} 帧 · {}", version.task,version.version,version.step,
-                                    if version.complete {"最终成片"} else {"阶段成片"}));
+                            } else if let Some(version) =
+                                self.photo.displayed.filter(|v| v.task != 0)
+                            {
+                                ui.small(format!(
+                                    "任务 {} · v{} · 新增 {} 帧 · {}",
+                                    version.task,
+                                    version.version,
+                                    version.step,
+                                    if version.complete {
+                                        "最终成片"
+                                    } else {
+                                        "阶段成片"
+                                    }
+                                ));
                             }
-                            if let Some(stage) = self.photo.page_progress { ui.small(stage.to_string()); }
-                            let mut nav=self.navigation;
-                            nav.ui(ui,self.boost);
-                            if nav!=self.navigation {self.request_nav=Some(nav);root.ctx().request_repaint();}
-                            if ui.selectable_label(self.shortcuts,"快捷键").clicked(){self.shortcuts=!self.shortcuts;}
-                            #[cfg(windows)] if ui.button("保存模型…").clicked(){self.save_model=true;root.ctx().request_repaint();}
+                            if let Some(stage) = self.photo.page_progress {
+                                ui.small(stage.to_string());
+                            }
+                            let mut nav = self.navigation;
+                            nav.ui(ui, self.boost);
+                            if nav != self.navigation {
+                                self.request_nav = Some(nav);
+                                root.ctx().request_repaint();
+                            }
+                            if ui.selectable_label(self.shortcuts, "快捷键").clicked() {
+                                self.shortcuts = !self.shortcuts;
+                            }
+                            #[cfg(windows)]
+                            if ui.button("保存模型…").clicked() {
+                                self.save_model = true;
+                                root.ctx().request_repaint();
+                            }
                             if ui.button("实体树").clicked() {
                                 self.tree_request = true;
                             }
@@ -385,8 +455,12 @@ impl Panel {
                                 if snapshot.failed {
                                     ui.colored_label(egui::Color32::LIGHT_RED, "未启用")
                                         .on_hover_text(snapshot.status.as_ref());
-                                    if ui.button("重试增强").clicked() { self.request_enhancement = Some(true); }
-                                    if ui.button("关闭增强并重新预览").clicked() { self.request_enhancement = Some(false); }
+                                    if ui.button("重试增强").clicked() {
+                                        self.request_enhancement = Some(true);
+                                    }
+                                    if ui.button("关闭增强并重新预览").clicked() {
+                                        self.request_enhancement = Some(false);
+                                    }
                                 } else if snapshot.requested {
                                     ui.small(snapshot.status.as_ref());
                                 }
@@ -397,8 +471,8 @@ impl Panel {
                         });
                     });
                 });
-            if let (Some(p),Some((camera,size))) = (self.placement,self.tools.frame_args) {
-                p.paint(root.ctx(),camera,size);
+            if let (Some(p), Some((camera, size))) = (self.placement, self.tools.frame_args) {
+                p.paint(root.ctx(), camera, size);
             }
             self.transform.overlay(
                 root.ctx(),

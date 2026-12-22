@@ -30,7 +30,10 @@ fn photometric_node_motion() -> Result<()> {
         objects: Default::default(),
     };
     // 初始灯具还没有显式矩阵，原样重放不能打断采样。
-    assert_eq!(bindings.stage(&w, &[e], &mut render)?, StagedTransforms::default());
+    assert_eq!(
+        bindings.stage(&w, &[e], &mut render)?,
+        StagedTransforms::default()
+    );
     let t = Transforms;
     t.begin(&mut w, e)?;
     let m = Mat4::from_rotation_translation(Quat::from_rotation_y(1.), Vec3::X);

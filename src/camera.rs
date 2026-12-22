@@ -1,8 +1,8 @@
 //! Shared vertical FOV and world-space camera pose for raster and RT.
 mod views;
-pub use views::{Frame, Views};
 use crate::clipping::{ClipVolume, Interval};
 use glam::{Mat4, Quat, Vec3};
+pub use views::{Frame, Views};
 #[derive(Clone, Copy, PartialEq)]
 pub struct Orbit {
     // 传统无滚转导航仍沿用 yaw/pitch；实体机位直接保存四元数，避免极点分解。
@@ -89,7 +89,9 @@ impl Orbit {
     pub fn with_near_clip(mut self, meters: f32) -> anyhow::Result<Self> {
         anyhow::ensure!(
             (Self::NEAR..Self::USD_FAR).contains(&meters),
-            "近裁距离必须 ≥ {} 米且 < {} 米", Self::NEAR, Self::USD_FAR
+            "近裁距离必须 ≥ {} 米且 < {} 米",
+            Self::NEAR,
+            Self::USD_FAR
         );
         self.clip = ClipVolume::behind(meters);
         Ok(self)
@@ -97,10 +99,19 @@ impl Orbit {
     /// 从眼点到近裁平面的射线参数。不要平移眼点，否则偏远坐标丢精度，命中距离也变了。
     pub fn ray_min(self, direction: Vec3) -> Option<f32> {
         let local = self.rotation().conjugate() * direction;
-        Some(self.clip.interval(Vec3::ZERO, local, Interval::FORWARD)?.start)
+        Some(
+            self.clip
+                .interval(Vec3::ZERO, local, Interval::FORWARD)?
+                .start,
+        )
     }
     /// 所有入口都在当前取景上叠加明确给出的镜头参数；缺省不改变已有值。
-    pub fn with_lens(self, fov: Option<f32>, mm: Option<f32>, near: Option<f32>) -> anyhow::Result<Self> {
+    pub fn with_lens(
+        self,
+        fov: Option<f32>,
+        mm: Option<f32>,
+        near: Option<f32>,
+    ) -> anyhow::Result<Self> {
         let camera = match (fov, mm) {
             (None, None) => self,
             (Some(degrees), None) => self.with_vertical_fov(degrees)?,
@@ -121,7 +132,12 @@ impl Orbit {
     }
     pub fn with_focal_mm(self, mm: f32) -> anyhow::Result<Self> {
         let range = Self::focal_range();
-        anyhow::ensure!(range.contains(&mm), "焦距必须在 {} 至 {} mm 之间", range.start(), range.end());
+        anyhow::ensure!(
+            range.contains(&mm),
+            "焦距必须在 {} 至 {} mm 之间",
+            range.start(),
+            range.end()
+        );
         // 严格校验毫米值后，只消除逆换算在上下限可能产生的末位舍入误差。
         let fov = 2. * (12. / mm).atan().to_degrees();
         self.with_vertical_fov(fov.clamp(Self::FOV_MIN, Self::FOV_MAX))
@@ -195,18 +211,25 @@ impl Orbit {
             let [a, b, c, d] = q.to_array();
             return format!(
                 "--eye {x} {y} {z} --orientation {a} {b} {c} {d} --orbit-distance {} --vertical-fov {} --near-clip {} --width {width} --height {height}",
-                self.distance, self.vertical_fov, self.near_clip()
+                self.distance,
+                self.vertical_fov,
+                self.near_clip()
             );
         }
         let [tx, ty, tz] = self.target.to_array();
         format!(
             "--eye {x} {y} {z} --target {tx} {ty} {tz} --vertical-fov {} --near-clip {} --width {width} --height {height}",
-            self.vertical_fov, self.near_clip()
+            self.vertical_fov,
+            self.near_clip()
         )
     }
 
     pub fn projection(&self, aspect: f32) -> Mat4 {
-        Mat4::perspective_infinite_reverse_rh(self.vertical_fov.to_radians(), aspect, self.near_clip())
+        Mat4::perspective_infinite_reverse_rh(
+            self.vertical_fov.to_radians(),
+            aspect,
+            self.near_clip(),
+        )
     }
     pub fn matrix(&self, aspect: f32) -> Mat4 {
         self.projection(aspect) * self.world_matrix().inverse()

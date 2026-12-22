@@ -1,9 +1,18 @@
-use super::{Settings,ShotClock};
+use super::{Settings, ShotClock};
 
 #[test]
 fn default_budget_does_not_specify_image_processing() {
-    let Settings { timed,seconds,frames,exr,resolution } = Settings::default();
-    assert_eq!((timed, seconds, frames, exr, resolution), (false,60,256,false,None));
+    let Settings {
+        timed,
+        seconds,
+        frames,
+        exr,
+        resolution,
+    } = Settings::default();
+    assert_eq!(
+        (timed, seconds, frames, exr, resolution),
+        (false, 60, 256, false, None)
+    );
 }
 
 #[test]

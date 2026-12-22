@@ -197,6 +197,7 @@ fn decode(
     let roots = children(d, "/Model/Nodes")?;
     let groups = children(d, "/Model/Geometry")?.len();
     ensure!(!roots.is_empty() && groups > 0, "需要光纬静态 USD 场景");
+    let mut paths = clips::present(d)?.then(HashMap::new);
     let mut nodes: Vec<Json> = vec![];
     let parent = if roots.len() > 1 {
         nodes.push(
@@ -213,6 +214,9 @@ fn decode(
         .collect();
     while let Some((p, parent)) = stack.pop() {
         let i = nodes.len();
+        if let Some(paths) = &mut paths {
+            ensure!(paths.insert(p.clone(), i).is_none(), "重复的场景路径 {p}");
+        }
         if let Some(j) = parent {
             nodes[j]["children"].as_array_mut().unwrap().push(json!(i));
         }
@@ -310,6 +314,9 @@ fn decode(
         }
     }
     let mut doc = crate::native::from_parts(&b, albedos)?;
+    if let Some(paths) = paths {
+        clips::read(d, &paths, &mut doc.world)?;
+    }
     doc.world.insert_resource(views);
     doc.world.insert_resource(Contents {
         enabled: true,

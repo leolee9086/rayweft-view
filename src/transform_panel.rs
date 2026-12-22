@@ -1,20 +1,47 @@
 //! 检查器只保留当前实体的属性快照与编辑草稿。
 mod gizmo;
 pub(crate) mod lamp_markers;
-mod scrub;
 mod lights;
 mod modifiers;
-use crate::input::{Scope,Binding,Trigger,Gesture,key,mouse};
-pub(crate) const HANDLE:Scope=Scope::region("transform.handle","变换手柄");
-pub(crate) const GRAB:Scope=Scope::region("transform.grab","手柄拖动中");
-pub(crate) const NUMERIC:Scope=Scope::region("properties.drag","属性数值拖动");
-pub(crate) fn register_inputs(ctx:&cordis::Context,bus:&std::sync::Arc<cordis_commands::Commands>)->anyhow::Result<()> {
-    use winit::{event::MouseButton as M,keyboard::KeyCode as K};
-    Binding::state("拖动变换手柄",HANDLE,Trigger::Drag,[mouse(M::Left)],Gesture::Start).mount(ctx,bus,"handle_drag")?;
-    Binding::state("取消手柄变换",GRAB,Trigger::Press,[key(K::Escape),mouse(M::Right)],Gesture::Cancel).mount(ctx,bus,"handle_cancel")?;
-    Binding::on("还原拖动前的数值",NUMERIC,Trigger::Press,[key(K::Escape)],|a:&mut crate::App,_|{
-        if let Some(p)=a.view.as_mut().and_then(|v|v.panel.as_mut()){p.transform.cancel_drag();}Ok(())
-    }).mount(ctx,bus,"numeric_cancel")
+mod scrub;
+use crate::input::{Binding, Gesture, Scope, Trigger, key, mouse};
+pub(crate) const HANDLE: Scope = Scope::region("transform.handle", "变换手柄");
+pub(crate) const GRAB: Scope = Scope::region("transform.grab", "手柄拖动中");
+pub(crate) const NUMERIC: Scope = Scope::region("properties.drag", "属性数值拖动");
+pub(crate) fn register_inputs(
+    ctx: &cordis::Context,
+    bus: &std::sync::Arc<cordis_commands::Commands>,
+) -> anyhow::Result<()> {
+    use winit::{event::MouseButton as M, keyboard::KeyCode as K};
+    Binding::state(
+        "拖动变换手柄",
+        HANDLE,
+        Trigger::Drag,
+        [mouse(M::Left)],
+        Gesture::Start,
+    )
+    .mount(ctx, bus, "handle_drag")?;
+    Binding::state(
+        "取消手柄变换",
+        GRAB,
+        Trigger::Press,
+        [key(K::Escape), mouse(M::Right)],
+        Gesture::Cancel,
+    )
+    .mount(ctx, bus, "handle_cancel")?;
+    Binding::on(
+        "还原拖动前的数值",
+        NUMERIC,
+        Trigger::Press,
+        [key(K::Escape)],
+        |a: &mut crate::App, _| {
+            if let Some(p) = a.view.as_mut().and_then(|v| v.panel.as_mut()) {
+                p.transform.cancel_drag();
+            }
+            Ok(())
+        },
+    )
+    .mount(ctx, bus, "numeric_cancel")
 }
 pub use modifiers::Edit as ModifierEdit;
 use rayweft_view::trace::TransformRow;
@@ -70,13 +97,16 @@ pub struct Editor {
 }
 impl Editor {
     /// 与开始拖动时的实际作用对象一致：有世界多选集时，当前属性行仅用于浏览。
-    pub(crate) fn outline_roots(&self, active: Option<bevy_ecs::entity::Entity>)
-        -> impl Iterator<Item = bevy_ecs::entity::Entity> + '_
-    {
+    pub(crate) fn outline_roots(
+        &self,
+        active: Option<bevy_ecs::entity::Entity>,
+    ) -> impl Iterator<Item = bevy_ecs::entity::Entity> + '_ {
         let single = active.filter(|_| self.marked.is_empty());
-        single.into_iter().chain(self.marked.iter().filter_map(|key| {
-            bevy_ecs::entity::Entity::try_from_bits(key.parse().ok()?)
-        }))
+        single.into_iter().chain(
+            self.marked
+                .iter()
+                .filter_map(|key| bevy_ecs::entity::Entity::try_from_bits(key.parse().ok()?)),
+        )
     }
     pub fn sync_modifiers(
         &mut self,
@@ -223,7 +253,9 @@ impl Editor {
         self.drag = None;
         self.last_offset = None;
     }
-    pub fn numeric_dragging(&self)->bool{self.drag.is_some()}
+    pub fn numeric_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
     pub fn cancel_drag(&mut self) {
         if self.gizmo.stop() || self.drag.take().is_some() {
             self.last_offset = None;
@@ -398,7 +430,8 @@ impl Editor {
                     if let Some(lamp) = &mut self.lamp
                         && row.kind == "light"
                     {
-                        details_changed = lamp.show(ui, &row.entity, &mut self.pending, &mut self.marker_view);
+                        details_changed =
+                            lamp.show(ui, &row.entity, &mut self.pending, &mut self.marker_view);
                     }
                 } else {
                     ui.weak("请从实体树或视口选取可编辑的对象。");
@@ -496,15 +529,13 @@ impl Editor {
                 });
             });
         self.poll_scrub(&ctx);
-        let selection_changed = previous_selection != (self.marked.len(), self.pivot, self.pivot_mode);
+        let selection_changed =
+            previous_selection != (self.marked.len(), self.pivot, self.pivot_mode);
         if selection_changed {
             self.gizmo.invalidate_frame();
             ctx.request_repaint();
         }
-        self.pending.is_some()
-            || details_changed
-            || mode_changed
-            || selection_changed
+        self.pending.is_some() || details_changed || mode_changed || selection_changed
     }
 }
 

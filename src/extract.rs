@@ -4,8 +4,8 @@ use crate::scene::{Document, Geometry, Node, Primitive};
 use anyhow::{Result, ensure};
 use bevy_ecs::entity::Entity;
 use glam::{Mat4, Vec3};
-use std::{collections::HashMap, sync::Arc};
 pub use rayweft_render_device_api::geometry::{Batch, Vertex};
+use std::{collections::HashMap, sync::Arc};
 pub struct RasterData {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,

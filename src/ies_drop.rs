@@ -55,7 +55,10 @@ impl App {
         profile: Photometry,
         position: Vec3,
     ) -> Result<serde_json::Value> {
-        ensure!(self.active.as_ref().is_some_and(|m|m.id==document)&&!self.loading,"文档已切换");
+        ensure!(
+            self.active.as_ref().is_some_and(|m| m.id == document) && !self.loading,
+            "文档已切换"
+        );
         crate::automation::stop_animation(self)?;
         let model = self.active.as_mut().context("请先打开场景")?;
         ensure!(model.id == document && !self.loading, "文档已切换");
