@@ -200,9 +200,13 @@ impl Catalog {
             .into_decoder()?;
         let (w, h) = image::ImageDecoder::dimensions(&decoder);
         ensure!(w <= 1024 && h <= 1024, "缩略图尺寸超限");
-        let img = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
-        // 在线面板只显示 66px 预览，保留 2 倍像素供高 DPI 使用；缩放留在请求线程，减轻工具窗上传。
-        let preview = image::imageops::thumbnail(&img, 132, 132);
+        let img = image::DynamicImage::from_decoder(decoder)?;
+        // 面板槽位为 66 逻辑像素，后台等比缩小到 2 倍显示尺寸。小图直接复用。
+        let preview = if w.max(h) > 132 {
+            img.thumbnail(132, 132).into_rgba8()
+        } else {
+            img.into_rgba8()
+        };
         if cached.is_none() {
             save(&path, &bytes)?;
         }

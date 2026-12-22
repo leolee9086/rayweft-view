@@ -1,8 +1,13 @@
-//! 目录与图片按需获取。每次只请求一个资源，切页不会排队抓取整站。
+//! 目录、预览和应用各自调度；每次从当前页选择下一张预览。
 use rayweft_view::catalog::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+fn preview_rect(slot: egui::Rect, size: egui::Vec2) -> egui::Rect {
+    let scale = (slot.width() / size.x).min(slot.height() / size.y);
+    egui::Rect::from_center_size(slot.center(), size * scale)
+}
 pub enum Request {
     List {
         id: u64,
@@ -214,7 +219,16 @@ impl Browser {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if let Some(image) = self.images.get(&item.id) {
-                        ui.image((image.id(), egui::vec2(66., 66.)));
+                        // 槽位固定，图片在其中等比居中，异步回填时按钮保持原位。
+                        let (slot, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(66.), egui::Sense::hover());
+                        let rect = preview_rect(slot, image.size_vec2());
+                        ui.painter().image(
+                            image.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                            egui::Color32::WHITE,
+                        );
                     } else {
                         if self.failed.contains(&item.id) {
                             if ui.small_button("重试预览").clicked() {

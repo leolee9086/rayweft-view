@@ -2,6 +2,20 @@ use super::*;
 use anyhow::anyhow;
 
 #[test]
+fn preview_is_centered_in_a_stable_square_slot() {
+    let slot = egui::Rect::from_min_size(egui::pos2(8., 16.), egui::Vec2::splat(66.));
+    for (source, expected) in [
+        ([132., 66.], [66., 33.]),
+        ([66., 132.], [33., 66.]),
+        ([132., 132.], [66., 66.]),
+    ] {
+        let rect = preview_rect(slot, source.into());
+        assert_eq!(rect.center(), slot.center());
+        assert_eq!(rect.size(), expected.into());
+    }
+}
+
+#[test]
 fn directory_and_apply_requests_are_independent() {
     let mut browser = Browser::default();
     browser.list(false);

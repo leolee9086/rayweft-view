@@ -11,27 +11,23 @@ fn metadata_search() {
     assert!(v[0].search.contains("soft"));
 }
 #[test]
-fn thumbnail_is_downsampled_for_the_browser_panel() -> Result<()> {
+fn thumbnail_fits_browser_without_distortion_or_upscaling() -> Result<()> {
     let cache = tempfile::tempdir_in("target")?;
-    let source = image::RgbaImage::from_pixel(512, 256, image::Rgba([1, 2, 3, 255]));
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(source).write_to(&mut encoded, image::ImageFormat::Png)?;
-    std::fs::write(
-        cache.path().join("thumb-preview.webp"),
-        encoded.into_inner(),
-    )?;
     let catalog = Catalog {
         cache: Some(cache.path().to_owned()),
     };
-
-    let preview = catalog.thumbnail(&Entry::new("preview", "Preview", "preview", None))?;
-
-    assert!(
-        preview
-            .size
-            .iter()
-            .all(|&dimension| (1..=132).contains(&dimension))
-    );
+    let item = Entry::new("preview", "Preview", "preview", None);
+    let path = cache.path().join("thumb-preview.webp");
+    for (w, h, expected) in [
+        (512, 256, [132, 66]),
+        (256, 512, [66, 132]),
+        (256, 256, [132, 132]),
+        (48, 24, [48, 24]),
+    ] {
+        let source = image::RgbaImage::from_pixel(w, h, image::Rgba([1, 2, 3, 255]));
+        source.save_with_format(&path, image::ImageFormat::Png)?;
+        assert_eq!(catalog.thumbnail(&item)?.size, expected, "{w}×{h}");
+    }
     Ok(())
 }
 #[test]
