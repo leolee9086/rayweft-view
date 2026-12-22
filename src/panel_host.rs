@@ -331,20 +331,24 @@ struct Live {
     win: ToolWindow,
     frames: u64,
 }
+// 只有摄影窗当前显示的状态发生变化时才请求重绘。
+#[derive(PartialEq)]
+struct PhotoStamp {
+    view: Option<(rayweft_view::camera::Orbit, [u32; 2])>,
+    progress: Option<(u64, u64)>,
+    page_progress: Option<crate::render_session::PageProgress>,
+    sequence: (usize, usize),
+    paused: bool,
+    displayed: Option<crate::render_session::Stamp>,
+    ready: bool,
+}
+
 pub struct Host {
     api: Arc<Panels>,
     live: BTreeMap<Key, Live>,
     ready: Option<(bool, bool)>,
     picking: bool,
-    photo: Option<(
-        Option<(rayweft_view::camera::Orbit, [u32; 2])>,
-        Option<(u64, u64)>,
-        Option<crate::render_session::PageProgress>,
-        (usize, usize),
-        bool,
-        Option<crate::render_session::Stamp>,
-        bool,
-    )>,
+    photo: Option<PhotoStamp>,
 }
 impl Host {
     pub fn new(api: Arc<Panels>) -> Self {
@@ -415,18 +419,19 @@ impl App {
                     self.windows.refresh(key);
                 }
             }
-            let stamp = (
-                self.active
+            let stamp = PhotoStamp {
+                view: self
+                    .active
                     .as_ref()
                     .and_then(|m| photo_view(v.shot.as_ref(), m.camera, v.window.inner_size())),
-                p.photo.progress,
-                p.photo.page_progress,
-                p.photo.sequence,
-                p.photo.paused,
-                p.photo.displayed,
-                p.photo.ready,
-            );
-            if self.windows.photo != Some(stamp) {
+                progress: p.photo.progress,
+                page_progress: p.photo.page_progress,
+                sequence: p.photo.sequence,
+                paused: p.photo.paused,
+                displayed: p.photo.displayed,
+                ready: p.photo.ready,
+            };
+            if self.windows.photo.as_ref() != Some(&stamp) {
                 self.windows.photo = Some(stamp);
                 self.windows.refresh("photo");
             }

@@ -308,10 +308,7 @@ impl Panel {
     pub fn paint(
         &mut self,
         window: &Window,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        color: &wgpu::TextureView,
-        _sky: Option<&Lighting>,
+        target: PaintTarget<'_>,
         material_ready: bool,
         mut overlay: Option<(
             &mut rayweft_status_overlay::Overlay,
@@ -498,10 +495,7 @@ impl Panel {
             window.inner_size(),
             &ctx,
             output,
-            device,
-            queue,
-            color,
-            wgpu::LoadOp::Load,
+            target,
         );
     }
 }
@@ -539,16 +533,27 @@ pub fn egui_state(window: &Window) -> egui_winit::State {
         None,
     )
 }
-pub fn submit(
+/// 同一帧的设备、队列和颜色附件。主视口叠加界面，独立工具窗清屏后绘制。
+pub(crate) struct PaintTarget<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub color: &'a wgpu::TextureView,
+    pub load: wgpu::LoadOp<wgpu::Color>,
+}
+
+pub(crate) fn submit(
     renderer: &mut Renderer,
     size: winit::dpi::PhysicalSize<u32>,
     ctx: &egui::Context,
     output: egui::FullOutput,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    color: &wgpu::TextureView,
-    load: wgpu::LoadOp<wgpu::Color>,
+    target: PaintTarget<'_>,
 ) {
+    let PaintTarget {
+        device,
+        queue,
+        color,
+        load,
+    } = target;
     let screen = ScreenDescriptor {
         size_in_pixels: [size.width, size.height],
         pixels_per_point: output.pixels_per_point,

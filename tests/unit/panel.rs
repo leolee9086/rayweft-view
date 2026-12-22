@@ -412,10 +412,12 @@ fn panel_pixels() -> Result<()> {
                 winit::dpi::PhysicalSize::new(width, height),
                 &ctx,
                 out,
-                &gpu.device,
-                &gpu.queue,
-                &view,
-                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                crate::panel::PaintTarget {
+                    device: &gpu.device,
+                    queue: &gpu.queue,
+                    color: &view,
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                },
             );
         }
         let image = crate::export::readback(

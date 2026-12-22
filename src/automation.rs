@@ -1076,9 +1076,8 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                             if !include_ui {
                                 return view.capture(&camera, world);
                             }
-                            let ui =
-                                Some((app.lighting.as_ref(), app.windows.registered("material")));
-                            view.capture_frame(&camera, world, ui)
+                            let inspector = app.windows.registered("material");
+                            view.capture_frame(&camera, world, Some(inspector))
                         })
                         .await?;
                     tokio::task::spawn_blocking(move || {

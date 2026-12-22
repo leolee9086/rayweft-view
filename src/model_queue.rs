@@ -155,10 +155,9 @@ impl App {
         }
         if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut())
             && let Some((ticket, choice)) = panel.decision.take()
+            && let Err(e) = self.imports.resolve(ticket, choice)
         {
-            if let Err(e) = self.imports.resolve(ticket, choice) {
-                eprintln!("{e}");
-            }
+            eprintln!("{e}");
         }
         let busy = self.view.as_ref().is_some_and(|v| v.shot.is_some())
             || self.active.as_ref().is_some_and(|m| {

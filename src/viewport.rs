@@ -739,7 +739,7 @@ impl Viewport {
         &mut self,
         camera: &Orbit,
         world: &bevy_ecs::world::World,
-        ui: Option<(Option<&rayweft_view::environment::Lighting>, bool)>,
+        material_inspector: Option<bool>,
     ) -> Result<image::RgbaImage> {
         self.sync_visibility(world)?;
         let size = extent(&self.config);
@@ -766,22 +766,24 @@ impl Viewport {
             self.preview
                 .draw_all(&mut encoder, &color, &self.depth, &self.meshes);
         }
-        if ui.is_some()
+        if material_inspector.is_some()
             && let Some(style) = self.selection_scene(*camera)
         {
             self.paint_selection(&mut encoder, &color, *camera, style);
         }
-        if let Some((sky, inspector)) = ui
+        if let Some(inspector) = material_inspector
             && let Some(panel) = &mut self.panel
         {
             self.queue.submit([encoder.finish()]);
             panel.tools.frame_args = Some((*camera, [size.width, size.height]));
             panel.paint(
                 &self.window,
-                &self.device,
-                &self.queue,
-                &color,
-                sky,
+                crate::panel::PaintTarget {
+                    device: &self.device,
+                    queue: &self.queue,
+                    color: &color,
+                    load: w::LoadOp::Load,
+                },
                 inspector && self.trace.is_some(),
                 None,
             );
@@ -845,10 +847,12 @@ impl Viewport {
         if let Some(panel) = &mut self.panel {
             panel.paint(
                 &self.window,
-                &self.device,
-                &self.queue,
-                &color,
-                None,
+                crate::panel::PaintTarget {
+                    device: &self.device,
+                    queue: &self.queue,
+                    color: &color,
+                    load: w::LoadOp::Load,
+                },
                 false,
                 None,
             );
@@ -1051,7 +1055,6 @@ impl Viewport {
         document: u64,
         world: &bevy_ecs::world::World,
         camera: &Orbit,
-        sky: Option<&rayweft_view::environment::Lighting>,
         inspector: bool,
     ) -> Result<bool> {
         self.sync_visibility(world)?;
@@ -1168,10 +1171,12 @@ impl Viewport {
             panel.tools.frame_args = Some((*camera, [self.config.width, self.config.height]));
             panel.paint(
                 &self.window,
-                &self.device,
-                &self.queue,
-                &color,
-                sky,
+                crate::panel::PaintTarget {
+                    device: &self.device,
+                    queue: &self.queue,
+                    color: &color,
+                    load: w::LoadOp::Load,
+                },
                 inspector && self.trace.is_some(),
                 Some((&mut self.overlay, activity)),
             );

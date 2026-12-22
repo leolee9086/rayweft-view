@@ -473,17 +473,16 @@ impl Editor {
                                 row.name.clone().unwrap_or_else(|| row.entity.clone()),
                             ));
                         }
-                        if let Some((id, label)) = &self.target {
-                            if ui
+                        if let Some((id, label)) = &self.target
+                            && ui
                                 .add_enabled(
                                     id != &row.entity && row.parent.as_ref() != Some(id),
                                     egui::Button::new(format!("挂到 {label}")),
                                 )
                                 .clicked()
-                            {
-                                self.pending =
-                                    Some(Action::Reparent(row.entity.clone(), Some(id.clone())));
-                            }
+                        {
+                            self.pending =
+                                Some(Action::Reparent(row.entity.clone(), Some(id.clone())));
                         }
                         if ui
                             .add_enabled(row.parent.is_some(), egui::Button::new("移至根级"))

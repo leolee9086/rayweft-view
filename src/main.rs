@@ -1097,10 +1097,11 @@ impl ApplicationHandler<Message> for App {
                 return;
             }
             Message::ImportStage(id, label) => {
-                if id == self.generation && self.loading {
-                    if let Some(task) = &self.import_task {
-                        task.stage(label);
-                    }
+                if id == self.generation
+                    && self.loading
+                    && let Some(task) = &self.import_task
+                {
+                    task.stage(label);
                 }
             }
             Message::Loaded(id, result) => {
@@ -1175,7 +1176,6 @@ impl ApplicationHandler<Message> for App {
         match event {
             WindowEvent::CloseRequested => {
                 el.exit();
-                return;
             }
             WindowEvent::DroppedFile(path) => {
                 if path
@@ -1244,51 +1244,44 @@ impl ApplicationHandler<Message> for App {
                     _ => None,
                 };
                 self.enqueue_at(path, false, anchor);
-                return;
             }
             WindowEvent::Resized(_) | WindowEvent::Occluded(false) => {
                 if let Some(v) = &mut self.view {
                     v.resize();
                 }
-                return;
             }
-            _ => {}
-        }
-        if matches!(event, WindowEvent::RedrawRequested) {
-            automation::panel_tick(self);
-        }
-        if matches!(event, WindowEvent::RedrawRequested)
-            && let Some(view) = &mut self.view
-        {
-            let tasks = self.status.snapshot();
-            if view.panel.is_none() && self.active.is_none() && (self.loading || !tasks.is_empty())
-            {
-                view.toggle_panel(true);
-                if let Some(p) = &mut view.panel {
-                    p.open = false;
-                }
-            }
-            if let Some(panel) = &mut view.panel {
-                panel.placement = self.imports.preview;
-                panel
-                    .texture_plugins
-                    .get_or_insert_with(|| self.importer.textures.clone());
-                panel.tasks = tasks;
-                panel.loading_only = self.active.is_none();
-            }
-            if self.active.is_none() {
-                if let Err(e) = view.present_loading() {
-                    return self.fail(el, e);
-                }
-                return;
-            }
-        }
-        let (Some(view), Some(model)) = (&mut self.view, &mut self.active) else {
-            return;
-        };
-        let size = view.window.inner_size();
-        match event {
             WindowEvent::RedrawRequested => {
+                automation::panel_tick(self);
+                if let Some(view) = &mut self.view {
+                    let tasks = self.status.snapshot();
+                    if view.panel.is_none()
+                        && self.active.is_none()
+                        && (self.loading || !tasks.is_empty())
+                    {
+                        view.toggle_panel(true);
+                        if let Some(p) = &mut view.panel {
+                            p.open = false;
+                        }
+                    }
+                    if let Some(panel) = &mut view.panel {
+                        panel.placement = self.imports.preview;
+                        panel
+                            .texture_plugins
+                            .get_or_insert_with(|| self.importer.textures.clone());
+                        panel.tasks = tasks;
+                        panel.loading_only = self.active.is_none();
+                    }
+                    if self.active.is_none() {
+                        if let Err(e) = view.present_loading() {
+                            return self.fail(el, e);
+                        }
+                        return;
+                    }
+                }
+                let (Some(view), Some(model)) = (&mut self.view, &mut self.active) else {
+                    return;
+                };
+                let size = view.window.inner_size();
                 if self.measure_open && self.tracing {
                     println!("preview_begin={:?}", self.start.elapsed());
                 }
@@ -1315,7 +1308,6 @@ impl ApplicationHandler<Message> for App {
                     model.id,
                     &model._document.world,
                     &model.camera,
-                    self.lighting.as_ref(),
                     self.windows.registered("material"),
                 ) {
                     Err(e) => self.fail(el, e),

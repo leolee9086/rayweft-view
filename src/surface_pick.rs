@@ -74,7 +74,7 @@ impl App {
             self.select_node(entity)?
         } else {
             self.transforms
-                .transform_row(&mut model._document.world, entity)
+                .transform_row(&model._document.world, entity)
                 .is_some()
         };
         Ok(Some((hit, editable)))

@@ -12,8 +12,7 @@ impl App {
         let v = self.view.as_ref().context("等待窗口")?;
         let size = v.window.inner_size();
         let center = m.camera.eye() - m.camera.rotation() * Vec3::Z * m.camera.distance();
-        let pixel =
-            super::drop_position(&v.window, self.pointer.last).map(|(x, y)| [x as f32, y as f32]);
+        let pixel = super::drop_position(&v.window, self.pointer.last).map(|(x, y)| [x, y]);
         let hit = if let Some(at) = pixel {
             self.picking.pixel(
                 &mut m._document.world,

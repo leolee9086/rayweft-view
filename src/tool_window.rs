@@ -95,10 +95,12 @@ impl ToolWindow {
             s,
             &ctx,
             output,
-            &gpu.1,
-            &gpu.2,
-            &color,
-            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            crate::panel::PaintTarget {
+                device: &gpu.1,
+                queue: &gpu.2,
+                color: &color,
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            },
         );
         window.pre_present_notify();
         gpu.2.present(t);
