@@ -1,4 +1,5 @@
 //! 检查器只保留当前实体的属性快照与编辑草稿。
+mod clips;
 mod gizmo;
 pub(crate) mod lamp_markers;
 mod lights;
@@ -70,6 +71,7 @@ pub struct Editor {
     gizmo: gizmo::Gizmo,
     modifiers: modifiers::Controls,
     lamp: Option<lights::Controls>,
+    clip: Option<clips::Controls>,
     marker_view: rayweft_view::gizmos::markers::MarkerView,
     pub deferred_cancel: bool,
     drag: Option<scrub::Scrub>,
@@ -123,8 +125,9 @@ impl Editor {
         }
         self.marker_view.focus(id);
         let lamp_changed = lights::Controls::sync(&mut self.lamp, w, id);
+        let clip_changed = clips::Controls::sync(&mut self.clip, w, id);
         self.modifiers.sync(api, w, id);
-        lamp_changed
+        lamp_changed || clip_changed
     }
     /// 撤销创建时清除引用该实体的草稿，保留其余多选。
     pub fn forget(&mut self, id: bevy_ecs::entity::Entity) {
@@ -423,10 +426,16 @@ impl Editor {
                         "light" => "灯光",
                         "camera" => "相机",
                         "group" => "组合",
+                        "clip" => "裁剪框",
                         _ => "网格",
                     };
                     let name = row.name.as_deref().unwrap_or("");
                     ui.strong(format!("{kind} · {name}  #{}", row.entity));
+                    if let Some(clip) = &mut self.clip
+                        && row.kind == "clip"
+                    {
+                        clip.show(ui, &row.entity, &self.marked, &mut self.pending);
+                    }
                     if let Some(lamp) = &mut self.lamp
                         && row.kind == "light"
                     {

@@ -208,15 +208,26 @@ impl Outline {
             if ui.available_width() < 300. {
                 ui.spacing_mut().button_padding.x = 5.;
             }
-            let name = if self.name.trim().is_empty()
-                || selected.is_some_and(|id| t.nodes[&id].name.as_ref() == self.name)
-            {
-                "新建组合".to_owned()
-            } else {
-                self.name.clone()
+            let custom = !self.name.trim().is_empty()
+                && selected.is_none_or(|id| t.nodes[&id].name.as_ref() != self.name);
+            let draft = |fallback: &str| {
+                if custom {
+                    self.name.clone()
+                } else {
+                    fallback.to_owned()
+                }
             };
+            let name = draft("新建组合");
             if ui.button("新建根组").clicked() {
                 self.action = Some(Action::Group(name.clone(), None));
+            }
+            if ui
+                .button("新建裁剪框")
+                .on_hover_text("按当前场景范围创建独立框，在属性中调整六面和实例过滤")
+                .clicked()
+            {
+                let op = rayweft_view::transforms::clip_edit::fit_scene(draft("裁剪框"));
+                self.action = Some(Action::Operation(op));
             }
             if let Some(id) = selected {
                 if ui.button("添加子组").clicked() {

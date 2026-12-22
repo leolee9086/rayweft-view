@@ -795,13 +795,13 @@ pub(super) fn sync_properties(app: &mut App) {
     let editor = &mut panel.transform;
     let w = &model._document.world;
     let selected = app.trees.selected(w);
-    let lamp_changed = editor.open && editor.sync_modifiers(&app.modifiers, w, selected);
+    let details_changed = editor.open && editor.sync_modifiers(&app.modifiers, w, selected);
     let reload = std::mem::take(&mut editor.refresh);
     if reload {
         editor.load(selected.and_then(|id| app.transforms.transform_row(w, id)));
     }
     let centered = editor.open && editor.refresh_center(&app.transforms, w);
-    if reload || lamp_changed || centered {
+    if reload || details_changed || centered {
         app.windows.refresh("properties");
     }
 }

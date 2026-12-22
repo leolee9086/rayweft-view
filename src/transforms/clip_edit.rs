@@ -89,6 +89,59 @@ impl Edit {
     }
 }
 
+/// 仅在点击新建时取当前活动几何的世界包围范围，平面模型也能得到有厚度的框。
+/// 复用拾取的局部盒，实例只需变换中心和半径，不逐顶点扫描重复网格。
+pub fn fit_scene(name: String) -> Operation {
+    Operation::document(FitScene(name))
+}
+
+struct FitScene(String);
+
+impl Request for FitScene {
+    fn validate(&self, _: &Transforms, _: &World) -> Result<()> {
+        super::tree::name(&self.0).map(drop)
+    }
+
+    fn execute(
+        self: Box<Self>,
+        api: &Transforms,
+        w: &mut World,
+        publish: &mut Publish<'_>,
+    ) -> Result<Outcome> {
+        use crate::scene::{Geometry, Node, bounds::Bounds};
+        use bevy_ecs::prelude::Mut;
+        w.init_resource::<Bounds>();
+        let (min, max) = w.resource_scope(|w, mut cache: Mut<Bounds>| {
+            cache.prune();
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = -min;
+            for (node, geometry) in w.query::<(&Node, &Geometry)>().iter(w) {
+                let Some(b) = cache.get(geometry) else {
+                    continue;
+                };
+                let half = (b.max - b.min) * 0.5;
+                let center = node.global.transform_point3(b.min + half);
+                let extent = glam::Mat3::from_mat4(node.global).abs() * half;
+                min = min.min(center - extent);
+                max = max.max(center + extent);
+            }
+            (min, max)
+        });
+        let size = max - min;
+        anyhow::ensure!(size.is_finite(), "无法取得场景尺寸，请指定裁剪面和位置");
+        // 初始每边留 1% 余量，扁平轴至少留出 1 cm，后续由使用者精确指定。
+        let radius = size * 0.5 + Vec3::splat((size.max_element() * 0.01).max(0.01));
+        let center = min + size * 0.5;
+        Edit {
+            lower: Some((-radius).to_array().map(Some)),
+            upper: Some(radius.to_array().map(Some)),
+            ..Default::default()
+        }
+        .create(self.0, center.to_array())
+        .execute(api, w, publish)
+    }
+}
+
 enum Command {
     Create {
         name: String,

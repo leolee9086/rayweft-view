@@ -55,6 +55,96 @@ fn chinese_input_and_rename_history() -> anyhow::Result<()> {
 }
 
 #[test]
+fn toolbar_creates_a_fitted_clip_operation() -> anyhow::Result<()> {
+    use egui::{Event, PointerButton, Pos2};
+    use rayweft_view::{
+        scene::{Geometry, Node, Primitive},
+        transforms::{SceneChange, Transforms, clips::clip},
+    };
+
+    fn text_center(frame: &egui::FullOutput, expected: &str) -> Pos2 {
+        fn find(shape: &egui::Shape, expected: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == expected => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(items) => items.iter().find_map(|item| find(item, expected)),
+                _ => None,
+            }
+        }
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, expected).filter(|p| shape.clip_rect.contains(*p)))
+            .unwrap_or_else(|| panic!("未找到按钮：{expected}"))
+    }
+
+    let mut w = World::new();
+    w.spawn((
+        Node {
+            source_index: 0,
+            parent: None,
+            local: Mat4::IDENTITY,
+            global: Mat4::IDENTITY,
+        },
+        Geometry(
+            vec![Primitive {
+                positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+                indices: vec![0, 1, 2],
+                normals: vec![],
+                uv: vec![],
+                image: None,
+                color: [1.; 4],
+                material: None,
+            }]
+            .into(),
+        ),
+    ));
+    let ctx = egui::Context::default();
+    let mut outline = Outline::default();
+    let mut draw = |events: Vec<Event>| {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let forest = Trees.get(&mut w);
+                outline.toolbar(ui, forest);
+            },
+        )
+    };
+    let _ = draw(vec![]);
+    let shown = draw(vec![]);
+    let pos = text_center(&shown, "新建裁剪框");
+    for pressed in [true, false] {
+        let _ = draw(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    let Some(Action::Operation(operation)) = outline.action.take() else {
+        panic!("新建裁剪框按钮没有生成文档操作")
+    };
+    let outcome = operation.execute(&Transforms, &mut w, &mut |_, change| {
+        assert!(matches!(change, SceneChange::Inserted(_)));
+        Ok((1, false))
+    })?;
+    let id = outcome.created.expect("按钮操作应返回新框实体");
+    let config = clip(&w, id).expect("新建实体应带裁剪配置");
+    let (lower, upper) = config.shape.bounds();
+    assert!(lower.iter().all(Option::is_some));
+    assert!(upper.iter().all(Option::is_some));
+    assert!(lower.iter().zip(upper.iter()).all(|(lo, hi)| lo < hi));
+    Ok(())
+}
+
+#[test]
 #[ignore = "十万节点定位计时"]
 fn large_selection() {
     let mut w = World::new();

@@ -238,6 +238,37 @@ fn queued_clip_operations_keep_history_and_visibility_atomic() -> Result<()> {
 }
 
 #[test]
+fn fit_scene_wraps_flat_instances_with_positive_thickness() -> Result<()> {
+    use crate::transforms::clip_edit::fit_scene;
+
+    let (mut w, _, _) = setup();
+    let outcome = fit_scene("自动范围".into()).execute(&Transforms, &mut w, &mut |_, change| {
+        assert!(matches!(change, SceneChange::Inserted(_)));
+        Ok((1, false))
+    })?;
+    let id = outcome.created.unwrap();
+    let (lower, upper) = clip(&w, id).unwrap().shape.bounds();
+    assert!(lower.iter().all(Option::is_some));
+    assert!(upper.iter().all(Option::is_some));
+    assert!(
+        lower
+            .iter()
+            .zip(upper.iter())
+            .all(|(lo, hi)| lo.unwrap() < hi.unwrap())
+    );
+    assert!(lower[2].unwrap() < 0. && upper[2].unwrap() > 0.);
+    assert_eq!(
+        w.get::<Node>(id).unwrap().global.w_axis.truncate(),
+        Vec3::new(0., 0., -3.)
+    );
+
+    let empty = fit_scene("空场景".into())
+        .execute(&Transforms, &mut World::new(), &mut |_, _| Ok((1, false)));
+    assert!(empty.is_err());
+    Ok(())
+}
+
+#[test]
 fn deleting_clip_branch_removes_and_restores_visibility() -> Result<()> {
     let (mut w, near, far) = setup();
     let parent = Transforms.group(&mut w, None, "裁剪框组")?;

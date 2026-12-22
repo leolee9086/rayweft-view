@@ -354,6 +354,114 @@ fn light_controls_apply_immediately_and_keep_other_fields() -> anyhow::Result<()
     Ok(())
 }
 
+#[test]
+fn clip_controls_render_and_freeze_multi_selection_on_submit() -> anyhow::Result<()> {
+    use rayweft_view::{
+        clipping::{ClipVolume, Filter},
+        scene::{Geometry, Node, Primitive},
+        transforms::{SceneChange, Transforms, clips::Clip, modifiers::Modifiers},
+    };
+    use std::sync::Arc;
+
+    let mut w = bevy_ecs::world::World::new();
+    let geometry = Geometry(
+        vec![Primitive {
+            positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+            indices: vec![0, 1, 2],
+            normals: vec![],
+            uv: vec![],
+            color: [1.; 4],
+            image: None,
+            material: None,
+        }]
+        .into(),
+    );
+    let spawn = |w: &mut bevy_ecs::world::World, x: f32| {
+        w.spawn((
+            Node {
+                source_index: 0,
+                parent: None,
+                local: glam::Mat4::from_translation(glam::Vec3::new(x, 0., 0.)),
+                global: glam::Mat4::from_translation(glam::Vec3::new(x, 0., 0.)),
+            },
+            geometry.clone(),
+        ))
+        .id()
+    };
+    let left = spawn(&mut w, -2.);
+    let right = spawn(&mut w, 2.);
+    let config = Clip {
+        shape: ClipVolume::new([Some(-3.); 3], [Some(3.); 3])?,
+        filter: Arc::new(Filter::default()),
+        enabled: true,
+    };
+    let (clip_id, _) =
+        Transforms.create_clip(&mut w, "界面框", glam::Mat4::IDENTITY, config, |_, _| {
+            Ok(())
+        })?;
+
+    let mut row = Transforms.transform_row(&w, clip_id).unwrap();
+    assert_eq!(row.kind, "clip");
+    let mut editor = Editor::default();
+    editor.focus_entity(Some(row));
+    assert!(editor.sync_modifiers(&Modifiers::default(), &w, Some(clip_id)));
+    editor.marked.insert(left.to_bits().to_string());
+    let frame = frames();
+    let shown = frame(&mut editor, vec![]);
+    assert!(label_position(&shown, |text| text.contains("局部边界（米）")).is_some());
+    assert!(label_position(&shown, |text| text == "启用裁剪").is_some());
+    assert!(label_position(&shown, |text| text == "包含多选").is_some());
+
+    let click = |editor: &mut Editor, label: &str| {
+        let shown = frame(editor, vec![]);
+        let pos = label_center(&shown, label);
+        for pressed in [true, false] {
+            frame(
+                editor,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    };
+    let commit = |editor: &mut Editor, w: &mut bevy_ecs::world::World| -> anyhow::Result<()> {
+        let Some(Action::Operation(op)) = editor.pending.take() else {
+            anyhow::bail!("裁剪控件未生成文档操作")
+        };
+        op.run(&Transforms, w, &mut |_, change| {
+            assert!(matches!(change, SceneChange::Clip(id) if id == clip_id));
+            Ok((1, false))
+        })?;
+        editor.sync_modifiers(&Modifiers::default(), w, Some(clip_id));
+        Ok(())
+    };
+
+    // 提交时复制当前名单；提交前清空世界多选也不能改变已经排队的操作。
+    click(&mut editor, "包含多选");
+    editor.marked.clear();
+    commit(&mut editor, &mut w)?;
+    let selected = rayweft_view::transforms::clips::clip(&w, clip_id).unwrap();
+    assert_eq!(selected.filter.include, Some([left].into()));
+    assert!(selected.filter.exclude.is_empty());
+
+    click(&mut editor, "启用裁剪");
+    commit(&mut editor, &mut w)?;
+    assert!(
+        !rayweft_view::transforms::clips::clip(&w, clip_id)
+            .unwrap()
+            .enabled
+    );
+    row = Transforms.transform_row(&w, right).unwrap();
+    assert_eq!(row.kind, "mesh");
+    Ok(())
+}
+
 #[path = "transform_panel/lights.rs"]
 mod light_input;
 

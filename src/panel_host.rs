@@ -189,8 +189,23 @@ fn specs() -> Vec<Spec> {
                 let status = if let Some(id) = click {
                     a.select_node(id).map(drop)
                 } else if let Some(action) = a.outliner.model.action.take() {
+                    let operation = matches!(&action, crate::transform_panel::Action::Operation(_));
                     let api = a.transforms.clone();
-                    crate::automation::execute_transform(a, document, &api, action).map(drop)
+                    let result = crate::automation::execute_transform(a, document, &api, action);
+                    // 只有 Operation 的成功回执实际返回新实体时才自动打开属性窗；
+                    // 配置已有实体没有 entity，组合创建也不走此分支。
+                    let created = operation
+                        && matches!(
+                            &result,
+                            Ok(cordis_commands::Output::Json(value))
+                                if value.get("entity").is_some()
+                        );
+                    if created && let Some(p) = a.view.as_mut().and_then(|v| v.panel.as_mut()) {
+                        p.transform.open = true;
+                        p.transform.refresh = true;
+                        a.windows.refresh("properties");
+                    }
+                    result.map(drop)
                 } else {
                     return;
                 };
