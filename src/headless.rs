@@ -76,10 +76,10 @@ struct Request {
     /// 先导帧覆盖全视场，仅训练世界缓存；生产阶段使用只读快照。
     #[serde(default)]
     cache_pilot: u32,
-    /// 用同一份只读世界缓存再执行一次相反顺序，独立写出供逐块校验。
+    /// 同一份只读世界缓存下按相反顺序再渲染一次，比较原始均值和内缝。
     #[serde(default)]
     verify_order: bool,
-    /// 同一份世界快照下，改用另一块宽作对照。
+    /// 同一份世界快照下，改用另一块宽并比较两套网格内缝与其余区域。
     compare_tile: Option<u32>,
     /// 每侧额外追踪的真实邻域。只写回内部，不混合重复像素。
     #[serde(default)]
@@ -407,7 +407,7 @@ impl Host {
                     && r.cache_pilot > 0
                     && !r.verify_order
                     && Some(other) != r.tile,
-                "分块尺寸验证需要独立先导和不同边长"
+                "分块尺寸验证需要同一先导、不同边长，且不能同时验证顺序"
             );
         }
         ensure!(
@@ -509,9 +509,24 @@ impl Host {
                 "合并式 GPU 布局不支持带缓存换尺寸"
             );
             let mut pass_ms = Vec::new();
-            let primary = crate::tiled_exr::TileLayout::new([r.width, r.height], t, r.halo)?;
+            let primary = crate::tiled_exr::TileLayout::new(full, t, r.halo)?;
             let count = primary.count();
+            // 文件名、顺序与实际执行共用一份计划，不从请求的块数推断有效网格。
+            let first = (primary, t, r.reverse_tiles, "linear.exr");
+            let second = if r.verify_order {
+                Some((primary, t, !r.reverse_tiles, "opposite.exr"))
+            } else if let Some(edge) = r.compare_tile {
+                Some((
+                    crate::tiled_exr::TileLayout::new(full, edge, r.halo)?,
+                    edge,
+                    r.reverse_tiles,
+                    "alternate.exr",
+                ))
+            } else {
+                None
+            };
             let mut passes = Vec::new();
+            let mut written = Vec::new();
             clock.mark("output_prepare");
             let ready = clock.last - started;
             if r.cache_pilot > 0 {
@@ -529,28 +544,10 @@ impl Host {
             // 同一任务的正逆序共用一份工作区，尺寸对照也不需要第二条管线。
             let mut film = crate::sample_film::SampleFilm::mean(&core.g, [primary.side(); 2])?;
             clock.mark("film_prepare");
-            for second in
-                [false, true]
-                    .into_iter()
-                    .take(if r.verify_order || r.compare_tile.is_some() {
-                        2
-                    } else {
-                        1
-                    })
-            {
+            for (layout, edge, reverse, file) in std::iter::once(first).chain(second) {
                 let begin = clock.last;
                 let mut pass = StageClock::new(begin);
                 let mut wait = RenderWait::default();
-                let t = if second {
-                    r.compare_tile.unwrap_or(t)
-                } else {
-                    t
-                };
-                let layout = if second && r.compare_tile.is_some() {
-                    crate::tiled_exr::TileLayout::new([r.width, r.height], t, r.halo)?
-                } else {
-                    primary
-                };
                 let count = layout.count();
                 let side = layout.side();
                 core.resize(side, side)?;
@@ -560,13 +557,9 @@ impl Host {
                 let temp = dir.join("partial.exr");
                 let writer = crate::tiled_exr::TiledExr::new(&temp, layout)?;
                 pass.mark("exr_open");
-                writer.pipeline(|send| {
+                let index = writer.pipeline(|send| {
                     for j in 0..count {
-                        let i = if r.reverse_tiles ^ (second && r.verify_order) {
-                            count - 1 - j
-                        } else {
-                            j
-                        };
+                        let i = if reverse { count - 1 - j } else { j };
                         let region = layout.region(i).context("分块越界")?;
                         core.begin_film_window(region.origin(), [r.width, r.height])?;
                         pass.mark("tile_prepare");
@@ -591,25 +584,46 @@ impl Host {
                     }
                     Ok(())
                 })?;
-                std::fs::rename(
-                    &temp,
-                    dir.join(if !second {
-                        "linear.exr"
-                    } else if r.verify_order {
-                        "opposite.exr"
-                    } else {
-                        "alternate.exr"
-                    }),
-                )?;
+                let path = dir.join(file);
+                std::fs::rename(&temp, &path)?;
+                written.push((index, path));
                 pass.mark("exr_finish");
                 pass_ms.push((pass.last - begin).as_secs_f64() * 1000.);
                 clock.last = pass.last;
                 for (&key, &ms) in &pass.stages {
                     *clock.stages.entry(key).or_default() += ms;
                 }
-                passes.push(json!({"edge":t,"tiles":count,"render_detail_ms":wait.breakdown(pass.stages["render"]),"render_wait_ms":pass.stages["render"],"stage_ms":pass.stages}));
+                passes.push(json!({
+                    "edge":edge, "tiles":count, "grid":layout.grid(), "work_size":[side,side],
+                    "reverse":reverse, "file":file, "frames":cap,
+                    "render_detail_ms":wait.breakdown(pass.stages["render"]),
+                    "render_wait_ms":pass.stages["render"], "stage_ms":pass.stages
+                }));
             }
-            let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":cap,"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
+            let mut record = json!({
+                "resident":resident, "render_wait_ms":passes[0]["render_wait_ms"], "passes":passes,
+                "size":full, "tile":t, "tiles":count, "halo":r.halo, "compare_tile":r.compare_tile,
+                "pass_ms":pass_ms, "cache_pilot":r.cache_pilot, "pilot_ms":(trained-ready).as_secs_f64()*1000.,
+                "reverse":r.reverse_tiles, "frames":cap, "uniform_sky":r.uniform_sky,
+                "aperture":r.aperture, "surfaces":r.surfaces, "fast_bounce":core.fast_bounce,
+                "transmission_budget":core.transmission_budget, "sample_interfaces":core.sample_interfaces,
+                "bounce_cap":core.bounces, "seed":threert_render::rng_seed(), "approx":core.g.approx,
+                "setup_ms":ready.as_secs_f64()*1000., "linear":"native-path-mean-tiled"
+            });
+            if r.cache_pilot > 0 {
+                record["pilot_size"] = json!(initial_size);
+            }
+            // 两个写线程已收回，文件关闭并改名。比较失败或取消会让整个暂存目录失效。
+            if let [(a, path), (b, other)] = written.as_slice() {
+                let mut comparison = a.compare(path, b, other, stop)?;
+                comparison["kind"] = json!(if r.verify_order { "order" } else { "tile_size" });
+                comparison["shared_pilot"] = json!(true);
+                comparison["pilot_size"] = json!(initial_size);
+                comparison["pilot_frames"] = json!(r.cache_pilot);
+                comparison["frames_per_pass"] = json!(cap);
+                record["comparison"] = comparison;
+                clock.mark("comparison");
+            }
             r.view.record(camera, &mut record);
             record["camera_clip_count"] = json!(clip_count);
             record["physical_clips"] = json!(r.physical_clips);

@@ -379,10 +379,29 @@ PNG、JPEG、WebP 和 DDS 都通过纹理插件注册。窗口、CLI、MCP、材
 在 `--render` 或 `--mcp --headless` 前指定 `--panorama <全景路径>`。只在启动时读取一次 RGBE HDR 或 OpenEXR 经纬图，沿用视口默认值（旋转 0°、照明亮度 0 档、背景可见、棚拍主灯关闭）。不与 `--light-rig`、`--uniform-sky` 叠加。结果中 `light_rig.sky` 为 `panorama`。 在同一个无窗口 MCP 会话中，可用 `sky_apply` 替换此初始环境，见[用 MCP 选择天球](#用-mcp-选择天球)。
 
 ~~~powershell
-./rayweft-view.exe --panorama ./room.hdr --render ./model.skp ./out compare --width 960 --height 832 --frames 64 --tile 448 --compare-tile 960 --halo 16 --cache-pilot 32 --no-fast-bounce --sample-interfaces
+./rayweft-view.exe --panorama ./room.hdr --render ./model.skp ./out compare --width 960 --height 832 --frames 64 --sample-stats --tile 448 --compare-tile 960 --halo 16 --cache-pilot 32 --no-fast-bounce --sample-interfaces
 ~~~
 
 该例在同一份冻结缓存下输出六块 `linear.exr` 和单块 `alternate.exr`，仅比较原生路径均值，不经过增强插件或成片降噪。
+
+### 读懂原始分块对照
+
+只想检查写入顺序的影响，把示例里的 `--compare-tile 960` 换成 `--verify-order`，第二遍会反转分块遍历顺序，写入 `opposite.exr`。`--reverse-tiles` 决定第一遍是否逆序；对照边长时两遍顺序相同。MCP 的 `render_frame` 对应 `sample_stats: true`、`tile`、`cache_pilot`、`halo`、`verify_order` 或 `compare_tile`。两种对照互斥，都要指定正数先导帧、固定生产帧数（省略默认 64），不接受时间预算。
+
+查看终端、MCP 回执或任务目录中的 `result.json`：
+
+- `passes` 按执行顺序列出 `file`、`reverse`、有效块边 `edge`、实际网格 `grid`（列、行）、块数 `tiles`、含保护带的工作尺寸 `work_size` 和每块帧数 `frames`。上例两遍分别为 3×2 和 1×1，工作尺寸 480×480 和 992×992；先导 `pilot_size` 是 448×448，不含保护带。
+- 双遍才有 `comparison`。`kind` 为 `order` 或 `tile_size`；`shared_pilot` 表示本任务只训练一次，`pilot_size`、`pilot_frames` 和 `frames_per_pass` 分别是先导尺寸、训练帧数和每遍生产帧数。不同请求会重新训练，即使种子相同也不保证相等。
+- `full` 是全幅；`seams` 取两套网格所有**内部**块界每侧各 4 像素（`seam_radius`）的并集，交点只计一次。外框不产生边界带，短尾截到图内。`interior` 是其余像素。空区域为 `null`，例如两遍都只有一块时没有内缝数据。
+- 每个区域列出 `pixels`、数值改变的像素数 `changed_pixels` 和通道数 `changed_channels`、最大通道绝对差 `max_abs` 及全部 RGB 通道等权的均方根误差 `rmse`。`equal` 是逐通道数值相等（正负零相等）。成功完成比较不代表两图相同，差异出现在边界带也不等于已证明原因。
+
+比较在临时目录内分带读回已裁去保护带的原始均值，按块使用内存，不增加整幅副本。遇到非有限值、块头或长度异常、读写错误、取消时不发布本次结果目录。单遍不回读。
+
+仓库内无窗口复核（需要支持分离式缓存布局的光追设备，输出目录必须尚不存在）：
+
+~~~powershell
+uv run --no-project --with numpy --with OpenEXR --with pillow python tools/check_tile_comparison.py ./target/release/rayweft-view.exe ./examples/section-demo.usda ./target/check-tile-comparison
+~~~
 
 ### 静态灯组与 IES（开发版）
 
@@ -540,7 +559,7 @@ CLI 整帧用 `--budget-ms 60000`，MCP `render_frame` 用 `budget_ms: 60000`，
 
 - stage_ms 按时间顺序切分为输入校验、导入（含解码）、几何提取、相机与材质、设备、建场同步、工作缓冲、先导（如有）、生产采样、回读及各格式输出。未执行阶段可缺省。全字段相加为 through_write_ms：从任务开始到图像写出，不含记录本身和设备销毁，**不是渲染耗时**。
 - setup_ms 为准备累计值，pilot_ms 为先导。scene_diagnostics 是 ThreeRT 内部建场诊断（保留每项名称与单位，含顶点数、MB 和可能嵌套的毫秒数）；render_detail_ms 将采样墙钟拆成主机提交与控制（可能含驱动阻塞）和显式等待。CPU 与 GPU 并行，显式等待不能代表 GPU 总工作量。这些明细都不再加到 stage_ms 上。
-- 原始统计分块 passes 按遍记录工作块边长、块数、各阶段累计值及采样明细；render_wait_ms 顶层只报第一遍，stage_ms 汇总含对照遍在内的整项任务。pass_ms 包括该遍回读与写盘，不作积分性能指标。分块阶段间的显式同步会影响流水重叠，比较时保持分块配置一致。
+- 原始统计分块 passes 按遍记录工作块边长、块数、各阶段累计值及采样明细；render_wait_ms 顶层只报第一遍，stage_ms 汇总含对照遍在内的整项任务。pass_ms 包括该遍回读与写盘，不作积分性能指标。分块阶段间的显式同步会影响流水重叠，比较时保持分块配置一致。 双遍的回读比较单列在 `stage_ms.comparison`，计入 `through_write_ms`，不计入任一遍的 `pass_ms` 和 `render_wait_ms`。
 
 ## 命令系统与 MCP（可选）
 

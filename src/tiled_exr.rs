@@ -1,4 +1,6 @@
 //! 单层无损 RGB32F OpenEXR，ONE_LEVEL、无压缩。仅保留当前块和 64 位偏移表。
+mod comparison;
+
 use anyhow::{Result, ensure};
 use std::{
     fs::File,
@@ -43,6 +45,9 @@ impl TileLayout {
             nx,
             count,
         })
+    }
+    pub fn grid(self) -> [u32; 2] {
+        [self.nx, self.count / self.nx]
     }
     pub fn count(self) -> u32 {
         self.count
@@ -89,6 +94,13 @@ impl TileRegion {
         Ok(())
     }
 }
+/// 只有本进程完成写入的文件才能取得索引，不从外部文件分配或解释布局。
+pub struct TileIndex {
+    layout: TileLayout,
+    offsets: Vec<u64>,
+    len: u64,
+}
+
 pub struct TiledExr {
     out: BufWriter<File>,
     table: u64,
@@ -107,7 +119,7 @@ impl TiledExr {
     pub fn pipeline(
         mut self,
         produce: impl FnOnce(&mut dyn FnMut(TileRegion, Vec<f32>) -> Result<()>) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<TileIndex> {
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::sync_channel::<(TileRegion, Vec<f32>)>(0);
             let worker = std::thread::Builder::new()
@@ -206,17 +218,26 @@ impl TiledExr {
         }
         Ok(())
     }
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(mut self) -> Result<TileIndex> {
         ensure!(self.offsets.iter().all(|&n| n != 0), "存在未完成块");
+        let len = self.out.stream_position()?;
         self.out.seek(SeekFrom::Start(self.table))?;
-        for n in self.offsets {
+        for n in &self.offsets {
             self.out.write_all(&n.to_le_bytes())?;
         }
         self.out.flush()?;
         self.out.get_ref().sync_all()?;
-        Ok(())
+        Ok(TileIndex {
+            layout: self.layout,
+            offsets: self.offsets,
+            len,
+        })
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/tile_comparison.rs"]
+mod comparison_tests;
 
 #[cfg(test)]
 #[path = "../tests/unit/tiled_exr.rs"]
