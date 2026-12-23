@@ -216,6 +216,30 @@ impl<'a> SourceIds<'a> {
     }
 }
 
+// 外部几何仍持有原预览网格，但裁后可能不再使用其中某个材质。只查实际提交给引擎的
+// mesh；同一库的同一编号有许多实例时，也只取一次材质表。
+fn referenced_materials(src: &crate::native::Snapshot) -> Result<std::collections::HashSet<usize>> {
+    let mut used = std::collections::HashSet::new();
+    let mut meshes = std::collections::HashSet::new();
+    for (geometry, _, _, source) in src.instances.iter() {
+        let Some(reference) = source else {
+            used.extend(geometry.0.iter().filter_map(|p| p.material));
+            continue;
+        };
+        if meshes.insert((reference.library, reference.mesh)) {
+            let lib = src
+                .libraries
+                .0
+                .get(reference.library)
+                .context("实例网格库越界")?;
+            let key = [reference.mesh.to_string()];
+            let slots = lib.model()?.model().used_materials(Some(&key));
+            used.extend(slots.into_iter().map(|slot| lib.material(slot)));
+        }
+    }
+    Ok(used)
+}
+
 /// 派生世界不建材质书，不把原文档的行号或撤销记录带入后台。
 pub(crate) fn bind_frozen(
     trace: &mut Trace,
@@ -233,7 +257,7 @@ pub(crate) fn bind_frozen(
     }
     // ThreeRT 只注册真正被外部网格引用的材质。整删最后一个实例时槽位消失是合法的，
     // 仍在使用的材质丢槽、错误文档号则不能静默跳过。只在确有缺行时扫描一次。
-    let referenced = std::cell::OnceCell::new();
+    let mut referenced = None;
     for (&index, recipe) in recipes {
         let Some(id) = slots.get(&index) else {
             let s = src.context("模型材质编号不匹配")?;
@@ -242,12 +266,10 @@ pub(crate) fn bind_frozen(
                     .checked_sub(lib.material_base)
                     .is_some_and(|i| i <= lib.default)
             });
-            let used = referenced.get_or_init(|| {
-                s.instances
-                    .iter()
-                    .flat_map(|(mesh, ..)| mesh.0.iter().filter_map(|p| p.material))
-                    .collect::<std::collections::HashSet<_>>()
-            });
+            let used = match &referenced {
+                Some(used) => used,
+                None => referenced.insert(referenced_materials(s)?),
+            };
             ensure!(
                 external && !used.contains(&index),
                 "派生场景缺少材质 {index}"

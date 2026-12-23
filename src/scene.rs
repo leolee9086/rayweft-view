@@ -73,18 +73,17 @@ impl Document {
             vec![gltf::buffer::Data(gltf.blob.context("缺少几何数据")?)],
             textures.into_iter().map(|t| t.pixels).collect(),
         );
-        result
-            .world
-            .insert_resource(crate::materials::Originals::from_gltf(&data)?);
+        let originals = crate::materials::Originals::from_gltf(&data)?;
         if rigid {
             result
                 .world
-                .insert_resource(crate::mesh_library::Libraries::new(data));
+                .insert_resource(crate::mesh_library::Libraries::new(data, &originals));
         } else {
             result.render_asset = Some(Arc::new(
                 threert_render::scene::HostModel::register_shared(data, false)?,
             ));
         }
+        result.world.insert_resource(originals);
         Ok(result)
     }
 

@@ -189,6 +189,8 @@ impl crate::transforms::Transforms {
 pub struct Trace {
     lights: Vec<(u32, Distribution)>,
     bindings: Option<crate::native::InstanceBindings>,
+    // 相片求值快照会在建场后立即释放；保活私有模型注册，供后续重建与材质提交使用。
+    libraries: crate::mesh_library::Libraries,
     camera_clips: Option<crate::clipping::Visibility>,
     pub(crate) surface_overrides: std::collections::HashMap<usize, rayweft_material_api::Settings>,
     pub core: LiveCore,
@@ -608,6 +610,7 @@ impl Trace {
         Ok(Self {
             lights,
             bindings: native.map(|s| s.bindings.clone()),
+            libraries: native.map(|s| s.libraries.clone()).unwrap_or_default(),
             camera_clips: None,
             surface_overrides: native.map(|s| s.surfaces.clone()).unwrap_or_default(),
             core,
@@ -649,6 +652,7 @@ impl Trace {
         self.world = world;
         self.lights = lights;
         self.bindings = native.map(|s| s.bindings.clone());
+        self.libraries = native.map(|s| s.libraries.clone()).unwrap_or_default();
         self.camera_clips = None;
         self.surface_overrides = native.map(|s| s.surfaces.clone()).unwrap_or_default();
         self.pose = (camera.eye(), camera.rotation());

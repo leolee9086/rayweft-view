@@ -1,4 +1,7 @@
 //! 必须由真实网格产生照明差异，不能给灯板改强度冒充切掉一半。
+#[path = "library_slice.rs"]
+mod library;
+
 use super::{lamp_regions, lamp_scene};
 use crate::{
     archive::Usd,
@@ -296,7 +299,7 @@ fn physical_slice_removed_library_does_not_shift_surviving_materials() -> Result
 }
 
 #[test]
-fn physical_slice_library_whole_instance_preserves_native_pbr() -> Result<()> {
+fn physical_slice_library_whole_and_partial_without_vertex_attributes() -> Result<()> {
     let mut doc = external_panels()?;
     let src = doc.native_snapshot().context("刚体网格库应当保留实例")?;
     let id = entity(&src, 0);
@@ -311,8 +314,41 @@ fn physical_slice_library_whole_instance_preserves_native_pbr() -> Result<()> {
     assert_eq!(entity(&one, 0), entity(&src, 1));
     let mut target = threert_render::world::World::default();
     crate::trace::populate(&mut target, &one)?;
-    let error = run(0.5).err().context("不可把局部裁剪当成未改变")?;
-    assert!(format!("{error:#}").contains("局部改写"));
+    let (cut, stats) = run(0.5)?;
+    assert_eq!(
+        (
+            stats.changed_instances,
+            stats.cut_triangles,
+            stats.fragments
+        ),
+        (1, 1, 1)
+    );
+    assert_ne!(cut.libraries.0[0].uri()?, src.libraries.0[0].uri()?);
+    assert_eq!(cut.instances[0].3.unwrap().mesh, 1);
+    assert_eq!(cut.instances[1].3.unwrap().mesh, 0);
+    assert_eq!(src.instances[0].3.unwrap().mesh, 0);
+    assert_eq!(cut.instances[0].1, src.instances[0].1);
+    let model = cut.libraries.0[0].model()?.model();
+    let local = |id: &str| model.triangles(Mat4::IDENTITY, Some(&[id.to_owned()]), None);
+    assert_eq!(
+        local("0")?,
+        src.libraries.0[0]
+            .model()?
+            .model()
+            .triangles(Mat4::IDENTITY, Some(&["0".into()]), None)?
+    );
+    let result = local("1")?;
+    assert_eq!(result.len(), 1);
+    let t = &result[0];
+    assert_eq!(t.n, [Vec3::Z; 3]);
+    assert_eq!(t.uv, [glam::Vec2::ZERO; 3]);
+    assert_eq!(t.material, Some(0));
+    assert!(t.p.iter().all(|p| p.y >= 0.5));
+    assert_eq!((t.p[1] - t.p[0]).cross(t.p[2] - t.p[0]), Vec3::Z * 0.25);
+    assert!(
+        src.physical_slice(&doc.world, &above(id, 0.5)?, &AtomicBool::new(true))
+            .is_err()
+    );
     Ok(())
 }
 

@@ -18,6 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use threert_render::skin::{FaceSelection, MeshChoice, MeshViews};
 
 /// 按实例计数。碎片数是跨面三角形裁后生成的三角形数，不含整面保留项。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -73,38 +74,83 @@ impl Snapshot {
             .filter(|(id, _)| !recipes.contains_key(id))
             .chain(recipes.iter().map(|(id, recipe)| (id, &recipe.settings)))
             .filter_map(|(&id, s)| (s.transmission > 0. && !s.thin).then_some(id))
+            .chain(
+                self.libraries
+                    .0
+                    .iter()
+                    .flat_map(|lib| lib.solid_materials())
+                    .filter(|id| !recipes.contains_key(id)),
+            )
             .collect();
         // 按原槽顺序输出；遍历散列表会改变同一场景的发光三角形排序。
         let mut ids = vec![bevy_ecs::entity::Entity::PLACEHOLDER; self.instances.len()];
         for (&id, &slot) in self.bindings.objects.iter() {
             ids[slot] = id;
         }
+        let mut views = HashMap::<usize, MeshViews>::new();
         let mut instances = Vec::with_capacity(ids.len());
         let mut objects = HashMap::with_capacity(ids.len());
         for (id, (mesh, matrix, name, source)) in ids.into_iter().zip(self.instances.iter()) {
             ensure!(!stop.load(Ordering::Relaxed), "已取消");
             let mut slicer = clips.slicer(id, *matrix)?;
+            let reason = || format!("真实裁剪实例「{name}」");
+            let mut source = *source;
             let shape = if slicer.unrestricted() {
-                mesh.clone()
-            } else {
-                let derived = if source.is_some() {
-                    external(mesh, &mut slicer, &mut stats, stop)
-                } else {
-                    derive(mesh, &mut slicer, &solid, &mut stats, stop)
+                Some(mesh.clone())
+            } else if let Some(reference) = &mut source {
+                // Geometry 只保留文档预览源。建场和材质引用都以此次 MeshRef 为准。
+                let lib = self
+                    .libraries
+                    .0
+                    .get(reference.library)
+                    .context("实例网格库越界")?;
+                let view = match views.entry(reference.library) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(lib.model()?.mesh_views()?)
+                    }
                 };
-                match derived.with_context(|| format!("真实裁剪实例「{name}」"))? {
-                    Some(g) => g,
-                    None => {
-                        stats.removed_instances += 1;
-                        continue;
+                let choice = external(
+                    lib,
+                    view,
+                    reference.mesh,
+                    &mut slicer,
+                    &solid,
+                    &mut stats,
+                    stop,
+                )
+                .with_context(reason)?;
+                match choice {
+                    MeshChoice::Original => Some(mesh.clone()),
+                    MeshChoice::Empty => None,
+                    MeshChoice::Derived {
+                        mesh: index,
+                        fragments,
+                    } => {
+                        stats.changed_instances += 1;
+                        stats.fragments += fragments;
+                        reference.mesh = index;
+                        Some(mesh.clone())
                     }
                 }
+            } else {
+                derive(mesh, &mut slicer, &solid, &mut stats, stop).with_context(reason)?
+            };
+            let Some(shape) = shape else {
+                stats.removed_instances += 1;
+                continue;
             };
             objects.insert(id, instances.len());
-            instances.push((shape, *matrix, name.clone(), *source));
+            instances.push((shape, *matrix, name.clone(), source));
         }
+        ensure!(!stop.load(Ordering::Relaxed), "已取消");
         // 几何可以全部离开保留区；相机、环境和显式灯光仍属于本次任务。
         let mut next = self.clone();
+        for (index, view) in views {
+            if !view.is_empty() {
+                next.libraries.0[index] = Arc::new(self.libraries.0[index].derived(view)?);
+            }
+        }
         if stats.removed_instances != 0 || stats.changed_instances != 0 {
             next.instances = instances.into();
             next.bindings.objects = Arc::new(objects);
@@ -117,37 +163,44 @@ impl Snapshot {
     }
 }
 
-/// 外部网格沿用原始 PBR 库。只用位置分类，不读取可缺失的法线和 UV，
-/// 也不把预览材质冒充引擎的原始材质。整件移除不需要重写网格。
+/// 只向引擎提交切分决定。预览网格可能使用另一套 UV，或根本不带法线和切线。
 fn external(
-    mesh: &Geometry,
+    lib: &crate::mesh_library::Library,
+    view: &mut MeshViews,
+    mesh: usize,
     slicer: &mut Slicer,
+    solid: &HashSet<usize>,
     stats: &mut SliceStats,
     stop: &AtomicBool,
-) -> Result<Option<Geometry>> {
-    let mut kept = false;
-    let mut removed = 0;
-    for src in mesh.0.iter() {
-        for (i, &tri) in src.indices.as_chunks::<3>().0.iter().enumerate() {
-            if i % 4096 == 0 {
-                ensure!(!stop.load(Ordering::Relaxed), "已取消");
-            }
-            match slicer.triangle(tri.map(|j| src.positions[j as usize])) {
-                Slice::Inside => kept = true,
-                Slice::Outside => removed += 1,
-                Slice::Cut(_) => {
-                    kept = true;
-                    removed += 1;
-                }
-            }
-            ensure!(
-                !kept || removed == 0,
-                "外部网格库实例需要局部改写，尚未接入原始材质派生；可改用只裁画面"
-            );
+) -> Result<MeshChoice> {
+    let mut cuts = TransmissionCuts::default();
+    let mut visited = 0usize;
+    let choice = view.select(mesh, |slot, xyz| {
+        if visited.is_multiple_of(4096) {
+            ensure!(!stop.load(Ordering::Relaxed), "已取消");
         }
-    }
-    stats.removed_triangles += removed;
-    Ok((removed == 0).then(|| mesh.clone()))
+        visited += 1;
+        let points = xyz.map(|p| p.to_array());
+        let boundary = !solid.is_empty() && solid.contains(&lib.material(slot));
+        let selection = match slicer.triangle(points) {
+            Slice::Inside => FaceSelection::Keep,
+            Slice::Outside => {
+                stats.removed_triangles += 1;
+                FaceSelection::Remove
+            }
+            Slice::Cut(poly) => {
+                cuts.opened |= boundary;
+                stats.cut_triangles += 1;
+                FaceSelection::Cut(poly.iter().map(|p| p.weights).collect())
+            }
+        };
+        if boundary && !cuts.opened {
+            cuts.record(points, matches!(selection, FaceSelection::Keep), slicer);
+        }
+        Ok(selection)
+    })?;
+    stats.open_transmission_instances += usize::from(cuts.opened && choice != MeshChoice::Empty);
+    Ok(choice)
 }
 
 /// 普通非薄壁透射不等同于显式内部介质。只标记实际跨面或沿公共边断开的表面，
