@@ -268,7 +268,16 @@ pub(crate) fn ancestors(
     ancestors
 }
 impl Document {
+    /// 只冻结活动节点。摄影不接收撤销命令，不能把历史保留槽重新当作可见实例。
+    pub fn active_snapshot(&mut self) -> Option<Snapshot> {
+        self.snapshot_instances(false)
+    }
+
     pub fn native_snapshot(&mut self) -> Option<Snapshot> {
+        self.snapshot_instances(true)
+    }
+
+    fn snapshot_instances(&mut self, include_parked: bool) -> Option<Snapshot> {
         use crate::mesh_library::{Libraries, MeshRef};
         let libraries = self
             .world
@@ -297,21 +306,23 @@ impl Document {
                 (g.clone(), n.global, l.0.clone(), mesh.copied())
             })
             .collect();
-        // 追加时给被删除的几何保留槽位。恢复历史沿用原实体，不重载资产。
-        use bevy_ecs::{
-            entity_disabling::Disabled,
-            prelude::{Entity, With},
-        };
-        let mut hidden = self.world.query_filtered::<(
-            Entity,
-            &Geometry,
-            &crate::transforms::Parked,
-            &Label,
-            Option<&MeshRef>,
-        ), With<Disabled>>();
-        for (id, g, n, l, mesh) in hidden.iter(&self.world) {
-            objects.insert(id, instances.len());
-            instances.push((g.clone(), n.0.global, l.0.clone(), mesh.copied()));
+        if include_parked {
+            // 追加时给被删除的几何保留槽位。恢复历史沿用原实体，不重载资产。
+            use bevy_ecs::{
+                entity_disabling::Disabled,
+                prelude::{Entity, With},
+            };
+            let mut hidden = self.world.query_filtered::<(
+                Entity,
+                &Geometry,
+                &crate::transforms::Parked,
+                &Label,
+                Option<&MeshRef>,
+            ), With<Disabled>>();
+            for (id, g, n, l, mesh) in hidden.iter(&self.world) {
+                objects.insert(id, instances.len());
+                instances.push((g.clone(), n.0.global, l.0.clone(), mesh.copied()));
+            }
         }
         let ancestors = ancestors(&self.world, objects.keys().copied());
         Some(Snapshot {

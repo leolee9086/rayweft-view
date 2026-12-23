@@ -25,6 +25,9 @@ pub(super) struct Profile {
     dynamic_res: bool,
     approximation: u32,
     reconstruction: String,
+    // 元数据仍记录实际生效的方法；派生场景还需原始偏好及候选顺序。
+    #[serde(skip)]
+    requested: threert_render::live::Reconstruction,
     pub(super) progressive_sensor: bool,
     pub(super) display_provider: Option<&'static str>,
     display_transform: &'static str,
@@ -57,6 +60,7 @@ impl Profile {
             dynamic_res: core.dynamic_res,
             approximation: core.g.approx,
             reconstruction: core.reconstruction().name().into(),
+            requested: core.requested_reconstruction().clone(),
             progressive_sensor: provider.is_none(),
             display_provider: provider,
             display_transform: if provider.is_some() {
@@ -76,7 +80,7 @@ pub(crate) struct FrozenView {
     pub camera: Orbit,
     pub world: WorldId,
     pub clips: Option<Visibility>,
-    // 有值表示本次离线场景已经从裁后几何构建，不可再次在首段按浮点边界裁一次。
+    // 有值表示本次摄影场景已经从裁后几何构建，不可再次在首段按浮点边界裁一次。
     pub physical: Option<rayweft_view::native::SliceStats>,
 }
 
@@ -145,6 +149,41 @@ impl RenderPlan {
             size,
             ..self.clone()
         }
+    }
+
+    /// 新核心只复用积分参数，不移植像素、光照缓存或运动历史。相机和后期由
+    /// 冻结世界建立；不可直接覆盖的设备/显影参数，在交付前用完整配置核对。
+    pub(crate) fn configure_scene(&self, core: &mut LiveCore) -> Result<()> {
+        let p = &self.profile;
+        core.bounces = p.bounces;
+        core.fast_bounce = p.fast_bounce;
+        core.sample_interfaces = p.interfaces;
+        core.transmission_budget = p.transmission;
+        core.adaptive_cache = p.adaptive_cache;
+        core.adaptive_guides = p.adaptive_guides;
+        core.adaptive_direct = p.adaptive_direct;
+        core.adaptive_indirect = p.adaptive_indirect;
+        core.adaptive_finish = p.adaptive_finish;
+        core.light_reuse = p.direct_reuse;
+        core.indirect_reuse = p.indirect_reuse;
+        core.fuse_passes = p.fuse_passes;
+        core.g.approx = p.approximation;
+        core.fixed_dt = p.fixed_dt;
+        core.set_scale(if p.dynamic_res { 0. } else { p.render_scale });
+        core.render_scale = p.render_scale;
+        core.set_reconstruction(p.requested.clone());
+        // ThreeRT 在第一次实际提交时才选择重建实现。默认实现相同则不多跑一帧。
+        if core.reconstruction().name() != p.reconstruction {
+            let mut ready = false;
+            core.render_with_inputs(1, None, |_, f| ready = !f.reconstruction_failed);
+            ensure!(ready, "摄影场景重建初始化失败");
+            core.reset_history();
+        }
+        ensure!(
+            Profile::capture(core, p.display_provider)? == *p,
+            "摄影场景无法复现预览的积分、重建或显影配置"
+        );
+        Ok(())
     }
 
     pub fn enhanced(&self) -> bool {

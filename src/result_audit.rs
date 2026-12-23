@@ -388,7 +388,9 @@ impl ShotProbe {
         if !self.navigate && self.cancel.is_none() && !self.background {
             return;
         }
-        let Some(job) = &view.shot else { return };
+        let Some(job) = view.shot.as_ref().map(|active| &active.job) else {
+            return;
+        };
         if self.background && job.done > 0 && self.resumed.is_none() {
             view.panel.as_mut().expect("冒烟面板").photo.paused = true;
         }
@@ -422,7 +424,7 @@ impl ShotProbe {
             probe.max_slice = probe.max_slice.max(std::mem::take(&mut probe.submissions));
         }
         if self.pressure && !self.blocked && view.writer.full() {
-            let third = view.shot.as_ref().context("缺少第三张任务")?;
+            let third = &view.shot.as_ref().context("缺少第三张任务")?.job;
             ensure!(
                 !running && third.sequence() == (3, 3) && third.done == 0,
                 "保存背压失效"
@@ -438,7 +440,7 @@ impl ShotProbe {
         if !self.background || self.resumed.is_some() {
             return Ok(None);
         }
-        let job = view.shot.as_ref().context("暂停前出图已终止")?;
+        let job = &view.shot.as_ref().context("暂停前出图已终止")?.job;
         if job.done == 0 {
             return Ok(None);
         }

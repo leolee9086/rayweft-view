@@ -68,6 +68,38 @@ impl Originals {
     }
 }
 
+/// 只复制需要在新世界重放的配方。原始 glTF 保持引擎自己的 PBR 和纹理槽。
+/// 编辑层已绑定时采用实际启用的修改；尚未绑定的存档才应用显式标定优先规则。
+pub(crate) fn freeze(
+    world: &World,
+    src: Option<&crate::native::Snapshot>,
+) -> Result<BTreeMap<usize, Recipe>> {
+    let mut recipes = BTreeMap::new();
+    let edited = edited(world)?;
+    let enabled = edited.map(|(layer, _)| layer.enabled);
+    if let Some((layer, book)) = edited.filter(|(layer, _)| layer.enabled) {
+        for (entry, row) in layer.entries.iter().zip(&book.rows) {
+            if !super::same(&row.current, &row.original) {
+                recipes.insert(entry.index(), row.current.clone());
+            }
+        }
+    }
+    if let Some(contents) = world
+        .get_resource::<Contents>()
+        .filter(|c| enabled.unwrap_or(c.enabled))
+    {
+        for (index, _, recipe) in &contents.items {
+            let mut r = recipe.clone();
+            if let Some(settings) = src.and_then(|s| s.surfaces.get(index)) {
+                r.settings = settings.clone();
+            }
+            super::validate(&r.settings)?;
+            recipes.insert(*index, r);
+        }
+    }
+    Ok(recipes)
+}
+
 fn edited(world: &World) -> Result<Option<(&Layer, &Book)>> {
     let Some(book) = world.get_resource::<Book>() else {
         return Ok(None);

@@ -1,4 +1,6 @@
 //! 摄像出图：只调度额外的采样工作并分发已发布的成片。
+mod physical;
+pub(crate) use physical::{ActiveShot, Built, SceneBuilder};
 mod writer;
 use crate::render_session::{FrozenView, RenderResult, RenderSession, Request, Stamp};
 use anyhow::{Context as _, Result, ensure};
@@ -57,6 +59,10 @@ pub struct Controls {
     pub cancel: bool,
     pub paused: bool,
     pub batch: bool,
+    /// 默认仅裁主射线；勾选后单张和机位批次都使用独立几何。
+    pub physical_clips: bool,
+    pub preparing: bool,
+    pub open_cuts: usize,
     pub sequence: (usize, usize),
     pub recall: Option<CameraEdit>,
     pub lens_dragging: Option<egui::Id>,
@@ -219,14 +225,23 @@ impl Controls {
                 }
                 if !self.write_status.is_empty() { ui.label(&self.write_status); }
                 if let Some(notice) = self.notice { ui.small(notice); }
+                if self.open_cuts > 0 {
+                    ui.colored_label(egui::Color32::YELLOW, format!("本批次有 {} 处非薄壁透射实例切口未封闭，折射可能受影响。", self.open_cuts));
+                }
                 if let Some(s) = self.displayed {
                     ui.small(format!("任务 {} · 版本 {} · 同机位 {} 帧 · {}", s.task,s.version,s.accumulated,if s.complete {"最终成片"} else {"阶段成片"}));
                 }
                 if let Some((done, total)) = self.progress {
-                    ui.add(
-                        egui::ProgressBar::new(done as f32 / total as f32)
-                            .text(if self.settings.timed {format!("正在积分 {:.1} / {} 秒",done as f64/1000.,total/1000)}else{format!("正在积分 {done} / {total}")}),
-                    );
+                    let caption = if self.paused {
+                        "已暂停积分".to_string()
+                    } else if self.preparing {
+                        "准备真实裁剪场景 · 不计入采样预算".to_string()
+                    } else if self.settings.timed {
+                        format!("正在积分 {:.1} / {} 秒",done as f64/1000.,total/1000)
+                    } else {
+                        format!("正在积分 {done} / {total}")
+                    };
+                    ui.add(egui::ProgressBar::new(done as f32 / total as f32).text(caption));
                     if let Some(stage) = self.page_progress { ui.small(stage.to_string()); }
                     ui.label(format!("第 {} / {} 张", self.sequence.0, self.sequence.1));
                     ui.small("出图机位已锁定。更换场景或修改材质、灯光将取消后续出图，已完成文件保留。");
@@ -365,7 +380,12 @@ impl Controls {
                     ui.selectable_value(&mut self.settings.exr, false, "PNG · sRGB");
                     ui.selectable_value(&mut self.settings.exr, true, "EXR · RGB32F");
                 });
-                ui.small("帧数是本次新增预算。沿用视口的积分、重建和显影，兼容的历史继续累积。");
+                ui.checkbox(&mut self.physical_clips, "真实裁剪 · 同时影响光照");
+                if self.physical_clips {
+                    ui.small("按每张机位的框重新建场，影响阴影、反射、折射及间接光。每张从零积分，不改编辑场景；不自动封口。");
+                } else {
+                    ui.small("只裁画面，框外几何仍参与照明。帧数为新增预算，兼容的预览历史继续累积。");
+                }
                 if self.display_only {
                     ui.label("当前成片仅提供显示图，不能另存为可重放的线性 HDR。");
                 } else {
@@ -487,7 +507,25 @@ impl ShotClock {
 }
 
 impl Shot {
-    pub fn begin_tick(&mut self, paused: bool) {
+    /// 一次只推进一个整帧或工作窗。先导不占计时预算，部分工作窗不改变已发布进度。
+    pub fn submit(
+        &mut self,
+        session: &mut RenderSession,
+        trace: &mut rayweft_view::trace::Trace,
+        state: crate::render_session::DisplayState,
+        pass: Option<&mut Box<dyn rayweft_render_device_api::FramePass>>,
+    ) -> Result<Option<u32>> {
+        let warming = session.warming(&self.request);
+        self.begin_tick(warming);
+        let ready = session.advance(&mut trace.core, &self.request, self.done, state, pass)?;
+        if let Some(next) = ready {
+            self.done = next;
+        }
+        self.tick(warming);
+        Ok(ready)
+    }
+
+    fn begin_tick(&mut self, paused: bool) {
         if paused || self.clock.started.is_none() {
             self.tick(paused);
         }

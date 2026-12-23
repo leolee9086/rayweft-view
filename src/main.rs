@@ -88,6 +88,7 @@ struct Loaded {
 enum Message {
     Execute(automation::Dispatch),
     EnhancementReady,
+    PhotoReady(photography::Built),
     Encoded(photography::Receipt),
     Disconnect,
     Material(u64, MaterialEdit),
@@ -117,6 +118,15 @@ struct ActiveModel {
     max: glam::Vec3,
 }
 impl ActiveModel {
+    /// 统一面板单张、机位批次和自动验收的冻结时刻。初始模型快照可能已经落后于编辑。
+    fn activate_shot(
+        &mut self,
+        job: photography::Shot,
+        physical: bool,
+        editor: Option<&Trace>,
+    ) -> Result<photography::ActiveShot> {
+        photography::ActiveShot::new(job, physical, editor, &mut self._document, &self.path)
+    }
     // 窗口另存和 MCP 在主线程取同一份快照。导航可能比 ECS 同步早一帧。
     fn export_snapshot(
         &mut self,
@@ -692,7 +702,7 @@ impl ApplicationHandler<Message> for App {
             && view.shot.is_some()
         {
             let start = Instant::now();
-            running = view.shot_ready();
+            running = view.shot_ready(&self.proxy);
             let submitted = running;
             for _ in 0..4 {
                 if !running {
@@ -702,7 +712,7 @@ impl ApplicationHandler<Message> for App {
                 if self.rt_smoke {
                     self.shot_probe.after_submission(view, &mut model.camera);
                 }
-                running = view.shot_ready();
+                running = view.shot_ready(&self.proxy);
                 if start.elapsed() >= std::time::Duration::from_millis(6) {
                     break;
                 }
@@ -777,6 +787,12 @@ impl ApplicationHandler<Message> for App {
         match event {
             Message::Execute(work) => {
                 work(self);
+                return;
+            }
+            Message::PhotoReady(built) => {
+                if let Some(view) = &mut self.view {
+                    view.scene_built(built);
+                }
                 return;
             }
             Message::EnhancementReady => {
@@ -1550,9 +1566,13 @@ impl ApplicationHandler<Message> for App {
                                             path,
                                         )
                                     };
-                                    match test {
-                                        Ok(job) => {
-                                            view.shot = Some(job);
+                                    let physical =
+                                        std::env::var_os("RAYWEFT_TEST_PHYSICAL_CLIPS").is_some();
+                                    match test.and_then(|job| {
+                                        model.activate_shot(job, physical, view.trace.as_deref())
+                                    }) {
+                                        Ok(active) => {
+                                            view.shot = Some(active);
                                             self.shot_probe.started(view, self.rt_frames);
                                             return;
                                         }
@@ -1791,13 +1811,22 @@ impl ApplicationHandler<Message> for App {
                                             path.with_extension(ext),
                                         )
                                     };
-                                    match task {
-                                        Ok(job) => {
+                                    match task.and_then(|job| {
+                                        model.activate_shot(
+                                            job,
+                                            panel.photo.physical_clips,
+                                            view.trace.as_deref(),
+                                        )
+                                    }) {
+                                        Ok(active) => {
                                             panel.photo.paused = false;
-                                            panel.photo.sequence = job.sequence();
+                                            panel.photo.cancel = false;
+                                            panel.photo.open_cuts = 0;
+                                            panel.photo.preparing = active.preparing();
+                                            panel.photo.sequence = active.job.sequence();
                                             panel.photo.status.clear();
-                                            panel.photo.progress = Some(job.progress());
-                                            view.shot = Some(job);
+                                            panel.photo.progress = Some(active.job.progress());
+                                            view.shot = Some(active);
                                         }
                                         Err(e) => panel.photo.status = format!("无法出图：{e}"),
                                     }

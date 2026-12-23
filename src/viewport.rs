@@ -59,7 +59,8 @@ fn shot_refresh_due(
 }
 
 pub struct Viewport {
-    pub shot: Option<crate::photography::Shot>,
+    pub shot: Option<crate::photography::ActiveShot>,
+    scene_builder: crate::photography::SceneBuilder,
     pub session: crate::render_session::RenderSession,
     pub audit: Option<crate::result_audit::Audit>,
     pub writer: crate::photography::Writer,
@@ -170,6 +171,7 @@ impl Viewport {
             writer: crate::photography::Writer::new(notify)?,
             overlay,
             shot: None,
+            scene_builder: Default::default(),
             session: Default::default(),
             audit,
             window,
@@ -344,18 +346,20 @@ impl Viewport {
         self.window.request_redraw();
     }
     pub fn cancel_shot(&mut self, reason: &str) {
-        let Some(job) = self.shot.take() else {
+        let Some(mut active) = self.shot.take() else {
             return;
         };
-        eprintln!("photo_cancel={reason} progress={:?}", job.progress());
-        if let Some(trace) = self.trace.as_mut().or(self.detached.as_mut()) {
-            self.session.end_pages(&mut trace.core);
-        }
+        eprintln!("photo_cancel={reason} progress={:?}", active.job.progress());
+        active.cancel(
+            &self.scene_builder,
+            &mut self.session,
+            self.trace.as_deref_mut().or(self.detached.as_deref_mut()),
+        );
         self.sealed_for_display = None;
         self.last_progress = None;
-        self.session.invalidate("cancelled");
         if let Some(panel) = self.panel.as_mut() {
             panel.photo.cancel = false;
+            panel.photo.preparing = false;
             panel.photo.paused = false;
             panel.photo.progress = None;
             panel.photo.page_progress = None;
@@ -393,6 +397,8 @@ impl Viewport {
     /// 销毁场景和窗口资源，不让设备析构承担仍在飞行的帧。
     pub fn shutdown(mut self, start: std::time::Instant, log: bool) {
         // 先释放验收栅栏，再等待所有封版文件的实际写入，最后才拆设备。
+        self.cancel_shot("关闭窗口");
+        drop(self.scene_builder);
         drop(self.audit.take());
         drop(self.writer);
         if let Err(e) = self.device.poll(w::PollType::Wait {
@@ -439,7 +445,7 @@ impl Viewport {
     }
     pub fn settled(&self) -> bool {
         if self.shot.is_some() {
-            return self.shot_waiting();
+            return self.scene_builder.busy() || self.shot_waiting();
         }
         self.session.held()
             || self.samples >= 128
@@ -884,7 +890,10 @@ impl Viewport {
     }
 
     // 在提交之间判定就绪，片尾也检查一次，避免进入背压后仍轮询。
-    pub fn shot_ready(&mut self) -> bool {
+    pub fn shot_ready(
+        &mut self,
+        proxy: &winit::event_loop::EventLoopProxy<crate::Message>,
+    ) -> bool {
         if self.shot.is_none() {
             return false;
         }
@@ -901,7 +910,7 @@ impl Viewport {
             return false;
         }
         if self.shot_waiting() {
-            let job = self.shot.as_mut().expect("当前出图任务");
+            let job = &mut self.shot.as_mut().expect("当前出图任务").job;
             job.tick(true);
             // 暂停时也同步最后一次真实进度，不让节流留下过期读数。
             self.sync_shot_progress();
@@ -915,19 +924,52 @@ impl Viewport {
             self.window.request_redraw();
             return false;
         }
-        true
+        let active = self.shot.as_ref().expect("当前出图任务");
+        if !active.preparing() {
+            return true;
+        }
+        let editor = self.trace.as_deref().expect("光追已就绪");
+        let proxy = proxy.clone();
+        match self.scene_builder.prepare(active, editor, move |built| {
+            let _ = proxy.send_event(crate::Message::PhotoReady(built));
+        }) {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.cancel_shot(&format!("摄影准备失败：{err:#}"));
+                false
+            }
+        }
+    }
+
+    pub fn scene_built(&mut self, built: crate::photography::Built) {
+        match self.scene_builder.accept(self.shot.as_mut(), built) {
+            Ok(Some(stats)) => {
+                if let Some(panel) = &mut self.panel {
+                    panel.photo.preparing = false;
+                    panel.photo.open_cuts += stats.open_transmission_instances;
+                }
+                self.last_progress = None;
+            }
+            Ok(None) => {}
+            Err(err) => self.cancel_shot(&format!("摄影建场失败：{err:#}")),
+        }
+        // 迟到结果也会释放后台传输门，补上准备期间可能跳过的呈现。
+        self.window.request_redraw();
     }
 
     // 在已有重绘中也取最新值：系统可以把多个请求合成一次呈现。
     fn sync_shot_progress(&mut self) {
-        if let (Some(panel), Some(job)) = (&mut self.panel, &self.shot) {
-            panel.photo.progress = Some(job.progress());
+        if let (Some(panel), Some(active)) = (&mut self.panel, &self.shot) {
+            panel.photo.preparing = active.preparing();
+            panel.photo.progress = Some(active.job.progress());
             panel.photo.page_progress = self.session.page_progress();
         }
     }
 
     pub fn flush_shot_progress(&mut self) {
-        let Some(job) = &self.shot else { return };
+        let Some(job) = self.shot.as_ref().map(|a| &a.job) else {
+            return;
+        };
         let now = Instant::now();
         let previous = self.panel.as_ref().and_then(|p| p.photo.page_progress);
         let current = self.session.page_progress();
@@ -947,6 +989,7 @@ impl Viewport {
             .shot
             .as_ref()
             .expect("已就绪的出图任务")
+            .job
             .request
             .plan
             .view
@@ -969,21 +1012,27 @@ impl Viewport {
 
     fn render_next(&mut self, document: u64, view: &FrozenView) -> Result<()> {
         let pose = view.camera;
-        let trace = self.trace.as_mut().context("未准备场景")?;
-        let dim = self
-            .shot
+        let editor = self.trace.as_deref_mut().context("未准备场景")?;
+        let (mut shot, trace) = match &mut self.shot {
+            Some(active) => {
+                let (job, trace) = active.split(editor)?;
+                (Some(job), trace)
+            }
+            None => (None, editor),
+        };
+        let dim = shot
             .as_ref()
             .map_or([self.config.width, self.config.height], |job| {
                 job.request.plan.size
             });
-        let paging = self.shot.as_ref().and_then(|j| j.request.mode());
+        let paging = shot.as_ref().and_then(|j| j.request.mode());
         if paging.is_some() {
             anyhow::ensure!(self.enhancement.is_none(), "增强插件没有可交换的跨块历史");
             if !self.session.paging() {
                 trace.update(pose, crate::render_session::pilot_size(dim))?;
             }
         } else {
-            if self.shot.as_ref().is_some_and(|job| job.done == 0) {
+            if shot.as_ref().is_some_and(|job| job.done == 0) {
                 anyhow::ensure!(trace.core.g.view_fits(dim[0], dim[1]), "设备不支持这个画幅");
             }
             trace.update(pose, dim)?;
@@ -993,7 +1042,7 @@ impl Viewport {
             pass.prepare(&self.pipelines, dim)?;
         }
         let waiting = self.enhancement.as_ref().is_some_and(|pass| pass.pending());
-        if waiting && let Some(job) = self.shot.as_mut() {
+        if waiting && let Some(job) = shot.as_mut() {
             // 仅重绘已发布的版本；等待过程既不采样也不占时间预算。
             job.tick(true);
             return Ok(());
@@ -1009,17 +1058,10 @@ impl Viewport {
         } else {
             DisplayState::Ready
         };
-        if let Some(job) = self.shot.as_mut() {
-            let warming = self.session.warming(&job.request);
-            job.begin_tick(warming);
-            let ready =
-                self.session
-                    .advance(&mut trace.core, &job.request, job.done, state, active)?;
-            if let Some(next) = ready {
-                job.done = next;
-            }
-            job.tick(warming);
-            let Some(next) = ready else { return Ok(()) };
+        if let Some(job) = shot {
+            let Some(next) = job.submit(&mut self.session, trace, state, active)? else {
+                return Ok(());
+            };
             let finished = job.finished();
             if next == 1 || paging.is_some() || finished {
                 self.last_progress = None;
@@ -1027,10 +1069,11 @@ impl Viewport {
             if finished {
                 let result = self.session.finish(&mut trace.core, job.request.id)?;
                 self.sealed_for_display = Some(result.stamp.version);
-                let mut job = self.shot.take().expect("当前出图任务");
+                let mut finished = self.shot.take().expect("当前出图任务");
                 let gate = self.audit.as_mut().map(|a| a.delay());
-                let saved = self.writer.photo(document, &job, result, gate);
-                let more = saved.is_ok() && job.advance();
+                let saved = self.writer.photo(document, &finished.job, result, gate);
+                let more = saved.is_ok() && finished.advance();
+                let job = &finished.job;
                 let failed = saved.is_err();
                 let message = match saved {
                     Ok(()) => format!("版本 {} 已封版，正在后台写入", result.stamp.version),
@@ -1043,9 +1086,10 @@ impl Viewport {
                     panel.photo.page_progress = None;
                     panel.photo.sequence = job.sequence();
                     panel.photo.paused = false;
+                    panel.photo.preparing = more && finished.preparing();
                 }
                 if more {
-                    self.shot = Some(job);
+                    self.shot = Some(finished);
                 }
                 // 终版可能没有下一份任务，不能依赖时间片末的进度通知。
                 self.window.request_redraw();
@@ -1075,7 +1119,10 @@ impl Viewport {
     ) -> Result<bool> {
         self.sync_visibility(world)?;
         // 只在后台建场时竞争；不能拿着交换链帧等待另一个线程的提交。
-        let gate = self.transfer_gate.clone().filter(|_| self.trace.is_none());
+        let gate = self
+            .transfer_gate
+            .clone()
+            .filter(|_| self.trace.is_none() || self.scene_builder.busy());
         let _lease = match gate.as_ref().map(|gate| gate.try_lock()) {
             Some(Err(std::sync::TryLockError::WouldBlock)) => return Ok(false),
             Some(Err(std::sync::TryLockError::Poisoned(e))) => Some(e.into_inner()),
@@ -1101,7 +1148,7 @@ impl Viewport {
         }
         let selection = self.selection_scene();
         let mut waiting_for_result = false;
-        let requested = self.shot.as_ref().map(|job| job.request.id);
+        let requested = self.shot.as_ref().map(|a| a.job.request.id);
         if self.enabled && self.trace.is_some() {
             // 交换链只驱动交互预览。出图已经在事件循环推进，重绘时读取完整版本。
             if self.shot.is_none()

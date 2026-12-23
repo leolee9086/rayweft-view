@@ -2,7 +2,6 @@
 //! 必须在创建光追世界之前完成，让加速结构、发光面积与光照缓存从同一份几何开始。
 use super::{Geometry, Snapshot};
 use crate::{
-    archive::Contents,
     clipping::{
         Visibility,
         slice::{Slice, Slicer},
@@ -44,25 +43,37 @@ impl Snapshot {
             self.bindings.world == world.id(),
             "真实裁剪和网格来自不同文档"
         );
+        let recipes = crate::materials::freeze(world, Some(self))?;
+        let (mut next, stats) = self.slice_frozen(clips, &recipes, stop)?;
+        if stats.removed_instances != 0 {
+            next.bindings.ancestors = Arc::new(super::ancestors(
+                world,
+                next.bindings.objects.keys().copied(),
+            ));
+        }
+        Ok((next, stats))
+    }
+
+    /// 排队后只依赖冻结输入，不在工作线程读取 ECS。
+    pub(crate) fn slice_frozen(
+        &self,
+        clips: &Visibility,
+        recipes: &crate::materials::Recipes,
+        stop: &AtomicBool,
+    ) -> Result<(Self, SliceStats)> {
+        ensure!(!stop.load(Ordering::Relaxed), "已取消");
         let mut stats = SliceStats::default();
         if clips.is_empty() {
             return Ok((self.clone(), stats));
         }
-        // 与 bind_imported 相同：显式表面覆盖优先于启用的文档配方。
-        let mut solid = HashSet::new();
-        if let Some(c) = world.get_resource::<Contents>().filter(|c| c.enabled) {
-            for (id, _, recipe) in &c.items {
-                let s = &recipe.settings;
-                if !self.surfaces.contains_key(id) && s.transmission > 0. && !s.thin {
-                    solid.insert(*id);
-                }
-            }
-        }
-        for (&id, s) in &self.surfaces {
-            if s.transmission > 0. && !s.thin {
-                solid.insert(id);
-            }
-        }
+        // 配方覆盖的是建场后的表面。原生显式标定只在没有后续编辑时直接生效。
+        let solid: HashSet<_> = self
+            .surfaces
+            .iter()
+            .filter(|(id, _)| !recipes.contains_key(id))
+            .chain(recipes.iter().map(|(id, recipe)| (id, &recipe.settings)))
+            .filter_map(|(&id, s)| (s.transmission > 0. && !s.thin).then_some(id))
+            .collect();
         // 按原槽顺序输出；遍历散列表会改变同一场景的发光三角形排序。
         let mut ids = vec![bevy_ecs::entity::Entity::PLACEHOLDER; self.instances.len()];
         for (&id, &slot) in self.bindings.objects.iter() {
@@ -97,10 +108,10 @@ impl Snapshot {
         if stats.removed_instances != 0 || stats.changed_instances != 0 {
             next.instances = instances.into();
             next.bindings.objects = Arc::new(objects);
-            next.bindings.ancestors = Arc::new(super::ancestors(
-                world,
-                next.bindings.objects.keys().copied(),
-            ));
+            // 只读摄影不暴露空组；同步调用方另按当前树恢复精确祖先表。
+            if stats.removed_instances != 0 {
+                next.bindings.ancestors = Default::default();
+            }
         }
         Ok((next, stats))
     }

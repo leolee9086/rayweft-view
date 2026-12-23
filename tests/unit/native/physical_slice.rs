@@ -64,8 +64,7 @@ fn physical_empty_preserves_sky_and_clears_emitters() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn physical_slice_library_whole_instance_preserves_native_pbr() -> Result<()> {
+fn external_panels() -> Result<crate::scene::Document> {
     // 真正走 glTF 库引用，故意只提供位置：分类不应需要渲染器生成的法线和 UV。
     let positions: [[f32; 3]; 3] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
     let desc = serde_json::json!({
@@ -75,7 +74,230 @@ fn physical_slice_library_whole_instance_preserves_native_pbr() -> Result<()> {
         "nodes":[{"mesh":0},{"mesh":0,"translation":[2,0,0]}],"scenes":[{"nodes":[0,1]}]
     });
     let bytes = crate::fbx::pack(desc, bytemuck::cast_slice(&positions).to_vec())?;
-    let mut doc = crate::scene::Document::parse(&bytes)?;
+    crate::scene::Document::parse(&bytes)
+}
+
+#[test]
+fn physical_slice_active_geometry_is_independent_of_undo_slots() -> Result<()> {
+    use crate::transforms::Transforms;
+    let mut doc = Usd.open(Path::new("tests/fixtures/clip-twins.usda"))?;
+    let old = doc.active_snapshot().unwrap();
+    let id = entity(&old, 0);
+    let dx = Mat4::from_translation(Vec3::new(2., 1., -0.5));
+    Transforms.world_batch(&mut doc.world, &[id], dx, |_, _| Ok(()))?;
+    let moved = doc.active_snapshot().unwrap();
+    let matrix = dx * old.instances[0].1;
+    assert_eq!(moved.instances[moved.bindings.objects[&id]].1, matrix);
+    Transforms.delete_branch(&mut doc.world, id, |_, _| Ok(()))?;
+    assert_eq!(doc.native_snapshot().unwrap().instances.len(), 2);
+    let deleted = doc.active_snapshot().unwrap();
+    assert_eq!(deleted.instances.len(), 1);
+    assert_eq!(entity(&deleted, 0), entity(&old, 1));
+    Transforms.replay_with(&mut doc.world, false, |_, _| Ok(()))?;
+    let restored = doc.active_snapshot().unwrap();
+    assert_eq!(restored.instances[restored.bindings.objects[&id]].1, matrix);
+    assert!(Arc::ptr_eq(
+        &old.instances[0].0.0,
+        &restored.instances[restored.bindings.objects[&id]].0.0
+    ));
+    assert!(!deleted.bindings.objects.contains_key(&id));
+    let scene = crate::trace::FrozenScene::new(
+        &doc,
+        Path::new("./twins.usda"),
+        Some(deleted),
+        Illumination::Studio,
+    )?;
+    let foreign = bevy_ecs::world::World::new();
+    assert!(
+        scene
+            .evaluate(foreign.id(), true, None, &AtomicBool::new(false))
+            .is_err()
+    );
+    assert!(
+        scene
+            .evaluate(doc.world.id(), true, None, &AtomicBool::new(true))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要硬件光追"]
+fn physical_slice_frozen_book_and_emitter_do_not_follow_later_edits() -> Result<()> {
+    use rayweft_material_api::Edit;
+    let (mut doc, source, camera, mut editor) = lamp_scene()?;
+    let bridge = crate::materials::Bridge::default();
+    bridge.start(1, &mut doc.world, &mut editor)?;
+    let path = Path::new("./corner.skp");
+    let panel = entity(
+        &source,
+        source
+            .instances
+            .iter()
+            .position(|i| &*i.2 == "panel")
+            .unwrap(),
+    );
+    let stop = AtomicBool::new(false);
+    let red = |power| Edit::Emission(0, [1., 0., 0.], power);
+    bridge.execute(1, &mut doc.world, &mut editor, red(8.))?;
+    editor.core.set_background_ev(1.25);
+    let batch = editor.freeze_scene(&mut doc, path)?;
+    bridge.execute(1, &mut doc.world, &mut editor, red(2.))?;
+    editor.core.set_background_ev(-1.);
+    let measure = |scene: &mut crate::trace::Trace| -> Result<_> {
+        for _ in 0..48 {
+            scene.core.render(1, |_, _| {});
+        }
+        Ok(lamp_regions(&scene.core.read_hdr()?))
+    };
+    let before = measure(&mut editor)?;
+    let frame = editor.core.frame;
+    let render = |scope: Option<Visibility>| -> Result<_> {
+        let shot = batch.evaluate(doc.world.id(), true, scope.as_ref(), &stop)?;
+        let (mut scene, stats) = shot.open(editor.core.g.for_scene(), camera, [160, 160], &stop)?;
+        assert_eq!(scene.core.g.device, editor.core.g.device);
+        assert_eq!(scene.core.background_ev(), 1.25);
+        Ok((measure(&mut scene)?, stats.unwrap()))
+    };
+    let (half, cut) = render(Some(above(panel, 0.)?))?;
+    let (off, removed) = render(Some(above(panel, 2.)?))?;
+    let (full, whole) = render(None)?;
+    assert_eq!(cut.cut_triangles, 2);
+    assert_eq!(removed.removed_instances, 1);
+    assert_eq!(whole, Default::default());
+    assert_eq!(editor.core.frame, frame);
+    assert_eq!(editor.core.background_ev(), -1.);
+    let after = measure(&mut editor)?;
+    bridge.execute(1, &mut doc.world, &mut editor, Edit::Undo)?;
+    let undone = measure(&mut editor)?;
+    println!(
+        "冻结发光 8：裁半 {half:?}、移除 {off:?}、完整 {full:?}。编辑强度 2 前后 {before:?}/{after:?}，撤销 {undone:?}"
+    );
+    for i in 0..2 {
+        assert!(full[i] > 0.1);
+        assert!((half[i] / full[i] - 0.5).abs() < 0.05 && off[i].abs() < 1e-4);
+        for actual in [before, after] {
+            assert!((actual[i] / full[i] - 0.25).abs() < 0.04);
+        }
+        assert!((undone[i] / full[i] - 1.).abs() < 0.08);
+    }
+    // 判定开放切口时也应使用同一批次的有效配方，而非编辑后的薄片设置。
+    let mut glass = bridge.export(&doc.world, Some(0))?.items.remove(0).2;
+    glass.settings.transmission = 0.9;
+    glass.settings.thin = false;
+    bridge.execute(
+        1,
+        &mut doc.world,
+        &mut editor,
+        Edit::Replace(0, Box::new(glass.clone())),
+    )?;
+    let solid = editor.freeze_scene(&mut doc, path)?;
+    glass.settings.thin = true;
+    bridge.execute(
+        1,
+        &mut doc.world,
+        &mut editor,
+        Edit::Replace(0, Box::new(glass)),
+    )?;
+    for (src, expected) in [(solid, 1), (editor.freeze_scene(&mut doc, path)?, 0)] {
+        let evaluated = src.evaluate(doc.world.id(), true, Some(&above(panel, 0.)?), &stop)?;
+        let (_, stats) = evaluated.open(editor.core.g.for_scene(), camera, [80, 80], &stop)?;
+        assert_eq!(stats.unwrap().open_transmission_instances, expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要硬件光追"]
+fn physical_slice_removed_library_does_not_shift_surviving_materials() -> Result<()> {
+    use crate::{
+        camera::Orbit,
+        trace::{FrozenScene, Trace},
+    };
+    let mut doc = external_panels()?;
+    let native = Usd.open(Path::new("tests/fixtures/clip-twins.usda"))?;
+    doc.append(native)?;
+    let src = doc.active_snapshot().unwrap();
+    let remove_library = |src: &Snapshot| -> Result<Visibility> {
+        let ids = src
+            .bindings
+            .objects
+            .iter()
+            .filter_map(|(&id, &i)| src.instances[i].3.is_some().then_some(id))
+            .collect();
+        Ok(Visibility::new(vec![Placed::new(
+            ClipVolume::new([None, Some(5.), None], [None; 3])?,
+            Mat4::IDENTITY,
+            Filter {
+                include: Some(ids),
+                ..Default::default()
+            },
+        )?]))
+    };
+    let clip = remove_library(&src)?;
+    let path = Path::new("./mixed.glb");
+    let camera =
+        Orbit::fit(Vec3::splat(-2.), Vec3::splat(2.), 1.).look_at(Vec3::Z * 6., Vec3::ZERO)?;
+    let size = [128, 128];
+    let mut editor = Trace::open_lit(
+        crate::device::open(crate::device::Workload::Trace, None, |_| {})?,
+        path,
+        camera,
+        size,
+        Some(&src),
+        Illumination::UniformSky(0.),
+    )?;
+    let bridge = crate::materials::Bridge::default();
+    bridge.start(1, &mut doc.world, &mut editor)?;
+    for (row, color) in [(0, [1., 0., 0.]), (1, [0., 1., 0.])] {
+        bridge.execute(
+            1,
+            &mut doc.world,
+            &mut editor,
+            rayweft_material_api::Edit::Emission(row, color, 4.),
+        )?;
+    }
+    let contents = bridge.export(&doc.world, None)?;
+    assert_eq!(
+        contents.items.iter().map(|e| e.0).collect::<Vec<_>>(),
+        [0, 2]
+    );
+    let scene = editor.freeze_scene(&mut doc, path)?;
+    // 再用相同配方模拟从档案恢复、尚未建立材质书的无窗口入口。
+    let mut saved = external_panels()?;
+    saved.append(Usd.open(Path::new("tests/fixtures/clip-twins.usda"))?)?;
+    saved.world.insert_resource(contents);
+    let saved_src = saved.active_snapshot().unwrap();
+    let saved_clip = remove_library(&saved_src)?;
+    let imported = FrozenScene::new(&saved, path, Some(saved_src), Illumination::UniformSky(0.))?;
+    let stop = AtomicBool::new(false);
+    for (scene, world, clip) in [
+        (scene, doc.world.id(), clip),
+        (imported, saved.world.id(), saved_clip),
+    ] {
+        let (mut photo, stats) = scene.evaluate(world, true, Some(&clip), &stop)?.open(
+            editor.core.g.for_scene(),
+            camera,
+            size,
+            &stop,
+        )?;
+        assert_eq!(stats.unwrap().removed_instances, 2);
+        for _ in 0..4 {
+            photo.core.render(1, |_, _| {});
+        }
+        let data = photo.core.read_hdr()?;
+        let (rgb, rest) = data.as_chunks::<3>();
+        assert!(rest.is_empty());
+        let peak = [0, 1].map(|c| rgb.iter().map(|p| p[c]).fold(0., f32::max));
+        println!("移除外部库后原生材质峰值：{peak:?}");
+        assert!(peak[0] < 1e-4 && peak[1] > 3.5);
+    }
+    Ok(())
+}
+
+#[test]
+fn physical_slice_library_whole_instance_preserves_native_pbr() -> Result<()> {
+    let mut doc = external_panels()?;
     let src = doc.native_snapshot().context("刚体网格库应当保留实例")?;
     let id = entity(&src, 0);
     let run = |y| src.physical_slice(&doc.world, &above(id, y)?, &AtomicBool::new(false));

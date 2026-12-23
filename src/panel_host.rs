@@ -331,12 +331,12 @@ fn specs() -> Vec<Spec> {
 
 /// 面板和重绘戳用同一来源。已经发布的画面可能落后于当前编辑，不能拿它回填相机。
 fn photo_view(
-    shot: Option<&crate::photography::Shot>,
+    shot: Option<&crate::photography::ActiveShot>,
     camera: rayweft_view::camera::Orbit,
     size: winit::dpi::PhysicalSize<u32>,
 ) -> Option<(rayweft_view::camera::Orbit, [u32; 2])> {
     if let Some(task) = shot {
-        let plan = &task.request.plan;
+        let plan = &task.job.request.plan;
         return Some((plan.view.camera, plan.size));
     }
     (size.width > 0 && size.height > 0).then_some((camera, [size.width, size.height]))
@@ -354,6 +354,8 @@ struct PhotoStamp {
     page_progress: Option<crate::render_session::PageProgress>,
     sequence: (usize, usize),
     paused: bool,
+    preparing: bool,
+    open_cuts: usize,
     displayed: Option<crate::render_session::Stamp>,
     ready: bool,
 }
@@ -443,6 +445,8 @@ impl App {
                 page_progress: p.photo.page_progress,
                 sequence: p.photo.sequence,
                 paused: p.photo.paused,
+                preparing: p.photo.preparing,
+                open_cuts: p.photo.open_cuts,
                 displayed: p.photo.displayed,
                 ready: p.photo.ready,
             };

@@ -14,6 +14,8 @@ use threert_render::{
 };
 
 mod clips;
+mod frozen;
+pub use frozen::{CapturedLighting, EvaluatedScene, FrozenScene};
 
 const CAMERA: u32 = 1;
 const WHOLE_ASSET: u32 = 2;
@@ -428,6 +430,16 @@ pub enum Illumination {
     Studio,
     UniformSky(f32),
     Rig(std::sync::Arc<crate::light_rig::Rig>, f32),
+    Captured(std::sync::Arc<CapturedLighting>),
+}
+
+impl Illumination {
+    fn background_ev(&self) -> f32 {
+        match self {
+            Self::Captured(s) => s.background_ev,
+            _ => 0.,
+        }
+    }
 }
 fn studio(
     uri: String,
@@ -471,6 +483,7 @@ fn studio(
         )?;
     }
     match light {
+        Illumination::Captured(s) => s.install(&mut world)?,
         Illumination::Rig(rig, l) => {
             ensure!(l.is_finite() && l >= 0., "环境辐亮度必须有限且非负");
             world.set_environment(from_value(json!({"sky":{"type":"color","color":[1.,1.,1.],"intensity":l,"skyLightIntensity":1.}}))?);
@@ -580,8 +593,9 @@ impl Trace {
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
         let assets = asset_root(path, native)?;
+        let background = light.background_ev();
         let (mut world, lights) = studio(name.to_owned(), camera, native, light)?;
-        let core = LiveCore::new(
+        let mut core = LiveCore::new(
             gpu,
             &world,
             assets,
@@ -589,6 +603,7 @@ impl Trace {
             size[0],
             size[1],
         )?;
+        core.set_background_ev(background);
         world.take_changes();
         Ok(Self {
             lights,
@@ -626,8 +641,9 @@ impl Trace {
             .file_name()
             .and_then(|s| s.to_str())
             .context("GLB file name")?;
+        let background = light.background_ev();
         let (mut world, lights) = studio(name.to_owned(), camera, native, light)?;
-        self.core.set_background_ev(0.);
+        self.core.set_background_ev(background);
         self.core.open(&world, asset_root(path, native)?)?;
         world.take_changes();
         self.world = world;

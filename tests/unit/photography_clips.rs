@@ -1,6 +1,8 @@
 //! 同一视线先遇到大前板，再遇到小后板。背景、单层、双层三处取样可以区分遮挡与穿透。
-use super::{Photography, Settings};
-use crate::render_session::{DisplayState, FrozenView, RenderSession, Request};
+use super::{ActiveShot, Photography, SceneBuilder, Settings, Writer};
+use crate::render_session::{
+    DisplayState, FrozenView, PageProgress, Paging, RenderSession, Request, pilot_size,
+};
 use anyhow::{Context, Result};
 use bevy_ecs::prelude::{Entity, With};
 use glam::{Mat4, Vec3};
@@ -14,7 +16,7 @@ use rayweft_view::{
     trace::Trace,
     transforms::{CameraEdit, Transforms, clips::Clip},
 };
-use std::path::Path;
+use std::{path::Path, sync::mpsc, time::Duration};
 
 const FIXTURE: &str = "tests/fixtures/clip-twins.usda";
 
@@ -88,12 +90,9 @@ fn camera_clips_batch_freezes_geometry_even_after_edit() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "需要硬件光追"]
-fn camera_clips_batch_publishes_back_plate_without_old_history() -> Result<()> {
-    let (mut doc, base, behind) = setup()?;
-    let dir = tempfile::tempdir()?;
-    let size = [192, 192];
+const WAIT: Duration = Duration::from_secs(120);
+
+fn preview(doc: &mut Document, base: Orbit, size: [u32; 2]) -> Result<(Trace, RenderSession)> {
     let native = doc.native_snapshot().context("缺少原生实例")?;
     let mut trace = Trace::open_asset(
         device::open(Workload::Trace, None, |_| {})?,
@@ -103,23 +102,106 @@ fn camera_clips_batch_publishes_back_plate_without_old_history() -> Result<()> {
         Some(&native),
     )?;
     rayweft_view::materials::bind_imported(&mut doc.world, &mut trace)?;
+    // 不能只靠新核心的默认值凑巧和编辑核心一样。
+    trace.core.bounces = if trace.core.bounces == 3 { 4 } else { 3 };
     let mut session = RenderSession::default();
     let current = FrozenView::current(&doc.world, base);
     current.sync(&mut trace)?;
     let preview = Request::interactive(session.plan(&trace.core, current, size, None)?);
     session.advance(&mut trace.core, &preview, 0, DisplayState::Ready, None)?;
-    let settings = Settings {
+    Ok((trace, session))
+}
+
+fn settings() -> Settings {
+    Settings {
         frames: 8,
         exr: true,
         ..Default::default()
-    };
-    let mut shot = Photography.batch(
+    }
+}
+
+fn launch(
+    builder: &mut SceneBuilder,
+    active: &ActiveShot,
+    editor: &Trace,
+) -> Result<mpsc::Receiver<super::Built>> {
+    let (tx, rx) = mpsc::channel();
+    assert!(active.preparing());
+    assert!(active.job.request.plan.view.physical.is_none());
+    assert!(!builder.prepare(active, editor, move |built| tx.send(built).unwrap())?);
+    assert!(builder.busy());
+    Ok(rx)
+}
+
+fn prepare(builder: &mut SceneBuilder, active: &mut ActiveShot, editor: &mut Trace) -> Result<()> {
+    let rx = launch(builder, active, editor)?;
+    assert!(active.split(editor).is_err());
+    let stats = builder
+        .accept(Some(active), rx.recv_timeout(WAIT)?)?
+        .context("未接收当前机位")?;
+    assert_eq!(active.job.request.plan.view.physical, Some(stats));
+    assert!(!builder.busy() && !active.preparing());
+    let device = editor.core.g.device.clone();
+    let bounces = editor.core.bounces;
+    let (_, photo) = active.split(editor)?;
+    assert_eq!(photo.core.g.device, device);
+    assert_eq!(photo.core.bounces, bounces);
+    Ok(())
+}
+
+fn allocations(editor: &Trace, stage: &str) -> Result<()> {
+    let device = &editor.core.g.device;
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    if let Some(report) = device.generate_allocator_report() {
+        println!(
+            "{stage}：设备分配器已用 {} 字节，保留 {} 字节",
+            report.total_allocated_bytes, report.total_reserved_bytes
+        );
+    }
+    Ok(())
+}
+
+fn metadata(path: &Path) -> Result<serde_json::Value> {
+    use exr::block;
+    let reader = block::read(std::io::BufReader::new(std::fs::File::open(path)?), true)?;
+    let comments = reader.headers()[0]
+        .own_attributes
+        .comments
+        .as_ref()
+        .context("EXR 缺少成片元数据")?;
+    Ok(serde_json::from_str(&comments.to_string())?)
+}
+
+#[test]
+#[ignore = "需要硬件光追"]
+fn camera_clips_batch_publishes_back_plate_without_old_history() -> Result<()> {
+    run_batch(false)
+}
+
+#[test]
+#[ignore = "需要硬件光追"]
+fn physical_clips_batch_keeps_sealed_pixels_after_core_release() -> Result<()> {
+    run_batch(true)
+}
+
+fn run_batch(physical: bool) -> Result<()> {
+    let (mut doc, base, behind) = setup()?;
+    let dir = tempfile::tempdir()?;
+    let size = [192, 192];
+    let (mut editor, mut session) = preview(&mut doc, base, size)?;
+    let frame = editor.core.frame;
+    let bounces = editor.core.bounces;
+    let mut builder = SceneBuilder::default();
+    let (tx, rx) = mpsc::channel();
+    let mut writer = Writer::new(move |receipt| tx.send(receipt).unwrap())?;
+    let job = Photography.batch(
         &session,
         size,
-        settings,
+        settings(),
         dir.path().into(),
         FrozenView::batch(&mut doc, base)?,
     )?;
+    let mut active = ActiveShot::new(job, physical, Some(&editor), &mut doc, Path::new(FIXTURE))?;
     // 排队后把深度框挪到前板前方。泄漏当前 ECS 快照就会错误地保留大板。
     Transforms.world_batch(
         &mut doc.world,
@@ -127,21 +209,27 @@ fn camera_clips_batch_publishes_back_plate_without_old_history() -> Result<()> {
         Mat4::from_translation(Vec3::Z),
         |_, _| Ok(()),
     )?;
+    allocations(&editor, "编辑预览")?;
     for (i, expected) in [0b11110, 0b01100, 0b00110, 0b00100].into_iter().enumerate() {
+        if physical {
+            prepare(&mut builder, &mut active, &mut editor)?;
+            allocations(&editor, "编辑与摄影")?;
+            let stats = active.job.request.plan.view.physical.unwrap();
+            assert_eq!(stats.removed_instances, [0, 1, 0, 1][i]);
+            assert_eq!(stats.changed_instances, [0, 0, 2, 1][i]);
+        } else {
+            assert!(!active.preparing());
+        }
+        let (shot, trace) = active.split(&mut editor)?;
         assert_eq!(shot.sequence(), (i + 1, 4));
         while !shot.finished() {
             let view = &shot.request.plan.view;
             trace.update(view.camera, size)?;
-            view.sync(&mut trace)?;
-            shot.done = session
-                .advance(
-                    &mut trace.core,
-                    &shot.request,
-                    shot.done,
-                    DisplayState::Ready,
-                    None,
-                )?
-                .unwrap();
+            view.sync(trace)?;
+            assert!(
+                shot.submit(&mut session, trace, DisplayState::Ready, None)?
+                    .is_some()
+            );
             let frame = session.latest()?;
             assert_eq!(frame.stamp.accumulated, shot.done);
             if shot.done == 1 {
@@ -149,8 +237,30 @@ fn camera_clips_batch_publishes_back_plate_without_old_history() -> Result<()> {
             }
         }
         let result = session.finish(&mut trace.core, shot.request.id)?;
-        let path = dir.path().join(format!("成片-{i}.exr"));
-        result.save_linear(&path)?;
+        let stamp = result.stamp;
+        let path = shot.path.clone();
+        let (gate, wait) = mpsc::channel();
+        writer.photo(1, shot, result, Some(wait))?;
+        // 验证封版持有自己的像素，不能靠摄影核心活到文件写完。
+        assert_eq!(active.advance(), i != 3);
+        if physical {
+            assert!(active.split(&mut editor).is_err());
+            assert_eq!(editor.core.frame, frame);
+        }
+        gate.send(())?;
+        let receipt = rx.recv_timeout(WAIT)?;
+        writer.acknowledge();
+        assert!(!receipt.failed, "{}", receipt.message);
+        assert_eq!(receipt.stamp, stamp);
+        let meta = metadata(&path)?;
+        assert_eq!(meta["stamp"], serde_json::to_value(stamp)?);
+        assert_eq!(meta["plan"]["profile"]["bounces"], bounces);
+        assert_eq!(meta["plan"]["camera_clip_count"], [0, 1, 1, 2][i]);
+        assert_eq!(meta["plan"]["physical_clips"], physical);
+        assert_eq!(
+            meta["plan"]["physical_slice"],
+            result.metadata()["plan"]["physical_slice"]
+        );
         let image = image::open(path)?.to_rgb32f();
         // 眼距四米，前板半宽约 77 像素，后板约 26 像素。采样点避开抗锯齿边界。
         let values = [44, 84, 108, 148, 184].map(|x| image.get_pixel(x, 96).0[0]);
@@ -159,7 +269,185 @@ fn camera_clips_batch_publishes_back_plate_without_old_history() -> Result<()> {
             .fold(0, |mask, r| mask * 2 + i32::from(r > 0.3));
         println!("机位 {}：线性红 {values:?}，掩码 {mask:05b}", i + 1);
         assert_eq!(mask, expected);
-        assert_eq!(shot.advance(), i != 3);
+        if physical {
+            allocations(&editor, "释放摄影核心并落盘")?;
+        }
     }
+    assert!(!writer.busy());
+    Ok(())
+}
+
+const FILM: [u32; 2] = [640, 360];
+
+fn single(
+    doc: &mut Document,
+    base: Orbit,
+    session: &RenderSession,
+    editor: &Trace,
+    dir: &Path,
+    paged: bool,
+) -> Result<ActiveShot> {
+    let view = FrozenView::selected(doc, base, Some(4))?;
+    let path = dir.join(if paged { "逆序.exr" } else { "整幅.exr" });
+    let mut job = Photography.start(session, view, FILM, settings(), path)?;
+    if paged {
+        let mode = Paging::select(FILM, Some(320), true, job.settings.frames, false);
+        job.request = Request::new(job.request.plan.clone(), mode, dir);
+    }
+    ActiveShot::new(job, true, Some(editor), doc, Path::new(FIXTURE))
+}
+
+#[test]
+#[ignore = "需要硬件光追"]
+fn physical_clips_discard_stale_build_and_cancel_pilot_without_losing_preview() -> Result<()> {
+    let (mut doc, base, _) = setup()?;
+    let dir = tempfile::tempdir()?;
+    let (mut editor, mut session) = preview(&mut doc, base, FILM)?;
+    let frame = editor.core.frame;
+    let saved = session.latest()?.stamp;
+    let mut builder = SceneBuilder::default();
+    let mut old = single(&mut doc, base, &session, &editor, dir.path(), false)?;
+    let stale = launch(&mut builder, &old, &editor)?;
+    old.cancel(&builder, &mut session, Some(&mut editor));
+    let mut active = single(&mut doc, base, &session, &editor, dir.path(), true)?;
+    assert_ne!(old.job.request.id, active.job.request.id);
+    drop(old);
+    // 直到收到旧回执，新建场都不能抢跑。即便旧线程已经成功，结果也必须丢弃。
+    assert!(!builder.prepare(&active, &editor, |_| panic!("不应同时建造两个场景"))?);
+    assert!(
+        builder
+            .accept(Some(&mut active), stale.recv_timeout(WAIT)?)?
+            .is_none()
+    );
+    assert!(active.preparing() && !builder.busy());
+    assert_eq!(saved, session.latest()?.stamp);
+    prepare(&mut builder, &mut active, &mut editor)?;
+    let (job, photo) = active.split(&mut editor)?;
+    job.request.plan.view.sync(photo)?;
+    assert!(session.warming(&job.request));
+    assert!(
+        job.submit(&mut session, photo, DisplayState::Ready, None)?
+            .is_none()
+    );
+    assert_eq!(session.page_progress(), Some(PageProgress::Training(1)));
+    assert_eq!(job.done, 0);
+    active.cancel(&builder, &mut session, Some(&mut editor));
+    assert!(!session.paging() && !active.job.path.try_exists()?);
+    assert_eq!(saved, session.latest()?.stamp);
+    drop(active);
+
+    // 异文档相机不能复用碰巧相同的 Bevy 实体号，也不能静默降级成只裁画面。
+    let (other, camera, _) = setup()?;
+    let mut bad = single(&mut doc, base, &session, &editor, dir.path(), false)?;
+    bad.job.request.plan.view = FrozenView::current(&other.world, camera);
+    let error = launch(&mut builder, &bad, &editor)?.recv_timeout(WAIT)?;
+    let err = builder.accept(Some(&mut bad), error).unwrap_err();
+    assert!(err.to_string().contains("不同文档"), "{err:#}");
+    assert!(bad.split(&mut editor).is_err() && !builder.busy());
+    bad.cancel(&builder, &mut session, Some(&mut editor));
+    assert_eq!(saved, session.latest()?.stamp);
+    let original = dir.path().join("仍可用.exr");
+    session.latest()?.save_linear(&original)?;
+    assert_eq!(metadata(&original)?["stamp"], serde_json::to_value(saved)?);
+    assert_eq!(editor.core.frame, frame);
+
+    // 发布过当前任务的积分帧后再取消，应撤下中间版本，不能把它误作完整成片。
+    let mut real = single(&mut doc, base, &session, &editor, dir.path(), false)?;
+    prepare(&mut builder, &mut real, &mut editor)?;
+    let (job, photo) = real.split(&mut editor)?;
+    job.request.plan.view.sync(photo)?;
+    assert_eq!(
+        job.submit(&mut session, photo, DisplayState::Ready, None)?,
+        Some(1)
+    );
+    assert_eq!(session.latest()?.stamp.task, job.request.id);
+    real.cancel(&builder, &mut session, Some(&mut editor));
+    assert!(session.latest().is_err() && !real.job.path.try_exists()?);
+    assert_eq!(editor.core.frame, frame);
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要硬件光追"]
+fn physical_clips_reverse_pages_match_film_and_return_to_editor() -> Result<()> {
+    let (mut doc, base, _) = setup()?;
+    let dir = tempfile::tempdir()?;
+    let (mut editor, mut session) = preview(&mut doc, base, FILM)?;
+    let frame = editor.core.frame;
+    let mut builder = SceneBuilder::default();
+    let mut images = Vec::new();
+    for paged in [false, true] {
+        let mut active = single(&mut doc, base, &session, &editor, dir.path(), paged)?;
+        prepare(&mut builder, &mut active, &mut editor)?;
+        let (job, photo) = active.split(&mut editor)?;
+        let mut published = Vec::new();
+        let mut ticks = 0;
+        while !job.finished() {
+            ticks += 1;
+            assert!(ticks <= 64, "两个工作窗未在预期内结束");
+            let view = &job.request.plan.view;
+            if !session.paging() {
+                photo.update(view.camera, if paged { pilot_size(FILM) } else { FILM })?;
+            }
+            view.sync(photo)?;
+            let prev = session.latest()?.stamp;
+            if let Some(n) = job.submit(&mut session, photo, DisplayState::Ready, None)? {
+                let stamp = session.latest()?.stamp;
+                assert_eq!((stamp.task, stamp.accumulated), (job.request.id, n));
+                published.push(n);
+            } else {
+                assert_eq!(session.latest()?.stamp, prev);
+            }
+        }
+        let result = session.finish(&mut photo.core, job.request.id)?;
+        let path = job.path.clone();
+        assert!(!active.advance());
+        result.save_linear(&path)?;
+        let meta = metadata(&path)?;
+        if paged {
+            assert_eq!(published, [2, 4, 8]);
+            assert_eq!(meta["paging"]["grid"], serde_json::json!([2, 1]));
+            assert_eq!(meta["paging"]["reverse"], true);
+            assert_eq!(meta["paging"]["pilot_frames"], 32);
+        } else {
+            assert_eq!(published, [1, 2, 3, 4, 5, 6, 7, 8]);
+            assert!(meta["paging"].is_null());
+        }
+        assert_eq!(meta["plan"]["physical_clips"], true);
+        assert_eq!(meta["plan"]["camera_clip_count"], 2);
+        assert_eq!(editor.core.frame, frame);
+        assert!(!session.paging());
+        let image = image::open(path)?.to_rgb32f();
+        assert_eq!(image.dimensions(), FILM.into());
+        assert!(image.get_pixel(300, 180).0[0] < 0.1 && image.get_pixel(340, 180).0[0] > 0.3);
+        images.push(image);
+    }
+    let mut sum = 0.;
+    let mut seam = 0.;
+    let mut peak = 0.0_f32;
+    for (x, y, a) in images[0].enumerate_pixels() {
+        let b = images[1].get_pixel(x, y);
+        for (alpha, beta) in a.0.into_iter().zip(b.0) {
+            let d = (alpha - beta).abs();
+            assert!(d.is_finite());
+            sum += f64::from(d);
+            peak = peak.max(d);
+            if (316..324).contains(&x) {
+                seam += f64::from(d);
+            }
+        }
+    }
+    let mean = sum / f64::from(FILM[0] * FILM[1] * 3);
+    let edge = seam / f64::from(8 * FILM[1] * 3);
+    println!("整幅与逆序双窗：RGB 平均绝对差 {mean}，交界 8 列 {edge}，最大 {peak}");
+    assert!(mean < 0.001 && edge < 0.005);
+    let current = FrozenView::current(&doc.world, base);
+    current.sync(&mut editor)?;
+    let preview = Request::interactive(session.plan(&editor.core, current, FILM, None)?);
+    session.advance(&mut editor.core, &preview, 0, DisplayState::Ready, None)?;
+    let result = session.latest()?;
+    assert_eq!((result.stamp.task, result.stamp.accumulated), (0, 1));
+    assert_eq!(result.metadata()["plan"]["physical_clips"], false);
+    assert_eq!(result.metadata()["history_change"], "clips");
     Ok(())
 }

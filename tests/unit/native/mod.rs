@@ -304,6 +304,35 @@ fn photometric_receiver_motion() -> Result<()> {
         (1, false)
     );
     assert!(!render_reset(&mut trace));
+    // 冻结组合移动后的真实 IES，再把它停放。原灯组文件仍在左侧，不可用于替代当前照明。
+    trace.translate_entity(&Transforms, &mut doc.world, &group.entity, [1., 0., 0.])?;
+    let moved = trace.freeze_scene(&mut doc, &path)?;
+    let sync = |trace: &mut Trace, w: &mut bevy_ecs::world::World, change| {
+        let crate::transforms::SceneChange::Branch(ids, present) = change else {
+            anyhow::bail!("需要分支变更");
+        };
+        trace.sync_presence(w, &ids, present)
+    };
+    Transforms.delete_branch(&mut doc.world, id, |w, c| sync(&mut trace, w, c))?;
+    let hidden = trace.freeze_scene(&mut doc, &path)?;
+    Transforms.replay_with(&mut doc.world, false, |w, c| sync(&mut trace, w, c))?;
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    for (frozen, visible) in [(moved, true), (hidden, false)] {
+        let (mut split, _) = frozen.evaluate(doc.world.id(), true, None, &stop)?.open(
+            trace.core.g.for_scene(),
+            cam,
+            [128, 128],
+            &stop,
+        )?;
+        let values = measure(&mut split, true)?;
+        println!("冻结 IES 可见={visible} 接收墙 {values:?}");
+        if visible {
+            assert!(values[1] > values[0] + 20.);
+        } else {
+            assert!(values[1] < b[1] * 0.5);
+        }
+    }
+    assert!(doc.world.get::<RigLight>(id).is_some());
     Ok(())
 }
 // 左侧斜灯板和右侧漫反射墙分区采样，避免只测到灯板本身。

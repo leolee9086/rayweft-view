@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, PreparedPlugin};
 use cordis_commands::{CommandPlugin, Commands, Output, Source};
 use rayweft_render_device_api::DeviceProvider;
-use rayweft_view::{camera::Orbit, import::Importers, trace::Trace};
+use rayweft_view::{camera::Orbit, import::Importers, trace::FrozenScene};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -371,32 +371,22 @@ impl Host {
         let camera = r.camera(document.views(), min, max)?;
         let mut view = FrozenView::selected(&mut document, camera, r.view.shot)?;
         let clip_count = view.clip_count();
-        let mut native = document.native_snapshot();
+        let mut native = document.active_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
+        let light = if let Some(rig) = &self.rig {
+            rayweft_view::trace::Illumination::Rig(rig.clone(), r.uniform_sky.unwrap_or(0.))
+        } else {
+            r.uniform_sky
+                .map(rayweft_view::trace::Illumination::UniformSky)
+                .unwrap_or_default()
+        };
+        let scene = FrozenScene::new(&document, &self.input, native, light)?;
         clock.mark("camera_materials");
-        // 只处理机位选中的独立框。镜头近面不挖洞；零框是合法的显式空名单。
-        // 整张成片（包括先导、诊断和分块）只用这一个派生场景，失败时还未取走设备。
+        // 与窗口共用相同的冻结和切分。先做 CPU 求值，失败或取消时还没有取走设备。
+        let evaluated = scene.evaluate(view.world, r.physical_clips, view.clips.as_ref(), stop)?;
         if r.physical_clips {
-            let stats = if let Some(clips) = &view.clips {
-                let src = native
-                    .as_ref()
-                    .context("该资产没有逐实例网格，不能使用真实裁剪")?;
-                let (derived, stats) = src.physical_slice(&document.world, clips, stop)?;
-                native = Some(derived);
-                stats
-            } else {
-                Default::default()
-            };
-            if stats.open_transmission_instances > 0 {
-                eprintln!(
-                    "真实裁剪：{} 个实例的非薄壁透射面出现开放切口，未生成物理封口；折射结果可能受影响。",
-                    stats.open_transmission_instances
-                );
-            }
-            view.physical = Some(stats);
             clock.mark("physical_slice");
         }
-        let physical = view.physical;
         let size = if r.sample_stats {
             r.tile.map_or(full, |t| [t, t])
         } else {
@@ -422,26 +412,8 @@ impl Host {
             )?,
         };
         clock.mark("device");
-        let light = if let Some(rig) = &self.rig {
-            rayweft_view::trace::Illumination::Rig(rig.clone(), r.uniform_sky.unwrap_or(0.))
-        } else {
-            r.uniform_sky
-                .map(rayweft_view::trace::Illumination::UniformSky)
-                .unwrap_or_default()
-        };
-        let resolved = document
-            .render_asset
-            .as_deref()
-            .map(|a| PathBuf::from(a.uri()));
-        let mut trace = Trace::open_lit(
-            gpu,
-            resolved.as_deref().unwrap_or(&self.input),
-            camera,
-            initial_size,
-            native.as_ref(),
-            light,
-        )?;
-        rayweft_view::materials::bind_imported(&mut document.world, &mut trace)?;
+        let (mut trace, physical) = evaluated.open(gpu, camera, initial_size, stop)?;
+        view.physical = physical;
         // 包括诊断样本、分块和先导在内，均在第一次发射射线前绑定同一份快照。
         view.sync(&mut trace)?;
         let core = &mut trace.core;

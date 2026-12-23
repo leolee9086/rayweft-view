@@ -176,6 +176,92 @@ impl Book {
         Ok(previous)
     }
 }
+pub(crate) type Recipes = std::collections::BTreeMap<usize, Recipe>;
+pub(crate) use document::freeze;
+
+/// 文档编号才跨建场稳定。编辑器把它映射到面板行，摄影直接映射到本张的材质槽。
+struct SourceIds<'a> {
+    models: std::collections::HashMap<&'a str, (usize, usize)>,
+    count: Option<usize>,
+}
+
+impl<'a> SourceIds<'a> {
+    fn new(
+        libraries: Option<&'a crate::mesh_library::Libraries>,
+        count: Option<usize>,
+    ) -> Result<Self> {
+        let mut models = std::collections::HashMap::new();
+        if let Some(libraries) = libraries {
+            for lib in &libraries.0 {
+                models.insert(lib.uri()?, (lib.material_base, lib.default));
+            }
+        }
+        Ok(Self { models, count })
+    }
+    fn index(&self, id: &SurfaceId) -> usize {
+        match id {
+            SurfaceId::World(i) => *i as usize,
+            SurfaceId::Model(key, slot) => {
+                if let Some(&(base, default)) = self.models.get(key.as_str()) {
+                    base + if *slot == usize::MAX { default } else { *slot }
+                } else if *slot == usize::MAX
+                    && let Some(count) = self.count
+                {
+                    count - 1
+                } else {
+                    *slot
+                }
+            }
+        }
+    }
+}
+
+/// 派生世界不建材质书，不把原文档的行号或撤销记录带入后台。
+pub(crate) fn bind_frozen(
+    trace: &mut Trace,
+    src: Option<&crate::native::Snapshot>,
+    count: Option<usize>,
+    recipes: &Recipes,
+) -> Result<()> {
+    if recipes.is_empty() {
+        return Ok(());
+    }
+    let ids = SourceIds::new(src.map(|s| &s.libraries), count)?;
+    let mut slots = std::collections::HashMap::new();
+    for (id, _) in trace.core.surface_factors() {
+        ensure!(slots.insert(ids.index(&id), id).is_none(), "材质映射冲突");
+    }
+    // ThreeRT 只注册真正被外部网格引用的材质。整删最后一个实例时槽位消失是合法的，
+    // 仍在使用的材质丢槽、错误文档号则不能静默跳过。只在确有缺行时扫描一次。
+    let referenced = std::cell::OnceCell::new();
+    for (&index, recipe) in recipes {
+        let Some(id) = slots.get(&index) else {
+            let s = src.context("模型材质编号不匹配")?;
+            let external = s.libraries.0.iter().any(|lib| {
+                index
+                    .checked_sub(lib.material_base)
+                    .is_some_and(|i| i <= lib.default)
+            });
+            let used = referenced.get_or_init(|| {
+                s.instances
+                    .iter()
+                    .flat_map(|(mesh, ..)| mesh.0.iter().filter_map(|p| p.material))
+                    .collect::<std::collections::HashSet<_>>()
+            });
+            ensure!(
+                external && !used.contains(&index),
+                "派生场景缺少材质 {index}"
+            );
+            continue;
+        };
+        let mut state = trace.core.surface_state(id)?;
+        trace
+            .core
+            .set_coating(&trace.world, &mut state, &coating(recipe))?;
+    }
+    Ok(())
+}
+
 /// 无编辑器时也必须绑定已导入的多通道材质。纯原生场景不必另建编辑记录。
 pub fn bind_imported(world: &mut World, trace: &mut Trace) -> Result<()> {
     if world.contains_resource::<Contents>() || world.contains_resource::<Book>() {
@@ -504,28 +590,15 @@ impl Editor {
     }
     fn layer(&self, world: &World, factors: Vec<(SurfaceId, SurfaceFactors)>) -> Result<Layer> {
         let names = world.get_resource::<Names>();
-        let mut sources = std::collections::HashMap::new();
-        if let Some(libs) = world.get_resource::<crate::mesh_library::Libraries>() {
-            for lib in &libs.0 {
-                sources.insert(lib.uri()?, (lib.material_base, lib.default));
-            }
-        }
+        let sources = SourceIds::new(
+            world.get_resource(),
+            world
+                .get_resource::<crate::append::MaterialCount>()
+                .map(|n| n.0),
+        )?;
         let mut entries = Vec::with_capacity(factors.len());
         for (id, original) in factors {
-            let i = match &id {
-                SurfaceId::World(i) => *i as usize,
-                SurfaceId::Model(key, slot) => {
-                    if let Some(&(base, default)) = sources.get(key.as_str()) {
-                        base + if *slot == usize::MAX { default } else { *slot }
-                    } else if *slot == usize::MAX
-                        && let Some(count) = world.get_resource::<crate::append::MaterialCount>()
-                    {
-                        count.0 - 1
-                    } else {
-                        *slot
-                    }
-                }
-            };
+            let i = sources.index(&id);
             let mut item = Entry {
                 id,
                 document_index: i,
