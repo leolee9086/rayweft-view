@@ -14,6 +14,8 @@ use threert_render::{
 };
 use wgpu as w;
 
+mod queue;
+
 // 按字读取，保留零的符号等位差。两份源均为只读 STORAGE，没有 COPY_SRC。
 const COPY: &str = r#"
 @group(0) @binding(0) var<storage, read> keys: array<u32>;
@@ -116,31 +118,54 @@ impl Reader {
                 },
             ],
         });
+        self.copy_words(
+            &core.g,
+            &self.pipeline,
+            &group,
+            CACHE_SIZE as u32,
+            BYTES,
+            |bytes| {
+                bytemuck::try_cast_slice::<u8, Slot>(bytes)
+                    .map(|s| s.iter().map(|v| v.map(u32::from_le)).collect())
+                    .map_err(|e| anyhow::anyhow!("缓存回读布局异常：{e:?}"))
+            },
+        )
+    }
+
+    // 先导队列和缓存快照串行借用同一对中转缓冲区。消费完成（或解析失败）即解除映射。
+    fn copy_words<T>(
+        &self,
+        gpu: &Gpu,
+        pipeline: &w::ComputePipeline,
+        group: &w::BindGroup,
+        invocations: u32,
+        bytes: u64,
+        consume: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(bytes <= BYTES && bytes != 0, "检查回读超出中转范围");
+        let d = &gpu.device;
         let mut e = d.create_command_encoder(&Default::default());
         {
             let mut pass = e.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups((CACHE_SIZE as u32).div_ceil(128), 1, 1);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(invocations.div_ceil(128), 1, 1);
         }
-        e.copy_buffer_to_buffer(&self.packed, 0, &self.readback, 0, BYTES);
-        core.g.queue.submit([e.finish()]);
+        e.copy_buffer_to_buffer(&self.packed, 0, &self.readback, 0, bytes);
+        gpu.queue.submit([e.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();
-        self.readback
-            .slice(..)
-            .map_async(w::MapMode::Read, move |s| {
-                let _ = tx.send(s);
-            });
+        let slice = self.readback.slice(..bytes);
+        slice.map_async(w::MapMode::Read, move |s| {
+            let _ = tx.send(s);
+        });
         d.poll(w::PollType::wait_indefinitely())?;
         rx.recv()??;
-        let slots = {
-            let view = self.readback.slice(..).get_mapped_range()?;
-            bytemuck::try_cast_slice::<u8, Slot>(&view)
-                .map(|s| s.iter().map(|v| v.map(u32::from_le)).collect())
-                .map_err(|e| anyhow::anyhow!("缓存回读布局异常：{e:?}"))
+        let result = match slice.get_mapped_range() {
+            Ok(view) => consume(&view),
+            Err(e) => Err(e.into()),
         };
         self.readback.unmap();
-        slots
+        result
     }
 }
 
@@ -206,15 +231,23 @@ pub(crate) struct Audit {
     reader: Reader,
     pilot: Vec<Slot>,
     summary: Value,
+    queue: Option<Value>,
     passes: Vec<Value>,
 }
 
 impl Audit {
-    pub(crate) fn begin(core: &LiveCore, dir: &Path) -> Result<Self> {
+    pub(crate) fn begin(
+        core: &LiveCore,
+        dir: &Path,
+        last_frame: Option<([u32; 2], u32)>,
+    ) -> Result<Self> {
         let reader = Reader::new(&core.g);
         let pilot = reader.read(core)?;
         let summary = write_snapshot(dir, "cache-pilot.bin", &pilot)?;
         Ok(Self {
+            queue: last_frame
+                .map(|(size, frame)| queue::capture(&reader, core, dir, size, frame))
+                .transpose()?,
             reader,
             pilot,
             summary,
@@ -233,7 +266,11 @@ impl Audit {
     }
 
     pub(crate) fn finish(self) -> Value {
-        json!({"format":"RWCAUD01", "slots":self.pilot.len(), "pilot":self.summary, "passes":self.passes})
+        let mut audit = json!({"format":"RWCAUD01", "slots":self.pilot.len(), "pilot":self.summary, "passes":self.passes});
+        if let Some(queue) = self.queue {
+            audit["queue"] = queue;
+        }
+        audit
     }
 }
 

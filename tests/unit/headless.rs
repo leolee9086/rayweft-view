@@ -157,6 +157,19 @@ fn cache_audit_requires_explicit_tiled_pilot() -> Result<()> {
     valid.validate_product(false)?;
     let schema = serde_json::to_value(schemars::schema_for!(Request))?;
     assert_eq!(schema["properties"]["cache_audit"]["type"], "boolean");
+    assert!(!valid.cache_queue);
+    assert_eq!(schema["properties"]["cache_queue"]["type"], "boolean");
+    let queue = job(&format!("{flags} --cache-audit --cache-queue"))?;
+    assert!(queue.cache_queue);
+    queue.validate_product(false)?;
+    let alone = job(&format!("{flags} --cache-queue"))?;
+    assert!(
+        alone
+            .validate_product(false)
+            .unwrap_err()
+            .to_string()
+            .contains("--cache-queue")
+    );
     for invalid in [
         "--tile 128 --cache-pilot 1",
         "--sample-stats --cache-pilot 1",

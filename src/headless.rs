@@ -79,6 +79,9 @@ struct Request {
     /// 保存并逐位比较先导冻结时和每遍生产后的键与归并值。
     #[serde(default)]
     cache_audit: bool,
+    /// 另存最后一个先导样本的延迟队列。需要显式缓存检查。
+    #[serde(default)]
+    cache_queue: bool,
     /// 同一份只读世界缓存下按相反顺序再渲染一次，比较原始均值和内缝。
     #[serde(default)]
     verify_order: bool,
@@ -182,6 +185,10 @@ impl Request {
         ensure!(
             !self.sample_stats || !self.display_only,
             "原始样本统计与显示成片不能合并请求"
+        );
+        ensure!(
+            !self.cache_queue || self.cache_audit,
+            "--cache-queue 需要 --cache-audit"
         );
         ensure!(
             !self.cache_audit || (self.sample_stats && self.tile.is_some() && self.cache_pilot > 0),
@@ -539,11 +546,20 @@ impl Host {
             let mut written = Vec::new();
             clock.mark("output_prepare");
             let ready = clock.last - started;
+            let mut last_frame = None;
             if r.cache_pilot > 0 {
                 core.begin_film_pilot([r.width, r.height])?;
-                for _ in 0..r.cache_pilot {
+                for frame in 0..r.cache_pilot {
                     ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
-                    core.render(1, |_, _| {});
+                    if r.cache_queue && frame + 1 == r.cache_pilot {
+                        // 只借用实际追踪尺寸；发射和提交不变，等待冻结后再读队列。
+                        core.render_with_inputs(1, None, |_, inputs| {
+                            last_frame = Some((inputs.trace_size, frame));
+                        });
+                        ensure!(last_frame.is_some(), "未收到先导末帧尺寸");
+                    } else {
+                        core.render(1, |_, _| {});
+                    }
                 }
                 d.poll(wgpu::PollType::wait_indefinitely())?;
                 core.freeze_film_cache()?;
@@ -554,7 +570,7 @@ impl Host {
             let (mut audit, batch) = if r.cache_audit {
                 // 审计与底片紧邻创建。合并最外层批次，避免额外提取一次完整的驱动管线缓存。
                 let batch = core.g.pipeline_cache().map(|cache| cache.batch());
-                let audit = crate::cache_audit::Audit::begin(core, dir)?;
+                let audit = crate::cache_audit::Audit::begin(core, dir, last_frame)?;
                 clock.mark("cache_audit");
                 (Some(audit), batch)
             } else {
@@ -947,7 +963,8 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
         }
         let val = match key.as_str() {
             "signals" | "sample_stats" | "sample_interfaces" | "reverse_tiles" | "verify_order"
-            | "cache_audit" | "guides" | "display_only" | "fast_bounce" | "physical_clips" => {
+            | "cache_audit" | "cache_queue" | "guides" | "display_only" | "fast_bounce"
+            | "physical_clips" => {
                 json!(true)
             }
             "no_fast_bounce" => {

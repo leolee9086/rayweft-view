@@ -55,6 +55,7 @@ def run(args):
                 "reverse_tiles",
                 "cache_pilot",
                 "cache_audit",
+                "cache_queue",
                 "verify_order",
                 "halo",
                 "compare_tile",
@@ -220,6 +221,7 @@ if __name__ == "__main__":
     parser.add_argument("--reverse-tiles", action="store_true")
     parser.add_argument("--cache-pilot", type=int, default=0)
     parser.add_argument("--cache-audit", action="store_true", help="逐遍核对冻结的先导缓存")
+    parser.add_argument("--cache-queue", action="store_true", help="配合 --cache-audit 保存先导末帧入队记录")
     parser.add_argument("--verify-order", action="store_true")
     parser.add_argument("--halo", type=int, default=0)
     parser.add_argument("--compare-tile", type=int)

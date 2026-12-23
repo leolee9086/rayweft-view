@@ -425,6 +425,22 @@ uv run --no-project --with numpy --with OpenEXR --with pillow python tools/check
 uv run --no-project --with numpy --with OpenEXR --with pillow python tools/check_cache_audit.py ./target/release/rayweft-view.exe ./examples/section-demo.usda ./target/check-cache-audit
 ~~~
 
+### 检查先导末帧的像素队列
+
+排查相同种子重跑的差别时，可在上面的命令后再加 `--cache-queue`（MCP `cache_queue: true`，需要 `cache_audit: true`）。先导冻结后、调整生产工作窗之前，只读导出**最后一个先导样本**留给 `finish` 的记录，不改变积分或缓存。额外耗时也记在 `stage_ms.cache_audit`。只开 `--cache-audit` 不读队列。
+
+- `cache_audit.queue` 记录文件名、格式、实际追踪宽高 `trace_size`、从零开始的先导帧号 `frame`、是否采用自适应缓存 `adaptive`、入队数 `records`、允许训练的记录数 `training` 和需要回填光照的记录数 `needs_output`。后两项可以重叠；回填还包括反射命中光源等情况，不能当成冷像素总数。
+- `cache-queue.bin`：8 字节 ASCII `RWCQUE01`，随后六个小端 u32：宽、高、帧号、自适应标志（0 或 1）、有效条数和每条字数（24）。空队列只有 32 字节头。每条记录保留六个四元组的原始位，按 96 字节步长读取；队列按页回传，不保存未使用的尾部。最大 1024² 先导若全部入队，文件为 96 MiB 加头部。
+- 按小端字从零数，第 0 字是队列像素号 `y * 宽 + x`，第 1 字低两位分别表示允许训练和需要回填，第 8–10 和 12–14 字分别是 f32 命中点与入射射线方向。其余字段依赖渲染路径和暖缓存标记，不能把整条记录按浮点数解析。文件含场景坐标，分享诊断数据前请确认范围。
+
+跨任务先按像素号排序比较记录。入队顺序是主追踪申请队列位置的顺序，**不代表后续 GPU 读写缓存的顺序**。训练组可登记新槽，未分到训练组的冷像素也能向已存在的格子补样。记录不是每次写入的流水，不能直接推断哪条补样被接受。
+
+仓库内无窗口复核：独立重算两种训练相位，验证多帧只留下末帧、跨页和空队列，并在双平板首帧按上板格子区分纯冷、独占训练和混合情况。脚本不要求不同机器都出现差异。
+
+~~~powershell
+uv run --no-project --with numpy --with OpenEXR --with pillow python tools/check_cache_training.py ./target/release/rayweft-view.exe ./examples/section-demo.usda ./target/check-cache-training
+~~~
+
 ### 静态灯组与 IES（开发版）
 
 在启动参数前指定 **--light-rig 灯组JSON 配光根目录**，可用于窗口、--render 和 --mcp --headless。灯组在启动时固定；使用新模型时仍沿用本次进程的灯组。没有显式环境时，灯组使用零辐亮度背景而不是 Studio 主光。仅解析图中的静态灯光，不自动加载其他模型、动画或环境。

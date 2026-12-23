@@ -101,6 +101,11 @@ def check(root, job, result):
     assert audit["slots"] == 1 << 18 and audit["pilot"]["occupied"] > 0
     assert audit["pilot"]["file"] == "cache-pilot.bin"
     expected.add("cache-pilot.bin")
+    if job.get("cache_queue"):
+        assert audit["queue"]["file"] == "cache-queue.bin"
+        expected.add("cache-queue.bin")
+    else:
+        assert "queue" not in audit
     pilot = read_snapshot(folder / "cache-pilot.bin", audit["pilot"])
     rgb = []
     for n, (name, after) in enumerate(zip(images, audit["passes"], strict=True), 1):
