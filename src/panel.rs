@@ -94,7 +94,7 @@ pub struct Panel {
     pub tools: ToolPanel,
     pub photo: crate::photography::Controls,
     pub transform: crate::transform_panel::Editor,
-    pub browser: crate::browser::Browser,
+    pub browser_open: bool,
     pub tree_request: bool,
     state: egui_winit::State,
     renderer: Renderer,
@@ -261,7 +261,7 @@ impl Panel {
             prompt: None,
             decision: None,
             loading_only: false,
-            browser: Default::default(),
+            browser_open: false,
         }
     }
     pub(crate) fn egui_context(&self) -> egui::Context {
@@ -423,7 +423,9 @@ impl Panel {
                             if ui.selectable_label(self.photo.open, "摄像出图").clicked() {
                                 self.photo.open = !self.photo.open;
                             }
-                            self.browser.button(ui);
+                            if ui.button("在线天球 · Poly Haven").clicked() {
+                                self.browser_open = true;
+                            }
                             if material_ready
                                 && ui
                                     .selectable_label(self.material.open, "材质调节")

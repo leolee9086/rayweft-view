@@ -233,8 +233,46 @@ fn light_record(rig: &rayweft_view::light_rig::Rig, uniform: Option<f32>) -> ser
     };
     json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":sky})
 }
-struct Host {
+/// 网络和解码线程不持有锁；出图接单时只取一次共享灯组快照。
+#[derive(Default)]
+struct SkySession {
+    browser: crate::browser::Browser,
+    lighting: SelectedLight,
+}
+#[derive(Clone, Default)]
+struct SelectedLight {
     rig: Rig,
+    request: Option<u64>,
+}
+impl SelectedLight {
+    fn record(&self, record: &mut serde_json::Value, uniform: Option<f32>) {
+        if let Some(rig) = &self.rig {
+            record["light_rig"] = light_record(rig, uniform);
+        }
+        if let Some(id) = self.request {
+            record["sky_request"] = json!(id);
+        }
+    }
+}
+impl SkySession {
+    fn accept(&mut self, id: u64, reply: Result<crate::browser::Reply>) {
+        if let Some(map) = self.browser.reply(None, id, reply) {
+            let outcome = map.map(|map| {
+                let rig =
+                    rayweft_view::light_rig::Rig::with_panorama(self.lighting.rig.as_deref(), map);
+                self.lighting = SelectedLight {
+                    rig: Some(Arc::new(rig)),
+                    request: Some(id),
+                };
+                // 这里只完成配置。成片的 sky_request 才是该次渲染实际使用的版本。
+                crate::browser::Phase::Configured
+            });
+            self.browser.finish(id, outcome);
+        }
+    }
+}
+struct Host {
+    sky: std::sync::Mutex<SkySession>,
     importer: Arc<Importers>,
     input: PathBuf,
     root: PathBuf,
@@ -280,14 +318,30 @@ impl Host {
         Ok(Self {
             input,
             root: root.canonicalize()?,
-            rig,
+            sky: std::sync::Mutex::new(SkySession {
+                browser: Default::default(),
+                lighting: SelectedLight { rig, request: None },
+            }),
             provider,
             importer,
             gate: Arc::new(tokio::sync::Semaphore::new(1)),
             gpu: Default::default(),
         })
     }
-    fn render(&self, r: Request, stop: &std::sync::atomic::AtomicBool) -> Result<Output> {
+    fn lighting(&self) -> Result<SelectedLight> {
+        Ok(self
+            .sky
+            .lock()
+            .map_err(|_| anyhow::anyhow!("天球会话异常"))?
+            .lighting
+            .clone())
+    }
+    fn render(
+        &self,
+        r: Request,
+        lighting: SelectedLight,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Output> {
         let provider = self.provider.as_ref().filter(|p| p.start_enabled);
         r.validate_product(provider.is_some())?;
         let cap = r.frame_limit()?;
@@ -330,7 +384,12 @@ impl Host {
             "画幅、工作窗或诊断预算无效；成片窗口边长为 64 至 2048，诊断分页仅支持固定帧数"
         );
         ensure!(
-            r.uniform_sky.is_none() || self.rig.as_ref().and_then(|rig| rig.sky_kind()).is_none(),
+            r.uniform_sky.is_none()
+                || lighting
+                    .rig
+                    .as_ref()
+                    .and_then(|rig| rig.sky_kind())
+                    .is_none(),
             "不能同时指定均匀天空与程序天空或全景天空"
         );
         ensure!(
@@ -373,7 +432,7 @@ impl Host {
         let clip_count = view.clip_count();
         let mut native = document.active_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
-        let light = if let Some(rig) = &self.rig {
+        let light = if let Some(rig) = &lighting.rig {
             rayweft_view::trace::Illumination::Rig(rig.clone(), r.uniform_sky.unwrap_or(0.))
         } else {
             r.uniform_sky
@@ -555,9 +614,7 @@ impl Host {
             record["camera_clip_count"] = json!(clip_count);
             record["physical_clips"] = json!(r.physical_clips);
             record["physical_slice"] = json!(physical);
-            if let Some(rig) = &self.rig {
-                record["light_rig"] = light_record(rig, r.uniform_sky);
-            }
+            lighting.record(&mut record, r.uniform_sky);
             record["transport"] = transport_settings(core, r.cache_pilot > 0);
             record["scene_diagnostics"] = json!(scene_details);
             clock.finish(&mut record, started);
@@ -706,9 +763,7 @@ impl Host {
             "frame_cap"
         });
         record["budget_overrun_ms"] = json!(r.budget_ms.map(|ms| (actual - f64::from(ms)).max(0.)));
-        if let Some(rig) = &self.rig {
-            record["light_rig"] = light_record(rig, r.uniform_sky);
-        }
+        lighting.record(&mut record, r.uniform_sky);
         record["guides"] = json!(r.guides);
         record["transport"] = transport_settings(core, paging.is_some());
         record["scene_diagnostics"] = json!(scene_details);
@@ -780,6 +835,32 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
         &host.root,
         &host.gate,
     )?;
+    let provider = ctx.try_service::<rayweft_view::catalog::Catalog>()?;
+    let sky_host = host.clone();
+    crate::browser::register(ctx, bus, move |action| {
+        let host = sky_host.clone();
+        let provider = provider.clone();
+        async move {
+            let mut session = host
+                .sky
+                .lock()
+                .map_err(|_| anyhow::anyhow!("天球会话异常"))?;
+            let output = session.browser.command(action)?;
+            for work in session.browser.take_requests() {
+                let weak = Arc::downgrade(&host);
+                if let Err((id, e)) = work.dispatch(provider.clone(), move |id, reply| {
+                    if let Some(host) = weak.upgrade()
+                        && let Ok(mut sky) = host.sky.lock()
+                    {
+                        sky.accept(id, reply);
+                    }
+                }) {
+                    session.accept(id, Err(e));
+                }
+            }
+            Ok(output)
+        }
+    })?;
     let host = host.clone();
     bus.register(
         ctx,
@@ -794,11 +875,12 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
                     .clone()
                     .try_acquire_owned()
                     .context("已有渲染任务")?;
+                let lighting = host.lighting()?;
                 let cancel = Cancel(Arc::default());
                 let stop = cancel.0.clone();
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    host.render(r, &stop)
+                    host.render(r, lighting, &stop)
                 })
                 .await?
             }
@@ -863,7 +945,7 @@ pub fn once(
     let root = PathBuf::from(args.next().context("缺少输出目录")?);
     let job = parse_job(args.map(|v| v.to_string_lossy().into_owned()))?;
     let host = Host::new(importer, input, root, provider, rig)?;
-    if let Output::Json(record) = host.render(job, &Default::default())? {
+    if let Output::Json(record) = host.render(job, host.lighting()?, &Default::default())? {
         println!("{record}");
     }
     Ok(())

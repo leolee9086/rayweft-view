@@ -1,6 +1,11 @@
 use super::*;
 use crate::input::{Pulse, SHIFT};
-pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, _: &Main) -> Result<()> {
+pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
+    let h = host.clone();
+    crate::browser::register(ctx, bus, move |action| {
+        let h = h.clone();
+        async move { h.ask(move |app| app.sky_command(action)).await }
+    })?;
     Binding::on(
         "显示或隐藏环境参数",
         Scope::VIEW,

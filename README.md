@@ -10,6 +10,12 @@
 
 将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入静态模型，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG，以及通过扩展声明的 DDS、WebP。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
 
+### Alpha 122 · 拖入全景，或从在线目录换光
+
+打开模型，把本地 `.hdr` 或 `.exr` 全景图拖到主视口。也可以在左上方点「在线天球 · Poly Haven」，搜索 `studio`，选 **1K**，点「下载并应用」。按 **H** 打开环境光照，试试旋转天球、调亮模型，或单独压暗背景。
+
+如果下载期间又拖进另一张全景，或调整了当前环境光照，迟到的下载不会覆盖你的操作。脚本可以[查询目录和应用结果](#用-mcp-选择天球)，按请求号核对无窗口成片用的是哪一张。
+
 ### Alpha 121 · 把 PAT 拖到截面
 
 打开随包的 [section-demo.usda](examples/section-demo.usda)，把 [section-demo.pat](examples/section-demo.pat) 拖到左边方管的管壁。等橙色区域亮起再松手，选「砌体」。试试移到中心孔、右边圆环和轴芯：孔里不填，圆环与轴芯可分别放图案。
@@ -370,7 +376,7 @@ PNG、JPEG、WebP 和 DDS 都通过纹理插件注册。窗口、CLI、MCP、材
 
 ### 固定全景环境（开发版）
 
-在 `--render` 或 `--mcp --headless` 前指定 `--panorama <全景路径>`。只在启动时读取一次 RGBE HDR 或 OpenEXR 经纬图，沿用视口默认值（旋转 0°、照明亮度 0 档、背景可见、棚拍主灯关闭）。不与 `--light-rig`、`--uniform-sky` 叠加。结果中 `light_rig.sky` 为 `panorama`。
+在 `--render` 或 `--mcp --headless` 前指定 `--panorama <全景路径>`。只在启动时读取一次 RGBE HDR 或 OpenEXR 经纬图，沿用视口默认值（旋转 0°、照明亮度 0 档、背景可见、棚拍主灯关闭）。不与 `--light-rig`、`--uniform-sky` 叠加。结果中 `light_rig.sky` 为 `panorama`。 在同一个无窗口 MCP 会话中，可用 `sky_apply` 替换此初始环境，见[用 MCP 选择天球](#用-mcp-选择天球)。
 
 ~~~powershell
 ./rayweft-view.exe --panorama ./room.hdr --render ./model.skp ./out compare --width 960 --height 832 --frames 64 --tile 448 --compare-tile 960 --halo 16 --cache-pilot 32 --no-fast-bounce --sample-interfaces
@@ -425,9 +431,23 @@ GLB 导入时并行解码纹理。预览使用底色和 UV 变换，光追使用
 
 ## 在线天球 · Poly Haven
 
-打开模型后按 H，选择「在线天球 · Poly Haven」。首次点击时加载目录，按英文名称或标签搜索，例如 studio、sunset、courtyard。每页显示四张预览图，选择 1K、2K、4K 或 8K 后点击「下载并应用」。先用 1K 选好光照，再按需要提高分辨率。下载完成后校验长度和官方 MD5，再解码、缓存和应用。当前模型与相机保持原位。
+从主视口左上方打开「在线天球 · Poly Haven」。按英文名称、编号或标签搜索，例如 `studio`、`sunset`、`courtyard`。每页四项，缩略图依次加载。只搜索或翻页不会换光。先选 1K 点「下载并应用」，效果合适再换 2K、4K 或 8K。新下载的文件要通过长度和官方 MD5 校验，再解码、缓存。
+
+关掉在线天球窗会释放预览，已经点过的「下载并应用」仍继续。下载中不能再发起第二次下载，但可以拖入本地全景或调整现有环境光照。连续拖入多个文件时，正在解码的文件会读完，只保留最后一次选择。解码失败可查看错误并重试，模型和相机不会因换天球而重新导入。
 
 素材来自 [Poly Haven](https://polyhaven.com/hdris)，遵循 [CC0 许可](https://polyhaven.com/license)，客户端使用其[官方 API](https://polyhaven.com/our-api)。仅访问资源服务，模型留在本机。目录缓存可点「更新目录」刷新。默认缓存位于 %LOCALAPPDATA%/Rayweft/PolyHaven；该目录只读时尝试程序旁的 cache/PolyHaven。可指定 RAYWEFT_CACHE 作为缓存根目录。缓存过的天球也能直接拖入查看器。
+
+### 用 MCP 选择天球
+
+窗口和无窗口 MCP 共用三条命令。以 `rayweft-view.exe --mcp --headless examples/section-demo.usda ./out` 启动无窗口会话后，可按以下顺序调用：
+
+1. `sky_catalog` 传 `{"query":"studio"}`。首次读取时 `catalog` 为 `loading`，调用 `sky_status` 传 `{}` 查看进度。等到 `ready` 后，从 `items` 读取资源 `id`。`failed` 时看 `catalog_error`；用 `sky_catalog` 传 `{"refresh":true}` 可重新联网。
+2. `page` 从 1 开始，不超过 `pages`；例如有第二页时用 `sky_catalog` 传 `{"page":2}`。换搜索词默认回到第一页，`{"query":""}` 清除过滤。
+3. `can_apply` 为真时调用 `sky_apply`，例如 `{"id":"studio_small_08","resolution":"1k"}`（用目录返回的完整编号替换示例）。只接受目录中的资源，不能传路径和网址。记下 `receipt.request`。
+4. `sky_status` 传 `{"request":7}`（替换成上一步的请求号）。`pending` 还在读取，`superseded` 已被新操作取代，`failed` 的原因在 `receipt.error`。`configured` 表示已配置，`applied` 表示已提交给窗口光追场景，不表示屏幕已经出帧。`current` 是当前选择的请求号；可查最多 16 条回执，包括当前选择。
+5. 无窗口下，等到 `receipt.state` 为 `configured` 且 `current` 等于目标请求号，再调用 `render_frame`，例如 `{"name":"studio1","width":640,"height":360,"frames":16}`。核对结果的 `sky_request` 和 `light_rig.sky`（`panorama`）。接单时确定光照，已开始的渲染不跟随切换。已有灯组的实体灯和配光保留；不能再同时传 `uniform_sky`。
+
+离线回归（源码目录，需 Python、NumPy、OpenEXR 3、Pillow 和硬件光追）：`python tools/check_sky_catalog.py target/release/rayweft-view.exe examples/section-demo.usda target/sky-check`。输出目录必须不存在。默认模式检查模型受光与背景，关闭辐亮度缓存后另与独立 `--panorama` 进程逐通道比较 EXR 和 PNG。默认模式下重复渲染仍可能有细小差异。
 
 ## 查看工具插件
 

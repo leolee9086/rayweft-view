@@ -271,14 +271,8 @@ fn specs() -> Vec<Spec> {
         panel!(
             "browser",
             "在线天球 · Poly Haven",
-            browser.open,
-            |a, ui| {
-                if let Some(v) = &mut a.view
-                    && let Some(p) = &mut v.panel
-                {
-                    p.browser.show(ui);
-                }
-            }
+            browser_open,
+            |a, ui| a.browser.show(ui)
         ),
         panel!("shortcuts", "快捷键与鼠标", shortcuts, |a, ui| {
             if a.input.settings_ui(ui) {
@@ -454,11 +448,8 @@ impl App {
                 self.windows.photo = Some(stamp);
                 self.windows.refresh("photo");
             }
-            if self.windows.open("browser")
-                && let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut())
-                && !p.browser.open
-            {
-                p.browser.release_textures();
+            if self.windows.open("browser") && !p.browser_open {
+                self.browser.release_textures();
             }
         }
         self.windows.live.retain(|k, _| specs.contains_key(k));
@@ -539,17 +530,18 @@ impl App {
             l.frames += 1;
         }
         self.windows.live.insert(key, l);
-        let requests = if key == "browser" {
-            self.view
+        if key == "browser" {
+            self.dispatch_sky();
+        }
+        // 同一事件里提交滑块，不能等到主视口重绘才使旧下载失效。
+        if key == "environment"
+            && let Some(next) = self
+                .view
                 .as_mut()
                 .and_then(|v| v.panel.as_mut())
-                .map(|panel| panel.browser.take_requests())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        for request in requests {
-            self.request(request);
+                .and_then(|p| p.pending.take())
+        {
+            self.set_lighting(next);
         }
         // 等 egui 完成整帧（可能有多次布局）并归还窗口，再消费属性操作。
         // 不等待主视口下一帧，避免快速调节覆盖上一个值，也能立即回显提交错误。

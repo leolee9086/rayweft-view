@@ -99,7 +99,6 @@ enum Message {
     ImportBounds(u64, glam::Vec3),
     Texture(u64, usize, rayweft_view::preview::Albedo),
     Browser(u64, Result<browser::Reply>),
-    Sky(u64, Result<Panorama>),
     Traced(u64, Result<Box<Trace>>),
     Device(viewport::Graphics),
     Engine(Box<Result<Gpu>>),
@@ -243,7 +242,7 @@ struct App {
     remaining: usize,
     texture_count: usize,
     texture_logged: bool,
-    sky_id: u64,
+    browser: browser::Browser,
     lighting: Option<Lighting>,
     rig: Option<Arc<rayweft_view::light_rig::Rig>>,
     loading: bool,
@@ -278,76 +277,6 @@ struct App {
     error: Option<anyhow::Error>,
 }
 impl App {
-    fn request(&mut self, request: browser::Request) {
-        use browser::{Reply, Request};
-        if matches!(&request, Request::Apply { .. }) {
-            self.sky_id += 1;
-        }
-        let sky_id = self.sky_id;
-        let request_id = request.id();
-        let provider = self.catalog.clone();
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let r = match request {
-                Request::List { refresh, .. } => provider.list(refresh).map(Reply::List),
-                Request::Thumb { entry, .. } => provider.thumbnail(&entry).map(Reply::Thumb),
-                Request::Apply {
-                    name, resolution, ..
-                } => provider.load(&name, &resolution).map(|map| {
-                    let _ = proxy.send_event(Message::Sky(sky_id, Ok(map)));
-                    Reply::Applied
-                }),
-            };
-            let _ = proxy.send_event(Message::Browser(request_id, r));
-        });
-    }
-    fn set_lighting(&mut self, next: Lighting) {
-        // 后到的天球下载不得覆盖用户此刻新提交的灯光调整。
-        self.sky_id += 1;
-        if let Some(view) = &mut self.view
-            && let Some(trace) = &mut view.trace
-        {
-            let changed = trace.environment(&next);
-            if let Err(e) = changed {
-                if let Some(previous) = &self.lighting {
-                    let _ = trace.environment(previous);
-                }
-                view.window
-                    .set_instance_title(&format!("Rayweft View · HDR: {e}"));
-                return;
-            }
-            if matches!(changed, Ok(true))
-                && let Some(model) = &mut self.active
-                && let Err(e) = rayweft_view::materials::rebind(&mut model._document.world, trace)
-            {
-                eprintln!("恢复材质：{e}");
-            }
-            view.invalidate();
-        }
-        if let Some(w) = &self.window {
-            w.set_instance_title(&format!(
-                "Rayweft View · {} · {:.0}° · 照明亮度 {:+.1} 档 · Sun {:.1}",
-                next.map.name, next.yaw, next.ev, next.key
-            ));
-        }
-        self.lighting = Some(next);
-        self.windows.refresh("environment");
-    }
-    fn open(&mut self, path: PathBuf) {
-        if Panorama::accepts(&path) {
-            self.sky_id += 1;
-            let id = self.sky_id;
-            let proxy = self.proxy.clone();
-            let work = self.status.begin("解码 HDR 天球");
-            std::thread::spawn(move || {
-                let _work = work;
-                let result = Panorama::load(&path);
-                let _ = proxy.send_event(Message::Sky(id, result));
-            });
-            return;
-        }
-        self.enqueue(path, true);
-    }
     fn start_import(&mut self, path: PathBuf) {
         self.generation += 1;
         self.load_started = Instant::now();
@@ -937,26 +866,7 @@ impl ApplicationHandler<Message> for App {
                 return;
             }
             Message::Browser(id, r) => {
-                if let Some(view) = &mut self.view
-                    && let Some(panel) = &mut view.panel
-                {
-                    panel.browser.reply(self.windows.context("browser"), id, r);
-                    self.windows.refresh("browser");
-                }
-                return;
-            }
-            Message::Sky(id, result) => {
-                if id == self.sky_id {
-                    match result {
-                        Ok(map) => {
-                            self.set_lighting(Lighting::new(map));
-                            if let Some(view) = &mut self.view {
-                                view.toggle_panel(true);
-                            }
-                        }
-                        Err(e) => self.model_error(el, e),
-                    }
-                }
+                self.receive_sky(id, r);
                 return;
             }
             Message::Traced(id, result) => {
@@ -1001,19 +911,19 @@ impl ApplicationHandler<Message> for App {
                             self.model_error(el, e);
                             return;
                         }
+                        if let Some(panel) = &mut view.panel {
+                            panel.transform.refresh = panel.transform.open;
+                        }
+                        // 建场期间用户可能已经换过天球。即使暂时只能光栅显示，也要同步最新选择。
+                        if let Some(lighting) = self.lighting.clone() {
+                            self.restore_lighting(lighting);
+                            return;
+                        }
+                        view.invalidate();
                         if view.raster_only() {
                             view.window.set_instance_title(
                                 "光栅预览 · 单体模型未绑定节点，光追出图已停用",
                             );
-                            view.invalidate();
-                            return;
-                        }
-                        if let Some(panel) = &mut view.panel {
-                            panel.transform.refresh = panel.transform.open;
-                        }
-                        view.invalidate();
-                        if let Some(lighting) = self.lighting.clone() {
-                            self.set_lighting(lighting);
                             return;
                         }
                         if view.enabled {
@@ -1184,6 +1094,10 @@ impl ApplicationHandler<Message> for App {
             return;
         }
         if self.section_event(&event) {
+            return;
+        }
+        if let Some(path) = browser::dropped(&event) {
+            self.open_sky(path.to_owned());
             return;
         }
         match self.route_input(&event) {
@@ -1890,10 +1804,6 @@ impl ApplicationHandler<Message> for App {
                             if std::mem::take(&mut panel.tools.fullscreen) {
                                 fullscreen(&view.window);
                             }
-                            if let Some(lighting) = panel.pending.take() {
-                                self.set_lighting(lighting);
-                                return;
-                            }
                             #[cfg(windows)]
                             if std::mem::take(&mut panel.pick) {
                                 if let Some(path) = rfd::FileDialog::new()
@@ -2325,7 +2235,7 @@ fn run(
         remaining: 0,
         texture_count: 0,
         texture_logged: false,
-        sky_id: 0,
+        browser: browser::Browser::default(),
         lighting: None,
         rig,
         loading: false,

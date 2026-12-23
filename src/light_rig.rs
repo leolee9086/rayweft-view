@@ -339,6 +339,20 @@ impl Rig {
             profiled: 0,
         })
     }
+    /// 复用后台已解码的线性天球；替换启动天空时仍保留模型外的实体灯和配光。
+    pub fn with_panorama(base: Option<&Self>, map: crate::environment::Panorama) -> Self {
+        let mut rig = base.cloned().unwrap_or_else(|| Self {
+            sky: None,
+            fixtures: Vec::new(),
+            source: PathBuf::from(&map.name),
+            profiled: 0,
+        });
+        if rig.fixtures.is_empty() {
+            rig.source = PathBuf::from(&map.name);
+        }
+        rig.sky = Some(SkySource::Panorama(map));
+        rig
+    }
     pub fn open(path: &Path, profiles: &Path) -> Result<Self> {
         let mut b = Builder::default();
         for node in graph(std::fs::read(path)?)?.graph {
