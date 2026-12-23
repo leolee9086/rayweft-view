@@ -1,9 +1,13 @@
 //! 从一个生效框面求截面图。图元接缝在实例内部拼接；不同实例即使重叠也各自成图。
 //! 这里只读源网格，不创建封口三角形，也不改变当前机位或光路。
 mod graph;
+mod pattern;
 mod plane;
+mod plot;
 mod svg;
-pub use svg::Report;
+pub use pattern::Pattern;
+pub use plot::RegionId;
+pub use svg::{HatchReport, Report};
 
 use super::{
     Visibility,
@@ -207,6 +211,10 @@ fn regions(loops: &[Vec<Point>], limits: &[Limit]) -> Vec<Region> {
     }
     Overlay::from_subj_and_clip(loops, &window).overlay(OverlayRule::Intersect, FillRule::EvenOdd)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/hatch.rs"]
+mod hatch_tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/section.rs"]

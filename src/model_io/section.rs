@@ -1,13 +1,20 @@
 //! 无窗口入口。框号按当前机位中启用的独立框编号，与 Visibility 的实体序一致。
 use super::{Importers, output_path};
 use anyhow::{Context, Result, ensure};
-use rayweft_view::{clipping::slice::Face, scene::Document, transforms::clips};
+use rayweft_view::{
+    clipping::{
+        section::{Pattern, Point},
+        slice::Face,
+    },
+    scene::Document,
+    transforms::clips,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    io::BufWriter,
+    io::{BufWriter, Read},
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
@@ -100,13 +107,46 @@ pub(super) struct Request {
     number: NonZeroUsize,
     /// 框局部坐标的下界或上界。
     face: Side,
+    /// 可选的截面填充。只接收 PAT 原文，不读取客户端提供的路径。
+    hatch: Option<Hatch>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Hatch {
+    /// UTF-8 PAT 正文；没有单位声明时按毫米解释。
+    pat: String,
+    /// 图案名称；包含多个条目时必填。
+    pattern: Option<String>,
+    /// 每 PAT 单位对应的实际米数；指定后覆盖文件声明。
+    unit_m: Option<f64>,
+    /// 框面原点起算的 [u, v] 米数。省略时对全部实区应用。
+    at_m: Option<Point>,
 }
 
 impl Request {
     pub(super) fn export(self, importer: &Importers, input: &Path, root: &Path) -> Result<Value> {
         let path = output_path(root, &self.name)?;
-        export(importer, input, &path, self.shot, self.number, self.face)
+        export(
+            importer,
+            input,
+            &path,
+            self.shot,
+            self.number,
+            self.face,
+            self.hatch,
+        )
     }
+}
+
+fn read_pat(path: &Path) -> Result<String> {
+    let mut text = String::new();
+    let file =
+        std::fs::File::open(path).with_context(|| format!("无法打开图案：{}", path.display()))?;
+    file.take(Pattern::MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .context("图案需要 UTF-8 PAT 文本")?;
+    Ok(text)
 }
 
 pub(super) fn cli(
@@ -116,6 +156,7 @@ pub(super) fn cli(
 ) -> Result<Value> {
     let path = std::path::absolute(PathBuf::from(args.next().context("需要新 SVG 路径")?))?;
     let (mut shot, mut number, mut face) = (None, None, None);
+    let (mut pat, mut pattern, mut unit_m, mut at_m) = (None, None, None, None);
     while let Some(flag) = args.next() {
         let arg = flag.to_str().context("参数名无效")?;
         let value = args
@@ -131,9 +172,37 @@ pub(super) fn cli(
             "--face" if face.is_none() => {
                 face = Some(serde_json::from_value(Value::String(value))?)
             }
+            "--pat" if pat.is_none() => pat = Some(value),
+            "--pattern" if pattern.is_none() => pattern = Some(value),
+            "--unit-m" if unit_m.is_none() => {
+                unit_m = Some(value.parse().context("--unit-m 需要每单位米数")?)
+            }
+            "--at-m" if at_m.is_none() => {
+                let (u, v) = value
+                    .split_once(',')
+                    .context("--at-m 需要 u,v 两个米制数值")?;
+                at_m = Some([
+                    u.trim().parse().context("截面 u 坐标无效")?,
+                    v.trim().parse().context("截面 v 坐标无效")?,
+                ]);
+            }
             _ => anyhow::bail!("未知或重复的截面参数：{arg}"),
         }
     }
+    let hatch = if let Some(path) = pat {
+        Some(Hatch {
+            pat: read_pat(Path::new(&path))?,
+            pattern,
+            unit_m,
+            at_m,
+        })
+    } else {
+        ensure!(
+            pattern.is_none() && unit_m.is_none() && at_m.is_none(),
+            "请用 --pat 指定填充图案文件"
+        );
+        None
+    };
     export(
         importer,
         input,
@@ -141,6 +210,7 @@ pub(super) fn cli(
         shot,
         number.context("请指定 --box 生效框序号")?,
         face.context("请指定 --face，如 y-min")?,
+        hatch,
     )
 }
 
@@ -151,6 +221,7 @@ fn export(
     shot: Option<NonZeroUsize>,
     number: NonZeroUsize,
     face: Side,
+    hatch: Option<Hatch>,
 ) -> Result<Value> {
     ensure!(
         path.extension()
@@ -158,12 +229,20 @@ fn export(
         "请使用 .svg 文件名"
     );
     ensure!(!path.try_exists()?, "目标已存在，请使用新文件名");
+    let pattern = hatch
+        .as_ref()
+        .map(|h| Pattern::parse(&h.pat, h.pattern.as_deref(), h.unit_m))
+        .transpose()?;
     let dir = path.parent().context("缺少输出目录")?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).context("无法在目标目录建立截面稿")?;
     let section = importer
         .open(input)?
         .section(shot.map(NonZeroUsize::get), face.face(number))?;
-    let stats = section.write_svg(BufWriter::new(tmp.as_file_mut()))?;
+    let out = BufWriter::new(tmp.as_file_mut());
+    let stats = match pattern {
+        Some(ref p) => section.write_pattern_svg(out, p, hatch.and_then(|h| h.at_m))?,
+        None => section.write_svg(out)?,
+    };
     let frame = section.frame;
     let result = json!({"path":path,"shot":shot,"box":number,"face":face,"section":stats,
         "frame":{"origin_m":frame.world([0.,0.]).to_array(),"u":frame.u.to_array(),"v":frame.v.to_array(),"outward":frame.outward.to_array()}});

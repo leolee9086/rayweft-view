@@ -112,6 +112,49 @@ fn holes_islands_and_primitive_seams_are_local_to_an_instance() -> Result<()> {
 }
 
 #[test]
+fn pattern_pick_hits_an_island_not_its_hole_or_an_overlapping_instance() -> Result<()> {
+    let mut doc = document();
+    let mesh = Geometry([walls(3.), walls(2.), walls(1.)].concat().into());
+    let id = spawn(&mut doc, mesh.clone(), Mat4::IDENTITY);
+    let section = doc.section_in(&scope()?, FACE)?;
+    let island = section.region_at([0., 0.])?;
+    let shell = section.region_at([2.5, 0.])?;
+    assert_eq!(island.entity, id);
+    assert_ne!(island, shell);
+    for pt in [
+        [1.5, 0.],
+        [2., 0.],
+        [0., 3.],
+        [3., 3.],
+        [4., 0.],
+        [f64::NAN, 0.],
+    ] {
+        assert!(section.region_at(pt).is_err(), "{pt:?}");
+    }
+    let p = Pattern::parse("*岛\n0,0,250,0,500", None, None)?;
+    let mut svg = vec![];
+    let result = section.write_pattern_svg(&mut svg, &p, Some([0., 0.]))?;
+    let hatch = result.hatch.unwrap();
+    assert_eq!((hatch.regions, hatch.strokes, hatch.dots), (1, 4, 0));
+    let text = String::from_utf8(svg)?;
+    let xml = roxmltree::Document::parse(&text)?;
+    let mask = xml
+        .descendants()
+        .find(|n| n.has_attribute("clip-rule"))
+        .unwrap();
+    assert_eq!(mask.attribute("d").unwrap().matches('Z').count(), 1);
+    let p = Pattern::parse("*空白\n0,0,5,0,10", None, Some(1.))?;
+    assert!(section.write_pattern_svg(Vec::new(), &p, None).is_err());
+    spawn(&mut doc, mesh, Mat4::IDENTITY);
+    assert!(
+        doc.section_in(&scope()?, FACE)?
+            .region_at([0., 0.])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn small_window_inside_solid_and_strip_splitting_hole() -> Result<()> {
     let mut doc = document();
     spawn(&mut doc, Geometry(walls(3.).into()), Mat4::IDENTITY);
@@ -308,6 +351,12 @@ fn shot_filters_and_lens_are_read_only_and_parked_nodes_disappear() -> Result<()
     let full = doc.section(Some(2), FACE)?;
     let other = doc.section(Some(3), FACE)?;
     assert_eq!(full.instances[0].regions, other.instances[0].regions);
+    let pat = Pattern::parse("*镜头\n35,0,0,34,234,61,-42,0,-13", None, None)?;
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    full.write_pattern_svg(&mut first, &pat, None)?;
+    other.write_pattern_svg(&mut second, &pat, None)?;
+    assert_eq!(first, second);
     assert!((area(&full.instances[0]) - 4.).abs() < 1e-12);
     assert_eq!(doc.views().current_clips(), &empty);
     assert!(doc.shot_visibility(None)?.unwrap().is_empty());

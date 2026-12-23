@@ -1,0 +1,175 @@
+//! 将一个 PAT 条目编译为切面米制线族。PAT 的原点是图纸坐标，
+//! 但 shift、spacing 分别沿线和垂线计量，不能直接当作图纸的 XY 偏移。
+use anyhow::{Context, Result, bail, ensure};
+use glam::DVec2;
+
+#[derive(Debug)]
+pub struct Pattern {
+    name: String,
+    unit_m: f64,
+    pub(super) families: Vec<Family>,
+}
+
+#[derive(Debug)]
+pub(super) struct Family {
+    pub direction: DVec2,
+    pub origin: DVec2,
+    pub shift: f64,
+    pub spacing: f64,
+    pub period: f64,
+    /// 一个周期中有墨的半开区间；同一端点表示点。空表表示连续直线。
+    pub marks: Vec<[f64; 2]>,
+}
+
+impl Pattern {
+    pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn unit_m(&self) -> f64 {
+        self.unit_m
+    }
+
+    /// 只解析选中的条目。库里别的图案即使损坏，也不应阻止这个图案出图。
+    pub fn parse(text: &str, name: Option<&str>, unit_m: Option<f64>) -> Result<Self> {
+        ensure!(text.len() <= Self::MAX_BYTES, "PAT 文件超过 4 MiB");
+        let wanted = name.map(str::trim);
+        let mut units = "MM";
+        let mut found = None;
+        let mut selected = false;
+        let mut families = vec![];
+        for (index, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let line = index + 1;
+            let raw = raw.trim();
+            if let Some((key, value)) = raw.split_once('=')
+                && key.trim().eq_ignore_ascii_case(";%UNITS")
+            {
+                units = uncomment(value);
+                continue;
+            }
+            let row = uncomment(raw);
+            if row.is_empty() {
+                continue;
+            }
+            if let Some(header) = row.strip_prefix('*') {
+                let title = header.split(',').next().unwrap_or_default().trim();
+                selected = wanted.is_none_or(|n| title.eq_ignore_ascii_case(n));
+                if selected {
+                    ensure!(!title.is_empty(), "PAT 第 {line} 行的图案缺少名称");
+                    if found.is_some() {
+                        if wanted.is_none() {
+                            bail!("PAT 含多个图案，请按名称选择其中一个");
+                        }
+                        bail!("PAT 第 {line} 行图案名称重复：{title}");
+                    }
+                    let scale = match unit_m {
+                        Some(m) => m,
+                        None => unit(units).with_context(|| format!("PAT 第 {line} 行图案单位"))?,
+                    };
+                    ensure!(
+                        scale.is_finite() && scale > 0.,
+                        "PAT 每单位米数须为正的有限数"
+                    );
+                    found = Some((title, scale));
+                }
+            } else if selected && let Some((_, scale)) = found {
+                families
+                    .push(Family::parse(row, scale).with_context(|| format!("PAT 第 {line} 行"))?);
+            }
+        }
+        let (title, unit_m) = found.with_context(|| match wanted {
+            Some(name) => format!("PAT 中找不到图案：{name}"),
+            None => "PAT 缺少 *图案名称".to_string(),
+        })?;
+        ensure!(!families.is_empty(), "PAT 图案 {title} 没有线族");
+        Ok(Self {
+            name: title.into(),
+            unit_m,
+            families,
+        })
+    }
+}
+
+fn uncomment(s: &str) -> &str {
+    s.split_once(';').map_or(s, |(body, _)| body).trim()
+}
+
+fn unit(name: &str) -> Result<f64> {
+    Ok(match name.to_ascii_uppercase().as_str() {
+        "MM" => 0.001,
+        "CM" => 0.01,
+        "M" => 1.,
+        "IN" | "INCH" | "INCHES" => 0.0254,
+        "FT" | "FEET" => 0.3048,
+        _ => bail!("无法识别 {name}，请指定每单位米数"),
+    })
+}
+
+impl Family {
+    fn parse(row: &str, scale: f64) -> Result<Self> {
+        let mut values = row.split(',').enumerate().map(|(i, value)| {
+            let raw: f64 = value
+                .trim()
+                .parse()
+                .with_context(|| format!("第 {} 项不是数字", i + 1))?;
+            let v = if i == 0 { raw } else { raw * scale };
+            ensure!(
+                v.is_finite() && (raw == 0. || v != 0.),
+                "第 {} 项超出可用范围",
+                i + 1
+            );
+            Ok(v)
+        });
+        let mut next = || {
+            values
+                .next()
+                .context("需要角度、原点 X/Y、沿线错位和垂直间距")?
+        };
+        let angle = next()?.rem_euclid(360.);
+        // 保证轴向线穿过顶点时完全共线，不靠场景容差吸附。
+        let direction = match angle {
+            0. => DVec2::X,
+            90. => DVec2::Y,
+            180. => DVec2::NEG_X,
+            270. => DVec2::NEG_Y,
+            _ => DVec2::from_angle(angle.to_radians()),
+        };
+        let origin = DVec2::new(next()?, next()?);
+        let shift = next()?;
+        let spacing = next()?;
+        ensure!(spacing != 0., "线族的垂直间距不能为零");
+        let mut period = 0.;
+        let mut marks = vec![];
+        let mut has_gap = false;
+        for value in values {
+            let length = value?;
+            let end = period + length.abs();
+            ensure!(
+                end.is_finite() && (length == 0. || end > period),
+                "点划周期超出可用精度"
+            );
+            if length >= 0. {
+                marks.push([period, end]);
+            } else {
+                has_gap = true;
+            }
+            period = end;
+        }
+        ensure!(marks.is_empty() || period > 0., "点划周期不能全为零");
+        ensure!(!has_gap || !marks.is_empty(), "点划周期不能只有空白");
+        if !has_gap {
+            marks.clear();
+        }
+        // 负间距只改变枚举方向，沿线错位也必须反号。
+        Ok(Self {
+            direction,
+            origin,
+            shift: shift * spacing.signum(),
+            spacing: spacing.abs(),
+            period,
+            marks,
+        })
+    }
+}

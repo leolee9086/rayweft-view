@@ -254,7 +254,7 @@ pub fn register(
     bus.register(
         ctx,
         "model_section_svg",
-        "从源模型的一个生效独立框面导出截面 SVG。区域保孔、开放线用虚线，不封口；仅写启动输出目录中的新文件。",
+        "从生效框面导出 SVG。可内联 PAT 原文填全部实区或按框面米制坐标指定一个实区。保孔，开放线用虚线，不封口；只写启动输出目录中的新文件。",
         &[Source::Automation],
         move |s:section::Request| diagram.clone().execute(move |importer,input,root|s.export(importer,input,root)),
     )?;

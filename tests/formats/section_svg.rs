@@ -205,3 +205,89 @@ fn saved_hole_open_plate_and_noclobber() -> Result<()> {
     assert_eq!(inspect()?, before);
     Ok(())
 }
+
+#[test]
+fn pat_from_disk_ink_coordinates_holes_and_failed_exports() -> Result<()> {
+    let dir = super::dir();
+    let input = dir.path().join("方管.usdz");
+    let dst = dir.path().join("图案.svg");
+    let pat = dir.path().join("图案 库.pat");
+    fixture(&input)?;
+    let source = fs::read(&input)?;
+    let library = "\u{feff};%UNITS=MM\n*损坏\n0,0,0,0,0\n*横线, 单位毫米\n0,0,250,0,500\n*标点\n0,0,250,250,500,0,-500";
+    fs::write(&pat, library)?;
+    let path = pat.to_str().unwrap();
+    let run = |dst: &Path, extra: &[&str]| {
+        let mut args = vec!["--shot", "1", "--box", "1", "--face", "z-min"];
+        args.extend_from_slice(extra);
+        export(&input, dst, &args)
+    };
+    let args = ["--pat", path, "--pattern", "横线", "--at-m", "1.5,0"];
+    let report = result(run(&dst, &args)?)?;
+    assert_eq!(
+        report["section"]["hatch"],
+        json!({"name":"横线","unit_m":0.001,"at_m":[1.5,0.0],"regions":1,"strokes":12,"dots":0})
+    );
+    assert_eq!(report["section"]["open_segments"], 2);
+    let svg = fs::read_to_string(&dst)?;
+    let xml = roxmltree::Document::parse(&svg)?;
+    let root = xml.root_element();
+    let left: f64 = root.attribute("data-left-m").unwrap().parse()?;
+    let top: f64 = root.attribute("data-top-m").unwrap().parse()?;
+    let mask = xml
+        .descendants()
+        .find(|n| n.attribute("clip-rule") == Some("evenodd"))
+        .unwrap();
+    let wall = xml
+        .descendants()
+        .find(|n| n.attribute("fill-rule") == Some("evenodd"))
+        .unwrap();
+    assert_eq!(mask.attribute("d"), wall.attribute("d"));
+    let mut ink = xml
+        .descendants()
+        .filter(|n| n.attribute("class") == Some("hatch"));
+    let pen = ink.next().unwrap();
+    assert!(ink.next().is_none());
+    assert_eq!(pen.attribute("clip-path"), Some("url(#ink-1)"));
+    let mut total = 0.;
+    let d = pen.attribute("d").unwrap();
+    assert_eq!(d.matches('M').count(), 12);
+    for segment in d.split('M').skip(1) {
+        let coords: Vec<f64> = segment
+            .replace('L', " ")
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()?;
+        let [x, y, u, v]: [f64; 4] = coords.try_into().unwrap();
+        let (x, y, u) = (x + left, top - y, u + left);
+        assert_eq!(y, top - v);
+        assert!((-2.0..=2.0).contains(&x) && u <= 2. && u > x);
+        assert!((y - 0.25).rem_euclid(0.5) == 0. && y.abs() < 2.);
+        assert!(y.abs() > 1. || u <= -1. || x >= 1., "横线穿过孔洞");
+        total += u - x;
+    }
+    assert_eq!(total, 24.);
+    assert!(!run(&dst, &args)?.status.success());
+    assert_eq!(fs::read_to_string(&dst)?, svg);
+    let dots = dir.path().join("点.svg");
+    let dot = result(run(&dots, &["--pat", path, "--pattern", "标点"])?)?;
+    assert_eq!(dot["section"]["hatch"]["dots"], 48);
+    assert_eq!(dot["section"]["hatch"]["strokes"], 0);
+    let invalid = dir.path().join("空.svg");
+    for args in [
+        vec!["--pat", path],
+        vec!["--pattern", "横线"],
+        vec!["--pat", path, "--pattern", "损坏"],
+        vec!["--pat", path, "--pattern", "横线", "--at-m", "0,0"],
+        vec!["--pat", path, "--pattern", "横线", "--at-m", "1,0"],
+        vec!["--pat", path, "--pattern", "横线", "--at-m", "NaN,0"],
+        vec!["--pat", path, "--pattern", "横线", "--unit-m", "1e-15"],
+    ] {
+        assert!(!run(&invalid, &args)?.status.success(), "{args:?}");
+        assert!(!invalid.try_exists()?);
+    }
+    assert_eq!(fs::read_dir(dir.path())?.count(), 4);
+    assert_eq!(fs::read(&input)?, source);
+    assert_eq!(fs::read_to_string(&pat)?, library);
+    Ok(())
+}
