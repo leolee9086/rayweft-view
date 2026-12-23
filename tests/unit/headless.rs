@@ -148,6 +148,32 @@ fn camera_fields_are_strict_and_flat_in_mcp() -> Result<()> {
 }
 
 #[test]
+fn cache_audit_requires_explicit_tiled_pilot() -> Result<()> {
+    let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
+    let flags = "raw --sample-stats --tile 128 --cache-pilot 1";
+    assert!(!job(flags)?.cache_audit);
+    let valid = job(&format!("{flags} --cache-audit"))?;
+    assert!(valid.cache_audit);
+    valid.validate_product(false)?;
+    let schema = serde_json::to_value(schemars::schema_for!(Request))?;
+    assert_eq!(schema["properties"]["cache_audit"]["type"], "boolean");
+    for invalid in [
+        "--tile 128 --cache-pilot 1",
+        "--sample-stats --cache-pilot 1",
+        "--sample-stats --tile 128",
+    ] {
+        let r = job(&format!("bad --cache-audit {invalid}"))?;
+        assert!(
+            r.validate_product(false)
+                .unwrap_err()
+                .to_string()
+                .contains("--cache-audit")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn visual_and_raw_are_distinct_contracts() -> Result<()> {
     let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
     assert!(job("normal")?.validate_product(false).is_ok());

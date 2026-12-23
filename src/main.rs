@@ -2,6 +2,7 @@
 macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
 mod automation;
 mod benchmark;
+mod cache_audit;
 mod camera_options;
 mod final_denoise;
 mod headless;

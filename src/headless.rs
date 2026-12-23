@@ -76,6 +76,9 @@ struct Request {
     /// 先导帧覆盖全视场，仅训练世界缓存；生产阶段使用只读快照。
     #[serde(default)]
     cache_pilot: u32,
+    /// 保存并逐位比较先导冻结时和每遍生产后的键与归并值。
+    #[serde(default)]
+    cache_audit: bool,
     /// 同一份只读世界缓存下按相反顺序再渲染一次，比较原始均值和内缝。
     #[serde(default)]
     verify_order: bool,
@@ -179,6 +182,10 @@ impl Request {
         ensure!(
             !self.sample_stats || !self.display_only,
             "原始样本统计与显示成片不能合并请求"
+        );
+        ensure!(
+            !self.cache_audit || (self.sample_stats && self.tile.is_some() && self.cache_pilot > 0),
+            "--cache-audit 需要 --sample-stats、--tile 和正数 --cache-pilot"
         );
         let paged =
             self.tile.is_some() || crate::render_session::needs_tiles([self.width, self.height]);
@@ -508,6 +515,9 @@ impl Host {
                 !core.g.merged || (r.halo == 0 && r.compare_tile.is_none()),
                 "合并式 GPU 布局不支持带缓存换尺寸"
             );
+            if r.cache_audit {
+                crate::cache_audit::validate(core)?;
+            }
             let mut pass_ms = Vec::new();
             let primary = crate::tiled_exr::TileLayout::new(full, t, r.halo)?;
             let count = primary.count();
@@ -540,9 +550,20 @@ impl Host {
                 d.poll(wgpu::PollType::wait_indefinitely())?;
                 clock.mark("cache_pilot");
             }
-            let trained = clock.last - started;
+            // 只在冻结边界新建读回管线，不改变先导的提交与等待。检查开销不记入任一遍。
+            let (mut audit, batch) = if r.cache_audit {
+                // 审计与底片紧邻创建。合并最外层批次，避免额外提取一次完整的驱动管线缓存。
+                let batch = core.g.pipeline_cache().map(|cache| cache.batch());
+                let audit = crate::cache_audit::Audit::begin(core, dir)?;
+                clock.mark("cache_audit");
+                (Some(audit), batch)
+            } else {
+                (None, None)
+            };
             // 同一任务的正逆序共用一份工作区，尺寸对照也不需要第二条管线。
             let mut film = crate::sample_film::SampleFilm::mean(&core.g, [primary.side(); 2])?;
+            // 和未开启检查时一样，底片准备阶段结束时统一完成持久化。
+            drop(batch);
             clock.mark("film_prepare");
             for (layout, edge, reverse, file) in std::iter::once(first).chain(second) {
                 let begin = clock.last;
@@ -599,11 +620,16 @@ impl Host {
                     "render_detail_ms":wait.breakdown(pass.stages["render"]),
                     "render_wait_ms":pass.stages["render"], "stage_ms":pass.stages
                 }));
+                if let Some(audit) = audit.as_mut() {
+                    ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+                    audit.after_pass(core, dir, file)?;
+                    clock.mark("cache_audit");
+                }
             }
             let mut record = json!({
                 "resident":resident, "render_wait_ms":passes[0]["render_wait_ms"], "passes":passes,
                 "size":full, "tile":t, "tiles":count, "halo":r.halo, "compare_tile":r.compare_tile,
-                "pass_ms":pass_ms, "cache_pilot":r.cache_pilot, "pilot_ms":(trained-ready).as_secs_f64()*1000.,
+                "pass_ms":pass_ms, "cache_pilot":r.cache_pilot, "pilot_ms":clock.stages.get("cache_pilot").copied().unwrap_or_default(),
                 "reverse":r.reverse_tiles, "frames":cap, "uniform_sky":r.uniform_sky,
                 "aperture":r.aperture, "surfaces":r.surfaces, "fast_bounce":core.fast_bounce,
                 "transmission_budget":core.transmission_budget, "sample_interfaces":core.sample_interfaces,
@@ -612,6 +638,10 @@ impl Host {
             });
             if r.cache_pilot > 0 {
                 record["pilot_size"] = json!(initial_size);
+            }
+            if let Some(audit) = audit {
+                record["cache_audit"] = audit.finish();
+                clock.mark("cache_audit");
             }
             // 两个写线程已收回，文件关闭并改名。比较失败或取消会让整个暂存目录失效。
             if let [(a, path), (b, other)] = written.as_slice() {
@@ -917,7 +947,9 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
         }
         let val = match key.as_str() {
             "signals" | "sample_stats" | "sample_interfaces" | "reverse_tiles" | "verify_order"
-            | "guides" | "display_only" | "fast_bounce" | "physical_clips" => json!(true),
+            | "cache_audit" | "guides" | "display_only" | "fast_bounce" | "physical_clips" => {
+                json!(true)
+            }
             "no_fast_bounce" => {
                 job["fast_bounce"] = json!(false);
                 continue;

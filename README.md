@@ -403,6 +403,28 @@ PNG、JPEG、WebP 和 DDS 都通过纹理插件注册。窗口、CLI、MCP、材
 uv run --no-project --with numpy --with OpenEXR --with pillow python tools/check_tile_comparison.py ./target/release/rayweft-view.exe ./examples/section-demo.usda ./target/check-tile-comparison
 ~~~
 
+### 核对先导训练后留下的缓存
+
+在原始分块命令上加 `--cache-audit`（MCP `cache_audit: true`）。只需要看一遍时可省略 `--verify-order` 和 `--compare-tile`。例如检查一次训练和两种生产顺序：
+
+~~~powershell
+./rayweft-view.exe --panorama ./room.hdr --render ./examples/section-demo.usda ./out audit --width 256 --height 144 --frames 1 --sample-stats --tile 128 --cache-pilot 1 --halo 16 --cache-audit --verify-order
+~~~
+
+要求 `--sample-stats`、显式 `--tile`、正数 `--cache-pilot`、辐亮度缓存开启且 GPU 采用分离式布局。检查默认关闭，不创建检查管线或读回缓存。开启后只读键和已经归并的值，不读帧内累计、不回写。结果目录里会多出冻结时的 `cache-pilot.bin` 和按执行顺序编号的 `cache-pass-1.bin`、`cache-pass-2.bin`（如有第二遍）。
+
+- `result.json` 的 `cache_audit.pilot` 及 `cache_audit.passes[].snapshot` 给出文件、实际记录条数 `records`、非零键槽数 `occupied` 和这些槽的历史权重直方图 `history`。权重向下取整，包含已登记但权重为零的槽。它不是原始提交次数，不能用它反推出被拒绝的样本数。
+- 每遍 `vs_pilot` 都与同一次先导逐槽、逐位比较，包含空槽和正负零。`changed_slots` 是有任意变化的槽数，`changed_occupancy` 是空满变化，`changed_keys` 是键变化，`changed_values` 是八个值中有变化，`same_key_changed_values` 只计同槽非零键未变且值变化。各项可能重叠。`equal` 只说明两个采样时点的键和值是否完全一致，不是生产中途的连续监视，也不是不同任务的确定性保证。
+- `stage_ms.cache_audit` 汇总检查管线创建、读回、快照写盘和比较，计入 `through_write_ms`，不计入 `pilot_ms`、`pass_ms` 或 `render_wait_ms`。相邻管线共用一批持久化，和默认路径一样在 `film_prepare` 结束时完成。检查会同步设备，不宜直接把启用检查的总时间当作正常出图速度。
+
+二进制 `RWCAUD01`：8 字节 ASCII 标记，随后两个小端 u32 为槽数和每条记录的字数（10）。记录按槽号严格升序，每条 40 字节：从零开始的槽号、键、总辐照度除以 π 的 RGB、历史权重、间接部分 RGB、年龄与近邻编码。前两项为小端 u32，后八项为小端 f32 原始位。仅省略键和值全部为零位的槽，缺项按全零复原。**键只是短校验标签，可能重复，不能当作唯一的世界位置。**
+
+仓库内复核：独立解码二进制和 EXR，检查同一训练下的变化，另用三次独立训练按槽和非重复标签对照。不要求跨任务一定有差异。
+
+~~~powershell
+uv run --no-project --with numpy --with OpenEXR --with pillow python tools/check_cache_audit.py ./target/release/rayweft-view.exe ./examples/section-demo.usda ./target/check-cache-audit
+~~~
+
 ### 静态灯组与 IES（开发版）
 
 在启动参数前指定 **--light-rig 灯组JSON 配光根目录**，可用于窗口、--render 和 --mcp --headless。灯组在启动时固定；使用新模型时仍沿用本次进程的灯组。没有显式环境时，灯组使用零辐亮度背景而不是 Studio 主光。仅解析图中的静态灯光，不自动加载其他模型、动画或环境。
@@ -543,7 +565,7 @@ GLB 导入时并行解码纹理。预览使用底色和 UV 变换，光追使用
 
 另开任务并加 `--sample-stats --signals` 可导出原始统计而不生成显示成片。整帧的 `sample-mean.exr` 是曝光前原始均值；至少两帧才生成样本方差。原始分块模式的 `linear.exr` 是路径均值，不是可重放的成片。
 
-支持 MCP stdio：`rayweft-view.exe --mcp --headless <模型路径> <输出根目录>`，调用 `render_frame`。大画幅成片会自动分页，也可传 `--tile 768` 指定工作块边长。`--cache-pilot`、`--halo` 和原始分块对照开关只用于样本诊断。
+支持 MCP stdio：`rayweft-view.exe --mcp --headless <模型路径> <输出根目录>`，调用 `render_frame`。大画幅成片会自动分页，也可传 `--tile 768` 指定工作块边长。`--cache-pilot`、`--cache-audit`、`--halo` 和原始分块对照开关只用于样本诊断。
 
 ### 按时间出图
 
