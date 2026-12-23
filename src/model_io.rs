@@ -16,6 +16,8 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod section;
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Pose {
@@ -104,9 +106,13 @@ fn run(importer: &Importers, input: &Path, save: Option<Destination>) -> Result<
     } else {
         (None, None)
     };
+    let sections = path.is_none().then(|| section::catalog(&mut doc));
     let snapshot = doc.export_snapshot(only)?;
     drop(doc);
     let mut report = snapshot.summary();
+    if let Some(sections) = sections {
+        report["sections"] = sections;
+    }
     if only.is_none() {
         report["triangles"] = json!(triangles);
         report["bounds"] = json!([min.to_array(), max.to_array()]);
@@ -124,6 +130,10 @@ pub fn cli(
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<()> {
     let input = PathBuf::from(args.next().context("需要输入模型")?).canonicalize()?;
+    if mode == "--export-section" {
+        println!("{}", section::cli(importer, &input, args)?);
+        return Ok(());
+    }
     let save = if mode == "--save-model" {
         // 相对的单文件名也要有可用的父目录，供标准发布器暂存。
         let path = std::path::absolute(PathBuf::from(args.next().context("需要新输出文件")?))?;
@@ -169,15 +179,19 @@ struct Save {
     material_row: Option<usize>,
 }
 
+fn output_path(root: &Path, value: &str) -> Result<PathBuf> {
+    let name = Path::new(value);
+    ensure!(
+        name.file_name() == Some(name.as_os_str()) && !value.contains(['/', '\\', ':']),
+        "只能指定输出目录内的新文件名"
+    );
+    Ok(root.join(name))
+}
+
 impl Save {
     fn destination(self, root: &Path) -> Result<Destination> {
-        let name = Path::new(&self.name);
-        ensure!(
-            name.file_name() == Some(name.as_os_str()) && !self.name.contains(['/', '\\', ':']),
-            "只能指定输出目录内的新文件名"
-        );
         Ok(Destination {
-            path: root.join(name),
+            path: output_path(root, &self.name)?,
             views: self.views,
             material_row: self.material_row,
         })
@@ -194,15 +208,17 @@ struct Session {
 }
 
 impl Session {
-    async fn execute(self, save: Option<Save>) -> Result<Output> {
-        let dst = save.map(|s| s.destination(&self.root)).transpose()?;
+    async fn execute(
+        self,
+        task: impl FnOnce(&Importers, &Path, &Path) -> Result<Value> + Send + 'static,
+    ) -> Result<Output> {
         let permit = self
             .gate
             .try_acquire_owned()
             .context("已有文档或渲染任务")?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            run(&self.importer, &self.input, dst).map(Output::Json)
+            task(&self.importer, &self.input, &self.root).map(Output::Json)
         })
         .await?
     }
@@ -226,15 +242,31 @@ pub fn register(
     bus.register(
         ctx,
         "model_inspect",
-        "读取源模型几何、材质、贴图和机位摘要，不创建设备。",
+        "读取几何、材质、机位及各机位生效的独立框与可用截面，不创建设备。",
         &[Source::Automation],
-        move |_: Inspect| inspect.clone().execute(None),
+        move |_: Inspect| {
+            inspect
+                .clone()
+                .execute(|importer, input, _| run(importer, input, None))
+        },
+    )?;
+    let diagram = session.clone();
+    bus.register(
+        ctx,
+        "model_section_svg",
+        "从源模型的一个生效独立框面导出截面 SVG。区域保孔、开放线用虚线，不封口；仅写启动输出目录中的新文件。",
+        &[Source::Automation],
+        move |s:section::Request| diagram.clone().execute(move |importer,input,root|s.export(importer,input,root)),
     )?;
     bus.register(
         ctx,
         "model_save",
         "从源模型导出新 USD 或单材质 MTLX；仅写入启动目录，完成才回执。",
         &[Source::Automation],
-        move |s: Save| session.clone().execute(Some(s)),
+        move |s: Save| {
+            session.clone().execute(move |importer, input, root| {
+                run(importer, input, Some(s.destination(root)?))
+            })
+        },
     )
 }

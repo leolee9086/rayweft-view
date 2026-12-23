@@ -1,0 +1,382 @@
+use super::*;
+use crate::{
+    camera::{ClipSet, Orbit},
+    clipping::{ClipVolume, Filter, Placed},
+    scene::Primitive,
+    transforms::{
+        Transforms,
+        clips::{self, Clip},
+    },
+};
+use glam::{Mat4, Quat};
+
+const FACE: Face = Face {
+    volume: 0,
+    axis: 2,
+    upper: false,
+};
+fn document() -> Document {
+    Document {
+        render_asset: None,
+        images: Default::default(),
+        world: Default::default(),
+    }
+}
+
+fn spawn(doc: &mut Document, mesh: Geometry, global: Mat4) -> Entity {
+    doc.world
+        .spawn((
+            Node {
+                source_index: 0,
+                parent: None,
+                local: global,
+                global,
+            },
+            mesh,
+        ))
+        .id()
+}
+
+fn primitive(positions: Vec<[f32; 3]>) -> Primitive {
+    Primitive {
+        indices: (0..positions.len() as u32).collect(),
+        positions,
+        normals: vec![],
+        uv: vec![],
+        image: None,
+        material: None,
+        color: [1.; 4],
+    }
+}
+
+// 四面墙分开建图元，三角形不共享顶点号，模拟材质边界和 UV 接缝。
+fn walls(r: f32) -> Vec<Primitive> {
+    let corners = [[-r, -r], [r, -r], [r, r], [-r, r]];
+    (0..4)
+        .map(|i| {
+            let ([x, y], [u, v]) = (corners[i], corners[(i + 1) % 4]);
+            let (a, b, c, d) = ([x, y, -1.], [u, v, -1.], [u, v, 2.], [x, y, 2.]);
+            primitive(vec![a, b, c, c, d, a])
+        })
+        .collect()
+}
+
+fn plane(z: f32, upper: bool) -> Result<ClipVolume> {
+    let half = [None, None, Some(z)];
+    if upper {
+        ClipVolume::new([None; 3], half)
+    } else {
+        ClipVolume::new(half, [None; 3])
+    }
+}
+
+fn scope() -> Result<Visibility> {
+    Ok(Visibility::new(vec![Placed::new(
+        plane(0., false)?,
+        Mat4::IDENTITY,
+        Filter::default(),
+    )?]))
+}
+
+fn area(part: &Instance) -> f64 {
+    let signed = |ring: &Vec<Point>| {
+        ring.iter()
+            .zip(ring.iter().cycle().skip(1))
+            .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+            .sum::<f64>()
+            * 0.5
+    };
+    part.regions
+        .iter()
+        .map(|polygon| polygon.iter().map(signed).sum::<f64>().abs())
+        .sum()
+}
+
+#[test]
+fn holes_islands_and_primitive_seams_are_local_to_an_instance() -> Result<()> {
+    let mut doc = document();
+    let mesh = Geometry([walls(3.), walls(2.), walls(1.)].concat().into());
+    let first = spawn(&mut doc, mesh.clone(), Mat4::IDENTITY);
+    let second = spawn(&mut doc, mesh, Mat4::IDENTITY);
+    let out = doc.section_in(&scope()?, FACE)?;
+    assert_eq!(out.instances.len(), 2);
+    assert_ne!(out.instances[0].entity, out.instances[1].entity);
+    for part in &out.instances {
+        assert!([first, second].contains(&part.entity));
+        assert!(part.lines.is_empty());
+        assert_eq!(part.regions.len(), 2);
+        assert_eq!(part.regions.iter().map(Vec::len).sum::<usize>(), 3);
+        assert!((area(part) - 24.).abs() < 1e-10);
+    }
+    Ok(())
+}
+
+#[test]
+fn small_window_inside_solid_and_strip_splitting_hole() -> Result<()> {
+    let mut doc = document();
+    spawn(&mut doc, Geometry(walls(3.).into()), Mat4::IDENTITY);
+    spawn(
+        &mut doc,
+        Geometry([walls(3.), walls(1.)].concat().into()),
+        Mat4::IDENTITY,
+    );
+    let clip = |doc: &mut Document, y: f32| -> Result<Section> {
+        let shape = ClipVolume::new([Some(-0.25), Some(-y), None], [Some(0.25), Some(y), None])?;
+        let window = Placed::new(shape, Mat4::IDENTITY, Filter::default())?;
+        doc.section_in(
+            &Visibility::new(vec![scope()?.boxes()[0].clone(), window]),
+            FACE,
+        )
+    };
+    let only = clip(&mut doc, 0.5)?;
+    assert_eq!(only.instances.len(), 1);
+    assert!((area(&only.instances[0]) - 0.5).abs() < 1e-12);
+    let strip = clip(&mut doc, 5.)?;
+    assert_eq!(strip.instances.len(), 2);
+    let split = strip
+        .instances
+        .iter()
+        .find(|p| p.regions.len() == 2)
+        .unwrap();
+    assert!((area(split) - 2.).abs() < 1e-12);
+    assert!(split.regions.iter().all(|p| p.len() == 1));
+    Ok(())
+}
+
+#[test]
+fn grazing_faces_original_edges_and_open_branches() -> Result<()> {
+    let mut doc = document();
+    let a = [0., 0., 0.];
+    let b = [1., 0., -0.];
+    let c = [1., 1., 0.];
+    let up = [0., 0., 1.];
+    let down = [0., 0., -1.];
+    // 共面三角形、相切、共线退化和两边都在保留侧的棱都没有截线。
+    let touch = primitive(vec![a, b, c, a, b, up, b, a, [0., 1., 1.], down, a, up]);
+    spawn(&mut doc, Geometry(vec![touch].into()), Mat4::IDENTITY);
+    assert!(doc.section_in(&scope()?, FACE)?.instances.is_empty());
+    let mut edges = Vec::new();
+    for [p, q] in [[a, b], [b, c], [c, a], [a, [-1., 0., 0.]]] {
+        edges.extend([p, q, up, q, p, down]);
+    }
+    let id = spawn(
+        &mut doc,
+        Geometry(vec![primitive(edges)].into()),
+        Mat4::IDENTITY,
+    );
+    let out = doc.section_in(&scope()?, FACE)?;
+    assert_eq!(out.instances.len(), 1);
+    let part = &out.instances[0];
+    assert_eq!(part.entity, id);
+    assert_eq!((part.lines.len(), part.branches), (4, 1));
+    assert!(part.regions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn does_not_weld_a_real_gap_or_bridge_instances() -> Result<()> {
+    let mut doc = document();
+    let mut parts = walls(1.);
+    let mut last = parts.pop().unwrap();
+    for v in &mut last.positions {
+        if v[1] < 0. {
+            v[1] = (-1.0_f32).next_up();
+        }
+    }
+    let pose = Mat4::from_scale(Vec3::splat(1e-5));
+    spawn(
+        &mut doc,
+        Geometry([parts.clone(), vec![last.clone()]].concat().into()),
+        pose,
+    );
+    spawn(&mut doc, Geometry(parts.into()), pose);
+    spawn(&mut doc, Geometry(vec![last].into()), pose);
+    let out = doc.section_in(&scope()?, FACE)?;
+    assert_eq!(out.instances.len(), 3);
+    assert!(
+        out.instances
+            .iter()
+            .all(|p| p.regions.is_empty() && !p.lines.is_empty())
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_opposite_and_adjacent_planes_on_rotated_boxes() -> Result<()> {
+    let mut doc = document();
+    let pose = Mat4::from_scale_rotation_translation(
+        Vec3::new(-2., 3., 0.5),
+        Quat::from_euler(glam::EulerRot::XYZ, 0.37, 0.79, -0.18),
+        Vec3::splat(1e8),
+    );
+    spawn(&mut doc, Geometry(walls(1.).into()), pose);
+    for bound in [0.3f32, -0.75, 1e-12] {
+        let placed = |z, upper| Placed::new(plane(z, upper)?, pose, Filter::default());
+        let a = placed(bound, false)?;
+        for (b, visible) in [
+            (a.clone(), true),
+            (placed(bound, true)?, false),
+            (placed(bound.next_up(), true)?, true),
+            (placed(bound.next_up(), false)?, false),
+        ] {
+            let out = doc.section_in(&Visibility::new(vec![a.clone(), b]), FACE)?;
+            assert_eq!(
+                !out.instances.is_empty(),
+                visible,
+                "重复或相邻的框面：{bound}"
+            );
+            if visible {
+                assert!((area(&out.instances[0]) - 24.).abs() < 1e-4);
+                let frame = out.frame;
+                assert!((frame.u.cross(frame.v) - frame.outward).length() < 1e-12);
+                let origin = frame.world([0., 0.]);
+                assert!(origin.distance(pose.w_axis.truncate().as_dvec3()) < 1.);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shot_filters_and_lens_are_read_only_and_parked_nodes_disappear() -> Result<()> {
+    let mut doc = document();
+    let mesh = Geometry(walls(1.).into());
+    let a = spawn(&mut doc, mesh.clone(), Mat4::IDENTITY);
+    let b = spawn(&mut doc, mesh, Mat4::IDENTITY);
+    let mut mount = |shape, filter| {
+        Transforms
+            .create_clip(
+                &mut doc.world,
+                "切面",
+                Mat4::IDENTITY,
+                Clip {
+                    shape,
+                    enabled: true,
+                    filter: Arc::new(filter),
+                },
+                |_, _| Ok(()),
+            )
+            .map(|(id, ())| id)
+    };
+    let face = mount(
+        plane(0., false)?,
+        Filter {
+            include: Some([a, b].into()),
+            exclude: [b].into(),
+        },
+    )?;
+    mount(
+        ClipVolume::new([Some(0.), None, None], [None; 3])?,
+        Filter::default(),
+    )?;
+    let cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.);
+    doc.views_mut().remember(cam, 1.)?;
+    let only = ClipSet::only(&doc.world, vec![face])?;
+    clips::select(&mut doc.world, only)?;
+    doc.views_mut().remember(cam, 1.)?;
+    doc.views_mut()
+        .remember(cam.with_near_clip(0.25)?.with_vertical_fov(60.)?, 2.)?;
+    let empty = ClipSet::empty(&doc.world);
+    clips::select(&mut doc.world, empty.clone())?;
+    assert!(doc.section(None, FACE).is_err());
+    assert!(doc.section(Some(0), FACE).is_err());
+    assert!(
+        doc.section(
+            Some(2),
+            Face {
+                upper: true,
+                ..FACE
+            }
+        )
+        .is_err()
+    );
+    assert!(doc.section(Some(2), Face { axis: 3, ..FACE }).is_err());
+    let slot = clips::choices(&mut doc.world)
+        .iter()
+        .position(|p| p.0 == face)
+        .unwrap();
+    let half = doc.section(
+        Some(1),
+        Face {
+            volume: slot,
+            ..FACE
+        },
+    )?;
+    assert_eq!(half.instances.len(), 1);
+    assert_eq!(half.instances[0].entity, a);
+    assert!((area(&half.instances[0]) - 2.).abs() < 1e-12);
+    let full = doc.section(Some(2), FACE)?;
+    let other = doc.section(Some(3), FACE)?;
+    assert_eq!(full.instances[0].regions, other.instances[0].regions);
+    assert!((area(&full.instances[0]) - 4.).abs() < 1e-12);
+    assert_eq!(doc.views().current_clips(), &empty);
+    assert!(doc.shot_visibility(None)?.unwrap().is_empty());
+    Transforms.delete_branch(&mut doc.world, a, |_, _| Ok(()))?;
+    assert!(doc.section(Some(2), FACE)?.instances.is_empty());
+    Transforms.replay_with(&mut doc.world, false, |_, _| Ok(()))?;
+    assert_eq!(
+        doc.section(Some(2), FACE)?.instances[0].regions,
+        full.instances[0].regions
+    );
+    Ok(())
+}
+
+#[test]
+fn parallel_limits_never_consume_an_adjacent_float_gap() -> Result<()> {
+    let id = document().world.spawn_empty().id();
+    // 只比较解析平面；不让网格或线网误差掩盖相反面相触。
+    for i in 1..=90 {
+        let t = i as f32 * 0.071;
+        let pose = Mat4::from_scale_rotation_translation(
+            Vec3::new(-2., 3., 0.5),
+            Quat::from_euler(glam::EulerRot::XYZ, t, 0.3 * t, 0.11 - t),
+            Vec3::splat(1e8),
+        );
+        for z in [0.375f32, -0.875, 1e-20] {
+            let placed = |z, upper| Placed::new(plane(z, upper)?, pose, Filter::default());
+            let a = placed(z, false)?;
+            for (b, visible) in [
+                (a.clone(), true),
+                (placed(z, true)?, false),
+                (placed(z.next_up(), true)?, true),
+                (placed(z.next_up(), false)?, false),
+            ] {
+                let scope = Visibility::new(vec![a.clone(), b]);
+                let frame = Frame::new(&scope, FACE)?;
+                assert_eq!(
+                    frame.limits(&scope, id).is_some(),
+                    visible,
+                    "旋转 {i}，偏移 {z}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_invalid_mesh_but_does_not_validate_excluded_sources() -> Result<()> {
+    for bad_index in [false, true] {
+        let mut doc = document();
+        let mut p = walls(1.).pop().unwrap();
+        if bad_index {
+            p.indices[0] = u32::MAX;
+        } else {
+            p.positions[0][1] = f32::NAN;
+        }
+        let bad = spawn(&mut doc, Geometry(vec![p].into()), Mat4::IDENTITY);
+        spawn(&mut doc, Geometry(walls(1.).into()), Mat4::IDENTITY);
+        assert!(doc.section_in(&scope()?, FACE).is_err());
+        let filter = Filter {
+            exclude: [bad].into(),
+            ..Default::default()
+        };
+        let keep = Visibility::new(vec![Placed::new(
+            plane(0., false)?,
+            Mat4::IDENTITY,
+            filter,
+        )?]);
+        assert_eq!(doc.section_in(&keep, FACE)?.instances.len(), 1);
+    }
+    Ok(())
+}

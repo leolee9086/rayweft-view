@@ -2120,7 +2120,7 @@ fn run(
     if first.as_deref() == Some(std::ffi::OsStr::new("--render")) {
         return headless::once(importer, device_provider, args, rig);
     }
-    if let Some(mode @ ("--save-model" | "--inspect-model")) =
+    if let Some(mode @ ("--save-model" | "--inspect-model" | "--export-section")) =
         first.as_deref().and_then(|s| s.to_str())
     {
         return model_io::cli(&importer, mode, args);

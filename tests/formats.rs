@@ -6,6 +6,8 @@ use std::fs;
 mod clip_archive;
 #[path = "formats/physical_clips.rs"]
 mod physical_clips;
+#[path = "formats/section_svg.rs"]
+mod section_svg;
 
 fn dir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()

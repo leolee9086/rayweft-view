@@ -4,6 +4,7 @@ use bevy_ecs::prelude::{Entity, Resource};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use std::{collections::HashSet, sync::Arc};
 
+pub mod section;
 pub mod slice;
 mod table;
 pub(crate) use table::{Rows, Table};

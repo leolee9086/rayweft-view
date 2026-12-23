@@ -29,10 +29,11 @@ pub enum Slice<'a> {
     Cut(&'a [Corner]),
 }
 
-struct Plane {
-    face: Face,
-    normal: DVec3,
-    offset: f64,
+#[derive(Clone, Copy)]
+pub(super) struct Plane {
+    pub(super) face: Face,
+    pub(super) normal: DVec3,
+    pub(super) offset: f64,
 }
 
 #[derive(Default)]
@@ -52,23 +53,37 @@ impl Visibility {
         );
         let basis = glam::Mat3::from_mat4(world).as_dmat3();
         let origin = world.w_axis.truncate().as_dvec3();
-        let mut out = Slicer::default();
+        Ok(Slicer {
+            planes: self.planes(id, |b| {
+                let local = b.local_from_world.as_dmat3();
+                (local * basis, local * (origin - b.origin.as_dvec3()))
+            }),
+            ..Slicer::default()
+        })
+    }
+
+    /// 裁网格和截面图使用同一组适用面。区别仅在于输入坐标系：网格局部或切面正交坐标。
+    pub(super) fn planes(
+        &self,
+        id: Entity,
+        basis: impl Fn(&super::Placed) -> (glam::DMat3, DVec3),
+    ) -> Vec<Plane> {
+        let mut out = Vec::new();
         for (volume, b) in self
             .boxes()
             .iter()
             .enumerate()
             .filter(|(_, b)| b.applies(id))
         {
-            let local = b.local_from_world.as_dmat3();
-            let rows = (local * basis).transpose();
-            let delta = local * (origin - b.origin.as_dvec3());
+            let (linear, delta) = basis(b);
+            let rows = linear.transpose();
             let (min, max) = b.shape.bounds();
             for axis in 0..3 {
                 for (upper, bound) in [(false, min[axis]), (true, max[axis])] {
                     let Some(value) = bound else { continue };
                     // 统一约定有符号值非负为保留，负缩放也不需要交换上下界。
                     let sign = if upper { -1. } else { 1. };
-                    out.planes.push(Plane {
+                    out.push(Plane {
                         face: Face {
                             volume,
                             axis,
@@ -80,11 +95,24 @@ impl Visibility {
                 }
             }
         }
-        Ok(out)
+        out
+    }
+}
+
+impl Plane {
+    pub(super) fn distances(&self, points: [DVec3; 3]) -> DVec3 {
+        DVec3::from(points.map(|p| self.normal.dot(p) + self.offset))
     }
 }
 
 impl Slicer {
+    /// 先在一个无限平面上找完整交线，再在二维中限制截面区域。
+    /// 若先逐三角形裁完所有面，窄框完全落在实心截面内时连一条线都不剩。
+    pub(super) fn isolate(&mut self, face: Face) -> Option<Plane> {
+        self.planes.retain(|p| p.face == face);
+        self.planes.first().copied()
+    }
+
     pub fn unrestricted(&self) -> bool {
         self.planes.is_empty()
     }
@@ -113,7 +141,7 @@ impl Slicer {
         self.polygon.clear();
         let points = points.map(|p| glam::Vec3::from(p).as_dvec3());
         for plane in &self.planes {
-            let d = DVec3::from(points.map(|p| plane.normal.dot(p) + plane.offset));
+            let d = plane.distances(points);
             if d.min_element() >= 0. {
                 continue;
             }
