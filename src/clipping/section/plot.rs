@@ -15,6 +15,11 @@ pub struct RegionId {
 impl Section {
     /// 面内投点；孔、开放边和分支不创建目标，重合实例不能按遍历顺序猜选。
     pub fn region_at(&self, point: Point) -> Result<RegionId> {
+        self.try_region(point)?
+            .context("选点不在封闭实区内，请避开孔洞和开放线")
+    }
+
+    pub(super) fn try_region(&self, point: Point) -> Result<Option<RegionId>> {
         let mut hit = None;
         for instance in &self.instances {
             if let Some(id) = instance.pick(point)? {
@@ -22,7 +27,7 @@ impl Section {
                 hit = Some(id);
             }
         }
-        hit.context("选点不在封闭实区内，请避开孔洞和开放线")
+        Ok(hit)
     }
 }
 

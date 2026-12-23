@@ -13,6 +13,7 @@ mod placement;
 mod render_session;
 mod result_audit;
 mod sample_film;
+mod section_drop;
 mod status;
 mod surface_pick;
 mod tiled_exr;
@@ -247,6 +248,7 @@ struct App {
     rig: Option<Arc<rayweft_view::light_rig::Rig>>,
     loading: bool,
     imports: model_queue::Queue,
+    section: section_drop::State,
     stress: Vec<PathBuf>,
     audit_output: Option<PathBuf>,
     audit_fixed_frames: Option<std::num::NonZeroU32>,
@@ -744,6 +746,7 @@ impl ApplicationHandler<Message> for App {
             .then_some(self.progress_tick)
             .into_iter()
             .chain(probe_wake)
+            .chain(self.section_tick(now))
             .min();
         el.set_control_flow(if running {
             ControlFlow::Poll
@@ -1178,6 +1181,9 @@ impl ApplicationHandler<Message> for App {
                     | WindowEvent::KeyboardInput { .. }
             )
         {
+            return;
+        }
+        if self.section_event(&event) {
             return;
         }
         match self.route_input(&event) {
@@ -2324,6 +2330,7 @@ fn run(
         rig,
         loading: false,
         imports: Default::default(),
+        section: Default::default(),
         stress: models,
         audit_output,
         audit_fixed_frames,

@@ -17,6 +17,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 mod section;
+pub(crate) use section::read_pat;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

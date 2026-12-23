@@ -69,12 +69,13 @@ impl App {
         }
         let signal = self.input.signal(e);
         let panel = self.view.as_ref().and_then(|v| v.panel.as_ref());
-        let modal = panel.is_some_and(|p| p.prompt.is_some());
+        let prompt = panel.is_some_and(|p| p.prompt.is_some());
+        let modal = prompt || panel.is_some_and(|p| p.section.modal());
         let material = panel.is_some_and(|p| p.material.picking && p.material.open);
         let mode = self.input_mode();
         if modal {
             self.input.interrupt();
-            if let Some(r) = self.input.local(model_files::PROMPT, signal) {
+            if prompt && let Some(r) = self.input.local(model_files::PROMPT, signal) {
                 self.dispatch(&r, Pulse::Press(1.))?;
             }
         } else {
@@ -109,6 +110,9 @@ impl App {
             }
         }
         if matches!(e, WindowEvent::RedrawRequested) {
+            if modal && !prompt {
+                return Ok(false);
+            }
             self.material_controls();
             self.navigation_tick()?;
             if let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut())

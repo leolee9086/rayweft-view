@@ -3573,7 +3573,7 @@ dependencies = [
 
 [[package]]
 name = "rayweft-view"
-version = "0.1.0-alpha.120"
+version = "0.1.0-alpha.121"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3617,6 +3617,7 @@ dependencies = [
  "stl_io",
  "tempfile",
  "threert-render",
+ "tiny-skia",
  "tokio",
  "ufbx",
  "ureq",

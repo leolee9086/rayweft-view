@@ -12,7 +12,7 @@ use bevy_ecs::world::World;
 use glam::DVec2;
 use std::sync::Arc;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Resolved {
     index: usize,
     pub pattern: Arc<Pattern>,
@@ -91,6 +91,17 @@ impl Document {
     ) -> Result<Option<T>> {
         ensure!(Transforms.editing_idle(&self.world), "请先结束拖动");
         let section = self.section(shot, face)?;
+        self.edit_cut(&section, at, pattern, sync)
+    }
+
+    pub(super) fn edit_cut<T>(
+        &mut self,
+        section: &Section,
+        at: Point,
+        pattern: Option<Arc<Pattern>>,
+        sync: impl FnOnce(&mut World, SceneChange) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let face = section.frame.face;
         let owner = section.owner.context("请选择文档中的独立裁剪框")?;
         let id = section.region_at(at)?;
         let current = section.fills.get(&id);

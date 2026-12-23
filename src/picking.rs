@@ -72,76 +72,98 @@ impl Picking {
         world.resource_scope(|world, mut bounds: bevy_ecs::prelude::Mut<Bounds>| {
             bounds.prune();
             let visibility = world.get_resource::<Visibility>().cloned();
-            let mut best = f32::INFINITY;
-            let mut hit = None;
-            for (entity, n, g) in world.query::<(Entity, &Node, &Geometry)>().iter(world) {
-                if n.global.determinant() == 0. {
+            let mut query = world.query::<(Entity, &Node, &Geometry)>();
+            let rows = query.iter(world).map(|(e, n, g)| (e, n.global, g));
+            Self::nearest(
+                rows,
+                &mut bounds,
+                visibility.as_ref(),
+                origin,
+                dir,
+                min,
+                f32::INFINITY,
+            )
+        })
+    }
+
+    /// 后台截面拾取使用冻结的实例与过滤表，并把搜索上界收紧到候选切面。
+    pub(crate) fn nearest<'a>(
+        rows: impl Iterator<Item = (Entity, glam::Mat4, &'a Geometry)>,
+        bounds: &mut Bounds,
+        visibility: Option<&Visibility>,
+        origin: Vec3,
+        dir: Vec3,
+        min: f32,
+        mut best: f32,
+    ) -> Option<Hit> {
+        let mut hit = None;
+        for (entity, global, g) in rows {
+            if global.determinant() == 0. {
+                continue;
+            }
+            let inv = global.inverse();
+            let o = inv.transform_point3(origin);
+            let d = inv.transform_vector3(dir);
+            let mut range = Interval {
+                start: min,
+                end: best,
+            };
+            if let Some(vis) = visibility {
+                let Some(clipped) = vis.interval(entity, origin, dir, range) else {
                     continue;
-                }
-                let inv = n.global.inverse();
-                let o = inv.transform_point3(origin);
-                let d = inv.transform_vector3(dir);
-                let mut range = Interval {
-                    start: min,
-                    end: best,
                 };
-                if let Some(vis) = &visibility {
-                    let Some(clipped) = vis.interval(entity, origin, dir, range) else {
+                range = clipped;
+            }
+            if bounds
+                .get(g)
+                .is_none_or(|b| range.intersect_box(b.min, b.max, o, d).is_none())
+            {
+                continue;
+            }
+            for p in g.0.iter() {
+                let point = |i: u32| Vec3::from(p.positions[i as usize]);
+                for &[a, b, c] in p.indices.as_chunks::<3>().0 {
+                    let a = point(a);
+                    let ab = point(b) - a;
+                    let ac = point(c) - a;
+                    let h = d.cross(ac);
+                    let det = ab.dot(h);
+                    if det == 0. {
                         continue;
-                    };
-                    range = clipped;
-                }
-                if bounds
-                    .get(g)
-                    .is_none_or(|b| range.intersect_box(b.min, b.max, o, d).is_none())
-                {
-                    continue;
-                }
-                for p in g.0.iter() {
-                    let point = |i: u32| Vec3::from(p.positions[i as usize]);
-                    for &[a, b, c] in p.indices.as_chunks::<3>().0 {
-                        let a = point(a);
-                        let ab = point(b) - a;
-                        let ac = point(c) - a;
-                        let h = d.cross(ac);
-                        let det = ab.dot(h);
-                        if det == 0. {
-                            continue;
+                    }
+                    let s = o - a;
+                    let u = s.dot(h) / det;
+                    if !(0.0..=1.).contains(&u) {
+                        continue;
+                    }
+                    let q = s.cross(ab);
+                    let v = d.dot(q) / det;
+                    if v < 0. || u + v > 1. {
+                        continue;
+                    }
+                    let t = ac.dot(q) / det;
+                    if t > 0. && t >= range.start && t <= range.end && t < best {
+                        best = t;
+                        // 用逆转置处理非均匀缩放，双面网格统一朝向观察者。
+                        let mut normal = glam::Mat3::from_mat4(inv)
+                            .transpose()
+                            .mul_vec3(ab.cross(ac))
+                            .normalize_or_zero();
+                        if normal.dot(dir) > 0. {
+                            normal = -normal;
                         }
-                        let s = o - a;
-                        let u = s.dot(h) / det;
-                        if !(0.0..=1.).contains(&u) {
-                            continue;
-                        }
-                        let q = s.cross(ab);
-                        let v = d.dot(q) / det;
-                        if v < 0. || u + v > 1. {
-                            continue;
-                        }
-                        let t = ac.dot(q) / det;
-                        if t > 0. && t >= range.start && t <= range.end && t < best {
-                            best = t;
-                            // 用逆转置处理非均匀缩放，双面网格统一朝向观察者。
-                            let mut normal = glam::Mat3::from_mat4(inv)
-                                .transpose()
-                                .mul_vec3(ab.cross(ac))
-                                .normalize_or_zero();
-                            if normal.dot(dir) > 0. {
-                                normal = -normal;
-                            }
-                            hit = Some(Hit {
-                                entity,
-                                material: p.material,
-                                distance: t,
-                                normal,
-                                position: origin + dir * t,
-                            });
-                        }
+                        hit = Some(Hit {
+                            entity,
+                            material: p.material,
+                            distance: t,
+                            normal,
+                            position: origin + dir * t,
+                        });
                     }
                 }
             }
-            hit
-        })
+        }
+        hit
     }
 }
 

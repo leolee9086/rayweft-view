@@ -10,9 +10,15 @@
 
 将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入静态模型，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG，以及通过扩展声明的 DDS、WebP。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
 
+### Alpha 121 · 把 PAT 拖到截面
+
+打开随包的 [section-demo.usda](examples/section-demo.usda)，把 [section-demo.pat](examples/section-demo.pat) 拖到左边方管的管壁。等橙色区域亮起再松手，选「砌体」。试试移到中心孔、右边圆环和轴芯：孔里不填，圆环与轴芯可分别放图案。
+
+单图案直接放置，多图案可选或取消。再拖一次可替换，支持撤销、重做。用 **Ctrl+Shift+S** 另存模型。视口只显示临时选区，实际排线在剖面 SVG 里；不产生实体封口。见[试拖、保存和出图步骤](docs/clip-volumes.md#把-pat-拖到截面)。
+
 ### Alpha 120 · 把剖面图案存进模型
 
-用 `--export-section` 加 `--highlight-m 1.5,0` 先看选中的带孔区域，再用 `--save-section` 指定 PAT 和 `--at-m` 另存模型。重开后直接出图即可，不需要原图案库。可逐区替换、清除，也可保留模型不变，只在一次出图时覆盖。见[保存、重开和无窗口 MCP 示例](docs/clip-volumes.md#把图案随模型保存)。本版高亮在 SVG 上，视口拖放尚未接入。
+用 `--export-section` 加 `--highlight-m 1.5,0` 先看选中的带孔区域，再用 `--save-section` 指定 PAT 和 `--at-m` 另存模型。重开后直接出图即可，不需要原图案库。可逐区替换、清除，也可保留模型不变，只在一次出图时覆盖。见[保存、重开和无窗口 MCP 示例](docs/clip-volumes.md#把图案随模型保存)。从 Alpha 121 起也能在视口拖放。
 
 ### Alpha 119 · 给剖面填 PAT 图案
 
@@ -22,7 +28,7 @@
 
 ### Alpha 118 · 从裁剪框导出剖面 SVG
 
-独立裁剪框随模型保存后，可以指定一个面出剖面图。闭合区域保留孔洞，薄板和开口线用虚线，不给模型封口，也不改变照明。暂不含 PAT 拖放。
+独立裁剪框随模型保存后，可以指定一个面出剖面图。闭合区域保留孔洞，薄板和开口线用虚线，不给模型封口，也不改变照明。拖放见上方 Alpha 121。
 
 先运行 `rayweft-view.exe --inspect-model 场景.usdz`，查看 `sections` 里的机位、框和可选面。比如当前机位的第一个生效框有 Y 上界，可用 `rayweft-view.exe --export-section 场景.usdz 横剖.svg --box 1 --face y-max`。另见[多框编号、无窗口 MCP 和图纸坐标](docs/clip-volumes.md#截面图示)。
 

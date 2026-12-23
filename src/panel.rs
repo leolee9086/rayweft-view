@@ -84,6 +84,7 @@ pub struct Panel {
     pub material: rayweft_material_panel::MaterialPanel,
     pub prompt: Option<crate::model_queue::Prompt>,
     pub placement: Option<crate::placement::Preview>,
+    pub section: crate::section_drop::Overlay,
     pub decision: Option<(u64, crate::model_queue::Choice)>,
     pub loading_only: bool,
     pub texture_plugins: Option<std::sync::Arc<rayweft_view::texture_plugins::Catalog>>,
@@ -256,11 +257,15 @@ impl Panel {
             transform: Default::default(),
             tasks: Vec::new(),
             placement: None,
+            section: Default::default(),
             prompt: None,
             decision: None,
             loading_only: false,
             browser: Default::default(),
         }
+    }
+    pub(crate) fn egui_context(&self) -> egui::Context {
+        self.state.egui_ctx().clone()
     }
     pub fn event(
         &mut self,
@@ -268,7 +273,7 @@ impl Panel {
         event: &WindowEvent,
         gesture: crate::input::Gesture,
     ) -> bool {
-        if self.prompt.is_some() {
+        if self.prompt.is_some() || self.section.modal() {
             let r = self.state.on_window_event(window, event);
             if r.repaint && !matches!(event, WindowEvent::RedrawRequested) {
                 window.request_redraw();
@@ -471,6 +476,7 @@ impl Panel {
                         });
                     });
                 });
+            self.section.paint(root.ctx(), self.tools.frame_args);
             if let (Some(p), Some((camera, size))) = (self.placement, self.tools.frame_args) {
                 p.paint(root.ctx(), camera, size);
             }

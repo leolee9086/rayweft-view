@@ -26,6 +26,20 @@ pub(super) struct Family {
 impl Pattern {
     pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 
+    /// 只列可选名称，不提前编译整库。损坏的另一个图案不能阻止选择正常条目。
+    pub fn names(text: &str) -> Result<Vec<&str>> {
+        ensure!(text.len() <= Self::MAX_BYTES, "PAT 文件超过 4 MiB");
+        let names: Vec<_> = text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .filter_map(|s| uncomment(s.trim()).strip_prefix('*'))
+            .map(header_name)
+            .filter(|n| !n.is_empty())
+            .collect();
+        ensure!(!names.is_empty(), "PAT 缺少 *图案名称");
+        Ok(names)
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -57,7 +71,7 @@ impl Pattern {
                 continue;
             }
             if let Some(header) = row.strip_prefix('*') {
-                let title = header.split(',').next().unwrap_or_default().trim();
+                let title = header_name(header);
                 selected = wanted.is_none_or(|n| title.eq_ignore_ascii_case(n));
                 if selected {
                     ensure!(!title.is_empty(), "PAT 第 {line} 行的图案缺少名称");
@@ -98,6 +112,10 @@ impl Pattern {
             families,
         })
     }
+}
+
+fn header_name(header: &str) -> &str {
+    header.split(',').next().unwrap_or_default().trim()
 }
 
 fn uncomment(s: &str) -> &str {

@@ -333,6 +333,19 @@ impl Viewport {
         self.samples = 0;
         self.window.request_redraw();
     }
+    /// 拾取只对屏幕上实际显示的当前机位生效，摄影封版可能来自别的书签。
+    pub(crate) fn editable_view(&self, world: &bevy_ecs::world::World, camera: Orbit) -> bool {
+        let size = self.window.inner_size();
+        self.shot.is_none()
+            && self.sealed_for_display.is_none()
+            && (!self.enabled
+                || self.trace.is_none()
+                || self.session.latest().is_ok_and(|r| {
+                    !self.session.held() && r.matches_view(&FrozenView::current(world, camera))
+                }))
+            && (size.width, size.height) == (self.config.width, self.config.height)
+            && self.last_view.as_ref() == Some(&FrozenView::current(world, camera))
+    }
     pub fn toggle_panel(&mut self, show: bool) {
         if let Some(panel) = &mut self.panel {
             panel.open = show || !panel.open;

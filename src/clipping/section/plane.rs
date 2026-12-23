@@ -52,6 +52,18 @@ impl Frame {
         self.anchor + (self.offset + self.u * point[0] + self.v * point[1])
     }
 
+    /// 射线从移除侧进入保留侧。先在框附近相减，避免大坐标吞掉毫米偏移。
+    pub(super) fn intersect(&self, origin: DVec3, direction: DVec3) -> Option<(f64, Point)> {
+        let forward = -direction.dot(self.outward);
+        if forward <= 0. {
+            return None;
+        }
+        let delta = (origin - self.anchor) - self.offset;
+        let t = delta.dot(self.outward) / forward;
+        let p = delta + direction * t;
+        (t.is_finite() && p.is_finite()).then(|| (t, [self.u.dot(p), self.v.dot(p)]))
+    }
+
     /// 面上投点逆变换到几何实例。与 projector 一样，先相减再乘基，
     /// 大场景中不能把 world(point) 舍入到单精度后再逆变换。
     pub(super) fn instance_point(&self, world: Mat4, [u, v]: Point) -> Result<DVec3> {

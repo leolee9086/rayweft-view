@@ -191,7 +191,7 @@ impl Request {
     }
 }
 
-fn read_pat(path: &Path) -> Result<String> {
+pub(crate) fn read_pat(path: &Path) -> Result<String> {
     let mut text = String::new();
     let file =
         std::fs::File::open(path).with_context(|| format!("无法打开图案：{}", path.display()))?;

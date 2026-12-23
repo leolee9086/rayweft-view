@@ -1,0 +1,377 @@
+//! 系统拖入 PAT：悬停只查几何，收到释放后才打开文件。每次手势至多一份
+//! 后台求交和一份最新点；放下的坐标优先，迟到的预览不能代替最后一次命中。
+mod mask;
+#[cfg(test)]
+#[path = "../tests/unit/section_drop.rs"]
+mod tests;
+use crate::model_io;
+use anyhow::{Context, Result, ensure};
+use egui::{Color32, Pos2, Rect};
+use rayweft_view::{
+    camera::Orbit,
+    clipping::section::{DropScene, Pattern, Target},
+    scene::Document,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+mod window;
+
+#[derive(Clone, Copy, PartialEq)]
+struct View {
+    camera: Orbit,
+    size: [u32; 2],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Sample {
+    view: View,
+    pixel: [f32; 2],
+}
+
+struct Library {
+    source: String,
+    names: Arc<[String]>,
+}
+
+impl Library {
+    fn load(path: &Path) -> Result<Self> {
+        let source = model_io::read_pat(path)?;
+        let names = Pattern::names(&source)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        Ok(Self { source, names })
+    }
+    fn compile(&self, i: usize) -> Result<Arc<Pattern>> {
+        let name = self.names.get(i).context("请选择图案")?;
+        Ok(Pattern::parse(&self.source, Some(name), None)?.into())
+    }
+}
+
+struct Preview {
+    target: Target,
+    mask: Arc<egui::ColorImage>,
+    view: View,
+}
+
+impl Preview {
+    fn at(scene: &mut DropScene, sample: Sample, old: Option<Self>) -> Result<Self> {
+        let Sample { view, pixel } = sample;
+        let target = scene.pick(view.camera, view.size, pixel)?;
+        let mask = if let Some(last) = old
+            && last.view == view
+            && last.target.same_region(&target)
+        {
+            last.mask
+        } else {
+            let pixels = mask::raster(view, target.frame(), target.region())?;
+            Arc::new(egui::ColorImage::from_rgba_premultiplied(
+                [pixels.width() as usize, pixels.height() as usize],
+                pixels.data(),
+            ))
+        };
+        Ok(Self { target, mask, view })
+    }
+}
+
+enum Stage {
+    Hover,
+    Released(Sample),
+    Choose(Library),
+}
+
+struct Drag {
+    document: u64,
+    path: PathBuf,
+    stage: Stage,
+    // 后台独占缓存期间为空；同手势不会并行排队多次切分。
+    scene: Option<DropScene>,
+    preview: Option<Preview>,
+    last: Option<Sample>,
+    wake: Instant,
+}
+
+struct Reply {
+    scene: DropScene,
+    sample: Sample,
+    released: bool,
+    outcome: Result<(Preview, Option<Library>)>,
+}
+
+impl Drag {
+    fn new(document: u64, path: PathBuf, doc: &mut Document) -> Result<Self> {
+        Ok(Self {
+            document,
+            path,
+            stage: Stage::Hover,
+            scene: Some(doc.drop_scene()?),
+            preview: None,
+            last: None,
+            wake: Instant::now(),
+        })
+    }
+
+    fn start(&mut self, sample: Sample) -> Option<impl FnOnce() -> Reply + Send + 'static + use<>> {
+        let released = matches!(self.stage, Stage::Released(_));
+        if matches!(self.stage, Stage::Choose(_)) || (!released && self.last == Some(sample)) {
+            return None;
+        }
+        let mut scene = self.scene.take()?;
+        self.last = Some(sample);
+        let old = self.preview.take();
+        let path = released.then(|| self.path.clone());
+        Some(move || {
+            let outcome = Preview::at(&mut scene, sample, old).and_then(|preview| {
+                let library = path.as_deref().map(Library::load).transpose()?;
+                Ok((preview, library))
+            });
+            Reply {
+                scene,
+                sample,
+                released,
+                outcome,
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Overlay {
+    texture: Option<(Arc<egui::ColorImage>, egui::TextureHandle, View)>,
+    hint: String,
+    names: Arc<[String]>,
+    selected: Option<Option<usize>>,
+}
+
+impl Overlay {
+    pub fn modal(&self) -> bool {
+        !self.names.is_empty()
+    }
+
+    fn show(&mut self, ctx: &egui::Context, preview: &Preview) -> bool {
+        if self
+            .texture
+            .as_ref()
+            .is_none_or(|(old, _, _)| !Arc::ptr_eq(old, &preview.mask))
+        {
+            let tex = ctx.load_texture(
+                "剖面选区",
+                preview.mask.clone(),
+                egui::TextureOptions::LINEAR,
+            );
+            self.texture = Some((preview.mask.clone(), tex, preview.view));
+            self.hint = "松开放置剖面图案".into();
+            return true;
+        }
+        false
+    }
+
+    pub fn paint(&mut self, ctx: &egui::Context, args: Option<(Orbit, [u32; 2])>) {
+        let rect = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        if let Some((_, tex, view)) = &self.texture
+            && args == Some((view.camera, view.size))
+        {
+            painter.image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        }
+        if self.modal() {
+            let response = egui::Modal::new("section-pat-library".into()).show(ctx, |ui| {
+                ui.set_width(320.);
+                ui.heading("选择剖面图案");
+                let line = ui.text_style_height(&egui::TextStyle::Button) + 8.;
+                egui::ScrollArea::vertical().max_height(320.).show_rows(
+                    ui,
+                    line,
+                    self.names.len(),
+                    |ui, rows| {
+                        for i in rows {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), line],
+                                    egui::Button::new(&self.names[i]).truncate(),
+                                )
+                                .clicked()
+                            {
+                                self.selected = Some(Some(i));
+                            }
+                        }
+                    },
+                );
+                if ui.button("取消").clicked() {
+                    self.selected = Some(None);
+                }
+            });
+            if response.should_close() {
+                self.selected = Some(None);
+            }
+        } else if !self.hint.is_empty() {
+            egui::Area::new("section-hint".into())
+                .anchor(egui::Align2::CENTER_BOTTOM, [0., -42.])
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(&self.hint);
+                    });
+                });
+        }
+    }
+}
+
+/// 一次系统手势的文件通常逐条抵达。已知是多选时拒绝其中所有 PAT，
+/// 仍把同批普通模型交还原有队列。没有悬停通知的平台也支持直接放下。
+#[derive(Default)]
+struct Batch {
+    count: usize,
+    multiple: bool,
+    pat: bool,
+}
+
+impl Batch {
+    fn hover(&mut self, pat: bool) {
+        self.count += 1;
+        self.pat |= pat;
+        self.multiple = self.count > 1;
+    }
+    fn drop_one(&mut self) -> bool {
+        let single = !self.multiple;
+        self.count = self.count.saturating_sub(1);
+        if self.count == 0 {
+            *self = Self::default();
+        }
+        single
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    generation: u64,
+    drag: Option<Drag>,
+    batch: Batch,
+    notice_until: Option<Instant>,
+}
+
+impl State {
+    fn begin(&mut self, drag: Drag) {
+        self.generation += 1;
+        self.drag = Some(drag);
+        self.notice_until = None;
+    }
+    fn accepts(&self, generation: u64) -> bool {
+        self.generation == generation && self.drag.is_some()
+    }
+}
+
+enum Update {
+    Retry(Sample),
+    Hint(String),
+    Show,
+    Choose,
+    Apply(usize),
+}
+
+impl Drag {
+    fn waiting(&self) -> bool {
+        !matches!(self.stage, Stage::Hover)
+    }
+
+    fn release(&mut self, sample: Sample) {
+        self.last = Some(sample);
+        self.stage = Stage::Released(sample);
+    }
+
+    /// 收回切面缓存之后再调度。即使悬停结果刚好命中同一点，也不能省掉
+    /// 释放阶段的文件读取；反过来，悬停时碰到孔不妨碍随后在实区松手。
+    fn receive(&mut self, reply: Reply, current: Result<Sample>) -> Result<Update> {
+        let Reply {
+            scene,
+            sample,
+            released,
+            outcome,
+        } = reply;
+        self.scene = Some(scene);
+        if let Stage::Released(end) = self.stage {
+            if !released {
+                self.preview = outcome.ok().map(|(p, _)| p);
+                return Ok(Update::Retry(end));
+            }
+            ensure!(
+                sample == end && current? == end,
+                "落点所在视口已改变，请重新拖入图案"
+            );
+            let (preview, library) = outcome?;
+            self.preview = Some(preview);
+            let library = library.context("未读取图案")?;
+            let single = library.names.len() == 1;
+            self.stage = Stage::Choose(library);
+            return Ok(if single {
+                Update::Apply(0)
+            } else {
+                Update::Choose
+            });
+        }
+        let current = match current {
+            Ok(s) => s,
+            Err(e) => {
+                self.last = None;
+                return Ok(Update::Hint(e.to_string()));
+            }
+        };
+        if sample != current {
+            // 本次结果没有上屏。下一次唤醒前即使光标又折回原点，也要重新显示。
+            self.last = None;
+            self.preview = outcome.ok().map(|(p, _)| p);
+            return Ok(Update::Retry(current));
+        }
+        match outcome {
+            Ok((preview, _)) => {
+                self.preview = Some(preview);
+                Ok(Update::Show)
+            }
+            Err(e) => Ok(Update::Hint(format!("{e:#}"))),
+        }
+    }
+
+    fn apply(self, doc: &mut Document, view: View, index: usize) -> Result<String> {
+        let Stage::Choose(library) = self.stage else {
+            anyhow::bail!("尚未放下图案")
+        };
+        let preview = self.preview.context("没有选中截面")?;
+        ensure!(preview.view == view, "机位或画幅已改变，请重新拖入图案");
+        let pattern = library.compile(index)?;
+        let name = pattern.name().to_owned();
+        let changed =
+            preview
+                .target
+                .apply(self.scene.context("仍在定位截面")?, doc, Some(pattern))?;
+        Ok(if changed {
+            format!("已放置「{name}」· 保存场景后可在剖面 SVG 中查看")
+        } else {
+            format!("此区域已使用「{name}」")
+        })
+    }
+}
+
+/// egui 的窗口位置按逻辑点计量；系统拖入与射线拾取都使用客户区物理像素。
+fn over_panel(ctx: &egui::Context, [x, y]: [f32; 2]) -> bool {
+    let p = egui::pos2(x, y) / ctx.pixels_per_point();
+    ctx.layer_id_at(p)
+        .is_some_and(|l| l.order != egui::Order::Background)
+}
+
+impl Overlay {
+    fn hint(&mut self, message: String) -> bool {
+        let changed = self.texture.take().is_some() || self.modal() || self.hint != message;
+        self.names = Arc::default();
+        self.selected = None;
+        self.hint = message;
+        changed
+    }
+}

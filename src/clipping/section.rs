@@ -6,9 +6,11 @@ mod pattern;
 mod plane;
 mod plot;
 mod svg;
+mod target;
 pub use pattern::Pattern;
 pub use plot::RegionId;
 pub use svg::{HatchReport, Report};
+pub use target::{DropScene, Target};
 
 use super::{
     Visibility,
@@ -38,7 +40,7 @@ pub type Segment = [Point; 2];
 /// 第一圈是外边界，后续为孔；不重复首点。孔内的岛单独成为一个区域。
 pub type Region = Vec<Vec<Point>>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Instance {
     pub entity: Entity,
     pub label: Option<Arc<str>>,
@@ -48,7 +50,7 @@ pub struct Instance {
     pub branches: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Section {
     pub frame: Frame,
     pub instances: Vec<Instance>,
@@ -72,19 +74,36 @@ impl Document {
             self.render_asset.is_none(),
             "整模骨骼资产没有可用的逐实例变形截面"
         );
-        let mut instances = Vec::new();
-        let mut boxes = HashMap::new();
         let mut query = self
             .world
             .query::<(Entity, &Node, &Geometry, Option<&Label>)>();
-        for (id, node, mesh, label) in query.iter(&self.world) {
+        let rows = query
+            .iter(&self.world)
+            .map(|(id, node, mesh, label)| (id, node.global, mesh, label.map(|l| &l.0)));
+        let mut section = Section::cut(scope, frame, rows)?;
+        section.resolve(&self.world);
+        Ok(section)
+    }
+}
+
+impl Section {
+    // 同一份求交供文档导出和后台拖放使用。纯几何阶段不需要借用 ECS 或复制顶点。
+    fn cut<'a>(
+        scope: &Visibility,
+        frame: Frame,
+        rows: impl Iterator<Item = (Entity, glam::Mat4, &'a Geometry, Option<&'a Arc<str>>)>,
+    ) -> Result<Self> {
+        let face = frame.face;
+        let mut instances = Vec::new();
+        let mut boxes = HashMap::new();
+        for (id, global, mesh, label) in rows {
             if !scope.boxes()[face.volume].applies(id) {
                 continue;
             }
             let Some(limits) = frame.limits(scope, id) else {
                 continue;
             };
-            let mut slicer = scope.slicer(id, node.global)?;
+            let mut slicer = scope.slicer(id, global)?;
             let plane = slicer.isolate(face).context("裁剪面与实例过滤不一致")?;
             // Arc 在查询期间存活，地址仅作为本次求值的缓存键。
             let bounds = match boxes.entry(mesh.0.as_ptr()) {
@@ -98,12 +117,12 @@ impl Document {
             if graph.is_empty() {
                 continue;
             }
-            let paths = graph.paths(frame.projector(node.global), &limits);
+            let paths = graph.paths(frame.projector(global), &limits);
             let regions = regions(&paths.loops, &limits);
             if !regions.is_empty() || !paths.lines.is_empty() {
                 instances.push(Instance {
                     entity: id,
-                    label: label.map(|l| l.0.clone()),
+                    label: label.cloned(),
                     regions,
                     lines: paths.lines,
                     branches: paths.branches,
@@ -111,15 +130,13 @@ impl Document {
             }
         }
         instances.sort_unstable_by_key(|part| part.entity);
-        let mut section = Section {
+        Ok(Self {
             frame,
             instances,
             owner: scope.owner(face.volume),
             fills: HashMap::new(),
             dormant: 0,
-        };
-        section.resolve(&self.world);
-        Ok(section)
+        })
     }
 }
 

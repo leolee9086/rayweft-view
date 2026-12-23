@@ -12,6 +12,8 @@ use glam::{Mat4, Quat};
 
 #[path = "section_bindings.rs"]
 mod bindings;
+#[path = "section_target.rs"]
+mod targets;
 
 const FACE: Face = Face {
     volume: 0,
