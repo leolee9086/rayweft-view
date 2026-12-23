@@ -83,6 +83,7 @@ pub(super) fn write(o: &mut String, export: &Export) -> Result<()> {
             &export.nodes,
         )?;
         relation(o, "exclude", &r.exclude, &export.nodes)?;
+        drawings::write(o, &r.drawings, &export.nodes)?;
         writeln!(o, "}}")?;
     }
     writeln!(o, "}}")?;
@@ -167,6 +168,7 @@ pub(super) fn read(
         let include = read_targets("include", counts[0].max(0) as usize)?;
         records.push(Record {
             node: read_targets("node", 1)?[0],
+            drawings: drawings::read(d, paths, &p)?,
             enabled,
             shape: ClipVolume::new(side(0), side(3))?,
             include: (counts[0] >= 0).then_some(include),

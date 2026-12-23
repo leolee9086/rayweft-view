@@ -1,5 +1,6 @@
 //! 从一个生效框面求截面图。图元接缝在实例内部拼接；不同实例即使重叠也各自成图。
 //! 这里只读源网格，不创建封口三角形，也不改变当前机位或光路。
+mod binding;
 mod graph;
 mod pattern;
 mod plane;
@@ -51,6 +52,9 @@ pub struct Instance {
 pub struct Section {
     pub frame: Frame,
     pub instances: Vec<Instance>,
+    owner: Option<Entity>,
+    fills: HashMap<RegionId, binding::Resolved>,
+    dormant: usize,
 }
 
 impl Document {
@@ -107,7 +111,15 @@ impl Document {
             }
         }
         instances.sort_unstable_by_key(|part| part.entity);
-        Ok(Section { frame, instances })
+        let mut section = Section {
+            frame,
+            instances,
+            owner: scope.owner(face.volume),
+            fills: HashMap::new(),
+            dormant: 0,
+        };
+        section.resolve(&self.world);
+        Ok(section)
     }
 }
 

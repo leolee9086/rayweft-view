@@ -122,6 +122,7 @@ impl Export {
         serde_json::json!({
             "nodes": self.nodes.len(), "meshes": self.meshes.len(),
             "clip_volumes": self.clips.len(),
+            "section_fills": self.clips.iter().map(|c| c.drawings.len()).sum::<usize>(),
             "instances": self.nodes.iter().filter(|n| n.mesh.is_some()).count(),
             "materials": self.contents.items.len(), "texture_bindings": bindings,
             "textures": textures.len(), "views": self.views,

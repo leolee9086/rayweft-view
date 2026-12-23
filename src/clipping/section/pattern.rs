@@ -3,14 +3,16 @@
 use anyhow::{Context, Result, bail, ensure};
 use glam::DVec2;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Pattern {
     name: String,
+    /// 只保留选中条目的可解析正文，不把图案库的路径、注释或其他条目带进存档。
+    pub(crate) source: String,
     unit_m: f64,
     pub(super) families: Vec<Family>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) struct Family {
     pub direction: DVec2,
     pub origin: DVec2,
@@ -39,6 +41,7 @@ impl Pattern {
         let mut units = "MM";
         let mut found = None;
         let mut selected = false;
+        let mut source = String::new();
         let mut families = vec![];
         for (index, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
             let line = index + 1;
@@ -72,9 +75,13 @@ impl Pattern {
                         scale.is_finite() && scale > 0.,
                         "PAT 每单位米数须为正的有限数"
                     );
+                    source.push('*');
+                    source.push_str(title);
                     found = Some((title, scale));
                 }
             } else if selected && let Some((_, scale)) = found {
+                source.push('\n');
+                source.push_str(row);
                 families
                     .push(Family::parse(row, scale).with_context(|| format!("PAT 第 {line} 行"))?);
             }
@@ -86,6 +93,7 @@ impl Pattern {
         ensure!(!families.is_empty(), "PAT 图案 {title} 没有线族");
         Ok(Self {
             name: title.into(),
+            source,
             unit_m,
             families,
         })

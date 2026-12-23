@@ -52,6 +52,16 @@ impl Frame {
         self.anchor + (self.offset + self.u * point[0] + self.v * point[1])
     }
 
+    /// 面上投点逆变换到几何实例。与 projector 一样，先相减再乘基，
+    /// 大场景中不能把 world(point) 舍入到单精度后再逆变换。
+    pub(super) fn instance_point(&self, world: Mat4, [u, v]: Point) -> Result<DVec3> {
+        let basis = glam::Mat3::from_mat4(world).as_dmat3();
+        let delta = (self.anchor - world.w_axis.truncate().as_dvec3()) + self.offset;
+        let local = basis.inverse() * (delta + self.u * u + self.v * v);
+        ensure!(local.is_finite(), "填充需要可逆的几何实例变换");
+        Ok(local)
+    }
+
     pub(super) fn projector(&self, world: Mat4) -> impl Fn(DVec3) -> Point {
         let linear = glam::Mat3::from_mat4(world).as_dmat3();
         let delta = (world.w_axis.truncate().as_dvec3() - self.anchor) - self.offset;

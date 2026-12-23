@@ -13,6 +13,7 @@ use std::{
 mod camera;
 pub mod clip_edit;
 pub mod clips;
+pub(crate) mod drawings;
 pub mod lights;
 pub mod modifiers;
 pub mod operation;

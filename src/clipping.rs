@@ -152,11 +152,21 @@ impl Placed {
 
 /// 只读可见性快照。绑定和过滤在修改时冻结，不把 ECS 查询带进渲染器。
 #[derive(Clone, Default, Resource)]
-pub struct Visibility(Arc<[Placed]>);
+// 仅文档快照有与槽位同序的框实体。渲染等价性仍只比较几何及筛选，不因身份变化清空累积。
+pub struct Visibility(Arc<[Placed]>, Arc<[Entity]>);
 
 impl Visibility {
     pub fn new(boxes: Vec<Placed>) -> Self {
-        Self(boxes.into())
+        Self(boxes.into(), Arc::default())
+    }
+
+    pub(crate) fn mounted(rows: Vec<(Entity, Placed)>) -> Self {
+        let (ids, boxes): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        Self(boxes.into(), ids.into())
+    }
+
+    pub(crate) fn owner(&self, volume: usize) -> Option<Entity> {
+        self.1.get(volume).copied()
     }
 
     pub fn contains(&self, id: Entity, point: Vec3) -> bool {

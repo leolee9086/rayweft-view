@@ -6,7 +6,7 @@ use bevy_ecs::entity::Entity;
 use glam::DVec2;
 
 /// 只在当前求值结果内有效。几何重新求值后必须重新命中，不能持久化区域下标。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RegionId {
     pub entity: Entity,
     pub index: usize,
@@ -15,32 +15,44 @@ pub struct RegionId {
 impl Section {
     /// 面内投点；孔、开放边和分支不创建目标，重合实例不能按遍历顺序猜选。
     pub fn region_at(&self, point: Point) -> Result<RegionId> {
-        let p = DVec2::from(point);
-        ensure!(p.is_finite(), "截面选点必须为有限坐标");
         let mut hit = None;
         for instance in &self.instances {
-            for (index, region) in instance.regions.iter().enumerate() {
-                let mut inside = false;
-                for (a, b) in edges(region) {
-                    let cross = (b - a).perp_dot(p - a);
-                    ensure!(
-                        cross != 0. || !p.cmpge(a.min(b)).all() || !p.cmple(a.max(b)).all(),
-                        "选点位于轮廓线上，请选在目标区域内部"
-                    );
-                    if (a.y > p.y) != (b.y > p.y) && (cross > 0.) == (b.y > a.y) {
-                        inside = !inside;
-                    }
-                }
-                if inside {
-                    ensure!(hit.is_none(), "选点命中多个实例，请先用裁剪框过滤目标");
-                    hit = Some(RegionId {
-                        entity: instance.entity,
-                        index,
-                    });
-                }
+            if let Some(id) = instance.pick(point)? {
+                ensure!(hit.is_none(), "选点命中多个实例，请先用裁剪框过滤目标");
+                hit = Some(id);
             }
         }
         hit.context("选点不在封闭实区内，请避开孔洞和开放线")
+    }
+}
+
+impl super::Instance {
+    /// 重定位只在原实例内，不能改用当前恰好盖住锚点的另一实例。
+    pub(super) fn pick(&self, point: Point) -> Result<Option<RegionId>> {
+        let p = DVec2::from(point);
+        ensure!(p.is_finite(), "截面选点必须为有限坐标");
+        let mut hit = None;
+        for (index, region) in self.regions.iter().enumerate() {
+            let mut inside = false;
+            for (a, b) in edges(region) {
+                let cross = (b - a).perp_dot(p - a);
+                ensure!(
+                    cross != 0. || !p.cmpge(a.min(b)).all() || !p.cmple(a.max(b)).all(),
+                    "选点位于轮廓线上，请选在目标区域内部"
+                );
+                if (a.y > p.y) != (b.y > p.y) && (cross > 0.) == (b.y > a.y) {
+                    inside = !inside;
+                }
+            }
+            if inside {
+                ensure!(hit.is_none(), "选点同时命中多个实区");
+                hit = Some(RegionId {
+                    entity: self.entity,
+                    index,
+                });
+            }
+        }
+        Ok(hit)
     }
 }
 
@@ -61,6 +73,8 @@ const TOO_FAR: &str = "PAT 原点或周期超出可分辨范围，请调整图�
 #[derive(Default)]
 pub(super) struct Plot {
     work: usize,
+    /// 每个实区单独指定相位，预算仍由整张图共享。
+    pub offset: DVec2,
     pub strokes: usize,
     pub dots: usize,
 }
@@ -85,8 +99,9 @@ impl Plot {
         for line in &pattern.families {
             self.charge(size)?;
             spans.clear();
+            let base = line.origin + self.offset;
             let project = |p: DVec2| {
-                let d = p - line.origin;
+                let d = p - base;
                 DVec2::new(line.direction.dot(d), line.direction.perp_dot(d))
             };
             for (a, b) in edges(region) {
@@ -131,7 +146,7 @@ impl Plot {
                 hits.sort_unstable_by(f64::total_cmp);
                 let (pairs, rest) = hits.as_chunks::<2>();
                 ensure!(rest.is_empty(), "PAT 扫描线未闭合");
-                let origin = line.origin + line.direction.perp() * y;
+                let origin = base + line.direction.perp() * y;
                 for &[lo, hi] in pairs {
                     if lo >= hi {
                         continue;

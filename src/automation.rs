@@ -964,9 +964,12 @@ pub(super) fn execute_transform(
         Action::Delete(_) | Action::History(_) | Action::Operation(_) => {
             use rayweft_view::transforms::SceneChange;
             let mut publish = |w: &mut bevy_ecs::world::World, change| {
-                refresh_pose |= !matches!(change, SceneChange::Light(_) | SceneChange::Clip(_));
+                refresh_pose |= !matches!(
+                    change,
+                    SceneChange::Light(_) | SceneChange::Clip(_) | SceneChange::Drawing(_)
+                );
                 match change {
-                    SceneChange::Renamed(_) => Ok((0, false)),
+                    SceneChange::Drawing(_) | SceneChange::Renamed(_) => Ok((0, false)),
                     SceneChange::Clip(_) => {
                         app.windows.refresh("photo");
                         Ok((1, false))

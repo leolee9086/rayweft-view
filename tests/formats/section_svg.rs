@@ -16,6 +16,9 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "section_save.rs"]
+mod save;
+
 const LABEL: &str = "方管 <A> & B";
 
 fn quad(a: [f32; 2], b: [f32; 2]) -> Primitive {

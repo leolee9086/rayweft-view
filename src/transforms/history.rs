@@ -19,6 +19,7 @@ pub(super) enum Entry {
     Modifier(Arc<super::modifiers::StackEdit>),
     Light(Arc<super::lights::Change>),
     Clip(Arc<super::clips::Change>),
+    Drawing(Arc<super::drawings::Change>),
 }
 
 /// 渲染桥按变更类型消费，不把移除节点误交给仍需读取 Node 的位姿更新。
@@ -30,6 +31,8 @@ pub enum SceneChange {
     Renamed(Entity),
     Light(Entity),
     Clip(Entity),
+    /// 只使图示层失效，不改变位姿、光照或裁剪快照。
+    Drawing(Entity),
 }
 
 // 保留同一代次的实体和插件组件，重做不需要重新读文件，也不必改写未来记录中的句柄。
@@ -146,6 +149,7 @@ impl Transforms {
             .context("暂无可用记录")?
             .clone();
         let result = match &entry {
+            Entry::Drawing(edit) => edit.apply(w, redo, &mut sync)?,
             Entry::Clip(edit) => edit.apply(w, redo, &mut sync)?,
             Entry::Light(edit) => {
                 let id = edit.apply(w, redo)?;

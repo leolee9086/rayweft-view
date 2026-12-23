@@ -90,7 +90,7 @@ fn evaluate_for(
     }
     // 换父级或进出停放区会改变 ECS 迭代顺序；稳定槽序使相同过滤可复用 GPU 表。
     rows.sort_unstable_by_key(|(id, _)| *id);
-    Ok(mounted.then(|| Visibility::new(rows.into_iter().map(|(_, b)| b).collect())))
+    Ok(mounted.then(|| Visibility::mounted(rows)))
 }
 
 /// 预检在任何 Node 写回之前。未涉及框的编辑、拖动和静帧不发布新快照。
@@ -345,6 +345,7 @@ pub(crate) struct Record {
     pub shape: ClipVolume,
     pub include: Option<Vec<usize>>,
     pub exclude: Vec<usize>,
+    pub drawings: Vec<super::drawings::Binding<usize>>,
 }
 
 pub(crate) fn records(w: &mut World, ids: &HashMap<Entity, usize>) -> Result<Vec<Record>> {
@@ -360,6 +361,7 @@ pub(crate) fn records(w: &mut World, ids: &HashMap<Entity, usize>) -> Result<Vec
         Placed::shared(config.shape, node.global, config.filter.clone())?;
         result.push(Record {
             node: index(&id)?,
+            drawings: super::drawings::records(w, id, ids)?,
             enabled: config.enabled,
             shape: config.shape,
             include: config.filter.include.as_ref().map(indices).transpose()?,
@@ -394,8 +396,9 @@ pub(crate) fn restore(w: &mut World, records: Vec<Record>, nodes: &[Entity]) -> 
                 exclude: targets(r.exclude)?,
             }),
         };
+        let drawings = super::drawings::restore(w, r.drawings, nodes)?;
         ensure!(
-            staged.insert(id, Mounted(config)).is_none(),
+            staged.insert(id, (Mounted(config), drawings)).is_none(),
             "同一节点重复绑定裁剪框"
         );
     }
@@ -426,6 +429,7 @@ impl Transforms {
             },
             Label(super::tree::name(name)?),
             Mounted(config),
+            super::drawings::Drawings::default(),
         );
         self.create_root(w, bundle, |w, id| sync(w, SceneChange::Inserted(id)))
     }

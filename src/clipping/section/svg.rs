@@ -15,6 +15,15 @@ pub struct Report {
     pub area_m2: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hatch: Option<HatchReport>,
+    /// 仅列出本次按文档绘制的图案。临时 PAT 仍使用原 hatch 回执。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fills: Vec<HatchReport>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dormant: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -40,9 +49,12 @@ struct Hatch<'a> {
     pattern: &'a Pattern,
     target: Option<RegionId>,
     at: Option<Point>,
+}
+
+#[derive(Default)]
+struct Ink {
     plot: Plot,
     count: usize,
-    width: f64,
 }
 
 impl Sheet {
@@ -87,8 +99,19 @@ impl Sheet {
     }
 }
 
-impl Hatch<'_> {
-    fn draw(&mut self, sheet: &Sheet, out: &mut impl Write, region: &Region) -> Result<()> {
+impl Ink {
+    fn draw(
+        &mut self,
+        sheet: &Sheet,
+        out: &mut impl Write,
+        region: &Region,
+        pattern: &Pattern,
+    ) -> Result<()> {
+        let width = pattern
+            .families
+            .iter()
+            .map(|f| f.spacing * 0.22)
+            .fold(f64::INFINITY, f64::min);
         self.count += 1;
         let id = self.count;
         // 笔画中心已经裁短。再约束笔宽与圆头，孔边、锐角和点也不能洇到实区外。
@@ -104,10 +127,10 @@ impl Hatch<'_> {
         write!(
             out,
             r##"<path class="hatch" fill="none" stroke="#375668" stroke-width="{}" clip-path="url(#ink-{id})" d=""##,
-            self.width.min(sheet.pen * 0.5)
+            width.min(sheet.pen * 0.5)
         )?;
         self.plot
-            .draw(region, self.pattern, |segment| sheet.path(out, &segment))?;
+            .draw(region, pattern, |segment| sheet.path(out, &segment))?;
         writeln!(out, r#""/>"#)?;
         Ok(())
     }
@@ -146,7 +169,12 @@ fn area(ring: &[Point]) -> f64 {
 impl Section {
     /// 闭环按奇偶规则留孔；开放边只画虚线，绝不隐式连首尾。
     pub fn write_svg(&self, out: impl Write) -> Result<Report> {
-        self.write_sheet(out, None)
+        self.write_sheet(out, None, None)
+    }
+
+    /// 高亮与真正放置共用 region_at；选中路径仍用奇偶规则扣除所有孔。
+    pub fn write_highlight_svg(&self, out: impl Write, at: Point) -> Result<Report> {
+        self.write_sheet(out, None, Some(self.region_at(at)?))
     }
 
     /// at 是未平移、未翻转的框面 (u, v) 米制坐标，选点不改变图案原点。
@@ -157,28 +185,28 @@ impl Section {
         at: Option<Point>,
     ) -> Result<Report> {
         let target = at.map(|p| self.region_at(p)).transpose()?;
-        let width = pattern
-            .families
-            .iter()
-            .map(|f| f.spacing * 0.22)
-            .fold(f64::INFINITY, f64::min);
         self.write_sheet(
             out,
             Some(Hatch {
                 pattern,
                 target,
                 at,
-                plot: Plot::default(),
-                count: 0,
-                width,
             }),
+            None,
         )
     }
 
-    fn write_sheet(&self, mut out: impl Write, mut hatch: Option<Hatch<'_>>) -> Result<Report> {
+    fn write_sheet(
+        &self,
+        mut out: impl Write,
+        hatch: Option<Hatch<'_>>,
+        highlight: Option<RegionId>,
+    ) -> Result<Report> {
+        let mut ink = Ink::default();
         let sheet = Sheet::new(self)?;
         let mut stats = Report {
             instances: self.instances.len(),
+            dormant: if hatch.is_none() { self.dormant } else { 0 },
             ..Report::default()
         };
         let pad = sheet.pad;
@@ -194,21 +222,37 @@ impl Section {
             }
             stats.branch_points += part.branches;
             for (index, region) in part.regions.iter().enumerate() {
-                write!(out, r##"<path fill="#d9e7ed" fill-rule="evenodd" d=""##)?;
+                let id = RegionId {
+                    entity: part.entity,
+                    index,
+                };
+                let color = if highlight == Some(id) {
+                    "#ffbd45"
+                } else {
+                    "#d9e7ed"
+                };
+                write!(out, r#"<path fill="{color}" fill-rule="evenodd" d=""#)?;
                 for ring in region {
                     sheet.path(&mut out, ring)?;
                     write!(out, "Z ")?;
                 }
                 writeln!(out, r#""/>"#)?;
-                if let Some(ink) = &mut hatch
-                    && ink.target.is_none_or(|id| {
-                        id == RegionId {
-                            entity: part.entity,
-                            index,
-                        }
-                    })
-                {
-                    ink.draw(&sheet, &mut out, region)?;
+                if let Some(temp) = &hatch {
+                    if temp.target.is_none_or(|target| target == id) {
+                        ink.draw(&sheet, &mut out, region, temp.pattern)?;
+                    }
+                } else if let Some(fill) = self.fills.get(&id).filter(|r| !r.conflict) {
+                    let (lines, dots) = (ink.plot.strokes, ink.plot.dots);
+                    ink.plot.offset = fill.offset;
+                    ink.draw(&sheet, &mut out, region, &fill.pattern)?;
+                    stats.fills.push(HatchReport {
+                        name: fill.pattern.name().into(),
+                        unit_m: fill.pattern.unit_m(),
+                        regions: 1,
+                        strokes: ink.plot.strokes - lines,
+                        dots: ink.plot.dots - dots,
+                        at_m: Some(fill.at),
+                    });
                 }
                 stats.regions += 1;
                 stats.holes += region.len() - 1;
@@ -230,19 +274,19 @@ impl Section {
             }
             writeln!(out, "</g>")?;
         }
-        if let Some(ink) = hatch {
+        if let Some(temp) = hatch {
             ensure!(ink.count > 0, "该截面只有开放线，没有可填充的区域");
             ensure!(
                 ink.plot.strokes + ink.plot.dots > 0,
                 "图案未落入实区，请调整间距或原点"
             );
             stats.hatch = Some(HatchReport {
-                name: ink.pattern.name().into(),
-                unit_m: ink.pattern.unit_m(),
+                name: temp.pattern.name().into(),
+                unit_m: temp.pattern.unit_m(),
                 regions: ink.count,
                 strokes: ink.plot.strokes,
                 dots: ink.plot.dots,
-                at_m: ink.at,
+                at_m: temp.at,
             });
         }
         writeln!(out, "</svg>")?;

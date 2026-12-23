@@ -130,8 +130,11 @@ pub fn cli(
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<()> {
     let input = PathBuf::from(args.next().context("需要输入模型")?).canonicalize()?;
-    if mode == "--export-section" {
-        println!("{}", section::cli(importer, &input, args)?);
+    if matches!(mode, "--export-section" | "--save-section") {
+        println!(
+            "{}",
+            section::cli(importer, &input, args, mode == "--save-section")?
+        );
         return Ok(());
     }
     let save = if mode == "--save-model" {
@@ -254,9 +257,17 @@ pub fn register(
     bus.register(
         ctx,
         "model_section_svg",
-        "从生效框面导出 SVG。可内联 PAT 原文填全部实区或按框面米制坐标指定一个实区。保孔，开放线用虚线，不封口；只写启动输出目录中的新文件。",
+        "从生效框面导出带文档图案的 SVG。可只高亮一个实区，或用内联 PAT 临时替代文档图案。保孔，开放线用虚线，不封口；只写启动输出目录中的新文件。",
         &[Source::Automation],
         move |s:section::Request| diagram.clone().execute(move |importer,input,root|s.export(importer,input,root)),
+    )?;
+    let drawings = session.clone();
+    bus.register(
+        ctx,
+        "model_section_save",
+        "在指定截面放置或替换一个区域的 PAT，或清除该区域图案。保留其他区域，另存到启动目录的新 USD 文件。",
+        &[Source::Automation],
+        move |s:section::Save| drawings.clone().execute(move |importer,input,root|s.save(importer,input,root)),
     )?;
     bus.register(
         ctx,

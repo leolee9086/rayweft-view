@@ -109,6 +109,58 @@ pub(super) struct Request {
     face: Side,
     /// 可选的截面填充。只接收 PAT 原文，不读取客户端提供的路径。
     hatch: Option<Hatch>,
+    /// 仅高亮一个实区，按米制 [u,v] 选点。与临时 hatch 互斥。
+    highlight_m: Option<Point>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Save {
+    /// 新文件名，限 usd、usda、usdc、usdz。
+    name: String,
+    /// 书签号，从 1 开始；省略时使用当前机位。
+    shot: Option<NonZeroUsize>,
+    /// 生效框序号，从 1 开始。
+    #[serde(rename = "box")]
+    number: NonZeroUsize,
+    face: Side,
+    /// 放置或替换单个区域，必须给出 hatch.at_m。
+    hatch: Option<Hatch>,
+    /// 清除指定位置的图案，与 hatch 二选一。
+    clear_at_m: Option<Point>,
+}
+
+impl Save {
+    pub(super) fn save(self, importer: &Importers, input: &Path, root: &Path) -> Result<Value> {
+        let path = output_path(root, &self.name)?;
+        save(
+            importer,
+            input,
+            &path,
+            self.shot,
+            self.number,
+            self.face,
+            Edit::new(self.hatch, self.clear_at_m)?,
+        )
+    }
+}
+
+struct Edit {
+    at: Point,
+    pattern: Option<Pattern>,
+}
+
+impl Edit {
+    fn new(hatch: Option<Hatch>, clear: Option<Point>) -> Result<Self> {
+        match (hatch, clear) {
+            (Some(h), None) => Ok(Self {
+                at: h.at_m.context("保存填充需要指定区域内部的 at_m 选点")?,
+                pattern: Some(Pattern::parse(&h.pat, h.pattern.as_deref(), h.unit_m)?),
+            }),
+            (None, Some(at)) => Ok(Self { at, pattern: None }),
+            _ => anyhow::bail!("请选择放置图案或清除选定区域，不能同时执行"),
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -134,7 +186,7 @@ impl Request {
             self.shot,
             self.number,
             self.face,
-            self.hatch,
+            (self.hatch, self.highlight_m),
         )
     }
 }
@@ -153,12 +205,18 @@ pub(super) fn cli(
     importer: &Importers,
     input: &Path,
     mut args: impl Iterator<Item = OsString>,
+    persist: bool,
 ) -> Result<Value> {
-    let path = std::path::absolute(PathBuf::from(args.next().context("需要新 SVG 路径")?))?;
+    let path = std::path::absolute(PathBuf::from(args.next().context("需要新输出文件路径")?))?;
     let (mut shot, mut number, mut face) = (None, None, None);
     let (mut pat, mut pattern, mut unit_m, mut at_m) = (None, None, None, None);
+    let (mut clear, mut highlight) = (false, None);
     while let Some(flag) = args.next() {
         let arg = flag.to_str().context("参数名无效")?;
+        if arg == "--clear" && persist && !clear {
+            clear = true;
+            continue;
+        }
         let value = args
             .next()
             .with_context(|| format!("{arg} 缺少值"))?
@@ -177,18 +235,29 @@ pub(super) fn cli(
             "--unit-m" if unit_m.is_none() => {
                 unit_m = Some(value.parse().context("--unit-m 需要每单位米数")?)
             }
-            "--at-m" if at_m.is_none() => {
+            "--at-m" | "--highlight-m"
+                if (arg == "--at-m" && at_m.is_none())
+                    || (arg == "--highlight-m" && !persist && highlight.is_none()) =>
+            {
                 let (u, v) = value
                     .split_once(',')
-                    .context("--at-m 需要 u,v 两个米制数值")?;
-                at_m = Some([
+                    .with_context(|| format!("{arg} 需要 u,v 两个米制数值"))?;
+                let point = Some([
                     u.trim().parse().context("截面 u 坐标无效")?,
                     v.trim().parse().context("截面 v 坐标无效")?,
                 ]);
+                if arg == "--at-m" {
+                    at_m = point;
+                } else {
+                    highlight = point;
+                }
             }
             _ => anyhow::bail!("未知或重复的截面参数：{arg}"),
         }
     }
+    let number = number.context("请指定 --box 生效框序号")?;
+    let face = face.context("请指定 --face，如 y-min")?;
+    ensure!(!clear || pat.is_none(), "清除图案不能同时指定 --pat");
     let hatch = if let Some(path) = pat {
         Some(Hatch {
             pat: read_pat(Path::new(&path))?,
@@ -198,20 +267,61 @@ pub(super) fn cli(
         })
     } else {
         ensure!(
-            pattern.is_none() && unit_m.is_none() && at_m.is_none(),
+            pattern.is_none() && unit_m.is_none() && (at_m.is_none() || clear),
             "请用 --pat 指定填充图案文件"
         );
         None
     };
-    export(
-        importer,
-        input,
-        &path,
-        shot,
-        number.context("请指定 --box 生效框序号")?,
-        face.context("请指定 --face，如 y-min")?,
-        hatch,
-    )
+    if persist {
+        let edit = Edit::new(
+            hatch,
+            if clear {
+                Some(at_m.context("清除图案需要 --at-m")?)
+            } else {
+                None
+            },
+        )?;
+        save(importer, input, &path, shot, number, face, edit)
+    } else {
+        export(
+            importer,
+            input,
+            &path,
+            shot,
+            number,
+            face,
+            (hatch, highlight),
+        )
+    }
+}
+
+fn save(
+    importer: &Importers,
+    input: &Path,
+    path: &Path,
+    shot: Option<NonZeroUsize>,
+    number: NonZeroUsize,
+    face: Side,
+    edit: Edit,
+) -> Result<Value> {
+    ensure!(!path.try_exists()?, "目标已存在，请使用新文件名");
+    let mut doc = importer.open(input)?;
+    let changed = doc
+        .edit_section(
+            shot.map(NonZeroUsize::get),
+            face.face(number),
+            edit.at,
+            edit.pattern.map(Into::into),
+            |_, _| Ok(()),
+        )?
+        .is_some();
+    let snapshot = doc.export_snapshot(None)?;
+    drop(doc);
+    snapshot.save(path)?;
+    let mut result = snapshot.summary();
+    result["path"] = json!(path);
+    result["changed"] = json!(changed);
+    Ok(result)
 }
 
 fn export(
@@ -221,8 +331,12 @@ fn export(
     shot: Option<NonZeroUsize>,
     number: NonZeroUsize,
     face: Side,
-    hatch: Option<Hatch>,
+    (hatch, highlight): (Option<Hatch>, Option<Point>),
 ) -> Result<Value> {
+    ensure!(
+        hatch.is_none() || highlight.is_none(),
+        "高亮与临时图案不能同时指定"
+    );
     ensure!(
         path.extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("svg")),
@@ -241,6 +355,7 @@ fn export(
     let out = BufWriter::new(tmp.as_file_mut());
     let stats = match pattern {
         Some(ref p) => section.write_pattern_svg(out, p, hatch.and_then(|h| h.at_m))?,
+        None if let Some(at) = highlight => section.write_highlight_svg(out, at)?,
         None => section.write_svg(out)?,
     };
     let frame = section.frame;

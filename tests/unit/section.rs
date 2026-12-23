@@ -10,6 +10,9 @@ use crate::{
 };
 use glam::{Mat4, Quat};
 
+#[path = "section_bindings.rs"]
+mod bindings;
+
 const FACE: Face = Face {
     volume: 0,
     axis: 2,

@@ -115,7 +115,29 @@
 - 回执 `section.hatch` 给出图案名、实际每单位米数、目标区域数、笔段数、点数和选点。目标区域数包含指定区域中间距过大而没有落笔的部分；整次无落笔会报错。图案和原有轮廓同组，笔段逐条裁短，另用保孔蒙版限制笔宽。
 - PAT 文本上限 4 MiB。每张图最多一百万笔（含点），另有边、交点和点划候选合计一千六百万的计算限制。过密时可增大 `--unit-m` 或缩小裁剪范围。失败不发布图纸，也不会替换现有文件。
 
-这是单次导出的图示。图案不写回模型，保存后重开需再次指定；尚不支持视口拖放、跟随单个实例变换、图案撤销或实体封口。
+用 `--export-section` 指定的 `--pat` 只覆盖这一次图纸，整个图面不叠加模型中原有的排线。若要保留各区图案，用下面的另存命令。
+
+### 把图案随模型保存
+
+先预览选点，再另存模型。示例假定书签 4 的第一个生效框有 Y 上界，且框面坐标 (1.5, 0) 米落在目标实区内。请按自己的图纸更换。所有输出都需要新文件名。
+
+```powershell
+.\rayweft-view.exe --export-section 客厅.usdz 选区.svg --shot 4 --box 1 --face y-max --highlight-m 1.5,0
+.\rayweft-view.exe --save-section 客厅.usdz 填墙.usdz --shot 4 --box 1 --face y-max --pat 墙体.pat --pattern 砌体 --at-m 1.5,0
+.\rayweft-view.exe --export-section 填墙.usdz 成图.svg --shot 4 --box 1 --face y-max
+.\rayweft-view.exe --save-section 填墙.usdz 换纹.usdc --shot 4 --box 1 --face y-max --pat 墙体.pat --pattern 网纹 --at-m 1.5,0
+.\rayweft-view.exe --save-section 换纹.usdc 清除.usda --shot 4 --box 1 --face y-max --clear --at-m 1.5,0
+```
+
+- `--highlight-m` 用橙色标出一个实区，保留内孔和现有排线，不改文档。它不能和临时 `--pat` 同用。
+- `--save-section` 只改一个实区，必须选点。再点同一区域会替换原图案，保留最初锚点；改别的区域则新增一条。输入模型不变。`.usd`、`.usda`、`.usdc`、`.usdz` 都保存选中条目和实际单位，重开不需要原 PAT。用 `--inspect-model` 可查 `section_fills` 总数；出图回执的 `section.fills` 逐区列出图案、米制位置、段数和点数。空表省略。
+- 无窗口 MCP：`model_section_svg` 可加 `"highlight_m":[1.5,0]`。另存调用 `model_section_save`，例如 `{"name":"填墙.usdz","shot":4,"box":1,"face":"y-max","hatch":{"pat":"*斜线\n45,0,0,0,120","at_m":[1.5,0]}}`。要清除，用 `"clear_at_m":[1.5,0]` **替换** `hatch`。每次调用都读进程启动时的输入，要接着修改须用新文件作为下一次输入。
+
+图案记录在独立框下的 `Fills` 中，通过完整节点关系绑定几何实例。初次落笔以框面原点为准；后来按实例局部锚点在当前面上的投影位移平移图案，方向仍按框面正交轴，间距仍为实际米数。镜头、图纸范围或生效框序号变化不重排笔画。
+
+锚点只在原实例内重新命中。实例被过滤、暂时切不到、投点落在孔中或边界上时保留记录而不画；若两个锚点合并到同一实区，两个都暂不画。`section.dormant` 统计该面暂不可用的记录，恢复原条件后再出图。整个面没有截线时仍提示无法成图。已删除节点不写入另存的模型。
+
+同一打开文档的图案编辑与变换共用撤销、重做历史。命令行每次新开进程，不能跨进程撤销，用前一份文件即可回到上一步。这里的预览是 SVG，尚未接入视口拖放，不改变光照或生成实体封口。
 
 格式参考：[Autodesk 填充图案文件格式](https://help.autodesk.com/cloudhelp/2024/ENU/Revit-Customize/files/GUID-DFDF09AD-443B-4EBC-B47E-12114C9F62CE.htm) · [点划线定义](https://help.autodesk.com/view/ACD/2017/ENU/?guid=GUID-B67FADB9-0F10-4536-ABC4-BB7D8BDDF5B1)。
 
