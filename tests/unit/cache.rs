@@ -17,3 +17,34 @@ fn edits_invalidate_scene_cache() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn pipeline_cache_fallback_is_per_user_unless_path_is_explicit() {
+    use std::io::ErrorKind;
+    let try_paths = |explicit, error: ErrorKind, user_writable: bool| {
+        let mut tried = Vec::new();
+        let result = select_cache(
+            "primary".into(),
+            explicit,
+            || Some("user".into()),
+            || Some("portable".into()),
+            |path| {
+                tried.push(path.to_owned());
+                if path == Path::new("primary") || (!user_writable && path == Path::new("user")) {
+                    Err(std::io::Error::from(error))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        (result, tried.len())
+    };
+    let denied = ErrorKind::PermissionDenied;
+    assert_eq!(try_paths(false, denied, true), (Some("user".into()), 2));
+    assert_eq!(
+        try_paths(false, denied, false),
+        (Some("portable".into()), 3)
+    );
+    assert_eq!(try_paths(true, denied, true), (None, 1));
+    assert_eq!(try_paths(false, ErrorKind::InvalidInput, true), (None, 1));
+}

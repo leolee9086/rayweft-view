@@ -12,26 +12,50 @@ pub(crate) fn directory(kind: &str) -> Option<PathBuf> {
     let path = PathBuf::from(custom.clone().or_else(|| env::var_os("LOCALAPPDATA"))?)
         .join("Rayweft")
         .join(kind);
-    // 目录存在并不意味着当前进程可以新建临时文件。用与实际缓存发布相同的
-    // 创建方式探测，关闭时删除探针；绝不把显式指定的缓存根重定向到别处。
-    let writable = |root: &Path| -> std::io::Result<()> {
-        fs::create_dir_all(root)?;
-        tempfile::NamedTempFile::new_in(root)?.close()
-    };
-    match writable(&path) {
-        Ok(()) => Some(path),
+    select_cache(
+        path,
+        custom.is_some(),
+        || {
+            // 换发行目录也应复用同一用户的管线，不从公共临时目录装载驱动数据。
+            (kind == "PipelineCache")
+                .then(env::home_dir)
+                .flatten()
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".cache").join("Rayweft").join(kind))
+        },
+        || Some(env::current_exe().ok()?.parent()?.join("cache").join(kind)),
+        |root| {
+            fs::create_dir_all(root)?;
+            tempfile::NamedTempFile::new_in(root)?.close()
+        },
+    )
+}
+
+fn select_cache(
+    primary: PathBuf,
+    explicit: bool,
+    user: impl FnOnce() -> Option<PathBuf>,
+    portable: impl FnOnce() -> Option<PathBuf>,
+    mut writable: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Option<PathBuf> {
+    match writable(&primary) {
+        Ok(()) => return Some(primary),
         Err(e) => {
-            eprintln!("缓存目录 {}：{e}", path.display());
-            if custom.is_some() || e.kind() != std::io::ErrorKind::PermissionDenied {
+            eprintln!("缓存目录 {}：{e}", primary.display());
+            if explicit || e.kind() != std::io::ErrorKind::PermissionDenied {
                 return None;
             }
-            let path = env::current_exe().ok()?.parent()?.join("cache").join(kind);
-            writable(&path)
-                .map_err(|e| eprintln!("便携缓存：{e}"))
-                .ok()?;
-            Some(path)
         }
     }
+    // 仅默认位置拒绝访问时回退；便携目录是最后一站。
+    user()
+        .into_iter()
+        .chain(std::iter::once_with(portable).flatten())
+        .find(|dir| {
+            writable(dir)
+                .inspect_err(|e| eprintln!("备用缓存目录 {}：{e}", dir.display()))
+                .is_ok()
+        })
 }
 pub(crate) fn gpu_options() -> GpuOptions {
     let mut opts = GpuOptions::from_env();
