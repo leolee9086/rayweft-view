@@ -33,6 +33,8 @@ pub struct Export {
     nodes: Vec<Object>,
     meshes: Vec<Geometry>,
     clips: Vec<crate::transforms::clips::Record>,
+    // 只保留导出快照内的活动框。后台存盘不再接触文档，也不写入运行时句柄。
+    clip_nodes: HashMap<Entity, usize>,
 }
 #[path = "plugins/standards/mod.rs"]
 mod standards;
@@ -45,6 +47,7 @@ impl Export {
             nodes: vec![],
             meshes: vec![],
             clips: vec![],
+            clip_nodes: HashMap::new(),
         };
         if !model {
             ensure!(out.contents.items.len() == 1, "需要一个材质");
@@ -89,6 +92,15 @@ impl Export {
             });
         }
         out.clips = crate::transforms::clips::records(world, &ids)?;
+        for frame in out.views.shots().iter().chain(out.views.active.iter()) {
+            frame.clips().check_world(world)?;
+        }
+        if !out.clips.is_empty() {
+            out.clip_nodes = ids
+                .into_iter()
+                .filter(|(id, _)| crate::transforms::clips::clip(world, *id).is_some())
+                .collect();
+        }
         ensure!(!out.meshes.is_empty(), "没有可导出的几何");
         Ok(out)
     }

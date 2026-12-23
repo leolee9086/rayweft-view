@@ -1,6 +1,7 @@
 //! 场景框只记录局部几何和文档内的实例引用。位姿、父子传播和历史都归变换服务。
 use super::{History, Node, SceneChange, Transforms, history::Entry};
 use crate::{
+    camera::{ClipSet, Views},
     clipping::{ClipVolume, Filter, Placed, Visibility},
     native::Label,
     scene::Geometry,
@@ -51,6 +52,14 @@ impl Clip {
 
 /// 只查询装有框的节点。结构编辑重新校验引用；位姿采样复用已校验的不可变过滤。
 fn evaluate(w: &mut World, poses: &HashMap<Entity, Mat4>) -> Result<Option<Visibility>> {
+    evaluate_for(w, poses, &Views::read(w).current_clips().clone())
+}
+
+fn evaluate_for(
+    w: &mut World,
+    poses: &HashMap<Entity, Mat4>,
+    scope: &ClipSet,
+) -> Result<Option<Visibility>> {
     let mut rows = Vec::new();
     let mut mounted = false;
     for (id, node, Mounted(config)) in w.query::<(Entity, &Node, &Mounted)>().iter(w) {
@@ -60,7 +69,7 @@ fn evaluate(w: &mut World, poses: &HashMap<Entity, Mat4>) -> Result<Option<Visib
         }
         let global = poses.get(&id).copied().unwrap_or(node.global);
         let placed = Placed::shared(config.shape, global, config.filter.clone())?;
-        if config.enabled {
+        if config.enabled && scope.includes(id) {
             rows.push((id, placed));
         }
     }
@@ -83,10 +92,10 @@ pub(super) fn moving(
     for &i in writes {
         let id = order[i].id;
         if let Some(Mounted(config)) = w.get::<Mounted>(id) {
-            if config.enabled {
+            if config.enabled && Views::read(w).current_clips().includes(id) {
                 poses.insert(id, globals[i]);
             } else {
-                // 停用期间也不允许写入无法再次启用的位姿，但无需失效已有画面。
+                // 停用或不在当前机位内也应验证可逆性，但不使画面失效。
                 Placed::shared(config.shape, globals[i], config.filter.clone())?;
             }
         }
@@ -95,6 +104,42 @@ pub(super) fn moving(
         return Ok(None);
     }
     evaluate(w, &poses)
+}
+
+/// 仅遍历挂载独立框的实体。相同名称用实体号区分，包含已停用框，供机位提前配置。
+pub fn choices(w: &mut World) -> Vec<(Entity, Arc<str>, bool)> {
+    let mut rows: Vec<_> = w
+        .query_filtered::<(Entity, Option<&Label>, &Mounted), bevy_ecs::query::With<Node>>()
+        .iter(w)
+        .map(|(id, label, mounted)| {
+            (
+                id,
+                label.map_or_else(|| "裁剪框".into(), |l| l.0.clone()),
+                mounted.0.enabled,
+            )
+        })
+        .collect();
+    rows.sort_unstable_by_key(|row| row.0);
+    rows
+}
+
+pub(crate) fn snapshot(w: &mut World, scope: &ClipSet) -> Result<Option<Visibility>> {
+    scope.check_world(w)?;
+    if Views::read(w).current_clips() == scope {
+        return Ok(w.get_resource::<Visibility>().cloned());
+    }
+    evaluate_for(w, &HashMap::new(), scope)
+}
+
+/// 书签切换只更新引用和可见性。先求值，再同时发布；无关的镜头编辑不走这里。
+pub(crate) fn select(w: &mut World, next: ClipSet) -> Result<()> {
+    next.check_world(w)?;
+    if Views::read(w).current_clips() != &next {
+        let snapshot = evaluate_for(w, &HashMap::new(), &next)?;
+        w.get_resource_or_init::<Views>().current = next;
+        install(w, snapshot);
+    }
+    Ok(())
 }
 
 fn install(w: &mut World, next: Option<Visibility>) {

@@ -101,7 +101,7 @@ fn local_plane_matches_camera_fast_path_and_legacy_serialization() -> Result<()>
         assert!((cam.matrix(1.).project_point3(cam.eye() + t * d).z - 1.).abs() < 1e-5);
     }
     let frame = Frame::capture(cam, 1.)?;
-    let json = serde_json::to_value(frame)?;
+    let json = serde_json::to_value(&frame)?;
     assert_eq!(json["near_clip"], serde_json::json!(1.95_f32));
     assert!(json.get("clip").is_none());
     assert_eq!(frame.restore(cam.with_near_clip(8.)?)?.clip(), shape);

@@ -150,7 +150,6 @@ fn decode(
     textures: &crate::texture_plugins::Snapshot<'_>,
     mut read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<Document> {
-    let views = cameras::read(d)?;
     let mut items = vec![];
     let mut materials = vec![];
     let mut albedos = vec![];
@@ -314,10 +313,19 @@ fn decode(
         }
     }
     let mut doc = crate::native::from_parts(&b, albedos)?;
-    if let Some(paths) = paths {
-        clips::read(d, &paths, &mut doc.world)?;
-    }
+    let paths = paths.unwrap_or_default();
+    let nodes = if paths.is_empty() {
+        Vec::new()
+    } else {
+        clips::read(d, &paths, &mut doc.world)?
+    };
+    // 框装入本次打开的 World 后再解析相机关系；只选开场镜头，不能逐张切换书签。
+    let views = cameras::read(d, &paths, &nodes, &doc.world)?;
+    let opening = views.active.as_ref().map(|v| v.clips().clone());
     doc.world.insert_resource(views);
+    if let Some(set) = opening {
+        crate::transforms::clips::select(&mut doc.world, set)?;
+    }
     doc.world.insert_resource(Contents {
         enabled: true,
         items,

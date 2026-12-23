@@ -111,6 +111,14 @@ impl Document {
             "追加的模型缺少父节点"
         );
         let clips = crate::transforms::clips::records(&mut src.world, &indices)?;
+        let mut shots = src
+            .world
+            .remove_resource::<crate::camera::Views>()
+            .unwrap_or_default()
+            .shots;
+        for frame in &shots {
+            frame.clips().check_world(&src.world)?;
+        }
         // 先收回源世界持有的所有 Arc，再按唯一网格改写一次。正常导入无需复制顶点数组。
         let mut unique = HashMap::new();
         let mut parts = HashMap::new();
@@ -152,6 +160,16 @@ impl Document {
                 world.despawn(id);
             }
             return Err(err);
+        }
+        // 只把来源的书签追加到末尾。当前镜头、开场机位及原有编号均保留。
+        if !shots.is_empty() {
+            for frame in &mut shots {
+                frame.clips = frame.clips().remap(world.id(), &ids);
+            }
+            world
+                .get_resource_or_init::<crate::camera::Views>()
+                .shots
+                .extend(shots);
         }
         world.insert_resource(MaterialCount(end));
         world

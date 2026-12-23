@@ -877,6 +877,11 @@ pub(super) fn execute_transform(
     );
     let mut created = None;
     let old_revision = app.trees.revision(w);
+    // 同一位姿的不同机位可以使用不同的独立框。比较共享名单，不扫描场景。
+    let old_clips = w
+        .get_resource::<rayweft_view::camera::Views>()
+        .map(|v| v.current_clips().clone())
+        .unwrap_or_default();
     let mut warning = None;
     // 插件操作和历史回放由实际发布的变更决定是否需要重载位姿。
     // 调灯和空操作都不能清掉尚未应用的旋转、缩放输入。
@@ -947,7 +952,10 @@ pub(super) fn execute_transform(
                 refresh_pose |= !matches!(change, SceneChange::Light(_) | SceneChange::Clip(_));
                 match change {
                     SceneChange::Renamed(_) => Ok((0, false)),
-                    SceneChange::Clip(_) => Ok((1, false)),
+                    SceneChange::Clip(_) => {
+                        app.windows.refresh("photo");
+                        Ok((1, false))
+                    }
                     SceneChange::Light(id) => {
                         let (rebuilt, caution) = view.sync_light(w, id)?;
                         warning = caution;
@@ -1015,7 +1023,13 @@ pub(super) fn execute_transform(
         view.window
             .set_instance_title(&format!("{} · {mode}", model.title));
     }
-    let updated = updated + usize::from(camera_changed);
+    let clips_changed = w
+        .get_resource::<rayweft_view::camera::Views>()
+        .is_some_and(|v| &old_clips != v.current_clips());
+    let updated = updated + usize::from(camera_changed || clips_changed);
+    if clips_changed || camera_changed || app.trees.revision(w) != old_revision {
+        app.windows.refresh("photo");
+    }
     // 光度节点的纯缩放可能只改变 ECS，仍需重置倍率草稿。
     if !preview && let Some(panel) = &mut view.panel {
         if refresh_pose {

@@ -1,6 +1,8 @@
 //! Shared vertical FOV and world-space camera pose for raster and RT.
+mod clip_set;
 mod views;
 use crate::clipping::{ClipVolume, Interval};
+pub use clip_set::ClipSet;
 use glam::{Mat4, Quat, Vec3};
 pub use views::{Frame, Views};
 #[derive(Clone, Copy, PartialEq)]

@@ -57,6 +57,84 @@ fn reject(_: &mut World, _: SceneChange) -> Result<()> {
 }
 
 #[test]
+fn bookmark_clips_follow_live_nodes_and_share_camera_history() -> Result<()> {
+    use crate::{camera::Orbit, transforms::CameraEdit};
+    let (mut w, near, far) = setup();
+    let camera = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.);
+    Transforms.attach_camera(&mut w, camera);
+    let (a, ()) = Transforms.create_clip(&mut w, "同名", Mat4::IDENTITY, only(near), ok)?;
+    let (b, ()) = Transforms.create_clip(&mut w, "同名", Mat4::IDENTITY, only(far), ok)?;
+    assert_eq!(hit(&mut w), None);
+    let select = |w: &mut World, ids| {
+        let set = ClipSet::only(w, ids)?;
+        Transforms.edit_camera(w, CameraEdit::Clips(set))
+    };
+    assert!(select(&mut w, vec![near]).is_err());
+    assert!(select(&mut w, vec![a, a])?);
+    assert!(!select(&mut w, vec![a])?);
+    assert_eq!(hit(&mut w), Some(far));
+    w.resource_mut::<Views>().remember(camera, 1.)?;
+    let frame = Views::read(&w).shot(1)?;
+    assert_eq!(frame.clips().ids(), Some([a].as_slice()));
+    assert!(select(&mut w, vec![b])?);
+    assert_eq!(hit(&mut w), Some(near));
+    // 姿态完全相同时切换引用也必须入栈；发布失败则历史和拾取同时回到原位。
+    assert!(Transforms.edit_camera(&mut w, CameraEdit::Bookmark(frame.clone()))?);
+    assert_eq!(hit(&mut w), Some(far));
+    assert!(Transforms.replay_with(&mut w, false, reject).is_err());
+    assert_eq!(hit(&mut w), Some(far));
+    Transforms.undo(&mut w)?;
+    assert_eq!(hit(&mut w), Some(near));
+    Transforms.redo(&mut w)?;
+    assert_eq!(hit(&mut w), Some(far));
+    Transforms.delete_branch(&mut w, a, ok)?;
+    assert_eq!(hit(&mut w), Some(near));
+    assert!(w.resource::<Visibility>().is_empty());
+    Transforms.replay_with(&mut w, false, ok)?;
+    assert_eq!(hit(&mut w), Some(far));
+    let mut changed = only(near);
+    changed.enabled = false;
+    Transforms.configure_clip(&mut w, a, changed, ok)?;
+    assert!(select(&mut w, vec![])?);
+    Transforms.edit_camera(&mut w, CameraEdit::Bookmark(frame.clone()))?;
+    assert_eq!(hit(&mut w), Some(near));
+    assert!(w.resource::<Visibility>().is_empty());
+    let (mut other, _, _) = setup();
+    Transforms.attach_camera(&mut other, camera);
+    assert!(
+        Transforms
+            .edit_camera(&mut other, CameraEdit::Bookmark(frame))
+            .is_err()
+    );
+    assert!(Transforms.undo(&mut other).is_err());
+    Ok(())
+}
+
+#[test]
+fn bookmark_recall_restores_pose_and_clip_set_in_one_step() -> Result<()> {
+    use crate::{camera::Orbit, transforms::CameraEdit};
+    let (mut w, near, far) = setup();
+    let mut live = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.);
+    Transforms.attach_camera(&mut w, live);
+    Transforms.create_clip(&mut w, "前片", Mat4::IDENTITY, only(near), ok)?;
+    let scene = crate::camera::Frame::capture(live, 1.)?;
+    let empty = ClipSet::only(&w, vec![])?;
+    Transforms.edit_camera(&mut w, CameraEdit::Clips(empty))?;
+    assert_eq!(hit(&mut w), Some(near));
+    let zoom = live.with_vertical_fov(25.)?;
+    Transforms.edit_camera(&mut w, CameraEdit::Recall(zoom))?;
+    Transforms.edit_camera(&mut w, CameraEdit::Bookmark(scene.clone()))?;
+    assert_eq!(hit(&mut w), Some(far));
+    Transforms.undo(&mut w)?;
+    assert!(Transforms.pull_camera(&mut w, &mut live)? && live == zoom);
+    assert_eq!(hit(&mut w), Some(near));
+    Transforms.redo(&mut w)?;
+    assert!(Transforms.pull_camera(&mut w, &mut live)? && scene.matches(live));
+    assert_eq!(hit(&mut w), Some(far));
+    Ok(())
+}
+
+#[test]
 fn instance_filters_and_history_publish_only_after_validation() -> Result<()> {
     let (mut w, near, far) = setup();
     let (a, ()) =

@@ -5,29 +5,30 @@ use super::{
     output::tuple,
     *,
 };
-use crate::camera::{Frame, Orbit, Views};
+use crate::camera::{ClipSet, Frame, Orbit, Views};
 use glam::{Mat4, Vec3};
 use sdf::AbstractData;
 
 const GATE: f32 = 0.24;
 const ROOT: &str = "/Model/Cameras";
 
-pub(super) fn write(out: &mut String, views: &Views) -> Result<()> {
+pub(super) fn write(out: &mut String, export: &Export) -> Result<()> {
+    let views = &export.views;
     if views.active().is_none() && views.shots().is_empty() {
         return Ok(());
     }
     writeln!(out, r#"def Scope "Cameras" {{"#)?;
     if let Some(frame) = views.active() {
-        write_one(out, "Active", frame)?;
+        write_one(out, "Active", &frame, export)?;
     }
     for (i, frame) in views.shots().iter().enumerate() {
-        write_one(out, &format!("Shot{}", i + 1), *frame)?;
+        write_one(out, &format!("Shot{}", i + 1), frame, export)?;
     }
     writeln!(out, "}}")?;
     Ok(())
 }
 
-fn write_one(out: &mut String, name: &str, frame: Frame) -> Result<()> {
+fn write_one(out: &mut String, name: &str, frame: &Frame, export: &Export) -> Result<()> {
     let matrix = frame
         .matrix()
         .to_cols_array_2d()
@@ -46,29 +47,72 @@ fn write_one(out: &mut String, name: &str, frame: Frame) -> Result<()> {
  float verticalAperture = {GATE}
  float focalLength = {focal}
  float2 clippingRange = ({}, {})
- custom float rayweft:orbitDistance = {}
-}}"#,
+ custom float rayweft:orbitDistance = {}"#,
         GATE * frame.aspect_ratio,
         frame.near_clip(),
         Orbit::USD_FAR,
         frame.orbit_distance
     )?;
+    if let Some(ids) = frame.clips().ids() {
+        // 已删除的框在当前文档可撤销；落盘只保存活目标，即使最后一个消失也写 0。
+        let mut indices: Vec<_> = ids
+            .iter()
+            .filter_map(|id| export.clip_nodes.get(id).copied())
+            .collect();
+        indices.sort_unstable();
+        writeln!(
+            out,
+            " custom int rayweft:clipCount = {}",
+            i32::try_from(indices.len())?
+        )?;
+        clips::relation(out, "clips", &indices, &export.nodes)?;
+    }
+    writeln!(out, "}}")?;
     Ok(())
 }
 
-pub(super) fn read(d: &dyn AbstractData) -> Result<Views> {
+pub(super) fn read(
+    d: &dyn AbstractData,
+    paths: &HashMap<String, usize>,
+    nodes: &[Entity],
+    world: &World,
+) -> Result<Views> {
+    let camera = |path: &str| -> Result<Frame> {
+        let mut frame = read_one(d, path)?;
+        match attr(d, path, "rayweft:clipCount")? {
+            None => ensure!(
+                !d.has_spec(&sdf::Path::new(&format!("{path}.rayweft:clips"))?),
+                "机位缺少裁剪框计数 {path}"
+            ),
+            Some(Value::Int(count)) if count >= 0 => {
+                let ids = clips::read_targets(d, paths, path, "clips", count as usize)?
+                    .into_iter()
+                    .map(|i| {
+                        nodes
+                            .get(i)
+                            .copied()
+                            .with_context(|| format!("机位裁剪节点越界 {path}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                frame.clips = ClipSet::only(world, ids)
+                    .with_context(|| format!("机位裁剪引用无效 {path}"))?;
+            }
+            _ => anyhow::bail!("机位裁剪框计数无效 {path}"),
+        }
+        Ok(frame)
+    };
     let mut views = Views::default();
     let mut n = 0;
     for name in children(d, ROOT)? {
         if name == "Active" {
-            views.active = Some(read_one(d, &format!("{ROOT}/Active"))?);
+            views.active = Some(camera(&format!("{ROOT}/Active"))?);
         } else if name.starts_with("Shot") {
             n += 1;
         }
     }
     // 二进制和文本层不保证相同的遍历序；按书签号读，不让 Shot10 排在 Shot2 之前。
     for i in 1..=n {
-        views.shots.push(read_one(d, &format!("{ROOT}/Shot{i}"))?);
+        views.shots.push(camera(&format!("{ROOT}/Shot{i}"))?);
     }
     Ok(views)
 }

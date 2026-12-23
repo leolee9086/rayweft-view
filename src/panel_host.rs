@@ -258,7 +258,7 @@ fn specs() -> Vec<Spec> {
                     return;
                 };
                 let current = photo_view(v.shot.as_ref(), model.camera, v.window.inner_size());
-                p.photo.show(ui, current, model._document.views_mut());
+                p.photo.show(ui, current, &mut model._document.world);
                 if prev != p.photo.paused
                     || p.photo.start
                     || p.photo.cancel

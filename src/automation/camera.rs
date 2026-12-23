@@ -1,7 +1,10 @@
 //! 摄影面板和窗口命令都交给实体变换事务；查询不写历史，也不停止播放。
 use super::{Action, App, Arc, Commands, Context, Main, Output, SHARED, execute_transform};
 use anyhow::{Context as _, Result, ensure};
-use rayweft_view::{camera::Orbit, transforms::CameraEdit};
+use rayweft_view::{
+    camera::{ClipSet, Orbit},
+    transforms::CameraEdit,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -90,6 +93,8 @@ enum Operation {
     Remember,
     Recall,
     Remove,
+    SetClips,
+    FollowScene,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -99,6 +104,8 @@ struct Bookmarks {
     action: Operation,
     /// 仅 recall、remove 指定；从 1 开始，移除后连续重排。
     shot: Option<usize>,
+    /// set_clips 必填。当前文档的独立框句柄；[] 表示不使用，follow_scene 恢复跟随。
+    clips: Option<Vec<String>>,
 }
 
 impl Bookmarks {
@@ -107,24 +114,64 @@ impl Bookmarks {
         let model = app.active.as_mut().context("等待文档")?;
         let document = self.document;
         ensure!(model.id == document, "文档已切换");
-        let views = model._document.views_mut();
-        match (self.action, self.shot) {
-            (Operation::List, None) => {}
-            (Operation::Remember, None) => {
+        match (self.action, self.shot, self.clips) {
+            (Operation::List, None, None) => {}
+            (Operation::Remember, None, None) => {
                 let view = app.view.as_ref().context("等待视口")?;
-                views.remember(model.camera, crate::viewport_aspect(&view.window))?;
+                model
+                    ._document
+                    .views_mut()
+                    .remember(model.camera, crate::viewport_aspect(&view.window))?;
             }
-            (Operation::Remove, Some(n)) => views.remove(n)?,
-            (Operation::Recall, Some(n)) => {
-                let pose = views.shot(n)?.restore(model.camera)?;
-                submit(app, document, CameraEdit::Recall(pose))?;
+            (Operation::Remove, Some(n), None) => model._document.views_mut().remove(n)?,
+            (Operation::Recall, Some(n), None) => {
+                let frame = model._document.views().shot(n)?;
+                submit(app, document, CameraEdit::Bookmark(frame))?;
             }
-            _ => anyhow::bail!("仅取回、移除机位时必须指定 shot，其余操作不接受 shot"),
+            (Operation::SetClips, None, Some(handles)) => {
+                let edit = Self::change_clips(&app.transforms, &model._document.world, handles)?;
+                submit(app, document, edit)?;
+            }
+            (Operation::FollowScene, None, None) => {
+                submit(app, document, CameraEdit::Clips(ClipSet::default()))?;
+            }
+            _ => anyhow::bail!(
+                "recall/remove 需要 shot，set_clips 需要 clips；其余操作不接受这两个参数"
+            ),
         }
         app.windows.refresh("photo");
         let model = app.active.as_ref().context("等待文档")?;
+        Self::report(document, model._document.views())
+    }
+
+    fn change_clips(
+        api: &rayweft_view::transforms::Transforms,
+        world: &bevy_ecs::world::World,
+        handles: Vec<String>,
+    ) -> Result<CameraEdit> {
+        let ids = api.resolve_selection(world, handles)?;
+        Ok(CameraEdit::Clips(ClipSet::only(world, ids)?))
+    }
+
+    fn report(document: u64, views: &rayweft_view::camera::Views) -> Result<Output> {
+        let handles = |set: &ClipSet| {
+            set.ids().map(|ids| {
+                ids.iter()
+                    .map(|id| id.to_bits().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let shots = views
+            .shots()
+            .iter()
+            .map(|frame| {
+                let mut row = serde_json::to_value(frame)?;
+                row["clips"] = json!(handles(frame.clips()));
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Output::Json(json!({
-            "document": document, "shots": model._document.views().shots(),
+            "document": document, "shots": shots, "clips": handles(views.current_clips()),
         })))
     }
 }
@@ -145,7 +192,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
     bus.register(
         ctx,
         "camera_bookmarks",
-        "摄影面板的有序机位：list、remember、recall、remove。编号从 1 开始，取回可撤销，随 USD 保存。",
+        "机位：list、remember、recall、remove，编号从 1 开始。set_clips 指定当前镜头的框句柄数组，[] 不使用；follow_scene 跟随场景（返回 clips 为 null）。记住时一起保存，取回可撤销。",
         SHARED,
         move |p: Bookmarks| {
             let h = h.clone();
@@ -153,3 +200,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         },
     )
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/automation/camera.rs"]
+mod tests;

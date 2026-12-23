@@ -28,7 +28,7 @@ fn target(nodes: &[Object], index: usize) -> Result<String> {
     Ok(out)
 }
 
-fn relation(o: &mut String, name: &str, ids: &[usize], nodes: &[Object]) -> Result<()> {
+pub(super) fn relation(o: &mut String, name: &str, ids: &[usize], nodes: &[Object]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -89,6 +89,44 @@ pub(super) fn write(o: &mut String, export: &Export) -> Result<()> {
     Ok(())
 }
 
+/// 场景框和机位共同使用节点路径。只有计数和完整关系吻合才能重建引用。
+pub(super) fn read_targets(
+    d: &dyn AbstractData,
+    paths: &HashMap<String, usize>,
+    p: &str,
+    key: &str,
+    count: usize,
+) -> Result<Vec<usize>> {
+    let rel = format!("{p}.rayweft:{key}");
+    let Some(Value::PathListOp(op)) = field(d, &rel, "targetPaths")? else {
+        ensure!(
+            count == 0 && !d.has_spec(&sdf::Path::new(&rel)?),
+            "缺少裁剪关系 {rel}"
+        );
+        return Ok(vec![]);
+    };
+    // 当前读取单层存档。显式关系直接借用；列表编辑先按 USD 规则求值，
+    // 再用最终路径核对计数，不能把 prepend / append 当作空关系。
+    let targets;
+    let items = if op.is_explicit() {
+        op.explicit_items()
+    } else {
+        targets = op.flatten();
+        &targets
+    };
+    ensure!(items.len() == count, "裁剪关系项数不符 {rel}");
+    let mut result = Vec::with_capacity(count);
+    let mut seen = HashSet::new();
+    for path in items {
+        let i = *paths
+            .get(path.as_str())
+            .with_context(|| format!("裁剪关系目标不存在：{}", path.as_str()))?;
+        ensure!(seen.insert(i), "重复裁剪目标 {rel}");
+        result.push(i);
+    }
+    Ok(result)
+}
+
 pub(super) fn present(d: &dyn AbstractData) -> Result<bool> {
     Ok(d.has_spec(&sdf::Path::new(ROOT)?))
 }
@@ -97,40 +135,11 @@ pub(super) fn read(
     d: &dyn AbstractData,
     paths: &HashMap<String, usize>,
     world: &mut World,
-) -> Result<()> {
+) -> Result<Vec<Entity>> {
     let mut records = vec![];
     for name in children(d, ROOT)? {
         let p = format!("{ROOT}/{name}");
-        let read_targets = |key: &str, count: usize| -> Result<Vec<usize>> {
-            let rel = format!("{p}.rayweft:{key}");
-            let Some(Value::PathListOp(op)) = field(d, &rel, "targetPaths")? else {
-                ensure!(
-                    count == 0 && !d.has_spec(&sdf::Path::new(&rel)?),
-                    "缺少裁剪关系 {rel}"
-                );
-                return Ok(vec![]);
-            };
-            // 当前读取单层存档。显式关系直接借用；列表编辑先按 USD 规则求值，
-            // 再用最终路径核对计数，不能把 prepend / append 当作空关系。
-            let targets;
-            let items = if op.is_explicit() {
-                op.explicit_items()
-            } else {
-                targets = op.flatten();
-                &targets
-            };
-            ensure!(items.len() == count, "裁剪关系项数不符 {rel}");
-            let mut result = Vec::with_capacity(count);
-            let mut seen = HashSet::new();
-            for path in items {
-                let i = *paths
-                    .get(path.as_str())
-                    .with_context(|| format!("裁剪关系目标不存在：{}", path.as_str()))?;
-                ensure!(seen.insert(i), "重复裁剪目标 {rel}");
-                result.push(i);
-            }
-            Ok(result)
-        };
+        let read_targets = |key, count| read_targets(d, paths, &p, key, count);
         let (
             Some(Value::Bool(enabled)),
             Some(Value::IntVec(mask)),
@@ -165,7 +174,7 @@ pub(super) fn read(
         });
     }
     if records.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // 原生解码器按输入表顺序分配 source_index。虚拟 Model 根也占一个槽位。
     let mut nodes: Vec<_> = world
@@ -175,5 +184,6 @@ pub(super) fn read(
         .collect();
     nodes.sort_unstable_by_key(|(i, _)| *i);
     let ids = nodes.into_iter().map(|(_, e)| e).collect::<Vec<_>>();
-    clips::restore(world, records, &ids)
+    clips::restore(world, records, &ids)?;
+    Ok(ids)
 }

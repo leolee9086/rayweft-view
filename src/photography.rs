@@ -147,7 +147,65 @@ impl Controls {
         });
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, view: Option<(Orbit, [u32; 2])>, views: &mut Views) {
+    fn clip_controls(&mut self, ui: &mut egui::Ui, world: &mut bevy_ecs::world::World) {
+        use rayweft_view::{camera::ClipSet, transforms::clips::choices};
+        let rows = choices(world);
+        let scope = world
+            .get_resource::<Views>()
+            .map(|v| v.current_clips().clone())
+            .unwrap_or_default();
+        if rows.is_empty() && scope.ids().is_none() {
+            return;
+        }
+        let count = rows.iter().filter(|r| scope.includes(r.0)).count();
+        let title = if scope.ids().is_none() {
+            "独立裁剪框 · 跟随场景".to_owned()
+        } else {
+            format!("独立裁剪框 · 引用 {count} 个")
+        };
+        egui::CollapsingHeader::new(title)
+            .id_salt("shot-clip-set")
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(scope.ids().is_none(), "跟随场景")
+                        .clicked()
+                    {
+                        self.recall = Some(CameraEdit::Clips(ClipSet::default()));
+                    }
+                    if ui
+                        .selectable_label(scope.ids().is_some() && count == 0, "不使用")
+                        .clicked()
+                    {
+                        self.recall = Some(CameraEdit::Clips(ClipSet::empty(world)));
+                    }
+                });
+                ui.small("勾选后固定名单，记住机位时一起保存。框的开关与位置仍由场景控制。");
+                for (id, label, enabled) in &rows {
+                    let mut checked = scope.includes(*id);
+                    let suffix = if *enabled { "" } else { "（已停用）" };
+                    let text = format!("{label} · #{}{suffix}", id.index());
+                    if ui.checkbox(&mut checked, text).changed() {
+                        let ids = rows
+                            .iter()
+                            .map(|r| r.0)
+                            .filter(|e| if e == id { checked } else { scope.includes(*e) })
+                            .collect();
+                        match ClipSet::only(world, ids) {
+                            Ok(set) => self.recall = Some(CameraEdit::Clips(set)),
+                            Err(e) => self.status = e.to_string(),
+                        }
+                    }
+                }
+            });
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: Option<(Orbit, [u32; 2])>,
+        world: &mut bevy_ecs::world::World,
+    ) {
         let ready = self.ready;
         egui::ScrollArea::vertical().show(ui,|ui|{
                 let Some((camera, [w, h])) = view else {
@@ -188,6 +246,9 @@ impl Controls {
                     return;
                 }
                 self.lens_controls(ui, camera);
+                self.clip_controls(ui, world);
+                let mut resource = world.get_resource_or_init::<Views>();
+                let views = &mut *resource;
                 ui.separator();
                 if ui.button("＋ 记住当前机位").clicked()
                     && let Err(e) = views.remember(camera, w as f32 / h as f32)
@@ -209,13 +270,13 @@ impl Controls {
                             ui.horizontal(|ui| {
                                 if ui
                                     .selectable_label(
-                                        frame.matches(camera),
+                                        frame.matches(camera) && frame.clips() == views.current_clips(),
                                         format!("机位 {} · {:.1} mm · {:.2}:1", i + 1, pose.focal_mm(), frame.aspect_ratio),
                                     )
                                     .on_hover_text(format!("垂直视角 {:.3}° · 近裁 {} m", frame.vertical_fov, frame.near_clip()))
                                     .clicked()
                                 {
-                                    self.recall = Some(CameraEdit::Recall(pose));
+                                    self.recall = Some(CameraEdit::Bookmark(frame.clone()));
                                 }
                                 if ui.button("移除").clicked() {
                                     remove = Some(i + 1);

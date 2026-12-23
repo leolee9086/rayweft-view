@@ -96,6 +96,78 @@ fn click(at: Pos2) -> Vec<Event> {
 }
 
 #[test]
+fn photography_clip_checkboxes_freeze_and_recall_the_same_named_frame() -> Result<()> {
+    use rayweft_view::{
+        camera::{Orbit, Views},
+        clipping::ClipVolume,
+        transforms::{Transforms, clips::Clip},
+    };
+    let ctx = ui_context();
+    // 工具窗可固定深色或随系统主题；去掉折叠动画，按真实布局点击。
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        ctx.style_mut_of(theme, |s| s.animation_time = 0.);
+    }
+    let mut photo = crate::photography::Controls::default();
+    let mut world = bevy_ecs::world::World::new();
+    let cam = Orbit::fit(-glam::Vec3::ONE, glam::Vec3::ONE, 1.);
+    Transforms.attach_camera(&mut world, cam);
+    let shape = ClipVolume::new([None; 3], [None, None, Some(-2.)])?;
+    let mut make = || {
+        Transforms
+            .create_clip(
+                &mut world,
+                "同名框",
+                glam::Mat4::IDENTITY,
+                Clip {
+                    shape,
+                    filter: Default::default(),
+                    enabled: true,
+                },
+                |_, _| Ok(()),
+            )
+            .map(|p| p.0)
+    };
+    let a = make()?;
+    let b = make()?;
+    let mut draw = |world: &mut bevy_ecs::world::World, events| -> Result<_> {
+        let out = frame(&ctx, [320., 750., 1.25], events, |ui| {
+            photo.show(ui, Some((cam, [960, 540])), world);
+        });
+        if let Some(edit) = photo.recall.take() {
+            Transforms.edit_camera(world, edit)?;
+        }
+        Ok(out)
+    };
+    draw(&mut world, vec![])?;
+    let mut press = |name: &str, w: &mut bevy_ecs::world::World| -> Result<()> {
+        draw(w, vec![])?; // 首次展开时 egui 先量取内容高度。
+        let layout = draw(w, vec![])?;
+        draw(w, click(label(&layout, name).center()))?;
+        Ok(())
+    };
+    press("独立裁剪框", &mut world)?;
+    press(&format!("同名框 · #{}", a.index()), &mut world)?;
+    assert_eq!(
+        world.resource::<Views>().current_clips().ids(),
+        Some([b].as_slice())
+    );
+    press("＋ 记住当前机位", &mut world)?;
+    press("不使用", &mut world)?;
+    assert_eq!(
+        world.resource::<Views>().current_clips().ids(),
+        Some([].as_slice())
+    );
+    press("机位 1 ·", &mut world)?;
+    assert_eq!(
+        world.resource::<Views>().current_clips().ids(),
+        Some([b].as_slice())
+    );
+    press("跟随场景", &mut world)?;
+    assert!(world.resource::<Views>().current_clips().ids().is_none());
+    Ok(())
+}
+
+#[test]
 fn photography_lens_fields_commit_exact_values_and_independent_gestures() -> Result<()> {
     use rayweft_view::{
         camera::{Orbit, Views},
@@ -103,11 +175,11 @@ fn photography_lens_fields_commit_exact_values_and_independent_gestures() -> Res
     };
     let ctx = ui_context();
     let mut photo = crate::photography::Controls::default();
-    let mut views = Views::default();
+    let mut world = bevy_ecs::world::World::new();
     let cam = Orbit::fit(-glam::Vec3::ONE, glam::Vec3::ONE, 1.).with_vertical_fov(38.03819)?;
     let mut draw = |cam, events| {
         let out = frame(&ctx, [320., 570., 1.25], events, |ui| {
-            photo.show(ui, Some((cam, [960, 540])), &mut views);
+            photo.show(ui, Some((cam, [960, 540])), &mut world);
         });
         (out, photo.recall.take())
     };
@@ -181,7 +253,7 @@ fn photography_lens_fields_commit_exact_values_and_independent_gestures() -> Res
         })
     ));
     draw(cam, click(label(&out, "＋ 记住当前机位").center()));
-    assert!(views.shot(1)?.matches(cam));
+    assert!(world.resource::<Views>().shot(1)?.matches(cam));
     Ok(())
 }
 

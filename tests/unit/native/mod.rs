@@ -668,6 +668,99 @@ fn standard_roundtrip() -> Result<()> {
     Ok(())
 }
 #[test]
+fn bookmark_clip_paths_roundtrip_and_remap_per_append() -> Result<()> {
+    use crate::{
+        archive::{Contents, Export, Usd},
+        camera::{ClipSet, Orbit},
+        clipping::{ClipVolume, Visibility},
+        import::ModelFormat,
+        transforms::{
+            CameraEdit, Transforms,
+            clips::{Clip, clip},
+        },
+    };
+    use glam::Vec3;
+    let dir = tempfile::tempdir()?;
+    let mut doc = decode(&fixture())?;
+    let cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.5);
+    Transforms.attach_camera(&mut doc.world, cam);
+    let mut make = |d: f32| {
+        let config = Clip {
+            shape: ClipVolume::behind(d),
+            filter: Default::default(),
+            enabled: true,
+        };
+        Transforms
+            .create_clip(&mut doc.world, "同名", Mat4::IDENTITY, config, |_, _| {
+                Ok(())
+            })
+            .map(|v| v.0)
+    };
+    let first = make(1.)?;
+    let second = make(3.)?;
+    let deleted = make(4.)?;
+    doc.views_mut().remember(cam, 1.5)?;
+    for ids in [vec![deleted], vec![first, second], vec![first]] {
+        let set = ClipSet::only(&doc.world, ids)?;
+        Transforms.edit_camera(&mut doc.world, CameraEdit::Clips(set))?;
+        doc.views_mut().remember(cam, 1.5)?;
+    }
+    Transforms.delete_branch(&mut doc.world, deleted, |_, _| Ok(()))?;
+    let contents = Contents {
+        enabled: true,
+        items: vec![(0, "墙面".into(), Default::default())],
+    };
+    let snapshot = Export::capture(&mut doc.world, contents, true)?;
+    for ext in ["usda", "usdc", "usd", "usdz"] {
+        let path = dir.path().join(format!("机位引用.{ext}"));
+        snapshot.save(&path)?;
+        let mut opened = Usd.open(&path)?;
+        let views = opened.views();
+        assert!(views.shot(1)?.clips().ids().is_none());
+        assert_eq!(views.shot(2)?.clips().ids(), Some([].as_slice()));
+        let pair = views.shot(3)?;
+        assert_eq!(pair.clips().ids().unwrap().len(), 2);
+        let single = views.shot(4)?;
+        let id = single.clips().ids().unwrap()[0];
+        assert!(pair.clips().includes(id));
+        assert_eq!(views.current_clips(), single.clips());
+        assert_eq!(
+            clip(&opened.world, id).unwrap().shape,
+            ClipVolume::behind(1.)
+        );
+        assert_eq!(opened.world.resource::<Visibility>().boxes().len(), 1);
+        // 离线按编号导出只取该书签快照，不改写活动相机或后续导出的名单。
+        assert!(opened.shot_visibility(Some(2))?.unwrap().is_empty());
+        assert_eq!(opened.shot_visibility(Some(3))?.unwrap().boxes().len(), 2);
+        assert_eq!(opened.shot_visibility(None)?.unwrap().boxes().len(), 1);
+        if ext == "usda" {
+            let text = std::fs::read_to_string(&path)?;
+            let broken = dir.path().join("断链.usda");
+            std::fs::write(
+                &broken,
+                text.replacen(
+                    "rayweft:clips = [</Model/Nodes/",
+                    "rayweft:clips = [</Model/Gone/",
+                    1,
+                ),
+            )?;
+            let error = Usd.open(&broken).err().context("未拒绝悬空机位引用")?;
+            assert!(format!("{error:#}").contains("/Model/Gone/"));
+            for index in [8, 12] {
+                let src = Usd.open(&path)?;
+                let local = src.views().shot(4)?.clips().ids().unwrap()[0];
+                let mapping = opened.append(src)?;
+                let shot = opened.views().shot(index)?;
+                assert_eq!(shot.clips().ids(), Some([mapping[&local]].as_slice()));
+                assert_ne!(mapping[&local], id);
+                assert_eq!(opened.views().current_clips(), single.clips());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn standard_camera_roundtrip() -> Result<()> {
     use crate::{
         archive::{Contents, Export, Usd},

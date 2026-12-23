@@ -1,6 +1,6 @@
 //! 活动相机是同一棵树上的叶节点。导航、改焦距和取回机位共用文档的变换历史。
 use super::{Entry, History, Node, Transforms, modifiers};
-use crate::camera::Orbit;
+use crate::camera::{ClipSet, Frame, Orbit, Views};
 use anyhow::{Context, Result, ensure};
 use bevy_ecs::prelude::{Entity, Resource, World};
 use glam::{Affine3A, Mat4, Quat, Vec3};
@@ -43,9 +43,13 @@ pub(crate) fn camera_frame(global: Mat4) -> Result<(Vec3, Quat)> {
 }
 
 /// 一次点击或 MCP 请求自成一条历史；焦距、近裁和导航各自合并拖动。
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum CameraEdit {
+    /// 修改世界位姿或镜头数值，保持当前框名单。
     Recall(Orbit),
+    /// 取回完整书签，姿态和框名单占同一条历史。
+    Bookmark(Frame),
+    Clips(ClipSet),
     /// 只提交被编辑的字段。不能把旧成片的其他参数或动画预览姿态烘焙进创作基。
     Lens {
         vertical_fov: Option<f32>,
@@ -77,6 +81,8 @@ pub(super) struct Change {
     parent: Option<Entity>,
     before: Snapshot,
     after: Snapshot,
+    // 导航和镜头拖动不持有名单；只有切换作用域时才记录两个共享引用。
+    clips: Option<(ClipSet, ClipSet)>,
 }
 
 impl Change {
@@ -106,6 +112,18 @@ impl Change {
             "相机变换已被其他系统修改"
         );
         let moved = node.global != to.world;
+        if let Some((before, after)) = &self.clips {
+            let (was, next) = if forward {
+                (before, after)
+            } else {
+                (after, before)
+            };
+            ensure!(
+                Views::read(w).current_clips() == was,
+                "机位引用已被其他操作修改"
+            );
+            super::clips::select(w, next.clone())?;
+        }
         Self::write(w, self.id, to);
         Ok(if moved { vec![self.id] } else { Vec::new() })
     }
@@ -143,12 +161,26 @@ impl Transforms {
         if !self.navigation_changed(w, cam) {
             return Ok(false);
         }
-        self.commit_camera(w, cam, Some(Gesture::Navigation), false)
+        self.commit_camera(w, cam, Some(Gesture::Navigation), false, None)
     }
 
     pub fn edit_camera(&self, w: &mut World, edit: CameraEdit) -> Result<bool> {
         match edit {
-            CameraEdit::Recall(cam) => self.commit_camera(w, cam, None, true),
+            CameraEdit::Recall(cam) => self.commit_camera(w, cam, None, true, None),
+            CameraEdit::Bookmark(frame) => {
+                let live = w
+                    .get_resource::<ViewCamera>()
+                    .context("尚未绑定活动相机")?
+                    .last;
+                self.commit_camera(w, frame.restore(live)?, None, true, Some(frame.clips))
+            }
+            CameraEdit::Clips(clips) => {
+                let live = w
+                    .get_resource::<ViewCamera>()
+                    .context("尚未绑定活动相机")?
+                    .last;
+                self.commit_camera(w, live, None, true, Some(clips))
+            }
             CameraEdit::Lens {
                 vertical_fov,
                 focal_mm,
@@ -165,7 +197,7 @@ impl Transforms {
                     (None, Some(_)) => Some(Gesture::NearClip),
                     _ => None, // 同时修改多项的命令必须独立撤销。
                 };
-                self.commit_camera(w, cam, gesture, !continuing)
+                self.commit_camera(w, cam, gesture, !continuing, None)
             }
         }
     }
@@ -176,11 +208,16 @@ impl Transforms {
         cam: Orbit,
         gesture: Option<Gesture>,
         start: bool,
+        next: Option<ClipSet>,
     ) -> Result<bool> {
         w.init_resource::<History>();
         ensure!(w.resource::<History>().idle(), "请先结束拖动");
         let c = w.get_resource::<ViewCamera>().context("尚未绑定活动相机")?;
-        if c.last == cam {
+        let clips = next.and_then(|next| {
+            let current = Views::read(w).current_clips();
+            (&next != current).then(|| (current.clone(), next))
+        });
+        if c.last == cam && clips.is_none() {
             return Ok(false);
         }
         let id = c.entity;
@@ -214,6 +251,9 @@ impl Transforms {
                 "导航位姿或父级不可逆"
             );
         }
+        if let Some((_, next)) = &clips {
+            super::clips::select(w, next.clone())?;
+        }
         Change::write(w, id, after);
         let mut h = w.resource_mut::<History>();
         if !start
@@ -233,6 +273,7 @@ impl Transforms {
                     parent,
                     before,
                     after,
+                    clips,
                 })),
             );
             w.resource_mut::<History>().navigation = gesture;

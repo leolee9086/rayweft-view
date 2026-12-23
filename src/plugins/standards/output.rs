@@ -340,7 +340,7 @@ token visibility = "invisible"
     ensure!(count == e.nodes.len(), "场景节点成环");
     o.push_str("}\n");
     clips::write(&mut o, e)?;
-    cameras::write(&mut o, &e.views)?;
+    cameras::write(&mut o, e)?;
     o.push_str("}\n");
     Ok(o)
 }

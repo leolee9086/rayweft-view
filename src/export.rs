@@ -69,15 +69,10 @@ pub fn export(
             let camera = options
                 .view
                 .resolve(doc.views(), raster.min, raster.max, aspect)?;
+            let visibility = doc.shot_visibility(options.view.shot)?;
             println!("geometry_and_textures={:?}", start.elapsed());
             Ok((
-                (
-                    raster,
-                    doc.images,
-                    camera,
-                    doc.world
-                        .remove_resource::<rayweft_view::clipping::Visibility>(),
-                ),
+                (raster, doc.images, camera, visibility),
                 graphics
                     .join()
                     .map_err(|_| anyhow::anyhow!("GPU initialization failed"))??,

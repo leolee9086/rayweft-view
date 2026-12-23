@@ -4,6 +4,24 @@
 
 窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。默认键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境、`shortcuts` 快捷键与鼠标。主窗口仍负责视口操纵器和材质吸管。
 
+## Alpha 113：机位引用独立裁剪框
+
+从「摄像出图 → 独立裁剪框」勾选想要的框，或者选「不使用」，然后记住机位。书签保存名单，取回时与镜头姿态一起撤销。勾选停用框可以事先配置，启用后才参与裁剪。重名时用名称后的节点编号区分。
+
+`camera_bookmarks` 的 `document` 为当前文档编号。示例中的字符串请替换成当前文档 `clip_create` 或 `transform_list` 返回的实体句柄：
+
+```json
+{"document":1,"action":"set_clips","clips":["4294967300"]}
+{"document":1,"action":"remember"}
+{"document":1,"action":"set_clips","clips":[]}
+{"document":1,"action":"recall","shot":1}
+{"document":1,"action":"follow_scene"}
+```
+
+`list` 的顶层 `clips` 是当前镜头的名单，`shots` 内各自的 `clips` 是保存的名单。`null` 表示跟随场景，`[]` 表示不用独立框。`set_clips` 必须给数组；新建或切换文档后重新读取句柄。删除的框在会话内保留原引用以便撤销，存档只写仍存在的目标。
+
+光栅预览导出按 `--shot` 使用对应名单。相机近裁独立生效；通用光追、摄影成片尚未按独立框裁剪。
+
 ## Alpha 112：独立裁剪框的界面与命令闭环
 
 在“实体树”点击“新建裁剪框”会按当前场景的几何包围范围创建独立裁剪框；平面几何仍保留正厚度。创建成功后，实体属性窗口显示“裁剪框”区域，可提交启用开关、局部 XYZ 的下界和上界、包含/排除多选，以及“恢复全部”。
