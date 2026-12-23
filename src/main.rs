@@ -51,6 +51,7 @@ use rayweft_view::environment::{Lighting, Panorama};
 use rayweft_view::materials::{Bridge, MaterialPlugin};
 mod present;
 mod viewport;
+use render_session::FrozenView;
 fn save_png(path: &std::path::Path, img: image::RgbaImage) -> Result<()> {
     use std::io::Write;
     let mut out = std::io::BufWriter::new(std::fs::File::create_new(path)?);
@@ -1527,12 +1528,23 @@ impl ApplicationHandler<Message> for App {
                                             [size.width, size.height],
                                             settings,
                                             path,
-                                            &poses,
+                                            poses
+                                                .into_iter()
+                                                .map(|pose| {
+                                                    FrozenView::current(
+                                                        &model._document.world,
+                                                        pose,
+                                                    )
+                                                })
+                                                .collect(),
                                         )
                                     } else {
                                         self.photography.start(
                                             &view.session,
-                                            model.camera,
+                                            FrozenView::current(
+                                                &model._document.world,
+                                                model.camera,
+                                            ),
                                             [size.width, size.height],
                                             settings,
                                             path,
@@ -1759,26 +1771,21 @@ impl ApplicationHandler<Message> for App {
                                     // 新任务冻结点击时的活动相机，不复用上一次封版的机位或尺寸。
                                     let (pose, dims) = (model.camera, [size.width, size.height]);
                                     let task = if panel.photo.batch {
-                                        model
-                                            ._document
-                                            .views()
-                                            .shots()
-                                            .iter()
-                                            .map(|s| s.restore(model.camera))
-                                            .collect::<Result<Vec<_>>>()
-                                            .and_then(|poses| {
+                                        FrozenView::batch(&mut model._document, pose).and_then(
+                                            |views| {
                                                 self.photography.batch(
                                                     &view.session,
                                                     dims,
                                                     settings,
                                                     path,
-                                                    &poses,
+                                                    views,
                                                 )
-                                            })
+                                            },
+                                        )
                                     } else {
                                         self.photography.start(
                                             &view.session,
-                                            pose,
+                                            FrozenView::current(&model._document.world, pose),
                                             dims,
                                             settings,
                                             path.with_extension(ext),

@@ -13,7 +13,10 @@ use threert_render::{
     world::{Kind, Settings, World},
 };
 
+mod clips;
+
 const CAMERA: u32 = 1;
+const WHOLE_ASSET: u32 = 2;
 /// 灯具只保存渲染身份。位置和方向始终使用与几何相同的 Node。
 #[derive(bevy_ecs::component::Component)]
 pub struct RigLight {
@@ -184,6 +187,7 @@ impl crate::transforms::Transforms {
 pub struct Trace {
     lights: Vec<(u32, Distribution)>,
     bindings: Option<crate::native::InstanceBindings>,
+    camera_clips: Option<crate::clipping::Visibility>,
     pub(crate) surface_overrides: std::collections::HashMap<usize, rayweft_material_api::Settings>,
     pub core: LiveCore,
     pub world: World,
@@ -453,7 +457,7 @@ fn studio(
     } else {
         // 保留 glTF 原生 PBR 输入，让上游处理纹理、UV 和实例化。
         world.set_object(
-            2,
+            WHOLE_ASSET,
             "Asset".into(),
             None,
             Kind::Model {
@@ -589,6 +593,7 @@ impl Trace {
         Ok(Self {
             lights,
             bindings: native.map(|s| s.bindings.clone()),
+            camera_clips: None,
             surface_overrides: native.map(|s| s.surfaces.clone()).unwrap_or_default(),
             core,
             world,
@@ -628,6 +633,7 @@ impl Trace {
         self.world = world;
         self.lights = lights;
         self.bindings = native.map(|s| s.bindings.clone());
+        self.camera_clips = None;
         self.surface_overrides = native.map(|s| s.surfaces.clone()).unwrap_or_default();
         self.pose = (camera.eye(), camera.rotation());
         self.update(camera, size)

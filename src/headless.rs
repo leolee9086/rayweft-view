@@ -1,7 +1,7 @@
 //! 离屏任务宿主。模型和写入根目录由启动者指定，不让 MCP 客户端任意选择文件系统路径。
 //! 默认输出与视口共用成片会话；显式路径统计只产生诊断数据，不输出视觉成片。
 use crate::render_session::{
-    DisplayState, Paging, RenderSession, Request as RenderRequest, pilot_size,
+    DisplayState, FrozenView, Paging, RenderSession, Request as RenderRequest, pilot_size,
 };
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, PreparedPlugin};
@@ -366,6 +366,8 @@ impl Host {
         drop(raster);
         clock.mark("extract");
         let camera = r.camera(document.views(), min, max)?;
+        let view = FrozenView::selected(&mut document, camera, r.view.shot)?;
+        let clip_count = view.clip_count();
         let mut native = document.native_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
         let size = if r.sample_stats {
@@ -414,6 +416,8 @@ impl Host {
             light,
         )?;
         rayweft_view::materials::bind_imported(&mut document.world, &mut trace)?;
+        // 包括诊断样本、分块和先导在内，均在第一次发射射线前绑定同一份快照。
+        view.sync(&mut trace)?;
         let core = &mut trace.core;
         if r.sample_stats {
             core.enable_static_contact_probe();
@@ -550,6 +554,7 @@ impl Host {
             }
             let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":cap,"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             r.view.record(camera, &mut record);
+            record["camera_clip_count"] = json!(clip_count);
             if let Some(rig) = &self.rig {
                 record["light_rig"] = light_record(rig, r.uniform_sky);
             }
@@ -575,7 +580,7 @@ impl Host {
             if let Some(provider) = provider {
                 pass = Some(prepare_pass(provider, &core.g, size, stop)?);
             }
-            let plan = session.plan(core, camera, size, provider.map(|p| p.label))?;
+            let plan = session.plan(core, view, size, provider.map(|p| p.label))?;
             if !r.display_only {
                 plan.require_linear()?;
             }
@@ -680,6 +685,7 @@ impl Host {
         }
         let mut record = json!({"name":r.name,"path":destination,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats {Some("native-path-mean-before-reconstruction")} else if r.display_only {None} else {Some("live-reconstructed-before-exposure")},"signals":r.signals});
         r.view.record(camera, &mut record);
+        record["camera_clip_count"] = json!(clip_count);
         record["product"] = json!(if r.sample_stats {
             "raw-path-statistics"
         } else {

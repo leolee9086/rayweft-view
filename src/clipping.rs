@@ -4,6 +4,9 @@ use bevy_ecs::prelude::{Entity, Resource};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use std::{collections::HashSet, sync::Arc};
 
+mod table;
+pub(crate) use table::{Rows, Table};
+
 /// 缺省面在内部用无穷表示；外部输入仍要求每个启用面有限。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipVolume {
@@ -168,7 +171,18 @@ impl Visibility {
     }
 }
 
+impl PartialEq for Visibility {
+    fn eq(&self, other: &Self) -> bool {
+        // 静帧只比较共享指针；重新求值的等价机位也不应清空累积。
+        self.same_snapshot(other) || self.0 == other.0
+    }
+}
+
 impl Visibility {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

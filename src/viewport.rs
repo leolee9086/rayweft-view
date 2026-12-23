@@ -1,5 +1,5 @@
 use crate::present::Presenter;
-use crate::render_session::PageProgress;
+use crate::render_session::{FrozenView, PageProgress};
 use anyhow::{Context, Result, bail};
 use rayweft_view::trace::Trace;
 use rayweft_view::{
@@ -81,7 +81,7 @@ pub struct Viewport {
     pub detached: Option<Box<Trace>>,
     dirty: std::collections::HashSet<bevy_ecs::entity::Entity>,
     pub enabled: bool,
-    last_camera: Option<Orbit>,
+    last_view: Option<FrozenView>,
     // 批次切换或最小化期间封版，恢复显示时仍应先画出这份结果。
     sealed_for_display: Option<u64>,
     last_progress: Option<Instant>,
@@ -179,7 +179,7 @@ impl Viewport {
             queue: gpu.queue.clone(),
             instance: gpu.instance.clone(),
             enabled: gpu.hwrt,
-            last_camera: None,
+            last_view: None,
             sealed_for_display: None,
             last_progress: None,
             samples: 0,
@@ -703,12 +703,9 @@ impl Viewport {
             .sync(document, trees, world, roots, &self.meshes);
     }
     // 只在呈现目标合成，面板与手柄还会覆盖在笔触上。摄影输出可能使用另外的相机。
-    fn selection_scene(&self, camera: Orbit) -> Option<outline::Style> {
+    fn selection_scene(&self) -> Option<outline::Style> {
         let style = self.panel.as_ref()?.tools.selection;
         if self.shot.is_some() || self.session.held() || !self.outline.active(style) {
-            return None;
-        }
-        if self.enabled && self.trace.is_some() && self.last_camera != Some(camera) {
             return None;
         }
         Some(style)
@@ -762,8 +759,16 @@ impl Viewport {
         let color = target.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if self.trace.is_some() && self.enabled {
+            let result = self.session.latest()?;
+            // 摄影任务和封版总是显示自己的取景。交互截图不能把新轮廓叠在上一帧。
+            anyhow::ensure!(
+                self.shot.is_some()
+                    || self.session.held()
+                    || result.matches_view(&FrozenView::current(world, *camera)),
+                "取景或裁剪已更改，等待对应的光追帧后再截图"
+            );
             self.presenter
-                .draw(&self.device, &mut encoder, self.session.latest()?, &color);
+                .draw(&self.device, &mut encoder, result, &color);
         } else {
             self.preview.update_camera(
                 &self.queue,
@@ -773,7 +778,7 @@ impl Viewport {
                 .draw_all(&mut encoder, &color, &self.depth, &self.meshes);
         }
         if material_inspector.is_some()
-            && let Some(style) = self.selection_scene(*camera)
+            && let Some(style) = self.selection_scene()
         {
             self.paint_selection(&mut encoder, &color, *camera, style);
         }
@@ -938,14 +943,15 @@ impl Viewport {
     }
 
     pub fn advance_shot(&mut self, document: u64) {
-        let camera = self
+        let view = self
             .shot
             .as_ref()
             .expect("已就绪的出图任务")
             .request
             .plan
-            .camera;
-        if let Err(err) = self.render_next(document, camera) {
+            .view
+            .clone();
+        if let Err(err) = self.render_next(document, &view) {
             self.render_failed(&err);
         }
     }
@@ -961,7 +967,8 @@ impl Viewport {
         self.window.request_redraw();
     }
 
-    fn render_next(&mut self, document: u64, pose: Orbit) -> Result<()> {
+    fn render_next(&mut self, document: u64, view: &FrozenView) -> Result<()> {
+        let pose = view.camera;
         let trace = self.trace.as_mut().context("未准备场景")?;
         let dim = self
             .shot
@@ -981,6 +988,7 @@ impl Viewport {
             }
             trace.update(pose, dim)?;
         }
+        view.sync(trace)?;
         if let Some(pass) = self.enhancement.as_mut() {
             pass.prepare(&self.pipelines, dim)?;
         }
@@ -1047,7 +1055,9 @@ impl Viewport {
                 .as_ref()
                 .filter(|_| state == DisplayState::Ready)
                 .and_then(|_| self.provider.as_ref().map(|p| p.label));
-            let plan = self.session.plan(&trace.core, pose, dim, provider)?;
+            let plan = self
+                .session
+                .plan(&trace.core, view.clone(), dim, provider)?;
             let request = crate::render_session::Request::interactive(plan);
             self.session
                 .advance(&mut trace.core, &request, 0, state, active)?;
@@ -1079,19 +1089,17 @@ impl Viewport {
             return Ok(false);
         }
         let color = frame.texture.create_view(&Default::default());
-        let moved = self.last_camera != Some(*camera);
+        let view = FrozenView::current(world, *camera);
+        let moved = self.last_view.as_ref() != Some(&view);
         let sealed = self.sealed_for_display.is_some_and(|version| {
             self.session
                 .latest()
                 .is_ok_and(|r| r.stamp.version == version)
         });
-        if moved {
-            self.last_camera = Some(*camera);
-            if self.shot.is_none() && !sealed {
-                self.samples = 0;
-            }
+        if moved && self.shot.is_none() && !sealed {
+            self.samples = 0;
         }
-        let selection = self.selection_scene(*camera);
+        let selection = self.selection_scene();
         let mut waiting_for_result = false;
         let requested = self.shot.as_ref().map(|job| job.request.id);
         if self.enabled && self.trace.is_some() {
@@ -1099,7 +1107,7 @@ impl Viewport {
             if self.shot.is_none()
                 && !sealed
                 && (moved || !self.settled())
-                && let Err(err) = self.render_next(document, *camera)
+                && let Err(err) = self.render_next(document, &view)
             {
                 if self.enhancement.is_none() {
                     return Err(err);
@@ -1186,6 +1194,10 @@ impl Viewport {
                 inspector && self.trace.is_some(),
                 Some((&mut self.overlay, activity)),
             );
+        }
+        // 只记录活动视口的取景，不能用批次中的最后一个书签覆盖活动相机。
+        if self.shot.is_none() && !sealed {
+            self.last_view = Some(view);
         }
         self.window.pre_present_notify();
         self.queue.present(frame);

@@ -337,7 +337,7 @@ fn photo_view(
 ) -> Option<(rayweft_view::camera::Orbit, [u32; 2])> {
     if let Some(task) = shot {
         let plan = &task.request.plan;
-        return Some((plan.camera, plan.size));
+        return Some((plan.view.camera, plan.size));
     }
     (size.width > 0 && size.height > 0).then_some((camera, [size.width, size.height]))
 }

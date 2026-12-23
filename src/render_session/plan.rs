@@ -1,6 +1,7 @@
 //! 计划只描述图像，不含目的地、格式、刷新频率和预算。
 use anyhow::{Result, ensure};
-use rayweft_view::camera::Orbit;
+use bevy_ecs::world::{World, WorldId};
+use rayweft_view::{camera::Orbit, clipping::Visibility, scene::Document};
 use serde::Serialize;
 use threert_render::live::LiveCore;
 
@@ -69,27 +70,73 @@ impl Profile {
     }
 }
 
+/// 姿态和可见性一起冻结。实体号只在所属文档有效，不把文档借用带入任务。
+#[derive(Clone, PartialEq)]
+pub(crate) struct FrozenView {
+    pub camera: Orbit,
+    pub world: WorldId,
+    pub clips: Option<Visibility>,
+}
+
+impl FrozenView {
+    pub fn current(world: &World, camera: Orbit) -> Self {
+        Self {
+            camera,
+            world: world.id(),
+            clips: world
+                .get_resource::<Visibility>()
+                .filter(|v| !v.is_empty())
+                .cloned(),
+        }
+    }
+
+    pub fn selected(document: &mut Document, camera: Orbit, shot: Option<usize>) -> Result<Self> {
+        Ok(Self {
+            camera,
+            world: document.world.id(),
+            clips: document.shot_visibility(shot)?.filter(|v| !v.is_empty()),
+        })
+    }
+
+    pub fn batch(document: &mut Document, base: Orbit) -> Result<Vec<Self>> {
+        (1..=document.views().shots().len())
+            .map(|i| {
+                let camera = document.views().shot(i)?.restore(base)?;
+                Self::selected(document, camera, Some(i))
+            })
+            .collect()
+    }
+
+    pub fn clip_count(&self) -> usize {
+        self.clips.as_ref().map_or(0, Visibility::len)
+    }
+
+    pub fn sync(&self, trace: &mut rayweft_view::trace::Trace) -> Result<()> {
+        trace.sync_camera_clips(self.world, self.clips.as_ref())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RenderPlan {
     pub(super) scene: u64,
-    pub camera: Orbit,
+    pub view: FrozenView,
     pub size: [u32; 2],
     pub(super) profile: Profile,
 }
 
 impl RenderPlan {
-    pub(super) fn new(scene: u64, camera: Orbit, size: [u32; 2], profile: Profile) -> Self {
+    pub(super) fn new(scene: u64, view: FrozenView, size: [u32; 2], profile: Profile) -> Self {
         Self {
             scene,
-            camera,
+            view,
             size,
             profile,
         }
     }
 
-    pub fn retarget(&self, camera: Orbit, size: [u32; 2]) -> Self {
+    pub fn retarget(&self, view: FrozenView, size: [u32; 2]) -> Self {
         Self {
-            camera,
+            view,
             size,
             ..self.clone()
         }
@@ -118,7 +165,9 @@ impl RenderPlan {
             Some("extent")
         } else if self.profile != next.profile {
             Some("profile")
-        } else if self.camera != next.camera {
+        } else if self.view.world != next.view.world || self.view.clips != next.view.clips {
+            Some("clips")
+        } else if self.view.camera != next.view.camera {
             Some("camera")
         } else {
             None
@@ -126,11 +175,13 @@ impl RenderPlan {
     }
 
     pub(super) fn describe(&self) -> serde_json::Value {
+        let camera = self.view.camera;
         serde_json::json!({
+            "camera_clip_count":self.view.clip_count(),
             "scene": self.scene, "size": self.size, "profile":self.profile,
-            "eye":self.camera.eye().to_array(), "rotation":self.camera.rotation().to_array(),
-            "vertical_fov":self.camera.vertical_fov(), "orbit_distance":self.camera.distance(),
-            "near_clip":self.camera.near_clip(),
+            "eye":camera.eye().to_array(), "rotation":camera.rotation().to_array(),
+            "vertical_fov":camera.vertical_fov(), "orbit_distance":camera.distance(),
+            "near_clip":camera.near_clip(),
         })
     }
 }

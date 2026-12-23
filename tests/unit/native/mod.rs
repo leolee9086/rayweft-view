@@ -374,6 +374,7 @@ fn lamp_regions(rgb: &[f32]) -> [f32; 2] {
 }
 
 mod animated_emission;
+mod camera_clips;
 
 #[test]
 #[ignore = "需要硬件光追"]

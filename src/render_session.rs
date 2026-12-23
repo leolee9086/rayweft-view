@@ -12,9 +12,8 @@ pub(crate) use replay::replay_display;
 use anyhow::{Context, Result, ensure};
 use pixels::Pixels;
 use plan::Profile;
-pub(crate) use plan::RenderPlan;
+pub(crate) use plan::{FrozenView, RenderPlan};
 use rayweft_render_device_api::{FramePass, Sources};
-use rayweft_view::camera::Orbit;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -118,6 +117,9 @@ impl RenderResult {
         }
         Ok(())
     }
+    pub fn matches_view(&self, view: &FrozenView) -> bool {
+        &self.plan.view == view
+    }
     pub fn size(&self) -> [u32; 2] {
         self.plan.size
     }
@@ -176,14 +178,14 @@ impl RenderSession {
     pub fn plan(
         &self,
         core: &LiveCore,
-        pose: Orbit,
+        view: FrozenView,
         size: [u32; 2],
         provider: Option<&'static str>,
     ) -> Result<RenderPlan> {
         let profile = Profile::capture(core, provider)?;
-        Ok(RenderPlan::new(self.scene, pose, size, profile))
+        Ok(RenderPlan::new(self.scene, view, size, profile))
     }
-    pub fn output_plan(&self, size: [u32; 2], exr: bool) -> Result<RenderPlan> {
+    pub fn output_plan(&self, view: FrozenView, size: [u32; 2], exr: bool) -> Result<RenderPlan> {
         let current = self.latest()?;
         current.ensure_ready()?;
         if exr {
@@ -201,7 +203,7 @@ impl RenderSession {
             );
             current.plan.require_linear()?;
         }
-        Ok(current.plan.retarget(current.plan.camera, size))
+        Ok(current.plan.retarget(view, size))
     }
 
     fn storage(&mut self, d: &w::Device, plan: &RenderPlan) -> Arc<Pixels> {
@@ -260,7 +262,7 @@ impl RenderSession {
         let mut transition = previous.map_or(self.invalidated.or(Some("initial")), |r| {
             r.plan.transition(plan)
         });
-        if matches!(transition, Some("profile" | "scene" | "extent"))
+        if matches!(transition, Some("profile" | "scene" | "extent" | "clips"))
             || (transition == Some("camera") && step != 0)
         {
             // 平滑漫游可利用运动重投影；离散跳到其它机位不借用旧相机历史。

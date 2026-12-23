@@ -1,6 +1,6 @@
 //! 摄像出图：只调度额外的采样工作并分发已发布的成片。
 mod writer;
-use crate::render_session::{RenderResult, RenderSession, Request, Stamp};
+use crate::render_session::{FrozenView, RenderResult, RenderSession, Request, Stamp};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
 use rayweft_view::{
@@ -405,7 +405,7 @@ pub struct Shot {
     pub request: Request,
     pub done: u32,
     index: usize,
-    pending: std::collections::VecDeque<(Orbit, PathBuf)>,
+    pending: std::collections::VecDeque<(FrozenView, PathBuf)>,
     settings: Settings,
     path: PathBuf,
 }
@@ -417,17 +417,17 @@ impl Photography {
         size: [u32; 2],
         settings: Settings,
         dir: PathBuf,
-        poses: &[Orbit],
+        views: Vec<FrozenView>,
     ) -> Result<Shot> {
         let ext = if settings.exr { "exr" } else { "png" };
         let mut jobs = std::collections::VecDeque::new();
-        for (i, camera) in poses.iter().enumerate() {
+        for (i, view) in views.into_iter().enumerate() {
             let path = dir.join(format!("view-{:03}.{ext}", i + 1));
             ensure!(!path.try_exists()?, "{} 已存在，换一个目录", path.display());
-            jobs.push_back((*camera, path));
+            jobs.push_back((view, path));
         }
-        let (camera, path) = jobs.pop_front().context("没有机位")?;
-        let mut shot = self.start(session, camera, size, settings, path)?;
+        let (view, path) = jobs.pop_front().context("没有机位")?;
+        let mut shot = self.start(session, view, size, settings, path)?;
         shot.pending = jobs;
         Ok(shot)
     }
@@ -435,7 +435,7 @@ impl Photography {
     pub fn start(
         &self,
         session: &RenderSession,
-        camera: Orbit,
+        view: FrozenView,
         size: [u32; 2],
         settings: Settings,
         path: PathBuf,
@@ -446,9 +446,7 @@ impl Photography {
             "采样帧数或时间超出范围"
         );
         let size = settings.resolution.unwrap_or(size);
-        let plan = session
-            .output_plan(size, settings.exr)?
-            .retarget(camera, size);
+        let plan = session.output_plan(view, size, settings.exr)?;
         let limit = if settings.timed {
             1 << 24
         } else {
@@ -517,12 +515,12 @@ impl Shot {
         }
     }
     pub fn advance(&mut self) -> bool {
-        let Some((pose, path)) = self.pending.pop_front() else {
+        let Some((view, path)) = self.pending.pop_front() else {
             return false;
         };
         // 批次创建时已确保所有相机共用目标目录和预算。
         self.request = Request::new(
-            self.request.plan.retarget(pose, self.request.plan.size),
+            self.request.plan.retarget(view, self.request.plan.size),
             self.request.mode(),
             path.parent().expect("批次目标目录"),
         );
@@ -537,3 +535,7 @@ impl Shot {
 #[cfg(test)]
 #[path = "../tests/unit/photography.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/photography_clips.rs"]
+mod clip_tests;

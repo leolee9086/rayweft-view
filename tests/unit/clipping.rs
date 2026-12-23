@@ -107,3 +107,57 @@ fn local_plane_matches_camera_fast_path_and_legacy_serialization() -> Result<()>
     assert_eq!(frame.restore(cam.with_near_clip(8.)?)?.clip(), shape);
     Ok(())
 }
+
+#[test]
+fn visibility_table_follows_entities_across_dense_and_sparse_slots() -> Result<()> {
+    let mut world = bevy_ecs::world::World::new();
+    let a = world.spawn_empty().id();
+    let b = world.spawn_empty().id();
+    let filter = Filter {
+        include: Some([a, b].into()),
+        exclude: [b].into(),
+    };
+    let frame = |x| -> Result<Visibility> {
+        Ok(Visibility::new(vec![
+            Placed::new(ClipVolume::behind(1.), Mat4::IDENTITY, Filter::default())?,
+            Placed::new(
+                ClipVolume::behind(2.),
+                Mat4::from_translation(Vec3::X * x),
+                filter.clone(),
+            )?,
+        ]))
+    };
+    let source = frame(0.)?;
+    let raster = Table::build(&source, 2, [(a, 0), (b, 1)], 256)?;
+    let sparse = Table::build(&source, 12, [(b, 3), (a, 9)], 256)?;
+    assert_eq!(sparse.at(9).count(), 2);
+    assert_eq!(sparse.at(3).count(), 1);
+    assert_eq!(sparse.at(7).count(), 0);
+    assert!(raster.at(0).eq(sparse.at(9)));
+    assert!(raster.at(1).eq(sparse.at(3)));
+    let moved = frame(3.)?;
+    assert!(source.same_filters(&moved));
+    let next = Table::build(&moved, 12, [(b, 3), (a, 9)], 256)?;
+    assert_eq!(sparse.spans, next.spans);
+    assert_eq!(sparse.refs, next.refs);
+    assert!(sparse.at(9).ne(next.at(9)));
+    assert!(sparse.at(3).eq(next.at(3)));
+    assert!(Table::build(&source, 9, [(a, 9)], 256).is_err());
+    assert!(Table::build(&source, 12, [(a, 9)], 191).is_err());
+    Ok(())
+}
+
+#[test]
+fn visibility_table_shared_does_not_expand_or_visit_slots() -> Result<()> {
+    let source = Visibility::new(vec![Placed::new(
+        ClipVolume::behind(2.),
+        Mat4::IDENTITY,
+        Filter::default(),
+    )?]);
+    let slots = std::iter::from_fn(|| panic!("全场框不应读取实例"));
+    let table = Table::build(&source, 100_000, slots, 96)?;
+    assert_eq!(table.data().map(<[u8]>::len), [8, 4, 96]);
+    assert!(table.at(99_999).eq(table.at(0)));
+    assert_eq!(table.at(99_999).count(), 1);
+    Ok(())
+}

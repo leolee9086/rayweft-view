@@ -1,80 +1,15 @@
 //! 每批实例只维护一份可见性表。选区和材质不参与生成，也不改变实例编号。
 use super::{Mesh, Preview};
-use crate::clipping::Visibility;
-use anyhow::{Result, ensure};
+use crate::clipping::{Rows, Table, Visibility};
+use anyhow::Result;
 use bevy_ecs::entity::Entity;
 use wgpu::{self as w, util::DeviceExt};
-
-type Rows = [[f32; 4]; 6];
 
 /// 所有实例共用同一组框时，不展开一份十万项的变化清单。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Affected {
     All,
     Instance(Entity),
-}
-
-#[derive(Default)]
-struct Table {
-    spans: Vec<[u32; 2]>,
-    refs: Vec<u32>,
-    rows: Vec<Rows>,
-}
-
-impl Table {
-    fn build(mesh: &Mesh, snapshot: &Visibility, limit: usize) -> Result<Self> {
-        let boxes = snapshot.boxes();
-        let shared = boxes.iter().all(|b| b.unrestricted());
-        let n = if shared { 1 } else { mesh.slots.len() };
-        ensure!(
-            n <= limit / 8 && boxes.len() <= limit / size_of::<Rows>(),
-            "裁剪数据超出显卡单缓冲上限"
-        );
-        let mut table = Self {
-            spans: vec![[0, 0]; n],
-            refs: Vec::new(),
-            rows: boxes.iter().map(|b| b.rows()).collect(),
-        };
-        if shared {
-            table.refs.extend(0..boxes.len() as u32);
-            table.spans[0][1] = boxes.len() as u32;
-            return Ok(table);
-        }
-        // 槽按上传次序索引；不按批次或选区重新编号，任意实例段共用同一表。
-        for (&id, &(slot, _)) in &mesh.slots {
-            let start = table.refs.len() as u32;
-            for (i, b) in boxes.iter().enumerate() {
-                if b.applies(id) {
-                    ensure!(
-                        table.refs.len() < limit / 4,
-                        "实例裁剪引用超出显卡单缓冲上限"
-                    );
-                    table.refs.push(i as u32);
-                }
-            }
-            table.spans[slot] = [start, table.refs.len() as u32];
-        }
-        Ok(table)
-    }
-
-    fn at(&self, slot: usize) -> impl Iterator<Item = &Rows> {
-        let [a, b] = self
-            .spans
-            .get(slot.min(self.spans.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or_default();
-        self.refs[a as usize..b as usize]
-            .iter()
-            .map(|&i| &self.rows[i as usize])
-    }
-
-    fn data(&self) -> [&[u8]; 3] {
-        [
-            bytemuck::cast_slice(&self.spans),
-            bytemuck::cast_slice(&self.refs),
-            bytemuck::cast_slice(&self.rows),
-        ]
-    }
 }
 
 pub(super) struct Binding {
@@ -132,14 +67,7 @@ impl Mesh {
         match (self.visibility.snapshot.as_ref(), snapshot) {
             (None, None) => return Ok(()),
             (Some(old), Some(new)) if old.same_snapshot(new) => return Ok(()),
-            (Some(old), Some(new))
-                if old.boxes().len() == new.boxes().len()
-                    && old
-                        .boxes()
-                        .iter()
-                        .zip(new.boxes())
-                        .all(|(a, b)| a.same_filter(b)) =>
-            {
+            (Some(old), Some(new)) if old.same_filters(new) => {
                 // 只移动框：沿用全部槽位和引用，按行写入，不为未命中的实例重新筛选。
                 let cache = &mut self.visibility;
                 if let Some(binding) = &cache.binding {
@@ -182,7 +110,12 @@ impl Mesh {
             .min(limits.max_storage_buffer_binding_size)
             .min(u32::MAX as u64);
         let table = match snapshot {
-            Some(s) => Table::build(self, s, limit as usize)?,
+            Some(s) => Table::build(
+                s,
+                self.slots.len(),
+                self.slots.iter().map(|(&id, &(slot, _))| (id, slot)),
+                limit as usize,
+            )?,
             None => Table::default(),
         };
         let old = &mut self.visibility;
