@@ -141,6 +141,20 @@ impl Mode {
         edit.matrix()
     }
 }
+enum Motion {
+    Pose(Rule),
+    Boundary,
+}
+
+/// 命中属于具体文档的一帧；投影不保留 World 借用。
+#[derive(Clone, Copy)]
+pub struct BoundaryStart {
+    pub world: bevy_ecs::world::WorldId,
+    pub marker: markers::BoxMarker,
+    pub grip: crate::transforms::clips::Grip,
+    pub anchor: [f32; 3],
+}
+
 #[derive(Resource, serde::Serialize)]
 pub struct Gesture {
     pub session: Option<String>,
@@ -150,7 +164,7 @@ pub struct Gesture {
     pub mode: Mode,
     pub pivot: [f32; 3],
     #[serde(skip)]
-    rule: Rule,
+    motion: Motion,
 }
 /// 插件以世界向量声明约束几何；视口投影、拾取和拖动共用同一份描述。
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -314,6 +328,24 @@ impl Gizmos {
         self.begin_with_pivot(w, entities, constraint, remote, pivot, PivotMode::Fixed)
     }
 
+    pub fn begin_boundary(&self, w: &mut World, start: BoundaryStart) -> Result<()> {
+        ensure!(w.id() == start.world, "文档已切换");
+        ensure!(!w.contains_resource::<Gesture>(), "已有拖动会话");
+        let b = start.marker;
+        self.api
+            .begin_boundary(w, b.entity, b.shape, b.transform, start.grip)?;
+        w.insert_resource(Gesture {
+            session: None,
+            entities: vec![b.entity.to_bits().to_string()],
+            constraint: "clip_bounds".into(),
+            offset: [0.; 3],
+            pivot: start.anchor,
+            mode: Mode::Move,
+            motion: Motion::Boundary,
+        });
+        Ok(())
+    }
+
     pub fn begin_with_pivot(
         &self,
         w: &mut World,
@@ -352,7 +384,7 @@ impl Gizmos {
             offset: mode.identity(),
             pivot,
             mode,
-            rule,
+            motion: Motion::Pose(rule),
         });
         Ok(())
     }
@@ -369,15 +401,24 @@ impl Gizmos {
         ensure!(s.session.as_deref() == owner, "拖动会话不匹配");
         let offset = match (finish, d) {
             (Some(false), _) => s.mode.identity(),
-            (_, Some(raw)) => (s.rule)(raw)?,
+            (_, Some(raw)) => match &s.motion {
+                Motion::Pose(rule) => rule(raw)?,
+                Motion::Boundary => raw,
+            },
             _ => s.offset,
         };
         ensure!(offset.iter().all(|x| x.is_finite()), "拖动量必须有限");
-        let delta = s.mode.delta(s.pivot, offset)?;
-        let out = self.api.preview_world(w, delta, sync)?;
-        if let Some(commit) = finish {
-            self.api.finish_world(w, commit)?;
-        }
+        let out = match s.motion {
+            Motion::Pose(_) => {
+                let delta = s.mode.delta(s.pivot, offset)?;
+                let value = self.api.preview_world(w, delta, sync)?;
+                if let Some(commit) = finish {
+                    self.api.finish_world(w, commit)?;
+                }
+                value
+            }
+            Motion::Boundary => self.api.sample_boundary(w, offset, finish, sync)?,
+        };
         if finish.is_some() {
             w.remove_resource::<Gesture>();
         } else {

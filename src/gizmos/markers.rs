@@ -55,8 +55,19 @@ pub struct Wireframe {
     pub width: f32,
 }
 
+/// 插件交出的局部范围，不把辅助线或抓手加入模型几何。
+#[derive(Clone, Copy)]
+pub struct BoxMarker {
+    pub entity: Entity,
+    pub transform: Mat4,
+    pub shape: crate::clipping::ClipVolume,
+    pub selected: bool,
+    pub rgb: [u8; 3],
+}
+
 #[derive(Default)]
 pub struct Markers {
+    pub boxes: Vec<BoxMarker>,
     pub icons: Vec<Icon>,
     pub wires: Vec<Wireframe>,
 }
@@ -86,6 +97,7 @@ impl Gizmos {
     }
 
     pub fn collect_markers(&self, world: &World, view: &MarkerView, out: &mut Markers) {
+        out.boxes.clear();
         out.icons.clear();
         out.wires.clear();
         // 只在装卸时复制注册表，调用插件时不持锁。

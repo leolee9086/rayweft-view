@@ -1,4 +1,5 @@
 //! 三维世界轴和双轴平面。按下后固定投影与约束，鼠标采样始终相对按下点。
+mod boxes;
 mod markers;
 use super::{Action, Editor};
 use crate::input::Gesture;
@@ -265,6 +266,7 @@ pub(super) struct Gizmo {
     cursor: Option<Pos2>,
     frame: Option<Frame>,
     grab: Option<Grab>,
+    resize: Option<boxes::Resize>,
 }
 impl Gizmo {
     fn filter(&mut self) {
@@ -280,22 +282,29 @@ impl Gizmo {
     // 窗口各自重绘，主窗画出新手柄前不能用旧投影发起拖动。
     pub(super) fn invalidate_frame(&mut self) {
         self.frame = None;
+        self.markers.boxes.invalidate();
+    }
+    pub(super) fn box_pivot(&self) -> Option<[f32; 3]> {
+        self.markers.boxes.frame().map(|frame| frame.origin.into())
     }
     pub(super) fn controls(&mut self, ui: &mut egui::Ui, scrubbing: bool) -> bool {
         let old = self.mode;
-        ui.add_enabled_ui(self.grab.is_none() && !scrubbing, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (mode, label) in [
-                    (Mode::Move, "移动"),
-                    (Mode::Rotate, "旋转"),
-                    (Mode::Scale, "缩放"),
-                ] {
-                    if self.all.iter().any(|s| s.shape.mode() == mode) {
-                        ui.selectable_value(&mut self.mode, mode, label);
+        ui.add_enabled_ui(
+            self.grab.is_none() && self.resize.is_none() && !scrubbing,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, label) in [
+                        (Mode::Move, "移动"),
+                        (Mode::Rotate, "旋转"),
+                        (Mode::Scale, "缩放"),
+                    ] {
+                        if self.all.iter().any(|s| s.shape.mode() == mode) {
+                            ui.selectable_value(&mut self.mode, mode, label);
+                        }
                     }
-                }
-            });
-        });
+                });
+            },
+        );
         if self.mode != old {
             self.filter();
         }
@@ -307,7 +316,7 @@ impl Gizmo {
         self.mode != old
     }
     pub(super) fn stop(&mut self) -> bool {
-        self.grab.take().is_some()
+        self.grab.take().is_some() || self.resize.take().is_some()
     }
 }
 impl Editor {
@@ -333,6 +342,14 @@ impl Editor {
         let Some(frame) = self.gizmo.frame else {
             return false;
         };
+        if let Some(world) = self.gizmo.markers.world
+            && let Some(resize) = self.gizmo.markers.boxes.start(p, world)
+        {
+            self.last_offset = Some([0.; 3]);
+            self.pending = Some(Action::StartBoundary(resize.initial));
+            self.gizmo.resize = Some(resize);
+            return true;
+        }
         let Some(h) = frame.layout(&self.gizmo.specs, None, Some(p), None) else {
             return false;
         };
@@ -353,7 +370,7 @@ impl Editor {
         true
     }
     pub fn grabbing(&self) -> bool {
-        self.gizmo.grab.is_some()
+        self.gizmo.grab.is_some() || self.gizmo.resize.is_some()
     }
     pub fn handle_event(
         &mut self,
@@ -369,7 +386,7 @@ impl Editor {
         if matches!(e, E::CursorLeft { .. }) {
             self.gizmo.cursor = None;
         }
-        if self.gizmo.grab.is_some() {
+        if self.grabbing() {
             if matches!(
                 e,
                 E::Focused(false)
@@ -382,7 +399,12 @@ impl Editor {
                 return true;
             }
             if gesture == Gesture::Release {
-                self.gizmo.grab.as_mut().unwrap().released = true;
+                if let Some(resize) = &mut self.gizmo.resize {
+                    resize.released = true;
+                }
+                if let Some(grab) = &mut self.gizmo.grab {
+                    grab.released = true;
+                }
             }
             return matches!(
                 e,
@@ -393,7 +415,7 @@ impl Editor {
             );
         }
         if enabled
-            && self.open
+            && self.viewport_editing()
             && self.pending.is_none()
             && self.drag.is_none()
             && gesture == Gesture::Start
@@ -410,14 +432,48 @@ impl Editor {
         self.gizmo.frame = None;
         let view = view.filter(|(_, [w, h])| *w > 0 && *h > 0);
         let g = ctx.layer_painter(egui::LayerId::background());
-        self.gizmo.markers.paint(&g, view);
-        let Some((cam, size)) = view.filter(|_| self.open) else {
-            if self.gizmo.grab.is_some() {
+        let box_edit = self.current_clip() && !self.targets_group();
+        let held = self
+            .gizmo
+            .resize
+            .as_ref()
+            .map(|a| a.frame)
+            .or_else(|| self.gizmo.grab.as_ref().map(|a| a.frame));
+        self.gizmo
+            .markers
+            .paint(&g, view, box_edit && !self.refresh, held);
+        let Some((cam, size)) = view.filter(|_| self.viewport_editing()) else {
+            if self.grabbing() {
                 self.cancel_drag();
             }
             return;
         };
         let pointer = self.gizmo.cursor;
+        if let Some(a) = &mut self.gizmo.resize {
+            if let Some(p) = pointer {
+                a.sample(p);
+                let [x, y, z] = a.delta;
+                g.text(
+                    p + Vec2::new(12., -15.),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!("Δ {x:.3}  {y:.3}  {z:.3} m"),
+                    egui::FontId::monospace(14.),
+                    C::WHITE,
+                );
+            }
+            self.gizmo.markers.boxes.knobs(&g, pointer);
+            if !matches!(self.pending, Some(Action::StartBoundary(_))) {
+                let (delta, released) = (a.delta, a.released);
+                if released {
+                    self.gizmo.resize = None;
+                }
+                self.sample_drag(delta, released);
+            }
+            if self.pending.is_some() {
+                ctx.request_repaint();
+            }
+            return;
+        }
         if let Some(a) = &mut self.gizmo.grab {
             if let Some(p) = pointer
                 && let Some(value) = a.frame.sample(&a.specs[a.h], a.start, p)
@@ -461,14 +517,22 @@ impl Editor {
         if row.kind == "camera" || self.drag.is_some() || self.refresh {
             return;
         }
-        let frame = Frame::new(
-            cam,
-            size,
-            ctx.pixels_per_point(),
-            self.world_pivot(row).into(),
-        );
+        let frame = if box_edit {
+            let Some(frame) = self.gizmo.markers.boxes.frame() else {
+                return;
+            };
+            frame
+        } else {
+            Frame::new(
+                cam,
+                size,
+                ctx.pixels_per_point(),
+                self.world_pivot(row).into(),
+            )
+        };
         let hot = frame.layout(&self.gizmo.specs, None, pointer, None);
         frame.layout(&self.gizmo.specs, Some(&g), None, hot);
+        self.gizmo.markers.boxes.knobs(&g, pointer);
         self.gizmo.frame = Some(frame);
     }
 }

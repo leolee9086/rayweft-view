@@ -92,6 +92,9 @@ struct Request {
     /// 明确给出的表面参数，不通过名字或 alpha 猜测材质类型。
     #[serde(default)]
     surfaces: Vec<SurfaceBinding>,
+    /// 让机位启用的独立框实际移除网格，影响所有光路；默认只裁相机可见性。
+    #[serde(default)]
+    physical_clips: bool,
     #[serde(flatten)]
     view: crate::camera_options::CameraOptions,
     #[serde(default)]
@@ -366,10 +369,34 @@ impl Host {
         drop(raster);
         clock.mark("extract");
         let camera = r.camera(document.views(), min, max)?;
-        let view = FrozenView::selected(&mut document, camera, r.view.shot)?;
+        let mut view = FrozenView::selected(&mut document, camera, r.view.shot)?;
         let clip_count = view.clip_count();
         let mut native = document.native_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
+        clock.mark("camera_materials");
+        // 只处理机位选中的独立框。镜头近面不挖洞；零框是合法的显式空名单。
+        // 整张成片（包括先导、诊断和分块）只用这一个派生场景，失败时还未取走设备。
+        if r.physical_clips {
+            let stats = if let Some(clips) = &view.clips {
+                let src = native
+                    .as_ref()
+                    .context("该资产没有逐实例网格，不能使用真实裁剪")?;
+                let (derived, stats) = src.physical_slice(&document.world, clips, stop)?;
+                native = Some(derived);
+                stats
+            } else {
+                Default::default()
+            };
+            if stats.open_transmission_instances > 0 {
+                eprintln!(
+                    "真实裁剪：{} 个实例的非薄壁透射面出现开放切口，未生成物理封口；折射结果可能受影响。",
+                    stats.open_transmission_instances
+                );
+            }
+            view.physical = Some(stats);
+            clock.mark("physical_slice");
+        }
+        let physical = view.physical;
         let size = if r.sample_stats {
             r.tile.map_or(full, |t| [t, t])
         } else {
@@ -380,7 +407,6 @@ impl Host {
         } else {
             size
         };
-        clock.mark("camera_materials");
         let previous = self
             .gpu
             .lock()
@@ -555,6 +581,8 @@ impl Host {
             let mut record = json!({"resident":resident,"render_wait_ms":passes[0]["render_wait_ms"],"passes":passes,"size":[r.width,r.height],"tile":t,"tiles":count,"halo":r.halo,"compare_tile":r.compare_tile,"pass_ms":pass_ms,"cache_pilot":r.cache_pilot,"pilot_ms":(trained-ready).as_secs_f64()*1000.,"reverse":r.reverse_tiles,"frames":cap,"uniform_sky":r.uniform_sky,"aperture":r.aperture,"surfaces":r.surfaces,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"seed":threert_render::rng_seed(),"approx":core.g.approx,"setup_ms":ready.as_secs_f64()*1000.,"linear":"native-path-mean-tiled"});
             r.view.record(camera, &mut record);
             record["camera_clip_count"] = json!(clip_count);
+            record["physical_clips"] = json!(r.physical_clips);
+            record["physical_slice"] = json!(physical);
             if let Some(rig) = &self.rig {
                 record["light_rig"] = light_record(rig, r.uniform_sky);
             }
@@ -686,6 +714,8 @@ impl Host {
         let mut record = json!({"name":r.name,"path":destination,"size":size,"render_detail_ms":wait.breakdown(clock.stages["render"]),"aperture":r.aperture,"pilot_frames":pilot_frames,"fast_bounce":core.fast_bounce,"transmission_budget":core.transmission_budget,"sample_interfaces":core.sample_interfaces,"bounce_cap":core.bounces,"uniform_sky":r.uniform_sky,"frames":frames,"surfaces":r.surfaces,"frame_cap":if budget.is_some(){r.frames}else{Some(cap)},"budget_ms":r.budget_ms,"bounds":[min.to_array(),max.to_array()],"resident":resident,"setup_ms":ready.as_secs_f64()*1000.,"pilot_ms":(sampling-started-ready).as_secs_f64()*1000.,"render_wait_ms":clock.stages["render"],"variance":r.sample_stats&&frames>=2,"approx":core.g.approx,"seed":threert_render::rng_seed(),"linear":if r.sample_stats {Some("native-path-mean-before-reconstruction")} else if r.display_only {None} else {Some("live-reconstructed-before-exposure")},"signals":r.signals});
         r.view.record(camera, &mut record);
         record["camera_clip_count"] = json!(clip_count);
+        record["physical_clips"] = json!(r.physical_clips);
+        record["physical_slice"] = json!(physical);
         record["product"] = json!(if r.sample_stats {
             "raw-path-statistics"
         } else {
@@ -782,7 +812,7 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
     bus.register(
         ctx,
         "render_frame",
-        "无窗口固定机位：成片为同版本线性 EXR 与显示 PNG，display_only 仅输出显示；sample_stats 仅导出原始统计。",
+        "无窗口固定机位：成片为同版本线性 EXR 与显示 PNG，display_only 仅输出显示；sample_stats 仅导出原始统计；physical_clips 让独立框影响真实光路。",
         &[Source::Automation],
         move |r: Request| {
             let host = host.clone();
@@ -819,7 +849,7 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
         }
         let val = match key.as_str() {
             "signals" | "sample_stats" | "sample_interfaces" | "reverse_tiles" | "verify_order"
-            | "guides" | "display_only" | "fast_bounce" => json!(true),
+            | "guides" | "display_only" | "fast_bounce" | "physical_clips" => json!(true),
             "no_fast_bounce" => {
                 job["fast_bounce"] = json!(false);
                 continue;

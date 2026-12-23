@@ -26,6 +26,21 @@ pub struct Clip {
 #[derive(Component)]
 struct Mounted(Clip);
 
+mod boundary;
+pub(super) use boundary::BoundaryDrag;
+pub use boundary::Grip;
+
+/// 编辑标记也要显示停用或被当前机位排除的框；停放的实体不属于场景。
+pub fn visit(w: &World, mut visit: impl FnMut(Entity, Mat4, &Clip, bool)) {
+    let Some(mut query) = w.try_query::<(Entity, &Node, &Mounted)>() else {
+        return;
+    };
+    let views = Views::read(w);
+    for (id, node, Mounted(config)) in query.iter(w) {
+        visit(id, node.global, config, views.current_clips().includes(id));
+    }
+}
+
 pub fn clip(w: &World, id: Entity) -> Option<&Clip> {
     w.get::<Node>(id)?;
     Some(&w.get::<Mounted>(id)?.0)

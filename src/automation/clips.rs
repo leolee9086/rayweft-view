@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 use cordis::Context;
 use cordis_commands::{Commands, Output};
 use rayweft_view::transforms::{
-    clip_edit::{Edit, Targets, fit_scene},
+    clip_edit::{Edit, Targets, fit_branch, fit_scene},
     clips::clip,
     operation::Target,
 };
@@ -18,6 +18,8 @@ use std::sync::Arc;
 struct Create {
     document: u64,
     name: String,
+    /// 取尺寸的实体或组合句柄，不修改作用名单。
+    fit_to: Option<String>,
     position: Option<[f32; 3]>,
     config: Option<Edit>,
 }
@@ -45,13 +47,14 @@ pub(super) fn register<D: EntityAccess>(
     let docs = host.clone();
     bus.register(
         ctx, "clip_create",
-        "创建独立裁剪根节点，返回 entity。省略 position 和 config 时包住当前场景。指定任一项则用显式参数，position 世界位置（米），默认原点。config 默认启用、全场、六面关闭。lower/upper 各为局部 XYZ 米数，null 关闭该面。filter.include 缺省或 null 为全部，[] 为空，exclude 优先。",
+        "创建独立裁剪根节点，返回 entity。fit_to 可用模型或组合句柄取范围，不改变过滤；显式位置和边界优先。不指定 fit_to 且省略 position 和 config 时包住当前场景。position 世界位置（米），默认原点。config 默认启用、全场、六面关闭。lower/upper 各为局部 XYZ 米数，null 关闭该面。filter.include 缺省或 null 为全部，[] 为空，exclude 优先。",
         SHARED, move |q: Create| {
             let docs = docs.clone();
             async move {
-                let op = match (q.config, q.position) {
-                    (None, None) => fit_scene(q.name),
-                    (config, position) => config.unwrap_or_default().create(q.name, position.unwrap_or_default()),
+                let op = match (q.fit_to, q.config, q.position) {
+                    (Some(id), config, position) => fit_branch(q.name,Target::Handle(id),config.unwrap_or_default(),position),
+                    (None, None, None) => fit_scene(q.name),
+                    (None, config, position) => config.unwrap_or_default().create(q.name, position.unwrap_or_default()),
                 };
                 docs.submit(q.document, op).await
             }

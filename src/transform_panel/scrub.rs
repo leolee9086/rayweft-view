@@ -102,7 +102,7 @@ impl Editor {
         }
         let mut start = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(if self.marked.is_empty() {
+            ui.label(if !self.targets_group() {
                 "拖动当前"
             } else {
                 "拖动多选"

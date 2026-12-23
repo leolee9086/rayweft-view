@@ -261,13 +261,36 @@ async fn clip_commands_cover_create_get_edit_and_filter_semantics() -> Result<()
 #[tokio::test]
 async fn clip_provider_unload_keeps_history_and_fit_scene_creation() -> Result<(), cordis::BoxError>
 {
-    let (world, _, _) = scene();
+    let (world, near, far) = scene();
     let doc = Document(Arc::new(Mutex::new(world)));
     let ctx = Context::new();
     let bus = Arc::new(Commands::default());
     let mount =
         || PreparedPlugin::from_input(Provider(register::<Document>), (bus.clone(), doc.clone()));
     let provider = ctx.spawn(mount()).await?;
+
+    let by_target = json_result(
+        bus.call(
+            Automation,
+            "clip_create",
+            json!({
+                "document":1, "name":"近板取尺寸，远板受裁", "fit_to":near,
+                "config":{"filter":{"include":[far]}}
+            }),
+        )
+        .await?,
+    );
+    {
+        let world = doc.0.lock().unwrap();
+        let id = Transforms.resolve(&world, by_target["entity"].as_str().unwrap())?;
+        let config = clip(&world, id).unwrap();
+        assert_eq!(world.get::<Node>(id).unwrap().global.w_axis.z, -2.);
+        assert_eq!(
+            config.filter.include.as_ref().unwrap(),
+            &[Transforms.resolve(&world, &far)?].into()
+        );
+        assert!(config.shape.bounds().1[2].unwrap() < 0.1);
+    }
 
     let created = json_result(
         bus.call(

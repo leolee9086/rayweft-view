@@ -1,4 +1,5 @@
 //! 检查器只保留当前实体的属性快照与编辑草稿。
+pub(crate) mod clip_markers;
 mod clips;
 mod gizmo;
 pub(crate) mod lamp_markers;
@@ -48,6 +49,7 @@ pub use modifiers::Edit as ModifierEdit;
 use rayweft_view::trace::TransformRow;
 use rayweft_view::transforms::PivotMode;
 pub enum Action {
+    StartBoundary(rayweft_view::gizmos::BoundaryStart),
     StartDrag(Vec<String>, String, Option<[f32; 3]>, PivotMode),
     RemoteStart(Vec<String>, String, Option<[f32; 3]>, PivotMode),
     RemoteSample(String, Option<[f32; 3]>, Option<bool>),
@@ -98,15 +100,48 @@ pub struct Editor {
     scale: [f32; 3],
 }
 impl Editor {
-    /// 与开始拖动时的实际作用对象一致：有世界多选集时，当前属性行仅用于浏览。
+    fn current_clip(&self) -> bool {
+        self.row.as_ref().is_some_and(|row| row.kind == "clip")
+    }
+
+    pub fn viewport_editing(&self) -> bool {
+        self.open || self.current_clip()
+    }
+
+    pub fn showing_entity(&self, selected: Option<bevy_ecs::entity::Entity>) -> bool {
+        self.row
+            .as_ref()
+            .and_then(|row| row.entity.parse::<u64>().ok())
+            == selected.map(|id| id.to_bits())
+    }
+
+    pub fn clear_closed_clip(&mut self) {
+        if self.current_clip() {
+            self.load(None);
+        }
+    }
+
+    // 框属性里的多选通常是待包含或排除的家具。只有把框本身也加入多选，
+    // 才把通用手柄交给整个选集，不能让移动裁剪面误搬走家具。
+    fn targets_group(&self) -> bool {
+        !self.marked.is_empty()
+            && self
+                .row
+                .as_ref()
+                .is_none_or(|r| r.kind != "clip" || self.marked.contains(&r.entity))
+    }
+
+    /// 描边跟随通用手柄的作用对象。
     pub(crate) fn outline_roots(
         &self,
         active: Option<bevy_ecs::entity::Entity>,
     ) -> impl Iterator<Item = bevy_ecs::entity::Entity> + '_ {
-        let single = active.filter(|_| self.marked.is_empty());
+        let group = self.targets_group();
+        let single = active.filter(|_| !group);
         single.into_iter().chain(
             self.marked
                 .iter()
+                .filter(move |_| group)
                 .filter_map(|key| bevy_ecs::entity::Entity::try_from_bits(key.parse().ok()?)),
         )
     }
@@ -216,10 +251,12 @@ impl Editor {
 
     /// 手柄的绘制中心就是数值条和视口共用的世界枢轴。
     fn world_pivot(&self, row: &TransformRow) -> [f32; 3] {
-        if self.marked.is_empty() {
-            row.world_position
-        } else {
+        if self.targets_group() {
             self.pivot
+        } else if row.kind == "clip" {
+            self.gizmo.box_pivot().unwrap_or(row.world_position)
+        } else {
+            row.world_position
         }
     }
 
@@ -228,13 +265,17 @@ impl Editor {
         if self.pending.is_some() || self.drag.is_some() || self.grabbing() {
             return false;
         }
-        let entities = if self.marked.is_empty() {
+        let entities = if !self.targets_group() {
             vec![row.entity.clone()]
         } else {
             self.marked.iter().cloned().collect()
         };
         self.last_offset = None;
-        let mode = self.pivot_mode;
+        let mode = if self.targets_group() {
+            self.pivot_mode
+        } else {
+            PivotMode::Fixed
+        };
         let point = (mode == PivotMode::Fixed).then_some(pivot);
         self.pending = Some(Action::StartDrag(entities, name, point, mode));
         true
@@ -262,7 +303,10 @@ impl Editor {
     pub fn cancel_drag(&mut self) {
         if self.gizmo.stop() || self.drag.take().is_some() {
             self.last_offset = None;
-            self.pending = if matches!(self.pending, Some(Action::StartDrag(..))) {
+            self.pending = if matches!(
+                self.pending,
+                Some(Action::StartDrag(..) | Action::StartBoundary(_))
+            ) {
                 None
             } else {
                 Some(Action::Drag([0.; 3], Some(false)))
@@ -434,6 +478,10 @@ impl Editor {
                     if let Some(clip) = &mut self.clip
                         && row.kind == "clip"
                     {
+                        ui.small("拖圆点移面，拖方点调棱，拖菱形等比调角。Esc 或右键取消。");
+                        if !self.marked.is_empty() && !self.marked.contains(&row.entity) {
+                            ui.small("手柄只操作当前框，多选保留给过滤。将框加入多选可一起变换。");
+                        }
                         clip.show(ui, &row.entity, &self.marked, &mut self.pending);
                     }
                     if let Some(lamp) = &mut self.lamp

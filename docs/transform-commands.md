@@ -4,6 +4,27 @@
 
 窗口 MCP：`viewer_panels {}` 枚举 Cordis 注册的独立工具窗。`{"key":"properties","open":true}` 请求开窗，`false` 关闭。`requested` 是意图，`open` 是事件线程已建窗，`frames` 是本次开窗提交帧数，首次展示需等它大于零。默认键为 `tree` 实体树、`properties` 实体属性、`material` 材质、`photo` 摄像出图、`tools` 查看工具、`browser` 在线天球、`plugins` 导入插件、`environment` 环境、`shortcuts` 快捷键与鼠标。主窗口仍负责视口操纵器和材质吸管。
 
+## 按模型取尺寸
+
+Alpha 115 起，实体树的「按选中建框」与 `clip_create` 的 `fit_to` 共用同一操作。比如用近板的范围建框，却只让远板参与裁剪（把字符串换成当前文档的实体句柄）：
+
+```json
+{"document":1,"name":"近板取尺寸，远板受裁","fit_to":"4294967297","config":{"filter":{"include":["4294967298"]}}}
+```
+
+取尺寸包括指定节点及活动后代的网格。新框不跟随来源，也不自动把来源加进作用名单。使用 `fit_to` 时，显式 `position` 替换世界中心；显式 `config.lower` 或 `config.upper` 分别替换整组局部下界或上界，数组内 `null` 表示关闭对应面。没有可取尺寸的网格时可改用显式位置和边界，不传 `fit_to`。见[主视口拖动、隐藏和停用](clip-volumes.md#视口编辑)。
+
+## Alpha 115：显式选择真实剖切
+
+在同一份模型上做两次无窗口出图，分别用不同任务名：
+
+```text
+rayweft-view.exe --render room.usdz output camera-only --shot 2 --frames 64
+rayweft-view.exe --render room.usdz output physical --shot 2 --frames 64 --physical-clips
+```
+
+前者只改变相机可见性；后者从所有光路移除独立框外的目标几何。仅镜头近面仍然只裁画面。无窗口 MCP `render_frame` 的对应参数是 `physical_clips: true`，省略或 `false` 为相机模式。该选项只属于本次渲染，不写回机位。若书签选了空名单，两个命令都不会切掉几何。 [限制和验收](clip-volumes.md#alpha-115无窗口真实剖切)。
+
 ## Alpha 113：机位引用独立裁剪框
 
 从「摄像出图 → 独立裁剪框」勾选想要的框，或者选「不使用」，然后记住机位。书签保存名单，取回时与镜头姿态一起撤销。勾选停用框可以事先配置，启用后才参与裁剪。重名时用名称后的节点编号区分。
@@ -34,7 +55,7 @@ rayweft-view.exe --render room.usdz output wall-open --width 1920 --height 1080 
 
 六面输入先作为面板草稿存在；点击“应用边界”才提交一次文档操作，“还原草稿”放弃未提交的边界修改。包含/排除名单在按钮点击时复制并排序，提交后再切换实体树多选不会改变已经排队的过滤器；排除目标优先。
 
-MCP 提供 `clip_create`、`clip_get` 和 `clip_edit`。`clip_create` 同时省略 `position` 与 `config` 时使用与实体树相同的 `fit_scene` 自动包围；显式传入任一项时按给出的局部配置和世界位置创建。`clip_get` 返回启用状态、六面和冻结的实例句柄，`clip_edit` 只替换请求中给出的配置部分。命令与窗口共用文档撤销历史，局部目标只在所属 `World` 中解析。
+MCP 提供 `clip_create`、`clip_get` 和 `clip_edit`。未指定 `fit_to` 时，`clip_create` 同时省略 `position` 与 `config` 时使用与实体树相同的 `fit_scene` 自动包围；显式传入任一项时按给出的局部配置和世界位置创建。`clip_get` 返回启用状态、六面和冻结的实例句柄，`clip_edit` 只替换请求中给出的配置部分。命令与窗口共用文档撤销历史，局部目标只在所属 `World` 中解析。
 
 本阶段覆盖独立框的创建、自动包围、属性配置和实例过滤闭环；通用真实光路裁剪、拖动框面、PAT/实体封口和机位引用仍另行验收。
 

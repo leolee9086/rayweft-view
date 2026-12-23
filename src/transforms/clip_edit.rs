@@ -92,14 +92,44 @@ impl Edit {
 /// 仅在点击新建时取当前活动几何的世界包围范围，平面模型也能得到有厚度的框。
 /// 复用拾取的局部盒，实例只需变换中心和半径，不逐顶点扫描重复网格。
 pub fn fit_scene(name: String) -> Operation {
-    Operation::document(FitScene(name))
+    Operation::document(FitScene {
+        name,
+        source: None,
+        edit: Edit::default(),
+        position: None,
+    })
 }
 
-struct FitScene(String);
+/// 仅创建时读取目标及其子孙的尺寸。世界位置、六面与过滤都可独立指定，
+/// 不把来源设为父节点或隐式包含名单。
+pub fn fit_branch(
+    name: String,
+    source: Target,
+    edit: Edit,
+    position: Option<[f32; 3]>,
+) -> Operation {
+    Operation::document(FitScene {
+        name,
+        source: Some(source),
+        edit,
+        position,
+    })
+}
+
+struct FitScene {
+    name: String,
+    source: Option<Target>,
+    edit: Edit,
+    position: Option<[f32; 3]>,
+}
 
 impl Request for FitScene {
-    fn validate(&self, _: &Transforms, _: &World) -> Result<()> {
-        super::tree::name(&self.0).map(drop)
+    fn validate(&self, api: &Transforms, w: &World) -> Result<()> {
+        super::tree::name(&self.name)?;
+        if let Some(target) = &self.source {
+            target.resolve(api, w)?;
+        }
+        Ok(())
     }
 
     fn execute(
@@ -110,34 +140,63 @@ impl Request for FitScene {
     ) -> Result<Outcome> {
         use crate::scene::{Geometry, Node, bounds::Bounds};
         use bevy_ecs::prelude::Mut;
+        let branch = self
+            .source
+            .as_ref()
+            .map(|source| {
+                let id = source.resolve(api, w)?;
+                super::tree::branch_ids(w, id)
+            })
+            .transpose()?;
         w.init_resource::<Bounds>();
         let (min, max) = w.resource_scope(|w, mut cache: Mut<Bounds>| {
             cache.prune();
             let mut min = Vec3::splat(f32::INFINITY);
             let mut max = -min;
-            for (node, geometry) in w.query::<(&Node, &Geometry)>().iter(w) {
+            let mut include = |(node, geometry): (&Node, &Geometry)| {
                 let Some(b) = cache.get(geometry) else {
-                    continue;
+                    return;
                 };
                 let half = (b.max - b.min) * 0.5;
                 let center = node.global.transform_point3(b.min + half);
                 let extent = glam::Mat3::from_mat4(node.global).abs() * half;
                 min = min.min(center - extent);
                 max = max.max(center + extent);
+            };
+            if let Some(ids) = &branch {
+                // 同一份活动拓扑快照里，组合节点只有姿态、没有几何。
+                for &id in ids {
+                    if let Some(mesh) = w.get::<Geometry>(id) {
+                        include((w.get::<Node>(id).context("取尺寸时节点已移除")?, mesh));
+                    }
+                }
+            } else {
+                w.query::<(&Node, &Geometry)>().iter(w).for_each(include);
             }
-            (min, max)
-        });
+            Ok::<_, anyhow::Error>((min, max))
+        })?;
         let size = max - min;
-        anyhow::ensure!(size.is_finite(), "无法取得场景尺寸，请指定裁剪面和位置");
+        anyhow::ensure!(
+            size.is_finite(),
+            "{}没有可取尺寸的网格，请指定裁剪面和位置",
+            if branch.is_some() {
+                "选中的分支"
+            } else {
+                "场景"
+            }
+        );
         // 初始每边留 1% 余量，扁平轴至少留出 1 cm，后续由使用者精确指定。
         let radius = size * 0.5 + Vec3::splat((size.max_element() * 0.01).max(0.01));
         let center = min + size * 0.5;
-        Edit {
-            lower: Some((-radius).to_array().map(Some)),
-            upper: Some(radius.to_array().map(Some)),
-            ..Default::default()
-        }
-        .create(self.0, center.to_array())
+        let mut edit = self.edit;
+        edit.lower
+            .get_or_insert_with(|| (-radius).to_array().map(Some));
+        edit.upper
+            .get_or_insert_with(|| radius.to_array().map(Some));
+        edit.create(
+            self.name,
+            self.position.unwrap_or_else(|| center.to_array()),
+        )
         .execute(api, w, publish)
     }
 }

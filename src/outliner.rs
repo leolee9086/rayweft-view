@@ -230,6 +230,20 @@ impl Outline {
                 self.action = Some(Action::Operation(op));
             }
             if let Some(id) = selected {
+                if (t.nodes[&id].mesh || !t.nodes[&id].children.is_empty())
+                    && ui
+                        .button("按选中建框")
+                        .on_hover_text("取当前节点和子模型的世界范围，过滤对象另选")
+                        .clicked()
+                {
+                    use rayweft_view::transforms::{clip_edit::fit_branch, operation::Target};
+                    self.action = Some(Action::Operation(fit_branch(
+                        draft("裁剪框"),
+                        Target::Handle(handle(id)),
+                        Default::default(),
+                        None,
+                    )));
+                }
                 if ui.button("添加子组").clicked() {
                     self.action = Some(Action::Group(name, Some(handle(id))));
                 }

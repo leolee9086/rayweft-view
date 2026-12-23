@@ -402,6 +402,9 @@ impl Panel {
                                 self.save_model = true;
                                 root.ctx().request_repaint();
                             }
+                            if !self.material.picking && self.photo.progress.is_none() {
+                                self.transform.box_toolbar(ui);
+                            }
                             if ui.button("实体树").clicked() {
                                 self.tree_request = true;
                             }

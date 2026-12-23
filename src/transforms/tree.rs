@@ -12,6 +12,21 @@ use bevy_ecs::{
 use glam::Mat4;
 use std::sync::Arc;
 
+/// 操作按同一份活动拓扑快照遍历整条分支，根本身也计入。
+pub(super) fn branch_ids(w: &mut World, id: Entity) -> Result<Vec<Entity>> {
+    let children = &ChildrenIndex::get(w).children;
+    let mut ids = vec![id];
+    let mut i = 0;
+    let mut seen = std::collections::HashSet::new();
+    while i < ids.len() {
+        let e = ids[i];
+        ensure!(seen.insert(e), "层级存在循环");
+        ids.extend(children.get(&e).into_iter().flatten().copied());
+        i += 1;
+    }
+    Ok(ids)
+}
+
 pub(super) fn name(value: &str) -> Result<Arc<str>> {
     let value = value.trim();
     ensure!(
@@ -145,17 +160,11 @@ impl Transforms {
     ) -> Result<T> {
         idle(w)?;
         let camera = super::active_camera(w);
-        let children = &ChildrenIndex::get(w).children;
-        let mut ids = vec![id];
-        let mut i = 0;
-        let mut seen = std::collections::HashSet::new();
-        while i < ids.len() {
-            let e = ids[i];
-            ensure!(seen.insert(e), "层级存在循环");
-            ensure!(Some(e) != camera, "请先将活动相机移出此分支");
-            ids.extend(children.get(&e).into_iter().flatten().copied());
-            i += 1;
-        }
+        let ids = branch_ids(w, id)?;
+        ensure!(
+            camera.is_none_or(|active| !ids.contains(&active)),
+            "请先将活动相机移出此分支"
+        );
         let ids: Arc<[Entity]> = ids.into();
         let removed: std::collections::HashSet<_> = ids.iter().copied().collect();
         let changes: Arc<[super::clips::Change]> = super::clips::detach_plan(w, &removed).into();

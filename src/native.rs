@@ -1,9 +1,11 @@
 //! 原生资产通路：只有元数据使用 JSON，数值数组一次读入 ECS；不依赖渲染后端。
+mod slice;
 use crate::scene::{Document, Geometry, Node, Primitive};
 use anyhow::{Context, Result, ensure};
 use bevy_ecs::prelude::{Component, Resource, World};
 use glam::Mat4;
 use serde::Deserialize;
+pub use slice::SliceStats;
 use std::{collections::HashMap, sync::Arc};
 #[derive(Deserialize)]
 struct Header {

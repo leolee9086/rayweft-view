@@ -2,6 +2,78 @@ use super::*;
 use crate::{picking::Picking, scene::Primitive};
 use glam::Vec3;
 
+#[test]
+fn clip_boundary_drag_preview_abort_and_history() -> Result<()> {
+    let (mut w, near, far) = setup();
+    let (id, ()) = Transforms.create_clip(&mut w, "近板", Mat4::IDENTITY, only(near), ok)?;
+    let initial = clip(&w, id).unwrap().shape;
+    let grip = Grip::new(initial, [0, 0, 1]).unwrap();
+    assert!(Grip::new(initial, [1, 0, 1]).is_none());
+    assert_eq!(hit(&mut w), Some(far));
+    let start = |w: &mut World| Transforms.begin_boundary(w, id, initial, Mat4::IDENTITY, grip);
+    let step =
+        |w: &mut World, dz, end| Transforms.sample_boundary(w, [0., 0., dz], end, |_, _| Ok(()));
+    start(&mut w)?;
+    step(&mut w, 4., None)?;
+    assert_eq!(hit(&mut w), Some(near));
+    assert!(Transforms.replay_with(&mut w, false, ok).is_err());
+    assert!(Transforms.begin_world(&mut w, &[id]).is_err());
+    assert!(
+        Transforms
+            .sample_boundary(&mut w, [0.; 3], None, |_, _| Err::<(), _>(anyhow::anyhow!(
+                "模拟视口失败"
+            )))
+            .is_err()
+    );
+    assert_eq!(hit(&mut w), Some(near));
+    step(&mut w, 9., Some(false))?;
+    assert_eq!(hit(&mut w), Some(far));
+    assert_eq!(clip(&w, id).unwrap().shape, initial);
+    start(&mut w)?;
+    step(&mut w, 1., None)?;
+    step(&mut w, 4., None)?;
+    step(&mut w, 4., Some(true))?;
+    assert_eq!(clip(&w, id).unwrap().shape.bounds().1[2], Some(-1.));
+    Transforms.replay_with(&mut w, false, ok)?;
+    assert_eq!(clip(&w, id).unwrap().shape, initial);
+    assert_eq!(hit(&mut w), Some(far));
+    // 取消不能截断上次提交的重做分支。
+    start(&mut w)?;
+    step(&mut w, 1., None)?;
+    step(&mut w, 0., Some(false))?;
+    Transforms.replay_with(&mut w, true, ok)?;
+    assert_eq!(hit(&mut w), Some(near));
+    assert_eq!(w.get::<Node>(id).unwrap().global, Mat4::IDENTITY);
+    Ok(())
+}
+
+#[test]
+fn clip_boundary_opposite_side_and_open_faces() -> Result<()> {
+    let shape = ClipVolume::new([Some(-1.); 3], [Some(3.); 3])?;
+    for sides in [[-1, 0, 0], [-1, 1, 0], [-1, 1, -1]] {
+        let grip = Grip::new(shape, sides).unwrap();
+        let (lo, hi) = grip.displaced(shape, [1., 2., -2.])?.bounds();
+        assert_eq!(
+            lo,
+            [
+                Some(0.),
+                Some(-1.),
+                Some(if sides[2] == 0 { -1. } else { -3. })
+            ]
+        );
+        assert_eq!(
+            hi,
+            [
+                Some(3.),
+                Some(if sides[1] == 0 { 3. } else { 5. }),
+                Some(3.)
+            ]
+        );
+        assert!(grip.displaced(shape, [6., 0., 0.])?.bounds().0[0].unwrap() < 3.);
+    }
+    Ok(())
+}
+
 fn setup() -> (World, Entity, Entity) {
     let mut w = World::new();
     let shared = Geometry(
@@ -312,6 +384,49 @@ fn queued_clip_operations_keep_history_and_visibility_atomic() -> Result<()> {
         Targets::snapshot(&clip(&w, id).unwrap().filter).exclude,
         handles(&[far])
     );
+    Ok(())
+}
+
+#[test]
+fn fit_branch_reads_only_current_children_without_binding_filter() -> Result<()> {
+    use crate::transforms::{clip_edit::fit_branch, operation::Target};
+    let (mut w, near, far) = setup();
+    let root = Transforms.group(&mut w, None, "根")?;
+    let child = Transforms.group(&mut w, Some(root), "组合")?;
+    Transforms.reparent(&mut w, near, Some(child))?;
+    let document = w.id();
+    let make = || {
+        fit_branch(
+            "取尺寸".into(),
+            Target::Local(document, root),
+            Default::default(),
+            None,
+        )
+    };
+    let outcome = make().execute(&Transforms, &mut w, &mut |_, _| Ok((0, false)))?;
+    let id = outcome.created.unwrap();
+    let node = w.get::<Node>(id).unwrap();
+    assert!(node.parent.is_none());
+    let original = node.global;
+    assert_eq!(original.w_axis.truncate(), Vec3::new(0., 0., -2.));
+    let config = clip(&w, id).unwrap();
+    assert!(config.filter.include.is_none() && config.filter.exclude.is_empty());
+    assert!(config.shape.bounds().1[2].unwrap() < 0.1);
+    Transforms.reparent(&mut w, far, Some(root))?;
+    let next = make()
+        .execute(&Transforms, &mut w, &mut |_, _| Ok((0, false)))?
+        .created
+        .unwrap();
+    assert_eq!(w.get::<Node>(next).unwrap().global.w_axis.z, -3.);
+    assert_eq!(w.get::<Node>(id).unwrap().global, original);
+    assert!(make().validate(&Transforms, &World::new()).is_err());
+    Transforms.delete_branch(&mut w, root, |_, _| Ok(()))?;
+    assert!(
+        make()
+            .execute(&Transforms, &mut w, &mut |_, _| unreachable!())
+            .is_err()
+    );
+    assert!(clip(&w, id).is_some());
     Ok(())
 }
 

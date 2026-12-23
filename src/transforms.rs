@@ -198,6 +198,7 @@ struct History {
     preview: bool,
     navigation: Option<camera::Gesture>,
     world_drag: Option<WorldDrag>,
+    clip_drag: Option<clips::BoundaryDrag>,
     drag: Option<Drag>,
     undo: Vec<Entry>,
     redo: Vec<Entry>,
@@ -373,7 +374,10 @@ struct WorldDrag {
 }
 impl History {
     fn idle(&self) -> bool {
-        !self.preview && self.drag.is_none() && self.world_drag.is_none()
+        !self.preview
+            && self.drag.is_none()
+            && self.world_drag.is_none()
+            && self.clip_drag.is_none()
     }
 }
 // 只走选项及其祖先。查中心和实际拖动必须用同一组根，不能把已随父级移动的节点再算一次。

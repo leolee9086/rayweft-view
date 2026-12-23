@@ -16,8 +16,9 @@ use rayweft_view::{
 
 #[derive(Default)]
 pub(super) struct Layer {
-    batch: Markers,
-    world: Option<WorldId>,
+    pub(super) batch: Markers,
+    pub(super) boxes: super::boxes::Boxes,
+    pub(super) world: Option<WorldId>,
     painted: Option<(Orbit, [u32; 2], f32)>,
     visible: Vec<Projected>,
 }
@@ -31,7 +32,7 @@ struct Projected {
 impl Editor {
     pub fn sync_markers(&mut self, api: &Gizmos, w: &World, selected: Option<Entity>) {
         let idle = MarkerView::default();
-        let view = if self.open && self.marker_view.editing == selected {
+        let view = if self.viewport_editing() && self.marker_view.editing == selected {
             &self.marker_view
         } else {
             &idle
@@ -63,31 +64,51 @@ impl Editor {
             return None;
         }
         let p = Pos2::from(pixel) / scale;
-        if self.open
-            && self
-                .gizmo
-                .frame
-                .is_some_and(|f| f.layout(&self.gizmo.specs, None, Some(p), None).is_some())
+        if layer.boxes.hits_grip(p)
+            || self.viewport_editing()
+                && self
+                    .gizmo
+                    .frame
+                    .is_some_and(|f| f.layout(&self.gizmo.specs, None, Some(p), None).is_some())
         {
             return None;
         }
-        layer.visible.iter().rev().find_map(|point| {
-            let icon = &layer.batch.icons[point.index];
-            (icon.hit_radius > 0.
-                && point.center.distance_sq(p) <= icon.hit_radius.powi(2)
-                && w.get::<rayweft_view::scene::Node>(icon.entity).is_some()
-                && w.get::<bevy_ecs::entity_disabling::Disabled>(icon.entity)
-                    .is_none())
-            .then_some(icon.entity)
-        })
+        layer
+            .visible
+            .iter()
+            .rev()
+            .find_map(|point| {
+                let icon = &layer.batch.icons[point.index];
+                (icon.hit_radius > 0.
+                    && point.center.distance_sq(p) <= icon.hit_radius.powi(2)
+                    && w.get::<rayweft_view::scene::Node>(icon.entity).is_some()
+                    && w.get::<bevy_ecs::entity_disabling::Disabled>(icon.entity)
+                        .is_none())
+                .then_some(icon.entity)
+            })
+            .or_else(|| {
+                layer.boxes.at(p).filter(|&id| {
+                    w.get::<rayweft_view::scene::Node>(id).is_some()
+                        && w.get::<bevy_ecs::entity_disabling::Disabled>(id).is_none()
+                })
+            })
     }
 }
 
 impl Layer {
-    pub(super) fn paint(&mut self, g: &Painter, view: Option<(Orbit, [u32; 2])>) {
+    pub(super) fn paint(
+        &mut self,
+        g: &Painter,
+        view: Option<(Orbit, [u32; 2])>,
+        edit_boxes: bool,
+        held: Option<Frame>,
+    ) {
         self.painted = None;
         self.visible.clear();
-        let Some((cam, size)) = view else { return };
+        let Some((cam, size)) = view else {
+            self.boxes.invalidate();
+            return;
+        };
         let scale = g.ctx().pixels_per_point();
         let frame = Frame::new(cam, size, scale, Vec3::ZERO);
         for wire in &self.batch.wires {
@@ -102,10 +123,13 @@ impl Layer {
                 });
             }
         }
+        self.boxes
+            .paint(g, frame, &self.batch.boxes, edit_boxes, held);
         for (index, icon) in self.batch.icons.iter().enumerate() {
             let eye = frame.to_eye(icon.anchor);
             if let Some(center) = frame.screen(eye)
                 && g.clip_rect().contains(center)
+                && !self.boxes.over_inset(center)
             {
                 self.visible.push(Projected {
                     index,

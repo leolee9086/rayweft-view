@@ -79,68 +79,76 @@ fn toolbar_creates_a_fitted_clip_operation() -> anyhow::Result<()> {
             .unwrap_or_else(|| panic!("未找到按钮：{expected}"))
     }
 
-    let mut w = World::new();
-    w.spawn((
-        Node {
-            source_index: 0,
-            parent: None,
-            local: Mat4::IDENTITY,
-            global: Mat4::IDENTITY,
-        },
-        Geometry(
-            vec![Primitive {
-                positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
-                indices: vec![0, 1, 2],
-                normals: vec![],
-                uv: vec![],
-                image: None,
-                color: [1.; 4],
-                material: None,
-            }]
-            .into(),
-        ),
-    ));
-    let ctx = egui::Context::default();
-    let mut outline = Outline::default();
-    let mut draw = |events: Vec<Event>| {
-        ctx.run_ui(
-            egui::RawInput {
-                events,
-                ..Default::default()
-            },
-            |ui| {
-                let forest = Trees.get(&mut w);
-                outline.toolbar(ui, forest);
-            },
-        )
-    };
-    let _ = draw(vec![]);
-    let shown = draw(vec![]);
-    let pos = text_center(&shown, "新建裁剪框");
-    for pressed in [true, false] {
-        let _ = draw(vec![
-            Event::PointerMoved(pos),
-            Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            },
-        ]);
+    for label in ["新建裁剪框", "按选中建框"] {
+        let mut w = World::new();
+        let mesh = w
+            .spawn((
+                Node {
+                    source_index: 0,
+                    parent: None,
+                    local: Mat4::IDENTITY,
+                    global: Mat4::IDENTITY,
+                },
+                Geometry(
+                    vec![Primitive {
+                        positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+                        indices: vec![0, 1, 2],
+                        normals: vec![],
+                        uv: vec![],
+                        image: None,
+                        color: [1.; 4],
+                        material: None,
+                    }]
+                    .into(),
+                ),
+            ))
+            .id();
+        let ctx = egui::Context::default();
+        let mut outline = Outline {
+            selected: Some(mesh),
+            ..Default::default()
+        };
+        let mut draw = |events: Vec<Event>| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let forest = Trees.get(&mut w);
+                    outline.toolbar(ui, forest);
+                },
+            )
+        };
+        let _ = draw(vec![]);
+        let shown = draw(vec![]);
+        let pos = text_center(&shown, label);
+        for pressed in [true, false] {
+            let _ = draw(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        let Some(Action::Operation(operation)) = outline.action.take() else {
+            panic!("{label}按钮没有生成文档操作")
+        };
+        let outcome = operation.execute(&Transforms, &mut w, &mut |_, change| {
+            assert!(matches!(change, SceneChange::Inserted(_)));
+            Ok((1, false))
+        })?;
+        let id = outcome.created.expect("按钮操作应返回新框实体");
+        let config = clip(&w, id).expect("新建实体应带裁剪配置");
+        let (lower, upper) = config.shape.bounds();
+        assert!(lower.iter().all(Option::is_some));
+        assert!(upper.iter().all(Option::is_some));
+        assert!(lower.iter().zip(upper.iter()).all(|(lo, hi)| lo < hi));
+        assert!(config.filter.include.is_none());
     }
-    let Some(Action::Operation(operation)) = outline.action.take() else {
-        panic!("新建裁剪框按钮没有生成文档操作")
-    };
-    let outcome = operation.execute(&Transforms, &mut w, &mut |_, change| {
-        assert!(matches!(change, SceneChange::Inserted(_)));
-        Ok((1, false))
-    })?;
-    let id = outcome.created.expect("按钮操作应返回新框实体");
-    let config = clip(&w, id).expect("新建实体应带裁剪配置");
-    let (lower, upper) = config.shape.bounds();
-    assert!(lower.iter().all(Option::is_some));
-    assert!(upper.iter().all(Option::is_some));
-    assert!(lower.iter().zip(upper.iter()).all(|(lo, hi)| lo < hi));
     Ok(())
 }
 

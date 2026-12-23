@@ -716,9 +716,7 @@ pub(super) fn panel_tick(app: &mut App) {
             .transforms
             .navigation(&mut model._document.world, model.camera);
         if let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) {
-            if panel.transform.open {
-                panel.transform.set_handles(app.gizmos.handles());
-            }
+            panel.transform.set_handles(app.gizmos.handles());
             match nav {
                 Ok(true) if panel.transform.open => panel.transform.refresh = true,
                 Err(err) => panel.transform.error = Some(err.to_string()),
@@ -759,7 +757,15 @@ pub(super) fn sync_properties(app: &mut App) {
         panel.transform.deferred_cancel = false;
         panel.transform.pending = Some(Action::Drag([0.; 3], Some(false)));
     }
-    if !panel.transform.open {
+    // 属性窗的生命周期不能决定裁剪框在主视口中是否可操作。
+    let clip_selected = app.active.as_ref().is_some_and(|m| {
+        let w = &m._document.world;
+        app.trees
+            .selected(w)
+            .is_some_and(|id| rayweft_view::transforms::clips::clip(w, id).is_some())
+    });
+    if !panel.transform.open && !clip_selected {
+        panel.transform.clear_closed_clip();
         panel.transform.cancel_drag();
         if panel.transform.pending.is_none() {
             return;
@@ -771,7 +777,7 @@ pub(super) fn sync_properties(app: &mut App) {
     if let Some(action) = panel.transform.pending.take() {
         let dragging = matches!(action, Action::Drag(..));
         let cancelling = matches!(action, Action::Drag(_, Some(false)));
-        let starting = matches!(action, Action::StartDrag(..));
+        let starting = matches!(action, Action::StartDrag(..) | Action::StartBoundary(_));
         let api = app.transforms.clone();
         let result = execute_transform(app, document, &api, action);
         if let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) {
@@ -795,7 +801,9 @@ pub(super) fn sync_properties(app: &mut App) {
     let editor = &mut panel.transform;
     let w = &model._document.world;
     let selected = app.trees.selected(w);
-    let details_changed = editor.open && editor.sync_modifiers(&app.modifiers, w, selected);
+    let details_changed =
+        (editor.open || clip_selected) && editor.sync_modifiers(&app.modifiers, w, selected);
+    editor.refresh |= clip_selected && !editor.showing_entity(selected);
     let reload = std::mem::take(&mut editor.refresh);
     if reload {
         editor.load(selected.and_then(|id| app.transforms.transform_row(w, id)));
@@ -873,7 +881,10 @@ pub(super) fn execute_transform(
     }
     let preview = matches!(
         action,
-        Action::StartDrag(..) | Action::Drag(_, None) | Action::RemoteSample(_, _, None)
+        Action::StartDrag(..)
+            | Action::StartBoundary(_)
+            | Action::Drag(_, None)
+            | Action::RemoteSample(_, _, None)
     );
     let mut created = None;
     let old_revision = app.trees.revision(w);
@@ -915,6 +926,10 @@ pub(super) fn execute_transform(
             return Ok(Output::Json(
                 json!({"document":document,"session":s.session,"constraint":s.constraint,"mode":s.mode,"pivot":s.pivot}),
             ));
+        }
+        Action::StartBoundary(start) => {
+            app.gizmos.begin_boundary(w, start)?;
+            (0, false)
         }
         Action::StartDrag(ids, rule, pivot, mode) => {
             app.gizmos
@@ -1035,7 +1050,7 @@ pub(super) fn execute_transform(
         if refresh_pose {
             panel.transform.invalidate_center();
         }
-        if panel.transform.open {
+        if panel.transform.viewport_editing() {
             panel.transform.refresh |= refresh_pose;
             view.window.request_redraw();
         }
@@ -1191,6 +1206,13 @@ pub(super) async fn install(
     handles.push(
         ctx.spawn(PreparedPlugin::from_input(crate::gizmos::AffineHandles, ()))
             .await?,
+    );
+    handles.push(
+        ctx.spawn(PreparedPlugin::from_input(
+            crate::transform_panel::clip_markers::ClipMarkers,
+            (),
+        ))
+        .await?,
     );
     handles.push(
         ctx.spawn(PreparedPlugin::from_input(
