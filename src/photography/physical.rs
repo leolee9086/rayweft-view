@@ -212,7 +212,7 @@ fn build(
     let evaluated = source.evaluate(view.world, true, view.clips.as_ref(), stop)?;
     let sliced = start.elapsed();
     let _batch = gpu.pipeline_batch();
-    let (mut trace, stats) = evaluated.open(gpu, view.camera, size, stop)?;
+    let (mut trace, stats) = evaluated.open_with_caps(gpu, view.camera, size, stop, &view.caps)?;
     ensure!(!stop.load(Ordering::Relaxed), "已取消");
     plan.configure_scene(&mut trace.core)?;
     let stats = stats.context("未收到真实裁剪统计")?;

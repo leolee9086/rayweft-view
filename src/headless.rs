@@ -498,7 +498,8 @@ impl Host {
             )?,
         };
         clock.mark("device");
-        let (mut trace, physical) = evaluated.open(gpu, camera, initial_size, stop)?;
+        let (mut trace, physical) =
+            evaluated.open_with_caps(gpu, camera, initial_size, stop, &view.caps)?;
         view.physical = physical;
         // 包括诊断样本、分块和先导在内，均在第一次发射射线前绑定同一份快照。
         view.sync(&mut trace)?;

@@ -283,7 +283,7 @@ impl Panel {
         if self.transform.handle_event(
             self.state.egui_ctx(),
             event,
-            !self.material.picking && self.photo.progress.is_none(),
+            !self.material.picking && !self.section.painting() && self.photo.progress.is_none(),
             gesture,
         ) {
             window.request_redraw();
@@ -409,7 +409,8 @@ impl Panel {
                             }
                             if !self.material.picking && self.photo.progress.is_none() {
                                 self.transform.box_toolbar(ui);
-                                self.section.toolbar(ui);
+                                self.section
+                                    .toolbar(ui, material_ready.then_some(self.material.selected));
                             }
                             if ui.button("实体树").clicked() {
                                 self.tree_request = true;
@@ -479,15 +480,25 @@ impl Panel {
                         });
                     });
                 });
+            if self.material.picking
+                || self.photo.progress.is_some()
+                || !material_ready
+                || self.placement.is_some()
+                || self.prompt.is_some()
+            {
+                self.section.cancel_brush();
+            }
             self.section.paint(root.ctx(), self.tools.frame_args);
             if let (Some(p), Some((camera, size))) = (self.placement, self.tools.frame_args) {
                 p.paint(root.ctx(), camera, size);
             }
             self.transform.overlay(
                 root.ctx(),
-                self.tools
-                    .frame_args
-                    .filter(|_| !self.material.picking && self.photo.progress.is_none()),
+                self.tools.frame_args.filter(|_| {
+                    !self.material.picking
+                        && !self.section.painting()
+                        && self.photo.progress.is_none()
+                }),
             );
             if material_ready && self.material.open {
                 self.material.overlay(root.ctx());

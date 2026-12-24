@@ -14,7 +14,7 @@ fn section_picture_button_routes_only_the_requested_drop() {
             egui::Area::new("toolbar-picture".into())
                 .fixed_pos(egui::pos2(12., 12.))
                 .show(root.ctx(), |ui| {
-                    ui.horizontal_wrapped(|ui| overlay.toolbar(ui));
+                    ui.horizontal_wrapped(|ui| overlay.toolbar(ui, Some(0)));
                 });
         })
     };
@@ -32,6 +32,22 @@ fn section_picture_button_routes_only_the_requested_drop() {
         let _ = run(&mut overlay, vec![click(false)]);
         assert_eq!(overlay.picture.armed, armed);
     }
+    let mut choose = |text: &str| {
+        let out = run(&mut overlay, vec![]);
+        let pos = button(&out, text);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        let _ = run(&mut overlay, vec![Event::PointerMoved(pos), click(true)]);
+        let _ = run(&mut overlay, vec![click(false)]);
+        (overlay.brush, overlay.picture.armed)
+    };
+    assert_eq!(choose("截面材质"), (Some(Brush::Region), false));
+    assert_eq!(choose("整面"), (Some(Brush::Face), false));
+    assert_eq!(choose("截面图片"), (None, true));
     let width = overlay.picture.width();
     assert_eq!(width, Some(1.));
     for file in ["a.PNG", "b.jpg", "C.JpEg", "d.webp"] {
@@ -102,5 +118,46 @@ fn section_picture_waits_for_valid_release_then_shares_history_with_pat() -> Res
         doc.section(None, FACE)?.write_svg(&mut svg)?;
         assert_eq!(svg, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn section_material_pick_one_then_face_survives_reopen_and_append() -> Result<()> {
+    let path = Path::new("examples/section-demo.usda");
+    let mut doc = Usd.open(path)?;
+    let camera = doc
+        .views()
+        .initial(Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.6), None)?;
+    let p = camera.matrix(1.6).project_point3(Vec3::X * (-0.4));
+    let pixel = [(p.x + 1.) * 640., (1. - p.y) * 400.];
+    let slot = doc.material_slot(0)?;
+    for (brush, n) in [(Brush::Region, 1), (Brush::Face, 3)] {
+        let mut scene = doc.drop_scene()?;
+        let hit = scene.pick(camera, [1280, 800], pixel)?;
+        assert!(brush.apply(hit, scene, &mut doc, slot)?);
+        assert_eq!(doc.export_snapshot(None)?.summary()["section_fills"], n);
+    }
+    for (redo, n) in [(false, 1), (true, 3)] {
+        Transforms.replay_with(&mut doc.world, redo, |_, _| Ok(()))?;
+        assert_eq!(doc.export_snapshot(None)?.summary()["section_fills"], n);
+    }
+    let temp = tempfile::tempdir()?;
+    let saved = temp.path().join("材质绑定.usdz");
+    doc.export_snapshot(None)?.save(&saved)?;
+    let mut other = Usd.open(path)?;
+    other.append(Usd.open(&saved)?)?;
+    let file = temp.path().join("追加.usdc");
+    other.export_snapshot(None)?.save(&file)?;
+    let mut joined = Usd.open(&file)?;
+    let index = joined.material_slot(1)?;
+    assert_ne!(index, joined.material_slot(0)?);
+    let scope = joined.shot_visibility(None)?.unwrap();
+    let caps = scope.caps(&joined.world)?;
+    assert_eq!(caps.0.len(), 3);
+    assert!(
+        caps.0
+            .iter()
+            .all(|cap| cap.geometry.0[0].material == Some(index))
+    );
     Ok(())
 }

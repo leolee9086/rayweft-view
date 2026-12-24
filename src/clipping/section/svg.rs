@@ -119,7 +119,7 @@ impl Ink {
         temporary: bool,
     ) -> Result<usize> {
         self.count += 1;
-        self.plot.images += 1;
+        self.plot.surfaces += 1;
         if let Some(id) = self.temporary_tile {
             return Ok(id);
         }
@@ -357,7 +357,7 @@ impl Section {
         if let Some(temp) = hatch {
             ensure!(ink.count > 0, "该截面只有开放线，没有可填充的区域");
             ensure!(
-                ink.plot.strokes + ink.plot.dots + ink.plot.images > 0,
+                ink.plot.strokes + ink.plot.dots + ink.plot.surfaces > 0,
                 "图案未落入实区，请调整间距或原点"
             );
             stats.hatch = Some(HatchReport {

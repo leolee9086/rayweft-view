@@ -340,15 +340,19 @@ impl Viewport {
     /// 拾取只对屏幕上实际显示的当前机位生效，摄影封版可能来自别的书签。
     pub(crate) fn editable_view(&self, world: &bevy_ecs::world::World, camera: Orbit) -> bool {
         let size = self.window.inner_size();
+        let Ok(view) = FrozenView::current(world, camera) else {
+            return false;
+        };
         self.shot.is_none()
             && self.sealed_for_display.is_none()
             && (!self.enabled
                 || self.trace.is_none()
-                || self.session.latest().is_ok_and(|r| {
-                    !self.session.held() && r.matches_view(&FrozenView::current(world, camera))
-                }))
+                || self
+                    .session
+                    .latest()
+                    .is_ok_and(|r| !self.session.held() && r.matches_view(&view)))
             && (size.width, size.height) == (self.config.width, self.config.height)
-            && self.last_view.as_ref() == Some(&FrozenView::current(world, camera))
+            && self.last_view.as_ref() == Some(&view)
     }
     pub fn toggle_panel(&mut self, show: bool) {
         if let Some(panel) = &mut self.panel {
@@ -808,7 +812,7 @@ impl Viewport {
             anyhow::ensure!(
                 self.shot.is_some()
                     || self.session.held()
-                    || result.matches_view(&FrozenView::current(world, *camera)),
+                    || result.matches_view(&FrozenView::current(world, *camera)?),
                 "取景或裁剪已更改，等待对应的光追帧后再截图"
             );
             self.presenter
@@ -1027,7 +1031,7 @@ impl Viewport {
         self.window.request_redraw();
     }
 
-    pub fn advance_shot(&mut self, document: u64) {
+    pub fn advance_shot(&mut self, document: u64, world: &mut bevy_ecs::world::World) {
         let view = self
             .shot
             .as_ref()
@@ -1037,7 +1041,7 @@ impl Viewport {
             .plan
             .view
             .clone();
-        if let Err(err) = self.render_next(document, &view) {
+        if let Err(err) = self.render_next(document, &view, world) {
             self.render_failed(&err);
         }
     }
@@ -1053,7 +1057,12 @@ impl Viewport {
         self.window.request_redraw();
     }
 
-    fn render_next(&mut self, document: u64, view: &FrozenView) -> Result<()> {
+    fn render_next(
+        &mut self,
+        document: u64,
+        view: &FrozenView,
+        world: &mut bevy_ecs::world::World,
+    ) -> Result<()> {
         let pose = view.camera;
         let editor = self.trace.as_deref_mut().context("未准备场景")?;
         let (mut shot, trace) = match &mut self.shot {
@@ -1080,7 +1089,14 @@ impl Viewport {
             }
             trace.update(pose, dim)?;
         }
-        view.sync(trace)?;
+        if view.sync(trace)? {
+            // 真实摄影已在独立世界建好几何并重放过冻结材质，禁止串用编辑器材质书。
+            anyhow::ensure!(
+                view.physical.is_none() && view.world == world.id(),
+                "光追场景和机位不同步"
+            );
+            rayweft_view::materials::rebind_document(world, trace)?;
+        }
         if let Some(pass) = self.enhancement.as_mut() {
             pass.prepare(&self.pipelines, dim)?;
         }
@@ -1156,7 +1172,7 @@ impl Viewport {
     pub fn present(
         &mut self,
         document: u64,
-        world: &bevy_ecs::world::World,
+        world: &mut bevy_ecs::world::World,
         camera: &Orbit,
         inspector: bool,
     ) -> Result<bool> {
@@ -1179,7 +1195,7 @@ impl Viewport {
             return Ok(false);
         }
         let color = frame.texture.create_view(&Default::default());
-        let view = FrozenView::current(world, *camera);
+        let view = FrozenView::current(world, *camera)?;
         let moved = self.last_view.as_ref() != Some(&view);
         let sealed = self.sealed_for_display.is_some_and(|version| {
             self.session
@@ -1197,7 +1213,7 @@ impl Viewport {
             if self.shot.is_none()
                 && !sealed
                 && (moved || !self.settled())
-                && let Err(err) = self.render_next(document, &view)
+                && let Err(err) = self.render_next(document, &view, world)
             {
                 if self.enhancement.is_none() {
                     return Err(err);

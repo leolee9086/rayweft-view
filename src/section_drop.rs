@@ -221,8 +221,31 @@ impl PictureMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Brush {
+    Region,
+    Face,
+}
+
+impl Brush {
+    fn apply(
+        self,
+        target: Target,
+        scene: DropScene,
+        doc: &mut Document,
+        slot: usize,
+    ) -> Result<bool> {
+        match self {
+            Self::Region => target.apply(scene, doc, Some(Arc::new(Pattern::material(slot)))),
+            Self::Face => target.apply_face(scene, doc, slot),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Overlay {
+    brush: Option<Brush>,
+    pending: Option<u64>,
     picture: PictureMode,
     texture: Option<(Arc<egui::ColorImage>, egui::TextureHandle, View)>,
     hint: String,
@@ -231,8 +254,45 @@ pub(crate) struct Overlay {
 }
 
 impl Overlay {
-    pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui) {
+    /// 行号只在按下时从材质面板取；后台携带文档槽，绝不携带易过期的行号。
+    pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, row: Option<usize>) {
+        if self.pending.is_some() {
+            if ui.button("取消截面赋材").clicked() {
+                self.cancel_brush();
+            }
+            return;
+        }
         self.picture.toolbar(ui);
+        if self.picture.armed || row.is_none() {
+            self.brush = None;
+        }
+        let Some(row) = row else { return };
+        if ui
+            .selectable_label(self.brush.is_some(), "截面材质")
+            .on_hover_text("先在材质调节中选择或吸取材质并退出吸管，再将它用在截面上。")
+            .clicked()
+        {
+            self.picture.armed = false;
+            self.brush = self.brush.is_none().then_some(Brush::Region);
+        }
+        if let Some(brush) = &mut self.brush {
+            ui.selectable_value(brush, Brush::Region, "单区");
+            ui.selectable_value(brush, Brush::Face, "整面")
+                .on_hover_text("替换该框面当前所有封闭实区的填充，一次撤销");
+            ui.colored_label(
+                Color32::LIGHT_YELLOW,
+                format!("材质行 {row} · 单击截面 · 右键或 Esc 取消"),
+            );
+        }
+    }
+
+    pub(crate) fn painting(&self) -> bool {
+        self.brush.is_some() || self.pending.is_some()
+    }
+
+    pub(crate) fn cancel_brush(&mut self) {
+        self.brush = None;
+        self.pending = None;
     }
 
     pub fn modal(&self) -> bool {
@@ -300,13 +360,17 @@ impl Overlay {
             if response.should_close() {
                 self.selected = Some(None);
             }
-        } else if !self.hint.is_empty() {
+        } else if self.pending.is_some() || !self.hint.is_empty() {
             egui::Area::new("section-hint".into())
                 .anchor(egui::Align2::CENTER_BOTTOM, [0., -42.])
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(&self.hint);
+                        ui.label(if self.pending.is_some() {
+                            "正在定位截面… · Esc 取消"
+                        } else {
+                            &self.hint
+                        });
                     });
                 });
         }

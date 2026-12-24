@@ -1,7 +1,7 @@
 //! PAT 只在真实截面的实区落笔。所有行号、点划相位在裁短前由切面原点决定，
 //! 不以轮廓最小点、图纸左上角或每段截线的起点作为零点。
 use super::{
-    Pattern, Point, Region, Section, Segment,
+    Pattern, Point, Section, Segment,
     pattern::{Content, Family},
 };
 use anyhow::{Context, Result, ensure};
@@ -64,7 +64,7 @@ impl super::Instance {
     }
 }
 
-fn edges(region: &Region) -> impl Iterator<Item = (DVec2, DVec2)> {
+fn edges(region: &[Vec<Point>]) -> impl Iterator<Item = (DVec2, DVec2)> {
     region.iter().flat_map(|ring| {
         ring.iter()
             .zip(ring.iter().cycle().skip(1))
@@ -85,8 +85,8 @@ pub(super) struct Plot {
     pub offset: DVec2,
     pub strokes: usize,
     pub dots: usize,
-    /// 图片直接用偶奇路径平铺，不展开成逐个像素或逐块笔画。
-    pub images: usize,
+    /// 面填充按实区计数，不展开成逐个像素或笔画。
+    pub surfaces: usize,
 }
 
 impl Plot {
@@ -99,17 +99,26 @@ impl Plot {
     /// 笔画实时交给调用方，避免预建图案贴图。点以首尾相同的线段表示。
     pub fn draw(
         &mut self,
-        region: &Region,
+        region: &[Vec<Point>],
         pattern: &Pattern,
-        mut emit: impl FnMut(Segment) -> Result<()>,
+        emit: impl FnMut(Segment) -> Result<()>,
     ) -> Result<()> {
         let families = match &pattern.content {
             Content::Pat { families, .. } => families,
-            Content::Image(_) => {
-                self.images += 1;
+            Content::Image(_) | Content::Material(_) => {
+                self.surfaces += 1;
                 return Ok(());
             }
         };
+        self.hatch(region, families, emit)
+    }
+
+    pub fn hatch(
+        &mut self,
+        region: &[Vec<Point>],
+        families: &[Family],
+        mut emit: impl FnMut(Segment) -> Result<()>,
+    ) -> Result<()> {
         let size = region.iter().map(Vec::len).sum::<usize>();
         let mut spans = Vec::new();
         let mut hits = Vec::new();

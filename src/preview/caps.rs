@@ -69,7 +69,7 @@ impl CapLayer {
             };
             for p in cap.geometry.0.iter() {
                 let base = u32::try_from(positions.len())?;
-                let [r, g, b, _] = p.color;
+                let [r, g, b, _] = cap.generated.recipe.settings.base;
                 positions.extend(
                     p.positions
                         .iter()

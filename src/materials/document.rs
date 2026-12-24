@@ -2,13 +2,12 @@
 use super::{Book, Layer, Names, recipe};
 use crate::{
     archive::{Contents, Export},
-    native::Palette,
     scene::Document,
 };
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::prelude::{Resource, World};
 use rayweft_material_api::Recipe;
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 use threert_render::{
     live::Coating,
     scene::{self, MAT_DOUBLE_SIDED, MAT_THIN_WALLED},
@@ -134,7 +133,49 @@ pub(super) fn edited_contents(world: &World, only: Option<usize>) -> Result<Cont
     })
 }
 
+/// 稳定文档槽的有效配方。编辑器尚未启动的无窗任务与实时编辑走相同的解析次序。
+pub(crate) fn effective(world: &World, index: usize) -> Result<&Recipe> {
+    let edited = edited(world)?;
+    if let Some((layer, book)) = edited
+        && let Ok(row) = layer
+            .entries
+            .binary_search_by_key(&index, super::Entry::index)
+    {
+        let value = &book.rows[row];
+        return Ok(if layer.enabled {
+            &value.current
+        } else {
+            &value.original
+        });
+    }
+    if let Some(c) = world.get_resource::<Contents>()
+        && edited.map_or(c.enabled, |(l, _)| l.enabled)
+        && let Some((_, _, r)) = c.items.iter().find(|(id, _, _)| *id == index)
+    {
+        return Ok(r);
+    }
+    world
+        .get_resource::<Originals>()
+        .and_then(|s| s.0.get(&index))
+        .with_context(|| format!("缺少截面材质槽 {index}"))
+}
+
 impl Document {
+    /// 行号用于交互或外部命令，只有持久的文档编号才能写入绑定和历史。
+    pub fn material_slot(&self, row: usize) -> Result<usize> {
+        if let Some((layer, _)) = edited(&self.world)? {
+            return layer
+                .entries
+                .get(row)
+                .map(super::Entry::index)
+                .context("场景材质行号越界");
+        }
+        self.export_contents(None, None)?
+            .items
+            .get(row)
+            .map(|(id, _, _)| *id)
+            .context("场景材质行号越界")
+    }
     /// `only` 是材质面板行号；整个模型按稳定的文档编号保存，允许追加和重建尚未结束。
     pub fn export_snapshot(&mut self, only: Option<usize>) -> Result<Export> {
         let contents = self.export_contents(only, None)?;
@@ -182,26 +223,6 @@ impl Document {
                     .cloned()
                     .unwrap_or_else(|| format!("材质 {}", id + 1));
                 slots.insert(id, (label, r.clone()));
-            }
-        }
-        if let Some(palette) = world.get_resource::<Palette>() {
-            for (&id, m) in palette.0.iter() {
-                if !needed(id) {
-                    continue;
-                }
-                let mut r = Recipe {
-                    settings: m.settings(),
-                    ..Default::default()
-                };
-                if let Some(i) = m.image {
-                    r.maps[0] = Some(Arc::clone(
-                        self.images
-                            .get(&i)
-                            .context("原生材质引用了缺失的贴图")?
-                            .pixels(),
-                    ));
-                }
-                slots.insert(id, (m.name.clone(), r));
             }
         }
         let mut enabled = true;

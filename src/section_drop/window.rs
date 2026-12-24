@@ -82,6 +82,7 @@ impl App {
             v.toggle_panel(true);
             v.panel.as_mut().unwrap().open = false;
         }
+        v.panel.as_mut().unwrap().section.cancel_brush();
         self.section.begin(drag);
         self.section_hint("正在定位剖面…".into());
         Ok(())
@@ -165,6 +166,104 @@ impl App {
             self.finish_section(format!("剖面图案：{e:#}"));
         }
         true
+    }
+
+    /// 在 egui 处理完面板事件后、导航按键开始捕获前调用。只消费视口内的落笔。
+    pub(crate) fn section_brush(&mut self, event: &WindowEvent) -> Result<bool> {
+        use winit::{
+            event::{ElementState::Pressed, MouseButton},
+            keyboard::{Key, NamedKey},
+        };
+        let Some(v) = self.view.as_mut() else {
+            return Ok(false);
+        };
+        let Some(p) = v.panel.as_mut().filter(|p| p.section.painting()) else {
+            return Ok(false);
+        };
+        if matches!(event, WindowEvent::KeyboardInput{event:k,..} if k.state==Pressed && k.logical_key==Key::Named(NamedKey::Escape))
+            || matches!(
+                event,
+                WindowEvent::MouseInput {
+                    state: Pressed,
+                    button: MouseButton::Right,
+                    ..
+                }
+            )
+        {
+            p.section.cancel_brush();
+            v.window.request_redraw();
+            return Ok(true);
+        }
+        if !matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: Pressed,
+                button: MouseButton::Left,
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        if p.section.pending.is_some() {
+            return Ok(true);
+        }
+        let Some(pos) = self.pointer.last else {
+            return Ok(true);
+        };
+        let pixel = [pos.x as f32, pos.y as f32];
+        if over_panel(&p.egui_context(), pixel) {
+            return Ok(false);
+        }
+        let row = p.material.selected;
+        let brush = p.section.brush.context("请先选择截面材质工具")?;
+        let view = self.section_view()?;
+        let m = self.active.as_mut().unwrap();
+        let document = m.id;
+        let slot = m._document.material_slot(row)?;
+        let mut scene = m._document.drop_scene()?;
+        self.section.generation += 1;
+        let ticket = self.section.generation;
+        let v = self.view.as_mut().unwrap();
+        v.panel.as_mut().unwrap().section.pending = Some(ticket);
+        v.window.request_redraw();
+        let proxy = self.proxy.clone();
+        rayon::spawn(move || {
+            let hit = scene.pick(view.camera, view.size, pixel);
+            let _ = proxy.send_event(Message::Execute(Box::new(move |app| {
+                let Some(p) = app.view.as_mut().and_then(|v| v.panel.as_mut()) else {
+                    return;
+                };
+                if p.section.pending != Some(ticket) {
+                    return;
+                }
+                p.section.pending = None;
+                let result = (|| -> Result<bool> {
+                    ensure!(app.section_view()? == view, "机位或画幅已改变，请重新选取");
+                    let model = app
+                        .active
+                        .as_mut()
+                        .filter(|m| m.id == document)
+                        .context("场景已切换")?;
+                    brush.apply(hit?, scene, &mut model._document, slot)
+                })();
+                let v = app.view.as_mut().unwrap();
+                let message = match result {
+                    Ok(changed) => {
+                        v.panel.as_mut().unwrap().section.cancel_brush();
+                        if changed {
+                            v.invalidate();
+                            "截面材质已应用 · 可撤销".to_owned()
+                        } else {
+                            "已在使用该材质".to_owned()
+                        }
+                    }
+                    Err(e) => format!("截面材质：{e:#}"),
+                };
+                v.window.request_redraw();
+                app.finish_section(message);
+            })));
+        });
+        Ok(true)
     }
 
     fn query_section(&mut self, sample: Sample) {

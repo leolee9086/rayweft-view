@@ -317,7 +317,7 @@ fn decode(
     let nodes = if paths.is_empty() {
         Vec::new()
     } else {
-        clips::read(d, &paths, &mut doc.world)?
+        clips::read(d, &paths, &mut doc.world, items.len())?
     };
     // 框装入本次打开的 World 后再解析相机关系；只选开场镜头，不能逐张切换书签。
     let views = cameras::read(d, &paths, &nodes, &doc.world)?;

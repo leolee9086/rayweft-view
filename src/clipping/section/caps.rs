@@ -23,6 +23,7 @@ struct Source {
         bevy_ecs::entity::Entity,
         Arc<[drawings::Binding<bevy_ecs::entity::Entity>]>,
     )>,
+    materials: BTreeMap<usize, Option<rayweft_material_api::Recipe>>,
     hosts: BTreeMap<bevy_ecs::entity::Entity, Option<(Mat4, Geometry)>>,
 }
 
@@ -30,11 +31,17 @@ impl Source {
     fn new(world: &World, scope: &Visibility) -> Self {
         let mut layers = Vec::new();
         let mut hosts = BTreeMap::new();
+        let mut materials = BTreeMap::new();
         for &id in scope.1.iter() {
             let Some(layer) = drawings::snapshot(world, id) else {
                 continue;
             };
             for b in layer.iter() {
+                if let Some(id) = b.pattern.material_slot() {
+                    materials
+                        .entry(id)
+                        .or_insert_with(|| crate::materials::effective(world, id).ok().cloned());
+                }
                 hosts.entry(b.host).or_insert_with(|| {
                     Some((
                         world.get::<Node>(b.host)?.global,
@@ -47,11 +54,22 @@ impl Source {
         Self {
             world: world.id(),
             layers,
+            materials,
             hosts,
         }
     }
 
-    fn current(&self, world: &World, scope: &Visibility) -> bool {
+    fn materials_current(&self, world: &World) -> bool {
+        self.materials.iter().all(|(&slot, old)| {
+            match (old, crate::materials::effective(world, slot)) {
+                (Some(a), Ok(b)) => crate::materials::same(a, b),
+                (None, Err(_)) => true,
+                _ => false,
+            }
+        })
+    }
+
+    fn geometry_current(&self, world: &World, scope: &Visibility) -> bool {
         self.world == world.id()
             && self.layers.len() == scope.1.len()
             && self.layers.iter().all(|(id, old)| {
@@ -78,18 +96,26 @@ impl Visibility {
             .2
             .lock()
             .map_err(|_| anyhow::anyhow!("截面缓存不可用"))?;
-        if !cache
+        if let Some(source) = cache
             .source
             .as_ref()
-            .is_some_and(|s| s.current(world, self))
+            .filter(|s| s.geometry_current(world, self))
         {
-            let source = Source::new(world, self);
-            let caps = Caps::evaluate(world, Some(self))?;
-            *cache = Cache {
-                source: Some(source),
-                caps,
-            };
+            if source.materials_current(world) {
+                return Ok(cache.caps.clone());
+            }
+            if let Some(caps) = cache.caps.retint(world)? {
+                cache.caps = caps;
+                cache.source = Some(Source::new(world, self));
+                return Ok(cache.caps.clone());
+            }
         }
+        let source = Source::new(world, self);
+        let caps = Caps::evaluate(world, Some(self))?;
+        *cache = Cache {
+            source: Some(source),
+            caps,
+        };
         Ok(cache.caps.clone())
     }
 }
@@ -103,18 +129,47 @@ pub struct Cap {
     pub transform: Mat4,
     pub geometry: Geometry,
     pub albedo: Option<Texture>,
+    pub generated: rayweft_material_api::generation::Generated,
 }
 
 #[derive(Clone, Default)]
 pub struct Caps(pub Arc<[Cap]>);
 
+impl PartialEq for Caps {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || (self.0.is_empty() && other.0.is_empty())
+    }
+}
+
 impl Caps {
+    /// 只改材质时不再求交和三角化。只有米制映射改变才重新生成顶点 UV。
+    fn retint(&self, world: &World) -> Result<Option<Self>> {
+        let mut next = self.0.to_vec();
+        for cap in &mut next {
+            let Some(slot) = cap.geometry.0[0].material else {
+                continue;
+            };
+            let input = crate::materials::effective(world, slot)?;
+            let old = cap.generated.mapping;
+            let generated = paint::scene_material(input, old.origin_m);
+            if generated.mapping != old {
+                return Ok(None);
+            }
+            cap.albedo = generated.recipe.maps[0].clone().map(|pixels| Texture {
+                pixels,
+                blocks: None,
+            });
+            cap.generated = generated;
+        }
+        Ok(Some(Self(next.into())))
+    }
+
     pub fn evaluate(world: &World, visibility: Option<&Visibility>) -> Result<Self> {
         let Some(scope) = visibility else {
             return Ok(Self::default());
         };
         let mut output = Vec::new();
-        let mut paint = paint::Painter::default();
+        let mut paint = paint::Painter::new(world);
         for (volume, placed) in scope.boxes().iter().enumerate() {
             let Some(owner) = scope.owner(volume) else {
                 continue;
@@ -201,21 +256,28 @@ impl Cap {
             indices,
             material: surface.material,
             image: None,
-            color: surface.color,
+            // 派生网格只携带拓扑和映射；底色和通道从冻结的材质读取。
+            color: [1.; 4],
         };
         Ok(Self {
             frame,
             region,
             transform,
             geometry: Geometry(Arc::new([mesh])),
-            albedo: surface.albedo,
+            albedo: surface.generated.recipe.maps[0]
+                .clone()
+                .map(|pixels| Texture {
+                    pixels,
+                    blocks: None,
+                }),
+            generated: surface.generated,
         })
     }
 }
 
 /// 约束 Delaunay 先保留内外环边，再从凸包外侧传播奇偶性。只跨环边翻转；
 /// 无需逐三角形做浮点中心点检测，凹口、多孔和窄缝也不会被扇形补平。
-fn triangulate(region: &Region) -> Result<(Vec<Point>, Vec<u32>)> {
+pub(super) fn triangulate(region: &Region) -> Result<(Vec<Point>, Vec<u32>)> {
     let mut vertices = Vec::new();
     let mut edges = Vec::new();
     for ring in region {

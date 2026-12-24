@@ -2,7 +2,7 @@
 mod document;
 use bevy_ecs::prelude::{Resource, World};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
-pub(crate) use document::Originals;
+pub(crate) use document::{Originals, effective};
 use std::{convert::Infallible, sync::Arc};
 use threert_render::live::{SurfaceFactors, SurfaceId};
 
@@ -110,7 +110,7 @@ fn recipe(c: &Coating) -> Recipe {
         maps: c.maps.clone(),
     }
 }
-fn coating(r: &Recipe) -> Coating {
+pub(crate) fn coating(r: &Recipe) -> Coating {
     let s = &r.settings;
     Coating {
         base: s.base,
@@ -127,7 +127,7 @@ fn coating(r: &Recipe) -> Coating {
         maps: r.maps.clone(),
     }
 }
-fn same(a: &Recipe, b: &Recipe) -> bool {
+pub(crate) fn same(a: &Recipe, b: &Recipe) -> bool {
     a.settings == b.settings
         && a.maps.iter().zip(&b.maps).all(|(x, y)| match (x, y) {
             (Some(x), Some(y)) => Arc::ptr_eq(x, y),
@@ -252,7 +252,7 @@ pub(crate) fn bind_frozen(
     }
     let ids = SourceIds::new(src.map(|s| &s.libraries), count)?;
     let mut slots = std::collections::HashMap::new();
-    for (id, _) in trace.core.surface_factors() {
+    for (id, _) in trace.document_surfaces() {
         ensure!(slots.insert(ids.index(&id), id).is_none(), "材质映射冲突");
     }
     // ThreeRT 只注册真正被外部网格引用的材质。整删最后一个实例时槽位消失是合法的，
@@ -294,7 +294,7 @@ pub fn bind_imported(world: &mut World, trace: &mut Trace) -> Result<()> {
 
 /// 在任何出图前将文档配方绑定到新光追场景。面板只订阅结果，不能决定材质是否生效。
 fn bind_document(world: &mut World, trace: &mut Trace) -> Result<()> {
-    let mut layer = Editor.layer(world, trace.core.surface_factors())?;
+    let mut layer = Editor.layer(world, trace.document_surfaces())?;
     let old = world.get_resource::<Book>();
     if let Some(previous) = world.get_resource::<Layer>() {
         // 材质书中的历史和面板选项都按行索引。追加只能在尾部增加行。
@@ -544,6 +544,11 @@ impl Bridge {
     }
 }
 pub fn rebind(world: &mut World, trace: &mut Trace) -> Result<()> {
+    trace.rebind_caps()?;
+    rebind_document(world, trace)
+}
+
+pub fn rebind_document(world: &mut World, trace: &mut Trace) -> Result<()> {
     if !world.contains_resource::<Book>() {
         return Ok(());
     }

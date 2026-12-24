@@ -155,7 +155,7 @@ fn decode_with(
     }
     let images = read_images(&mut input, h.images)?;
     ensure!(images.len() == h.images, "原生资产图像数量不符");
-    let images = images.into_iter().enumerate().collect();
+    let images: HashMap<_, _> = images.into_iter().enumerate().collect();
     ensure!(input.0.is_empty(), "资产尾部包含意外数据");
     let mut world = World::new();
     world.insert_resource(crate::materials::Names(
@@ -165,6 +165,19 @@ fn decode_with(
             .map(|(i, m)| (i, m.name.clone()))
             .collect(),
     ));
+    // 原生和 glTF 材质在 ECS 中都保留未覆盖的配方；图像沿用导入器的 Arc。
+    let mut originals = crate::materials::Originals::default();
+    for (id, m) in h.materials.iter().enumerate() {
+        let mut r = rayweft_material_api::Recipe {
+            settings: m.settings(),
+            ..Default::default()
+        };
+        if let Some(i) = m.image {
+            r.maps[0] = Some(images[&i].pixels().clone());
+        }
+        originals.0.insert(id, r);
+    }
+    world.insert_resource(originals);
     world.insert_resource(crate::append::MaterialCount(h.materials.len()));
     world.insert_resource(Palette(Arc::new(
         h.materials.into_iter().enumerate().collect(),

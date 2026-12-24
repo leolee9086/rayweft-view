@@ -172,6 +172,18 @@ impl EvaluatedScene<'_> {
         size: [u32; 2],
         stop: &AtomicBool,
     ) -> Result<(Trace, Option<SliceStats>)> {
+        self.open_with_caps(gpu, camera, size, stop, &Default::default())
+    }
+
+    /// 先安装派生几何再绑定文档材质；后者的 GPU 槽位在结构重建前后并不稳定。
+    pub fn open_with_caps(
+        self,
+        gpu: Gpu,
+        camera: Orbit,
+        size: [u32; 2],
+        stop: &AtomicBool,
+        caps: &crate::clipping::section::Caps,
+    ) -> Result<(Trace, Option<SliceStats>)> {
         ensure!(!stop.load(Ordering::Relaxed), "已取消");
         let src = self.source;
         let path = src
@@ -181,12 +193,13 @@ impl EvaluatedScene<'_> {
         let native = self.native.as_ref();
         let mut trace = Trace::open_lit(gpu, path, camera, size, native, src.light.clone())?;
         ensure!(!stop.load(Ordering::Relaxed), "已取消");
+        trace.sync_caps(src.world, caps, self.stats.is_some())?;
         materials::bind_frozen(&mut trace, native, src.material_count, &src.recipes)?;
         if let Some(s) = self.stats
             && s.open_transmission_instances > 0
         {
             eprintln!(
-                "真实裁剪：{} 个实例的非薄壁透射面出现开放切口，未生成物理封口；折射结果可能受影响。",
+                "真实裁剪：{} 个实例的非薄壁透射面被切开；已放置的截面材质参与求交，但不自动修复介质边界。",
                 s.open_transmission_instances
             );
         }

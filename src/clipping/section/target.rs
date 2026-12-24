@@ -153,8 +153,7 @@ impl DropScene {
                 },
             ));
         }
-        let (distance, target) =
-            best.context("请将图案拖到朝向镜头的封闭截面，避开孔洞和开放线")?;
+        let (distance, target) = best.context("请选中朝向镜头的封闭截面，避开孔洞和开放线")?;
         let rows = self.rows.iter().map(|r| (r.entity, r.global, &r.mesh));
         let front = Picking::nearest(
             rows,
@@ -194,10 +193,21 @@ impl Target {
     /// 所以不复用旧的填充表，也不重新按槽号找一个恰好在同一位置的物体。
     pub fn apply(
         self,
-        mut scene: DropScene,
+        scene: DropScene,
         doc: &mut Document,
         pattern: Option<Arc<Pattern>>,
     ) -> Result<bool> {
+        let at = self.at;
+        let cut = self.into_cut(scene, doc)?;
+        Ok(doc.edit_cut(&cut, at, pattern, |_, _| Ok(()))?.is_some())
+    }
+
+    pub fn apply_face(self, scene: DropScene, doc: &mut Document, slot: usize) -> Result<bool> {
+        let cut = self.into_cut(scene, doc)?;
+        Ok(doc.paint_cut(&cut, slot, |_, _| Ok(()))?.is_some())
+    }
+
+    fn into_cut(self, mut scene: DropScene, doc: &mut Document) -> Result<Section> {
         ensure!(Transforms.editing_idle(&doc.world), "请先结束拖动");
         ensure!(
             scene.current(doc)
@@ -205,13 +215,11 @@ impl Target {
                     .cuts
                     .values()
                     .any(|cut| Arc::ptr_eq(cut, &self.section)),
-            "剖面已变化，请重新拖入图案"
+            "剖面已变化，请重新选取"
         );
         scene.cuts.clear();
         let mut cut = Arc::unwrap_or_clone(self.section);
         cut.resolve(&doc.world);
-        Ok(doc
-            .edit_cut(&cut, self.at, pattern, |_, _| Ok(()))?
-            .is_some())
+        Ok(cut)
     }
 }

@@ -1,4 +1,5 @@
 //! 外围插件只依赖此契约。快照不可变，命令携带文档代次，索引仅在本代次有效。
+pub mod generation;
 use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Factors {

@@ -110,7 +110,12 @@ impl Document {
                 .all(|(_, n, _, _)| n.parent.is_none_or(|e| indices.contains_key(&e))),
             "追加的模型缺少父节点"
         );
-        let clips = crate::transforms::clips::records(&mut src.world, &indices)?;
+        let mut clips = crate::transforms::clips::records(&mut src.world, &indices)?;
+        for b in clips.iter_mut().flat_map(|clip| &mut clip.drawings) {
+            if let Some(slot) = b.pattern.material_slot() {
+                b.pattern = Arc::new(crate::clipping::section::Pattern::material(material(slot)?));
+            }
+        }
         let mut shots = src
             .world
             .remove_resource::<crate::camera::Views>()

@@ -43,7 +43,7 @@ pub(super) fn relation(o: &mut String, name: &str, ids: &[usize], nodes: &[Objec
     Ok(())
 }
 
-pub(super) fn write(o: &mut String, export: &Export) -> Result<()> {
+pub(super) fn write(o: &mut String, export: &Export, lookup: &HashMap<usize, usize>) -> Result<()> {
     if export.clips.is_empty() {
         return Ok(());
     }
@@ -83,7 +83,7 @@ pub(super) fn write(o: &mut String, export: &Export) -> Result<()> {
             &export.nodes,
         )?;
         relation(o, "exclude", &r.exclude, &export.nodes)?;
-        drawings::write(o, &r.drawings, &export.nodes)?;
+        drawings::write(o, &r.drawings, &export.nodes, lookup)?;
         writeln!(o, "}}")?;
     }
     writeln!(o, "}}")?;
@@ -136,6 +136,7 @@ pub(super) fn read(
     d: &dyn AbstractData,
     paths: &HashMap<String, usize>,
     world: &mut World,
+    materials: usize,
 ) -> Result<Vec<Entity>> {
     let mut records = vec![];
     for name in children(d, ROOT)? {
@@ -168,7 +169,7 @@ pub(super) fn read(
         let include = read_targets("include", counts[0].max(0) as usize)?;
         records.push(Record {
             node: read_targets("node", 1)?[0],
-            drawings: drawings::read(d, paths, &p)?,
+            drawings: drawings::read(d, paths, &p, materials)?,
             enabled,
             shape: ClipVolume::new(side(0), side(3))?,
             include: (counts[0] >= 0).then_some(include),

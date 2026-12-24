@@ -27,6 +27,7 @@ impl App {
         }
         if let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
             p.transform.cancel_drag();
+            p.section.cancel_brush();
             p.material.bucket = false;
             p.material.hint.clear();
             p.boost = false;
@@ -136,6 +137,9 @@ impl App {
                 self.input.cancel_pointer();
                 self.pointer.last = None;
             }
+            return Ok(true);
+        }
+        if self.section_brush(e)? {
             return Ok(true);
         }
         if let WindowEvent::CursorMoved { position, .. } = e {

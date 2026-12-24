@@ -1684,7 +1684,7 @@ dependencies = [
 [[package]]
 name = "glamx"
 version = "0.3.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=a147fe8a42cf21baf6604e2c5e9d9b106f322d5c#a147fe8a42cf21baf6604e2c5e9d9b106f322d5c"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b#f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b"
 dependencies = [
  "approx",
  "glam 0.33.12",
@@ -3129,7 +3129,7 @@ dependencies = [
 [[package]]
 name = "parry3d"
 version = "0.31.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=a147fe8a42cf21baf6604e2c5e9d9b106f322d5c#a147fe8a42cf21baf6604e2c5e9d9b106f322d5c"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b#f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b"
 dependencies = [
  "approx",
  "arrayvec",
@@ -3210,7 +3210,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "physics-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=a147fe8a42cf21baf6604e2c5e9d9b106f322d5c#a147fe8a42cf21baf6604e2c5e9d9b106f322d5c"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b#f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b"
 dependencies = [
  "libm",
  "rapier3d",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "rayweft-view"
-version = "0.1.0-alpha.132"
+version = "0.1.0-alpha.133"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4535,7 +4535,7 @@ dependencies = [
 [[package]]
 name = "threert-canvas2d-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=a147fe8a42cf21baf6604e2c5e9d9b106f322d5c#a147fe8a42cf21baf6604e2c5e9d9b106f322d5c"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b#f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b"
 dependencies = [
  "cosmic-text",
  "image",
@@ -4549,7 +4549,7 @@ dependencies = [
 [[package]]
 name = "threert-render"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=a147fe8a42cf21baf6604e2c5e9d9b106f322d5c#a147fe8a42cf21baf6604e2c5e9d9b106f322d5c"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b#f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4991,7 +4991,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "voxel-core"
 version = "0.1.0"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=a147fe8a42cf21baf6604e2c5e9d9b106f322d5c#a147fe8a42cf21baf6604e2c5e9d9b106f322d5c"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b#f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b"
 
 [[package]]
 name = "walkdir"
@@ -5272,7 +5272,7 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=a147fe8a42cf21baf6604e2c5e9d9b106f322d5c#a147fe8a42cf21baf6604e2c5e9d9b106f322d5c"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b#f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -5301,7 +5301,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=a147fe8a42cf21baf6604e2c5e9d9b106f322d5c#a147fe8a42cf21baf6604e2c5e9d9b106f322d5c"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b#f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -5361,7 +5361,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/leolee9086/ThreeRT.git?rev=a147fe8a42cf21baf6604e2c5e9d9b106f322d5c#a147fe8a42cf21baf6604e2c5e9d9b106f322d5c"
+source = "git+https://github.com/leolee9086/ThreeRT.git?rev=f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b#f58d8db6a8524a29e1b6f7dfb49fe62aaec2a93b"
 dependencies = [
  "android_system_properties",
  "arrayvec",

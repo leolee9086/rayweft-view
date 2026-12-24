@@ -19,6 +19,7 @@ pub(super) enum Content {
         families: Vec<Family>,
     },
     Image(super::tile::Tile),
+    Material(usize),
 }
 
 #[derive(Debug, PartialEq)]
@@ -30,6 +31,11 @@ pub(super) struct Family {
     pub period: f64,
     /// 一个周期中有墨的半开区间；同一端点表示点。空表表示连续直线。
     pub marks: Vec<[f64; 2]>,
+}
+
+pub(crate) enum Payload<'a> {
+    Bytes(&'static str, &'a [u8]),
+    Material(usize),
 }
 
 impl Pattern {
@@ -81,15 +87,32 @@ impl Pattern {
     pub fn image_size(&self) -> Option<[u32; 2]> {
         match &self.content {
             Content::Image(tile) => Some(tile.pixels),
-            Content::Pat { .. } => None,
+            Content::Pat { .. } | Content::Material(_) => None,
         }
     }
 
-    /// 存档只允许二选一。具体表示由图案模块封装，避免外部构造未校验的填充。
-    pub(crate) fn payload(&self) -> (&'static str, &[u8]) {
+    /// 持久化稳定的文档槽。行号只在进入文档命令时解析一次。
+    pub fn material(slot: usize) -> Self {
+        Self {
+            name: format!("场景材质 {slot}"),
+            unit_m: 1.,
+            content: Content::Material(slot),
+        }
+    }
+
+    pub fn material_slot(&self) -> Option<usize> {
+        if let Content::Material(slot) = self.content {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn payload(&self) -> Payload<'_> {
         match &self.content {
-            Content::Pat { source, .. } => ("patBase64", source.as_bytes()),
-            Content::Image(tile) => ("pngBase64", &tile.png),
+            Content::Pat { source, .. } => Payload::Bytes("patBase64", source.as_bytes()),
+            Content::Image(tile) => Payload::Bytes("pngBase64", &tile.png),
+            Content::Material(id) => Payload::Material(*id),
         }
     }
 

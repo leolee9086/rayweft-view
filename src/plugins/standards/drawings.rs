@@ -3,11 +3,19 @@ use super::{
     input::{attr, children},
     *,
 };
-use crate::{clipping::section::Pattern, transforms::drawings::Binding};
+use crate::{
+    clipping::section::{Pattern, Payload},
+    transforms::drawings::Binding,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sdf::AbstractData;
 
-pub(super) fn write(o: &mut String, drawings: &[Binding<usize>], nodes: &[Object]) -> Result<()> {
+pub(super) fn write(
+    o: &mut String,
+    drawings: &[Binding<usize>],
+    nodes: &[Object],
+    lookup: &HashMap<usize, usize>,
+) -> Result<()> {
     if drawings.is_empty() {
         return Ok(());
     }
@@ -29,13 +37,18 @@ pub(super) fn write(o: &mut String, drawings: &[Binding<usize>], nodes: &[Object
         )?;
         writeln!(o, " custom double[] rayweft:atM = {:?}", b.at)?;
         writeln!(o, " custom double rayweft:unitM = {:?}", b.pattern.unit_m())?;
-        // 与原图案保持相同关系和相位；图片自包含，不把源路径交给重开进程。
-        let (field, bytes) = b.pattern.payload();
-        writeln!(
-            o,
-            r#" custom string rayweft:{field} = "{}""#,
-            STANDARD.encode(bytes)
-        )?;
+        // 引用必须和网格使用同一份稀疏编号映射，材质重命名后仍然有效。
+        match b.pattern.payload() {
+            Payload::Bytes(field, bytes) => writeln!(
+                o,
+                r#" custom string rayweft:{field} = "{}""#,
+                STANDARD.encode(bytes)
+            )?,
+            Payload::Material(slot) => {
+                let id = *lookup.get(&slot).context("截面引用了未导出的材质")?;
+                writeln!(o, " custom int rayweft:material = {}", i32::try_from(id)?)?;
+            }
+        }
         writeln!(o, "}}")?;
     }
     writeln!(o, "}}")?;
@@ -46,6 +59,7 @@ pub(super) fn read(
     d: &dyn AbstractData,
     paths: &HashMap<String, usize>,
     parent: &str,
+    materials: usize,
 ) -> Result<Vec<Binding<usize>>> {
     let scope = format!("{parent}/Fills");
     let names = children(d, &scope)?;
@@ -77,8 +91,9 @@ pub(super) fn read(
         let pattern = match (
             attr(d, &p, "rayweft:patBase64")?,
             attr(d, &p, "rayweft:pngBase64")?,
+            attr(d, &p, "rayweft:material")?,
         ) {
-            (Some(Value::String(source)), None) => {
+            (Some(Value::String(source)), None, None) => {
                 ensure!(
                     source.len() <= Pattern::MAX_BYTES.div_ceil(3) * 4,
                     "截面图案过大 {p}"
@@ -86,7 +101,15 @@ pub(super) fn read(
                 let source = STANDARD.decode(source).context("截面图案编码损坏")?;
                 Pattern::parse(std::str::from_utf8(&source)?, None, Some(unit))
             }
-            (None, Some(Value::String(png))) => Pattern::stored_png(&png, unit),
+            (None, Some(Value::String(png)), None) => Pattern::stored_png(&png, unit),
+            (None, None, Some(Value::Int(slot))) => {
+                let id = usize::try_from(slot)?;
+                ensure!(
+                    id < materials && unit == 1.,
+                    "截面材质引用或米制单位无效 {p}"
+                );
+                Ok(Pattern::material(id))
+            }
             _ => anyhow::bail!("截面填充必须且只能提供一种内容 {p}"),
         }
         .with_context(|| format!("无效的截面填充 {p}"))?;

@@ -105,7 +105,7 @@ fn preview(doc: &mut Document, base: Orbit, size: [u32; 2]) -> Result<(Trace, Re
     // 不能只靠新核心的默认值凑巧和编辑核心一样。
     trace.core.bounces = if trace.core.bounces == 3 { 4 } else { 3 };
     let mut session = RenderSession::default();
-    let current = FrozenView::current(&doc.world, base);
+    let current = FrozenView::current(&doc.world, base)?;
     current.sync(&mut trace)?;
     let preview = Request::interactive(session.plan(&trace.core, current, size, None)?);
     session.advance(&mut trace.core, &preview, 0, DisplayState::Ready, None)?;
@@ -339,7 +339,7 @@ fn physical_clips_discard_stale_build_and_cancel_pilot_without_losing_preview() 
     // 异文档相机不能复用碰巧相同的 Bevy 实体号，也不能静默降级成只裁画面。
     let (other, camera, _) = setup()?;
     let mut bad = single(&mut doc, base, &session, &editor, dir.path(), false)?;
-    bad.job.request.plan.view = FrozenView::current(&other.world, camera);
+    bad.job.request.plan.view = FrozenView::current(&other.world, camera)?;
     let error = launch(&mut builder, &bad, &editor)?.recv_timeout(WAIT)?;
     let err = builder.accept(Some(&mut bad), error).unwrap_err();
     assert!(err.to_string().contains("不同文档"), "{err:#}");
@@ -441,7 +441,7 @@ fn physical_clips_reverse_pages_match_film_and_return_to_editor() -> Result<()> 
     let edge = seam / f64::from(8 * FILM[1] * 3);
     println!("整幅与逆序双窗：RGB 平均绝对差 {mean}，交界 8 列 {edge}，最大 {peak}");
     assert!(mean < 0.001 && edge < 0.005);
-    let current = FrozenView::current(&doc.world, base);
+    let current = FrozenView::current(&doc.world, base)?;
     current.sync(&mut editor)?;
     let preview = Request::interactive(session.plan(&editor.core, current, FILM, None)?);
     session.advance(&mut editor.core, &preview, 0, DisplayState::Ready, None)?;
@@ -449,5 +449,175 @@ fn physical_clips_reverse_pages_match_film_and_return_to_editor() -> Result<()> 
     assert_eq!((result.stamp.task, result.stamp.accumulated), (0, 1));
     assert_eq!(result.metadata()["plan"]["physical_clips"], false);
     assert_eq!(result.metadata()["history_change"], "clips");
+    Ok(())
+}
+
+/// 使用生产版材质命令和光追核心，判定封口自身发光的线性通道，避开后墙和孔缘。
+#[test]
+#[ignore = "需要硬件光追；无桌面窗口"]
+fn section_material_live_edit_and_history_reach_camera_rays() -> Result<()> {
+    use rayweft_material_api::{Edit, Recipe};
+    use rayweft_view::{
+        clipping::slice::Face,
+        materials::{self, Bridge},
+    };
+    let path = Path::new("examples/section-demo.usda");
+    let mut doc = Usd.open(path)?;
+    let camera = doc
+        .views()
+        .initial(Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.6), None)?;
+    let size = [320, 200];
+    let native = doc.native_snapshot().context("缺少封口测试场景")?;
+    let mut trace = Trace::open_asset(
+        device::open(Workload::Trace, None, |_| {})?,
+        path,
+        camera,
+        size,
+        Some(&native),
+    )?;
+    let bridge = Bridge::default();
+    bridge.start(1, &mut doc.world, &mut trace)?;
+    let face = Face {
+        volume: 0,
+        axis: 2,
+        upper: true,
+    };
+    doc.paint_section_face(None, face, doc.material_slot(0)?, |_, _| Ok(()))?;
+    let mut r = Recipe::default();
+    r.settings.base = [0., 0., 0., 1.];
+    r.settings.emission = [1., 0., 0.];
+    r.settings.intensity = 4.;
+    let mut frozen = None;
+    for (cmd, channel) in [
+        (Edit::Replace(0, Box::new(r)), 0),
+        (Edit::Emission(0, [0., 1., 0.], 4.), 1),
+        (Edit::Undo, 0),
+        (Edit::Redo, 1),
+    ] {
+        bridge.execute(1, &mut doc.world, &mut trace, cmd)?;
+        let view = FrozenView::selected(&mut doc, camera, None)?;
+        assert_eq!(view.caps.0.len(), 3);
+        let first = frozen.is_none();
+        frozen.get_or_insert_with(|| view.clone());
+        if view.sync(&mut trace)? {
+            assert!(first, "同一份三角形只改颜色不应重建场景");
+            materials::rebind_document(&mut doc.world, &mut trace)?;
+        }
+        assert!(!view.sync(&mut trace)?);
+        assert_eq!(doc.material_names()?.len(), 1);
+        for _ in 0..4 {
+            trace.core.render(1, |_, _| {});
+        }
+        let rgb = trace.core.read_hdr()?;
+        let mut sum = [0.; 3];
+        for y in 94..106 {
+            for x in 54..66 {
+                for k in 0..3 {
+                    sum[k] += rgb[3 * (y * 320 + x) + k] / 144.;
+                }
+            }
+        }
+        println!("截面线性均色 {sum:?}");
+        assert!(
+            sum[channel] > 3.5 && sum[1 - channel] < 0.1,
+            "截面换色未到达成片：{sum:?}"
+        );
+    }
+    let red = frozen.unwrap();
+    assert_eq!(
+        red.caps.0[0].generated.recipe.settings.emission,
+        [1., 0., 0.]
+    );
+    // 一次排队两种模式，先导和成片都从摄影路径取数，实际读取 EXR。
+    let dir = tempfile::tempdir()?;
+    let mut session = RenderSession::default();
+    let green = FrozenView::current(&doc.world, camera)?;
+    let preview = Request::interactive(session.plan(&trace.core, green.clone(), size, None)?);
+    session.advance(&mut trace.core, &preview, 0, DisplayState::Ready, None)?;
+    for physical in [false, true] {
+        let output = dir.path().join(format!("成片{physical}.exr"));
+        let job = Photography.start(&session, green.clone(), size, settings(), output.clone())?;
+        let mut active = ActiveShot::new(job, physical, Some(&trace), &mut doc, path)?;
+        if physical {
+            prepare(&mut SceneBuilder::default(), &mut active, &mut trace)?;
+        }
+        let (job, editor) = active.split(&mut trace)?;
+        while !job.finished() {
+            let view = &job.request.plan.view;
+            editor.update(view.camera, size)?;
+            view.sync(editor)?;
+            job.submit(&mut session, editor, DisplayState::Ready, None)?;
+        }
+        let result = session.finish(&mut editor.core, job.request.id)?;
+        assert_eq!(result.metadata()["plan"]["section_caps"], 3);
+        result.save_linear(&output)?;
+        let image = image::open(output)?.to_rgb32f();
+        let color = image.get_pixel(60, 100).0;
+        println!("摄影实体={physical} 壁厚中心 {color:?}");
+        assert!(color[1] > 3.5 && color[0] < 0.3);
+    }
+    // 逐项改变物理通道，在壁厚正中测线性出射辐亮度，对照同一几何与灯光。
+    let mut material = Recipe::default();
+    material.settings.base = [0.85, 0.22, 0.07, 1.];
+    let mut metal = material.clone();
+    metal.settings.metal = 1.;
+    let mut smooth = metal.clone();
+    smooth.settings.rough = 0.04;
+    let mut normal = material.clone();
+    normal.maps[1] = Some(std::sync::Arc::new(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([128, 241, 186, 255]),
+    )));
+    let mut glass = material.clone();
+    glass.settings.thin = true;
+    glass.settings.transmission = 1.;
+    glass.settings.rough = 0.04;
+    let mut colors = vec![];
+    for (name, recipe) in [
+        ("基准", material),
+        ("金属", metal),
+        ("低粗糙金属", smooth),
+        ("法线图", normal),
+        ("薄透射", glass),
+    ] {
+        bridge.execute(
+            1,
+            &mut doc.world,
+            &mut trace,
+            Edit::Replace(0, Box::new(recipe)),
+        )?;
+        let view = FrozenView::current(&doc.world, camera)?;
+        assert!(!view.sync(&mut trace)?, "只改着色时不应重建场景");
+        for _ in 0..16 {
+            trace.core.render(1, |_, _| {});
+        }
+        let rgb = trace.core.read_hdr()?;
+        let mut mean = Vec3::ZERO;
+        for y in 85..115 {
+            for x in 54..66 {
+                let offset = 3 * (y * 320 + x);
+                mean += Vec3::from_slice(&rgb[offset..offset + 3]) / 360.;
+            }
+        }
+        println!("物理响应 {name} {mean:?}");
+        assert!(mean.is_finite());
+        colors.push(mean);
+    }
+    for (a, b) in [(0, 1), (1, 2), (0, 3), (0, 4)] {
+        assert!(
+            colors[a].distance(colors[b]) > 0.005,
+            "物理响应过近：{a} 与 {b}"
+        );
+    }
+    for (redo, count) in [(false, 0), (true, 3)] {
+        Transforms.replay_with(&mut doc.world, redo, |_, _| Ok(()))?;
+        let view = FrozenView::selected(&mut doc, camera, None)?;
+        assert_eq!(view.caps.0.len(), count);
+        if view.sync(&mut trace)? {
+            materials::rebind_document(&mut doc.world, &mut trace)?;
+        }
+        trace.core.render(1, |_, _| {});
+    }
     Ok(())
 }

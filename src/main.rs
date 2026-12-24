@@ -644,7 +644,7 @@ impl ApplicationHandler<Message> for App {
                 if !running {
                     break;
                 }
-                view.advance_shot(model.id);
+                view.advance_shot(model.id, &mut model._document.world);
                 if self.rt_smoke {
                     self.shot_probe.after_submission(view, &mut model.camera);
                 }
@@ -1248,7 +1248,7 @@ impl ApplicationHandler<Message> for App {
                 view.sync_enhancement(&mut model._document.world, model.id, &self.proxy);
                 match view.present(
                     model.id,
-                    &model._document.world,
+                    &mut model._document.world,
                     &model.camera,
                     self.windows.registered("material"),
                 ) {
@@ -1456,41 +1456,44 @@ impl ApplicationHandler<Message> for App {
                                             )
                                             .unwrap();
                                     }
-                                    let test = if std::env::var_os("RAYWEFT_TEST_BATCH").is_some() {
-                                        let mut poses = vec![
-                                            model.camera,
-                                            model.camera.with_focal_mm(50.).unwrap(),
-                                        ];
-                                        if self.shot_probe.pressure {
-                                            poses.push(model.camera.with_focal_mm(35.).unwrap());
-                                        }
-                                        self.photography.batch(
-                                            &view.session,
-                                            [size.width, size.height],
-                                            settings,
-                                            path,
-                                            poses
-                                                .into_iter()
-                                                .map(|pose| {
-                                                    FrozenView::current(
-                                                        &model._document.world,
-                                                        pose,
-                                                    )
-                                                })
-                                                .collect(),
-                                        )
-                                    } else {
-                                        self.photography.start(
-                                            &view.session,
-                                            FrozenView::current(
-                                                &model._document.world,
+                                    let test = (|| {
+                                        if std::env::var_os("RAYWEFT_TEST_BATCH").is_some() {
+                                            let mut poses = vec![
                                                 model.camera,
-                                            ),
-                                            [size.width, size.height],
-                                            settings,
-                                            path,
-                                        )
-                                    };
+                                                model.camera.with_focal_mm(50.).unwrap(),
+                                            ];
+                                            if self.shot_probe.pressure {
+                                                poses
+                                                    .push(model.camera.with_focal_mm(35.).unwrap());
+                                            }
+                                            self.photography.batch(
+                                                &view.session,
+                                                [size.width, size.height],
+                                                settings,
+                                                path,
+                                                poses
+                                                    .into_iter()
+                                                    .map(|pose| {
+                                                        FrozenView::current(
+                                                            &model._document.world,
+                                                            pose,
+                                                        )
+                                                    })
+                                                    .collect::<Result<Vec<_>>>()?,
+                                            )
+                                        } else {
+                                            self.photography.start(
+                                                &view.session,
+                                                FrozenView::current(
+                                                    &model._document.world,
+                                                    model.camera,
+                                                )?,
+                                                [size.width, size.height],
+                                                settings,
+                                                path,
+                                            )
+                                        }
+                                    })();
                                     let physical =
                                         std::env::var_os("RAYWEFT_TEST_PHYSICAL_CLIPS").is_some();
                                     match test.and_then(|job| {
@@ -1728,12 +1731,16 @@ impl ApplicationHandler<Message> for App {
                                             },
                                         )
                                     } else {
-                                        self.photography.start(
-                                            &view.session,
-                                            FrozenView::current(&model._document.world, pose),
-                                            dims,
-                                            settings,
-                                            path.with_extension(ext),
+                                        FrozenView::current(&model._document.world, pose).and_then(
+                                            |frozen| {
+                                                self.photography.start(
+                                                    &view.session,
+                                                    frozen,
+                                                    dims,
+                                                    settings,
+                                                    path.with_extension(ext),
+                                                )
+                                            },
                                         )
                                     };
                                     match task.and_then(|job| {

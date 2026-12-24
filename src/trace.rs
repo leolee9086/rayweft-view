@@ -13,6 +13,7 @@ use threert_render::{
     world::{Kind, Settings, World},
 };
 
+mod caps;
 mod clips;
 mod frozen;
 pub use frozen::{CapturedLighting, EvaluatedScene, FrozenScene};
@@ -192,6 +193,7 @@ pub struct Trace {
     // 相片求值快照会在建场后立即释放；保活私有模型注册，供后续重建与材质提交使用。
     libraries: crate::mesh_library::Libraries,
     camera_clips: Option<crate::clipping::Visibility>,
+    caps: caps::Pool,
     pub(crate) surface_overrides: std::collections::HashMap<usize, rayweft_material_api::Settings>,
     pub core: LiveCore,
     pub world: World,
@@ -332,9 +334,33 @@ impl crate::native::InstanceBindings {
         })
     }
 }
+/// 共享一套顶点编码，来源只负责解释各子网格的材质槽。
+fn mesh_data(
+    mesh: &crate::scene::Geometry,
+    mut slot: impl FnMut(&crate::scene::Primitive) -> Result<u32>,
+) -> Result<(threert_render::world::Geometry, Vec<u32>)> {
+    let mut g = threert_render::world::Geometry::default();
+    let mut materials = Vec::<u32>::new();
+    for p in mesh.0.iter() {
+        let base = u32::try_from(g.positions.len() / 3)?;
+        u32::try_from(g.positions.len() / 3 + p.positions.len())?;
+        g.groups.push([
+            g.indices.len().try_into()?,
+            p.indices.len().try_into()?,
+            materials.len().try_into()?,
+        ]);
+        materials.push(slot(p)?);
+        g.positions.extend_from_slice(p.positions.as_flattened());
+        g.normals.extend_from_slice(p.normals.as_flattened());
+        // ThreeRT 原生网格按 V 向上接收，预览与原生资产按图片行序。
+        g.uvs.extend(p.uv.iter().flat_map(|&[u, v]| [u, 1. - v]));
+        g.indices.extend(p.indices.iter().map(|&i| base + i));
+    }
+    Ok((g, materials))
+}
+
 pub(crate) fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
     use std::{collections::HashMap, sync::Arc};
-    use threert_render::world::Geometry;
     for (&id, data) in &src.images {
         w.set_texture(id.try_into()?, shared_texture(data))?;
     }
@@ -381,23 +407,9 @@ pub(crate) fn populate(w: &mut World, src: &Snapshot) -> Result<()> {
         let key = Arc::as_ptr(&mesh.0) as *const crate::scene::Primitive;
         let next = u32::try_from(meshes.len())?;
         if let std::collections::hash_map::Entry::Vacant(slot) = meshes.entry(key) {
-            let mut g = Geometry::default();
-            let mut materials = Vec::<u32>::new();
-            for p in mesh.0.iter() {
-                let base = u32::try_from(g.positions.len() / 3)?;
-                u32::try_from(g.positions.len() / 3 + p.positions.len())?;
-                g.groups.push([
-                    g.indices.len().try_into()?,
-                    p.indices.len().try_into()?,
-                    materials.len().try_into()?,
-                ]);
-                materials.push(p.material.context("缺少原生材质")?.try_into()?);
-                g.positions.extend_from_slice(p.positions.as_flattened());
-                g.normals.extend_from_slice(p.normals.as_flattened());
-                // ThreeRT 原生网格按 V 向上接收，预览与原生资产按图片行序。
-                g.uvs.extend(p.uv.iter().flat_map(|&[u, v]| [u, 1. - v]));
-                g.indices.extend(p.indices.iter().map(|&i| base + i));
-            }
+            let (g, materials) = mesh_data(mesh, |p| {
+                Ok(p.material.context("缺少原生材质")?.try_into()?)
+            })?;
             w.set_geometry(next, g)?;
             slot.insert((next, materials));
         }
@@ -612,6 +624,7 @@ impl Trace {
             bindings: native.map(|s| s.bindings.clone()),
             libraries: native.map(|s| s.libraries.clone()).unwrap_or_default(),
             camera_clips: None,
+            caps: caps::Pool::default(),
             surface_overrides: native.map(|s| s.surfaces.clone()).unwrap_or_default(),
             core,
             world,
@@ -654,6 +667,7 @@ impl Trace {
         self.bindings = native.map(|s| s.bindings.clone());
         self.libraries = native.map(|s| s.libraries.clone()).unwrap_or_default();
         self.camera_clips = None;
+        self.caps = caps::Pool::default();
         self.surface_overrides = native.map(|s| s.surfaces.clone()).unwrap_or_default();
         self.pose = (camera.eye(), camera.rotation());
         self.update(camera, size)

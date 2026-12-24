@@ -80,29 +80,34 @@ pub(crate) struct FrozenView {
     pub camera: Orbit,
     pub world: WorldId,
     pub clips: Option<Visibility>,
+    pub caps: rayweft_view::clipping::section::Caps,
     // 有值表示本次摄影场景已经从裁后几何构建，不可再次在首段按浮点边界裁一次。
     pub physical: Option<rayweft_view::native::SliceStats>,
 }
 
 impl FrozenView {
-    pub fn current(world: &World, camera: Orbit) -> Self {
-        Self {
-            camera,
-            world: world.id(),
-            physical: None,
-            clips: world
-                .get_resource::<Visibility>()
-                .filter(|v| !v.is_empty())
-                .cloned(),
-        }
+    pub fn current(world: &World, camera: Orbit) -> Result<Self> {
+        Self::capture(world, camera, world.get_resource::<Visibility>().cloned())
     }
 
     pub fn selected(document: &mut Document, camera: Orbit, shot: Option<usize>) -> Result<Self> {
+        let clips = document.shot_visibility(shot)?;
+        Self::capture(&document.world, camera, clips)
+    }
+
+    fn capture(world: &World, camera: Orbit, clips: Option<Visibility>) -> Result<Self> {
+        let clips = clips.filter(|v| !v.is_empty());
+        let caps = clips
+            .as_ref()
+            .map(|v| v.caps(world))
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             camera,
-            world: document.world.id(),
+            world: world.id(),
             physical: None,
-            clips: document.shot_visibility(shot)?.filter(|v| !v.is_empty()),
+            clips,
+            caps,
         })
     }
 
@@ -119,9 +124,11 @@ impl FrozenView {
         self.clips.as_ref().map_or(0, Visibility::len)
     }
 
-    pub fn sync(&self, trace: &mut rayweft_view::trace::Trace) -> Result<()> {
+    pub fn sync(&self, trace: &mut rayweft_view::trace::Trace) -> Result<bool> {
+        let rebuilt = trace.sync_caps(self.world, &self.caps, self.physical.is_some())?;
         let camera_only = self.clips.as_ref().filter(|_| self.physical.is_none());
-        trace.sync_camera_clips(self.world, camera_only)
+        trace.sync_camera_clips(self.world, camera_only)?;
+        Ok(rebuilt)
     }
 }
 
@@ -211,6 +218,7 @@ impl RenderPlan {
             Some("profile")
         } else if self.view.world != next.view.world
             || self.view.clips != next.view.clips
+            || self.view.caps != next.view.caps
             || self.view.physical != next.view.physical
         {
             Some("clips")
@@ -225,7 +233,7 @@ impl RenderPlan {
         let camera = self.view.camera;
         serde_json::json!({
             "camera_clip_count":self.view.clip_count(),
-            "physical_clips":self.view.physical.is_some(), "physical_slice":self.view.physical,
+            "section_caps":self.view.caps.0.len(),"physical_clips":self.view.physical.is_some(), "physical_slice":self.view.physical,
             "scene": self.scene, "size": self.size, "profile":self.profile,
             "eye":camera.eye().to_array(), "rotation":camera.rotation().to_array(),
             "vertical_fov":camera.vertical_fov(), "orbit_distance":camera.distance(),

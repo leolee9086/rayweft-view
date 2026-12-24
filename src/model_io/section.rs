@@ -126,7 +126,14 @@ pub(super) struct Save {
     face: Side,
     /// 放置或替换单个区域，必须给出 hatch.at_m。
     hatch: Option<Hatch>,
-    /// 清除指定位置的图案，与 hatch 二选一。
+    /// 场景材质行号，从 0 开始，与 --materials 一致；与 hatch 和清除互斥。
+    material_row: Option<usize>,
+    /// 场景材质的实区选点，框面局部米制 [u,v]，与 whole_face 二选一。
+    at_m: Option<Point>,
+    /// 对该面当前所有封闭实区应用同一个场景材质，跳过孔和开放线。
+    #[serde(default)]
+    whole_face: bool,
+    /// 清除指定位置的图案。
     clear_at_m: Option<Point>,
 }
 
@@ -140,26 +147,63 @@ impl Save {
             self.shot,
             self.number,
             self.face,
-            Edit::new(self.hatch.map(Hatch::prepare).transpose()?, self.clear_at_m)?,
+            Edit::new(
+                self.hatch.map(Hatch::prepare).transpose()?,
+                self.clear_at_m,
+                self.material_row,
+                self.at_m,
+                self.whole_face,
+            )?,
         )
     }
 }
 
-struct Edit {
-    at: Point,
-    pattern: Option<Pattern>,
+enum Edit {
+    Region(Point, Option<Pattern>),
+    Material { row: usize, at: Option<Point> },
 }
 
 impl Edit {
-    fn new(hatch: Option<Placement>, clear: Option<Point>) -> Result<Self> {
-        match (hatch, clear) {
-            (Some(h), None) => Ok(Self {
-                at: h.at_m.context("保存填充需要指定区域内部的 at_m 选点")?,
-                pattern: Some(h.pattern),
-            }),
-            (None, Some(at)) => Ok(Self { at, pattern: None }),
-            _ => anyhow::bail!("请选择放置图案或清除选定区域，不能同时执行"),
+    /// 入口只解释选点语义；打开文档后才把行号换成稳定的材质引用。
+    fn new(
+        hatch: Option<Placement>,
+        clear: Option<Point>,
+        row: Option<usize>,
+        at: Option<Point>,
+        whole: bool,
+    ) -> Result<Self> {
+        match (hatch, clear, row, at, whole) {
+            (Some(h), None, None, None, false) => Ok(Self::Region(
+                h.at_m.context("保存填充需要指定区域内部的 at_m 选点")?,
+                Some(h.pattern),
+            )),
+            (None, Some(at), None, None, false) => Ok(Self::Region(at, None)),
+            (None, None, Some(row), at, whole) if whole != at.is_some() => {
+                Ok(Self::Material { row, at })
+            }
+            (None, None, Some(_), _, _) => {
+                anyhow::bail!("场景材质必须选定一个实区（at_m）或整面（whole_face）")
+            }
+            _ => anyhow::bail!("放置图案、引用场景材质、清除指定区域三者只能选择一项"),
         }
+    }
+
+    fn apply(self, doc: &mut Document, shot: Option<usize>, face: Face) -> Result<bool> {
+        let (at, pattern) = match self {
+            Self::Region(at, pattern) => (at, pattern),
+            Self::Material { row, at } => {
+                let slot = doc.material_slot(row)?;
+                let Some(at) = at else {
+                    return Ok(doc
+                        .paint_section_face(shot, face, slot, |_, _| Ok(()))?
+                        .is_some());
+                };
+                (at, Some(Pattern::material(slot)))
+            }
+        };
+        Ok(doc
+            .edit_section(shot, face, at, pattern.map(Into::into), |_, _| Ok(()))?
+            .is_some())
     }
 }
 
@@ -242,10 +286,15 @@ pub(super) fn cli(
     let (mut pat, mut pattern, mut unit_m, mut at_m) = (None, None, None, None);
     let (mut image, mut width_m) = (None, None);
     let (mut clear, mut highlight) = (false, None);
+    let (mut material_row, mut whole_face) = (None, false);
     while let Some(flag) = args.next() {
         let arg = flag.to_str().context("参数名无效")?;
         if arg == "--clear" && persist && !clear {
             clear = true;
+            continue;
+        }
+        if arg == "--whole-face" && persist && !whole_face {
+            whole_face = true;
             continue;
         }
         let value = args
@@ -260,6 +309,13 @@ pub(super) fn cli(
             "--shot" if shot.is_none() => shot = Some(value.parse().context("--shot 需从 1 开始")?),
             "--face" if face.is_none() => {
                 face = Some(serde_json::from_value(Value::String(value))?)
+            }
+            "--material-row" if persist && material_row.is_none() => {
+                material_row = Some(
+                    value
+                        .parse()
+                        .context("--material-row 需要从 0 开始的行号")?,
+                );
             }
             "--pat" if pat.is_none() => pat = Some(value),
             "--image" if image.is_none() => image = Some(value),
@@ -310,7 +366,14 @@ pub(super) fn cli(
         pat.is_some() || (pattern.is_none() && unit_m.is_none()),
         "--pattern 和 --unit-m 需要 --pat"
     );
-    ensure!(!persist || at_m.is_some(), "另存截面需要 --at-m");
+    ensure!(
+        !whole_face || material_row.is_some(),
+        "--whole-face 需要 --material-row"
+    );
+    ensure!(
+        material_row.is_none() || !(filling || clear),
+        "场景材质不能与图片、PAT 或清除混用"
+    );
     let hatch = if let Some(path) = pat {
         Some(
             Hatch::Lines {
@@ -329,19 +392,23 @@ pub(super) fn cli(
         Some(Placement { pattern, at_m })
     } else {
         ensure!(
-            at_m.is_none() || clear,
-            "请用 --pat 或 --image 指定填充文件"
+            at_m.is_none() || clear || material_row.is_some(),
+            "请用 --pat、--image 或 --material-row 指定填充"
         );
         None
     };
     if persist {
+        let clear_at = if clear {
+            Some(at_m.context("清除图案需要 --at-m")?)
+        } else {
+            None
+        };
         let edit = Edit::new(
             hatch,
-            if clear {
-                Some(at_m.context("清除图案需要 --at-m")?)
-            } else {
-                None
-            },
+            clear_at,
+            material_row,
+            material_row.and(at_m),
+            whole_face,
         )?;
         save(importer, input, &path, shot, number, face, edit)
     } else {
@@ -368,15 +435,7 @@ fn save(
 ) -> Result<Value> {
     ensure!(!path.try_exists()?, "目标已存在，请使用新文件名");
     let mut doc = importer.open(input)?;
-    let changed = doc
-        .edit_section(
-            shot.map(NonZeroUsize::get),
-            face.face(number),
-            edit.at,
-            edit.pattern.map(Into::into),
-            |_, _| Ok(()),
-        )?
-        .is_some();
+    let changed = edit.apply(&mut doc, shot.map(NonZeroUsize::get), face.face(number))?;
     let snapshot = doc.export_snapshot(None)?;
     drop(doc);
     snapshot.save(path)?;

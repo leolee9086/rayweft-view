@@ -12,6 +12,7 @@ mod svg;
 mod target;
 mod tile;
 pub use pattern::Pattern;
+pub(crate) use pattern::Payload;
 pub use plot::RegionId;
 pub use svg::{HatchReport, Report};
 pub use target::{DropScene, Target};

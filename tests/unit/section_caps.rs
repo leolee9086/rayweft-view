@@ -116,7 +116,26 @@ fn caps_gpu_visibility_and_commit() -> Result<()> {
     assert!((8..=64).contains(&lines), "PAT 墨线像素 {lines}");
     assert!(pat[(224, 128)][1] > 150);
     assert_eq!(pat[(50, 128)], image[(50, 128)]);
-    println!("256×256 封口图案、前景、透明、孔洞、静帧及历史通过；单列 PAT 墨线像素 {lines}");
+    let mut recipe = rayweft_material_api::Recipe::default();
+    recipe.settings.base = [0., 0., 1., 1.];
+    doc.world.insert_resource(crate::archive::Contents {
+        enabled: true,
+        items: vec![(17, "蓝色".into(), recipe)],
+    });
+    doc.paint_section_face(None, FACE, 17, |_, _| Ok(()))?;
+    let blue = render(&doc)?;
+    assert!(blue[(224, 128)][2] > 185 && blue[(224, 128)][0] == 0);
+    assert_eq!(blue[(112, 128)], bg);
+    assert_eq!(blue[(50, 128)], image[(50, 128)]);
+    doc.world.resource_mut::<crate::archive::Contents>().items[0]
+        .2
+        .settings
+        .base = [1., 0., 0., 1.];
+    let red = render(&doc)?;
+    assert!(red[(224, 128)][0] > 185 && red[(224, 128)][2] == 0);
+    println!(
+        "256×256 封口图案、前景、透明、孔洞、静帧、历史及材质换色通过；单列 PAT 墨线像素 {lines}"
+    );
     Ok(())
 }
 
@@ -255,5 +274,88 @@ fn caps_repeat_top_down_at_world_scale_and_keep_anchor_phase() -> Result<()> {
         }
         previous = Some(phase.round());
     }
+    Ok(())
+}
+
+#[test]
+fn material_face_has_one_history_entry_and_tracks_only_referenced_recipes() -> Result<()> {
+    use crate::{archive::Contents, transforms::drawings};
+    use rayweft_material_api::{Recipe, generation::Response};
+    let mut doc = document();
+    spawn(
+        &mut doc,
+        Geometry([walls(3.), walls(2.), walls(1.)].concat().into()),
+        Mat4::IDENTITY,
+    );
+    let owner = mount(&mut doc)?;
+    let mut recipe = Recipe::default();
+    recipe.settings.base = [0.1, 0.7, 0.2, 1.];
+    recipe.settings.repeat = [2., 3.];
+    recipe.settings.degrees = 90.;
+    recipe.settings.offset = [0.25, 0.5];
+    recipe.maps[1] = Some(Arc::new(image::RgbaImage::new(2, 2)));
+    doc.world.insert_resource(Contents {
+        enabled: true,
+        items: vec![
+            (4, "未引用".into(), Recipe::default()),
+            (11, "岩板".into(), recipe.clone()),
+        ],
+    });
+    let slot = doc.material_slot(1)?;
+    assert_eq!(slot, 11);
+    draw(&mut doc, [2.5, 0.], pattern("旧线")?)?;
+    let anchor = drawings::bindings(&doc.world, owner)[0].local;
+    assert!(
+        doc.paint_section_face(None, FACE, 1, |_, _| Ok(()))
+            .is_err()
+    );
+    let mut writes = 0;
+    for _ in 0..2 {
+        doc.paint_section_face(None, FACE, slot, |_, _| {
+            writes += 1;
+            Ok(())
+        })?;
+    }
+    assert_eq!(writes, 1);
+    assert_eq!(drawings::bindings(&doc.world, owner)[0].local, anchor);
+    let full = current(&doc)?;
+    assert_eq!(full.0.len(), 2);
+    assert_eq!(full.0.iter().map(square_area).sum::<f32>(), 24.);
+    for cap in full.0.iter() {
+        assert_eq!(cap.geometry.0[0].material, Some(11));
+        let generated = &cap.generated;
+        assert_eq!(generated.response, Response::Surface);
+        assert_eq!(generated.mapping.uv([1., 2.]), [6.25, 2.5]);
+        assert_eq!(generated.recipe.settings.repeat, [1.; 2]);
+        assert_eq!(generated.recipe.settings.degrees, 0.);
+        assert!(Arc::ptr_eq(
+            generated.recipe.maps[1].as_ref().unwrap(),
+            recipe.maps[1].as_ref().unwrap()
+        ));
+    }
+    doc.world.resource_mut::<Contents>().items[0]
+        .2
+        .settings
+        .rough = 0.4;
+    assert!(current(&doc)? == full);
+    doc.world.resource_mut::<Contents>().items[1]
+        .2
+        .settings
+        .rough = 0.1;
+    let edited = current(&doc)?;
+    assert!(edited != full);
+    assert!(Arc::ptr_eq(&full.0[0].geometry.0, &edited.0[0].geometry.0));
+    assert!(
+        edited
+            .0
+            .iter()
+            .all(|c| c.generated.recipe.settings.rough == 0.1)
+    );
+    replay(&mut doc, false)?;
+    let before = current(&doc)?;
+    assert_eq!(before.0.len(), 1);
+    assert_eq!(before.0[0].generated.response, Response::Graphic);
+    replay(&mut doc, true)?;
+    assert_eq!(current(&doc)?.0.len(), 2);
     Ok(())
 }
