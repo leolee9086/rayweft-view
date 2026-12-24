@@ -160,6 +160,35 @@ fn pattern_pick_hits_an_island_not_its_hole_or_an_overlapping_instance() -> Resu
 }
 
 #[test]
+fn dos_end_marks_only_at_the_end_of_the_library() -> Result<()> {
+    let text = "*旧库\r\n0,0,0,0,50";
+    let expected = Pattern::parse(text, None, None)?;
+    for tail in [
+        "\x1a",
+        "\r\n\x1a\r\n",
+        "\x1a\x1a",
+        "\r\n\x1a\r\n\x1a",
+        "\r\n*",
+        "\n  *  \n\x1a",
+    ] {
+        let library = format!("{text}{tail}");
+        assert_eq!(Pattern::names(&library)?, ["旧库"]);
+        assert_eq!(Pattern::parse(&library, Some("旧库"), None)?, expected);
+    }
+    assert!(Pattern::parse(&format!("{text}\n*\n90,0,0,0,80"), None, None).is_err());
+    assert!(Pattern::parse(&format!("{text}*"), None, None).is_err());
+    let interior = format!("{text}\r\n\x1a\r\n*另一个\r\n90,0,0,0,80");
+    assert_eq!(Pattern::names(&interior)?, ["旧库", "另一个"]);
+    assert!(Pattern::parse(&interior, Some("旧库"), None).is_err());
+    assert_eq!(
+        Pattern::parse(&interior, Some("另一个"), None)?.name(),
+        "另一个"
+    );
+    assert!(Pattern::parse("*错\n0,0,0,0,5.0.0\x1a", None, None).is_err());
+    Ok(())
+}
+
+#[test]
 fn small_window_inside_solid_and_strip_splitting_hole() -> Result<()> {
     let mut doc = document();
     spawn(&mut doc, Geometry(walls(3.).into()), Mat4::IDENTITY);

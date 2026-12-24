@@ -26,12 +26,24 @@ pub(super) struct Family {
 impl Pattern {
     pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 
+    // 老式 DOS 文本会在最后一行后附加 Ctrl+Z，有些还带重复标记和换行。
+    // 仅剥离文件尾，不从中间截断；有问题的行仍交由选中条目的语法检查。
+    fn lines(text: &str) -> Result<std::str::Lines<'_>> {
+        ensure!(text.len() <= Self::MAX_BYTES, "PAT 文本超过 4 MiB");
+        let text = text
+            .trim_start_matches('\u{feff}')
+            .trim_end_matches(|ch: char| ch == '\x1a' || ch.is_whitespace());
+        // 有些单图案文件以独占末行的星号收尾。它不是另一个无名条目。
+        let body = match text.rsplit_once('\n') {
+            Some((body, last)) if last.trim() == "*" => body,
+            _ => text,
+        };
+        Ok(body.lines())
+    }
+
     /// 只列可选名称，不提前编译整库。损坏的另一个图案不能阻止选择正常条目。
     pub fn names(text: &str) -> Result<Vec<&str>> {
-        ensure!(text.len() <= Self::MAX_BYTES, "PAT 文件超过 4 MiB");
-        let names: Vec<_> = text
-            .trim_start_matches('\u{feff}')
-            .lines()
+        let names: Vec<_> = Self::lines(text)?
             .filter_map(|s| uncomment(s.trim()).strip_prefix('*'))
             .map(header_name)
             .filter(|n| !n.is_empty())
@@ -50,14 +62,13 @@ impl Pattern {
 
     /// 只解析选中的条目。库里别的图案即使损坏，也不应阻止这个图案出图。
     pub fn parse(text: &str, name: Option<&str>, unit_m: Option<f64>) -> Result<Self> {
-        ensure!(text.len() <= Self::MAX_BYTES, "PAT 文件超过 4 MiB");
         let wanted = name.map(str::trim);
         let mut units = "MM";
         let mut found = None;
         let mut selected = false;
         let mut source = String::new();
         let mut families = vec![];
-        for (index, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        for (index, raw) in Self::lines(text)?.enumerate() {
             let line = index + 1;
             let raw = raw.trim();
             if let Some((key, value)) = raw.split_once('=')

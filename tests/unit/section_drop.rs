@@ -403,6 +403,129 @@ fn oblique_preview_clips_against_the_camera_near_plane() -> Result<()> {
 }
 
 #[test]
+fn legacy_library_and_unicode_files_apply_the_same_region_and_survive_reopen() -> Result<()> {
+    // 独立字节样本：GBK 的中文名和备注，GB18030 四字节扩展汉字。
+    let gbk = b";%UNITS=CM\r\n*\xba\xe1\xce\xc6,\xcb\xb5\xc3\xf7\r\n0,0,0,0,20\r\n*\xca\xfa\xcf\xdf\r\n90,0,0,0,20";
+    let text = ";%UNITS=CM\r\n*横纹,说明\r\n0,0,0,0,20\r\n*竖线\r\n90,0,0,0,20";
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("中文库.PAT");
+    let mut expected = Vec::new();
+    for bytes in [
+        text.as_bytes().to_vec(),
+        format!("\u{feff}{text}").into_bytes(),
+        format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+        format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect(),
+        gbk.to_vec(),
+    ] {
+        fs::write(&path, &bytes)?;
+        let model = tempfile::tempdir_in(temp.path())?;
+        let (mut doc, view) = scene(model.path())?;
+        let (drag, step) = release(&mut doc, view, &path)?;
+        assert!(matches!(step, Update::Choose));
+        let Stage::Choose(lib) = &drag.stage else {
+            panic!("未进入选库")
+        };
+        assert_eq!(lib.source, text);
+        assert_eq!(&*lib.names, ["横纹", "竖线"]);
+        drag.apply(&mut doc, view, 1)?;
+        assert_eq!(fs::read(&path)?, bytes);
+        let mut svg = Vec::new();
+        let report = doc.section(None, FACE)?.write_svg(&mut svg)?;
+        assert_eq!(report.fills[0].name, "竖线");
+        assert_eq!(report.fills[0].unit_m, 0.01);
+        assert!(report.fills[0].strokes > 0);
+        if expected.is_empty() {
+            expected = svg;
+        } else {
+            assert_eq!(expected, svg);
+        }
+    }
+    let (mut doc, view) = scene(temp.path())?;
+    fs::write(&path, b"*\x95\x32\x82\x36\r\n0,0,0,0,200")?;
+    let (drag, step) = release(&mut doc, view, &path)?;
+    assert!(matches!(step, Update::Apply(0)));
+    drag.apply(&mut doc, view, 0)?;
+    let saved = temp.path().join("扩展字.usdz");
+    doc.export_snapshot(None)?.save(&saved)?;
+    fs::remove_file(path)?;
+    let report = Usd
+        .open(&saved)?
+        .section(None, FACE)?
+        .write_svg(Vec::new())?;
+    assert_eq!(report.fills[0].name, "𠀀");
+    assert!(report.fills[0].strokes > 0);
+    Ok(())
+}
+
+#[test]
+fn ambiguous_legacy_name_needs_exact_file_evidence_and_no_bom() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    // CB AE 同时是 GBK 的“水”和 UTF-8 的 U+02EE，不能仅凭解码成功判断。
+    let bytes = b"*\xcb\xae,SC\n0,0,0,0,20\n*\n";
+    for (file, expected) in [
+        ("水.pat", "水"),
+        ("水 (12).pat", "水"),
+        ("水 (墙).pat", "\u{02ee}"),
+        ("水波.pat", "\u{02ee}"),
+        ("a.pat", "\u{02ee}"),
+    ] {
+        let path = temp.path().join(file);
+        fs::write(&path, bytes)?;
+        let lib = Library::load(&path)?;
+        assert_eq!(lib.compile(0)?.name(), expected);
+        assert_eq!(Pattern::parse(&lib.source, None, None)?.name(), expected);
+    }
+    let path = temp.path().join("水.pat");
+    fs::write(&path, [b"\xef\xbb\xbf".as_slice(), bytes].concat())?;
+    assert_eq!(Library::load(&path)?.compile(0)?.name(), "\u{02ee}");
+    fs::write(&path, "*\u{02ee}\n0,0,0,0,20\n*B\n0,0,0,0,50")?;
+    assert_eq!(Library::load(&path)?.compile(0)?.name(), "\u{02ee}");
+    Ok(())
+}
+
+#[test]
+fn damaged_or_oversized_pat_never_reaches_selection_or_changes_the_drawing() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("库.pat");
+    let (mut doc, view) = scene(temp.path())?;
+    fs::write(&path, ONE)?;
+    release(&mut doc, view, &path)?.0.apply(&mut doc, view, 0)?;
+    let mut expected = Vec::new();
+    doc.section(None, FACE)?.write_svg(&mut expected)?;
+    for bytes in [
+        b"*ok\n0,0,0,0,200;\x81".as_slice(),
+        b"\xef\xbb\xbf*\xc7\xbd\xcc\xe5\n0,0,0,0,200",
+        b"\xff\xfe*\0x",
+        b"\xfe\xff\xd8\0",
+        b"*x\0y\n0,0,0,0,200",
+    ] {
+        fs::write(&path, bytes)?;
+        assert!(release(&mut doc, view, &path).is_err());
+    }
+    let mut full = b"*ok\n0,0,0,0,200;".to_vec();
+    full.resize(Pattern::MAX_BYTES, b'x');
+    fs::write(&path, &full)?;
+    Library::load(&path)?.compile(0)?;
+    full.push(0x81);
+    fs::write(&path, &full)?;
+    let err = model_io::read_pat(&path).unwrap_err();
+    assert!(err.to_string().contains("4 MiB"));
+    // 原文件不超限，但转为 UTF-8 后超限；拒绝写入无法重开的档案。
+    fs::write(&path, b"\xd6\xd0".repeat(Pattern::MAX_BYTES / 2))?;
+    assert!(matches!(Library::load(&path), Err(e) if e.to_string().contains("4 MiB")));
+    let mut actual = Vec::new();
+    doc.section(None, FACE)?.write_svg(&mut actual)?;
+    assert_eq!(expected, actual);
+    Ok(())
+}
+
+#[test]
 fn multiple_files_are_not_repeated_replacements() {
     let mut batch = Batch::default();
     for first in [true, false] {

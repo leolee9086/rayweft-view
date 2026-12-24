@@ -1,5 +1,5 @@
 //! 无窗口入口。框号按当前机位中启用的独立框编号，与 Visibility 的实体序一致。
-use super::{Importers, output_path};
+use super::{Importers, output_path, read_pat};
 use anyhow::{Context, Result, ensure};
 use rayweft_view::{
     clipping::{
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    io::{BufWriter, Read},
+    io::BufWriter,
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
@@ -166,7 +166,7 @@ impl Edit {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Hatch {
-    /// UTF-8 PAT 正文；没有单位声明时按毫米解释。
+    /// PAT 正文（非文件路径）；没有单位声明时按毫米解释。
     pat: String,
     /// 图案名称；包含多个条目时必填。
     pattern: Option<String>,
@@ -189,16 +189,6 @@ impl Request {
             (self.hatch, self.highlight_m),
         )
     }
-}
-
-pub(crate) fn read_pat(path: &Path) -> Result<String> {
-    let mut text = String::new();
-    let file =
-        std::fs::File::open(path).with_context(|| format!("无法打开图案：{}", path.display()))?;
-    file.take(Pattern::MAX_BYTES as u64 + 1)
-        .read_to_string(&mut text)
-        .context("图案需要 UTF-8 PAT 文本")?;
-    Ok(text)
 }
 
 pub(super) fn cli(
