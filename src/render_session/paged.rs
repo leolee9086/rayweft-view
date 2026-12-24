@@ -107,15 +107,15 @@ impl std::fmt::Display for PageProgress {
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub(super) struct Schedule {
-    pilot_frames: u32,
-    pilot_size: [u32; 2],
+    pub(super) pilot_frames: u32,
+    pub(super) pilot_size: [u32; 2],
     // 只有显式指定核心边长时才是等距核心。自动网格由工作尺寸和窗数确定真实交界。
-    edge: Option<u32>,
-    work: [u32; 2],
-    grid: [u32; 2],
-    reverse: bool,
-    first_frame: u32,
-    frames: u32,
+    pub(super) edge: Option<u32>,
+    pub(super) work: [u32; 2],
+    pub(super) grid: [u32; 2],
+    pub(super) reverse: bool,
+    pub(super) first_frame: u32,
+    pub(super) frames: u32,
 }
 
 pub(super) struct Pages {
@@ -131,6 +131,19 @@ pub(super) struct Pages {
 }
 
 impl Pages {
+    fn new(task: u64, mode: Paging, pilot: u32) -> Self {
+        Self {
+            task,
+            mode,
+            pilot,
+            done: 0,
+            published: 0,
+            layout: None,
+            epoch: None,
+            history: None,
+        }
+    }
+
     pub(super) fn can_finish(&self, task: u64) -> bool {
         self.task == task
             && self.epoch.is_none()
@@ -140,6 +153,60 @@ impl Pages {
 }
 
 impl RenderSession {
+    /// 对照请求在每段封存后留下工作尺寸与网格。常规请求不分配这份历史。
+    pub(crate) fn trace_pages(&mut self) {
+        self.page_trace = Some(Vec::new());
+    }
+
+    /// 仅在无窗固定帧数的完整成片之间调用。第一版照常封版，但只在最后一遍
+    /// 才结束只读缓存期。两遍不共享屏幕历史、版号或完成状态。
+    pub(crate) fn repeat_pages(
+        &mut self,
+        first: &Request,
+        other_edge: Option<u32>,
+    ) -> Result<(RenderResult, Request)> {
+        let pages = self.pages.as_ref().context("没有待复核的分页成片")?;
+        let mode = pages.mode;
+        ensure!(
+            pages.can_finish(first.id)
+                && first.mode() == Some(mode)
+                && mode.final_only
+                && !mode.timed
+                && pages.done == mode.limit
+                && pages.history.is_none()
+                && pages.pilot == 0,
+            "对照要求完成固定帧数的原生分页成片"
+        );
+        let image = self.latest()?;
+        ensure!(
+            image.plan.transition(&first.plan).is_none() && image.pixels.disk.is_some(),
+            "成片计划与分页任务不符"
+        );
+        let (_, scratch) = first.paging.as_ref().context("缺少成片临时目录")?;
+        let next = match other_edge {
+            Some(edge) => Paging {
+                edge: Some(edge),
+                ..mode
+            },
+            None => Paging {
+                reverse: !mode.reverse,
+                ..mode
+            },
+        };
+        let request = Request::new(first.plan.clone(), Some(next), scratch);
+        // 换序时复用当初选定的布局。若重新查询显存，可用空间变化也会改变网格。
+        let layout = if other_edge.is_none() {
+            pages.layout
+        } else {
+            None
+        };
+        let sealed = self.seal(first.id)?.clone();
+        let mut pending = Pages::new(request.id, next, 0);
+        pending.layout = layout;
+        self.pages = Some(pending);
+        Ok((sealed, request))
+    }
+
     pub fn paging(&self) -> bool {
         self.pages.is_some()
     }
@@ -223,16 +290,7 @@ impl RenderSession {
             );
             let pilot = if core.has_film_cache() { PILOT } else { 0 };
             self.spare = None;
-            self.pages = Some(Pages {
-                task: request.id,
-                mode,
-                pilot,
-                done: 0,
-                published: 0,
-                layout: None,
-                epoch: None,
-                history: None,
-            });
+            self.pages = Some(Pages::new(request.id, mode, pilot));
             if pilot > 0 {
                 let [w, h] = pilot_size(plan.size);
                 core.resize(w, h)?;
@@ -302,6 +360,19 @@ impl RenderSession {
             Profile::capture(core, None)? == plan.profile,
             "工作窗改变了渲染配置"
         );
+        let schedule = Schedule {
+            pilot_frames: if core.has_film_cache() { PILOT } else { 0 },
+            pilot_size: pilot_size(plan.size),
+            edge: mode.edge,
+            work,
+            grid,
+            reverse: mode.reverse,
+            first_frame: done,
+            frames: samples,
+        };
+        if let Some(trace) = &mut self.page_trace {
+            trace.push(schedule);
+        }
         if !mode.needs_output(next) {
             pages.history = Some(epoch.seal_history()?);
             pages.done = next;
@@ -328,16 +399,6 @@ impl RenderSession {
             )
         } else {
             None
-        };
-        let schedule = Schedule {
-            pilot_frames: if core.has_film_cache() { PILOT } else { 0 },
-            pilot_size: pilot_size(plan.size),
-            edge: mode.edge,
-            work,
-            grid,
-            reverse: mode.reverse,
-            first_frame: done,
-            frames: samples,
         };
         self.publish(
             core,

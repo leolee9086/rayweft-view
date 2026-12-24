@@ -221,6 +221,45 @@ fn visual_and_raw_are_distinct_contracts() -> Result<()> {
 }
 
 #[test]
+fn native_comparison_requires_a_fixed_paged_linear_product() -> Result<()> {
+    let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
+    for ok in [
+        "native --tile 64 --verify-order",
+        "native --tile 1025 --compare-tile 2048 --reverse-tiles",
+        "native --width 4097 --verify-order",
+        "native --width 3840 --height 2160 --compare-tile 64",
+    ] {
+        let req = job(ok)?;
+        assert!(req.comparing());
+        req.validate_product(false)?;
+        assert!(req.validate_product(true).is_err());
+    }
+    for bad in [
+        "--verify-order",
+        "--compare-tile 512",
+        "--tile 511 --verify-order --compare-tile 512",
+        "--tile 511 --verify-order --display-only",
+        "--tile 511 --verify-order --cache-pilot 1",
+        "--tile 511 --verify-order --halo 1",
+        "--tile 511 --verify-order --signals",
+        "--tile 511 --compare-tile 511",
+        "--tile 511 --compare-tile 63",
+        "--tile 511 --compare-tile 2049",
+        "--tile 511 --compare-tile 512 --budget-ms 100",
+        "--sample-stats --tile 511 --verify-order",
+        "--sample-stats --tile 511 --cache-pilot 1 --compare-tile 1025",
+    ] {
+        assert!(
+            job(&format!("bad {bad}"))?.validate_product(false).is_err(),
+            "{bad}"
+        );
+    }
+    job("raw --tile 511 --sample-stats --cache-pilot 1 --compare-tile 1024")?
+        .validate_product(false)?;
+    Ok(())
+}
+
+#[test]
 fn cancelled_or_existing_destination_never_publishes() -> Result<()> {
     use std::sync::atomic::AtomicBool;
     let root = tempfile::tempdir()?;

@@ -384,6 +384,20 @@ PNG、JPEG、WebP 和 DDS 都通过纹理插件注册。窗口、CLI、MCP、材
 
 该例在同一份冻结缓存下输出六块 `linear.exr` 和单块 `alternate.exr`，仅比较原生路径均值，不经过增强插件或成片降噪。
 
+### 比较两遍重建成片
+
+要检查分块有没有改变降噪后的画面，省略 `--sample-stats`。例如用同一个机位渲染五帧，先分块，再用覆盖全幅的单窗重做一遍：
+
+~~~powershell
+./rayweft-view.exe --render ./examples/section-demo.usda ./out visual --width 961 --height 607 --frames 5 --tile 256 --compare-tile 961
+~~~
+
+首遍输出 `linear.exr`、`display.png`，第二遍输出 `alternate.exr`、`alternate.png`。把 `--compare-tile 961` 换成 `--verify-order`，则保持网格反转遍历顺序，第二遍为 `opposite.exr`、`opposite.png`。两份 EXR 都能独立用 `--replay-display` 重显。MCP 的 `render_frame` 使用 `compare_tile` 或 `verify_order: true`，`reverse_tiles` 指定第一遍是否倒序。
+
+两种对照互斥，要求原生分页、固定帧数（默认 64），不接受增强、`--budget-ms`、`--display-only` 和样本诊断参数。可显式指定 `--tile` 或使用自动分页画幅；显式边长和对照边长取 64–2048，不能相同。小图两种边长可能都只产生一个工作窗，此时 `seams` 为 `null`。
+
+查看 `result.json` 的 `comparison`：`linear` 对比曝光前 RGB32F，`display` 对比可见 RGB 字节（0–255），两者都列出 `full`、`seams`、`interior` 的像素数、差异数、最大绝对差和均方根误差。内缝取两遍**所有段**真实工作窗交界每侧各 4 像素的并集。`segments` 按遍记录各段帧数、工作尺寸、网格和顺序；`repeat.result` 是第二份成片自己的版本和显影条件。详见[比较两遍原生成片](docs/render-results.md#比较两遍原生成片)。
+
 ### 读懂原始分块对照
 
 只想检查写入顺序的影响，把示例里的 `--compare-tile 960` 换成 `--verify-order`，第二遍会反转分块遍历顺序，写入 `opposite.exr`。`--reverse-tiles` 决定第一遍是否逆序；对照边长时两遍顺序相同。MCP 的 `render_frame` 对应 `sample_stats: true`、`tile`、`cache_pilot`、`halo`、`verify_order` 或 `compare_tile`。两种对照互斥，都要指定正数先导帧、固定生产帧数（省略默认 64），不接受时间预算。
@@ -581,7 +595,7 @@ GLB 导入时并行解码纹理。预览使用底色和 UV 变换，光追使用
 
 另开任务并加 `--sample-stats --signals` 可导出原始统计而不生成显示成片。整帧的 `sample-mean.exr` 是曝光前原始均值；至少两帧才生成样本方差。原始分块模式的 `linear.exr` 是路径均值，不是可重放的成片。
 
-支持 MCP stdio：`rayweft-view.exe --mcp --headless <模型路径> <输出根目录>`，调用 `render_frame`。大画幅成片会自动分页，也可传 `--tile 768` 指定工作块边长。`--cache-pilot`、`--cache-audit`、`--halo` 和原始分块对照开关只用于样本诊断。
+支持 MCP stdio：`rayweft-view.exe --mcp --headless <模型路径> <输出根目录>`，调用 `render_frame`。大画幅成片会自动分页，也可传 `--tile 768` 指定工作块边长。`--cache-pilot`、`--cache-audit`、`--cache-queue` 和 `--halo` 只用于样本诊断。`--verify-order` 和 `--compare-tile` 可用于[重建成片](#比较两遍重建成片)或[原始均值](#读懂原始分块对照)，两者不能混作同一种输出。
 
 ### 按时间出图
 
@@ -597,6 +611,7 @@ CLI 整帧用 `--budget-ms 60000`，MCP `render_frame` 用 `budget_ms: 60000`，
 
 - stage_ms 按时间顺序切分为输入校验、导入（含解码）、几何提取、相机与材质、设备、建场同步、工作缓冲、先导（如有）、生产采样、回读及各格式输出。未执行阶段可缺省。全字段相加为 through_write_ms：从任务开始到图像写出，不含记录本身和设备销毁，**不是渲染耗时**。
 - setup_ms 为准备累计值，pilot_ms 为先导。scene_diagnostics 是 ThreeRT 内部建场诊断（保留每项名称与单位，含顶点数、MB 和可能嵌套的毫秒数）；render_detail_ms 将采样墙钟拆成主机提交与控制（可能含驱动阻塞）和显式等待。CPU 与 GPU 并行，显式等待不能代表 GPU 总工作量。这些明细都不再加到 stage_ms 上。
+- 分页成片对照的 `render_wait_ms` 只报第一遍，第二遍见 `comparison.repeat.render_wait_ms`。`stage_ms.repeat_render`、`repeat_exr_write`、`repeat_png_write` 分别记录第二遍成像及两种编码，`stage_ms.comparison` 为底片对照。先导只计一次。
 - 原始统计分块 passes 按遍记录工作块边长、块数、各阶段累计值及采样明细；render_wait_ms 顶层只报第一遍，stage_ms 汇总含对照遍在内的整项任务。pass_ms 包括该遍回读与写盘，不作积分性能指标。分块阶段间的显式同步会影响流水重叠，比较时保持分块配置一致。 双遍的回读比较单列在 `stage_ms.comparison`，计入 `through_write_ms`，不计入任一遍的 `pass_ms` 和 `render_wait_ms`。
 
 ## 命令系统与 MCP（可选）

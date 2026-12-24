@@ -6,6 +6,7 @@ mod cache_audit;
 mod camera_options;
 mod final_denoise;
 mod headless;
+mod image_difference;
 mod input;
 mod model_io;
 mod model_queue;

@@ -44,12 +44,15 @@ impl Disk {
             .map_err(|_| anyhow::anyhow!("线性成片读取中断"))
     }
 
+    pub(super) fn display(&self) -> Result<MutexGuard<'_, File>> {
+        self.display
+            .lock()
+            .map_err(|_| anyhow::anyhow!("显示成片读取中断"))
+    }
+
     pub(super) fn strips(&self, write: &mut dyn FnMut(u32, &[u8]) -> Result<()>) -> Result<()> {
         let [w, h] = self.size;
-        let mut input = self
-            .display
-            .lock()
-            .map_err(|_| anyhow::anyhow!("显示成片读取中断"))?;
+        let mut input = self.display()?;
         input.rewind()?;
         let stride = w as usize * 4;
         let mut bytes = vec![0; stride * 128];

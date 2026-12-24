@@ -1,0 +1,118 @@
+use super::*;
+use std::io::Write;
+
+fn segment(edge: Option<u32>, work: u32, count: u32, first_frame: u32, frames: u32) -> Schedule {
+    Schedule {
+        pilot_frames: 32,
+        pilot_size: [513; 2],
+        edge,
+        work: [work; 2],
+        grid: [count; 2],
+        reverse: false,
+        first_frame,
+        frames,
+    }
+}
+
+#[test]
+fn real_cuts_merge_repeated_origins_and_bisect_automatic_overlaps() -> Result<()> {
+    // 513 的有效原点依次是 0、32、96、160、224、248。64 和末尾两个名义边界均已合并。
+    let fixed = segment(Some(64), 265, 6, 0, 1);
+    assert_eq!(cuts(513, 0, &fixed)?, [128, 192, 256, 320, 384]);
+    let auto = segment(None, 529, 3, 0, 1);
+    assert_eq!(cuts(1001, 0, &auto)?, [380, 616]);
+    assert!(cuts(1000, 0, &auto).is_err());
+    assert!(
+        cuts(
+            513,
+            0,
+            &Schedule {
+                grid: [7; 2],
+                ..fixed
+            }
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn every_segment_and_both_passes_contribute_to_the_union() -> Result<()> {
+    let a = [
+        segment(Some(64), 265, 6, 0, 1),
+        segment(Some(64), 329, 4, 1, 3),
+    ];
+    let b = [segment(Some(200), 497, 2, 0, 4)];
+    let mask = Regions::new([513; 2], 4, [&a, &b])?;
+    for axis in mask.axes {
+        assert_eq!(axis.iter().filter(|&&v| v).count(), 6 * 8);
+        assert!(axis[124] && axis[131] && !axis[132]); // 只出现在首段
+        assert!(axis[196] && axis[203] && !axis[204]); // 只出现在第二遍
+        assert!(!axis[64] && !axis[512]);
+    }
+    assert!(Regions::new([513; 2], 4, [&a[1..], &b]).is_err());
+    assert!(Regions::new([513; 2], 4, [&a[..1], &b]).is_err());
+    Ok(())
+}
+
+fn stored<T: bytemuck::Pod>(pixels: &[T]) -> Result<File> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(bytemuck::cast_slice(pixels))?;
+    Ok(file)
+}
+
+#[test]
+fn short_final_strip_counts_crossings_once_and_ignores_alpha() -> Result<()> {
+    let mut mask = Regions {
+        axes: [vec![false; 5], vec![false; 17]],
+    };
+    mask.axes[0][3] = true;
+    mask.axes[1][16] = true;
+    let mut pixels = [[0u8; 4]; 85];
+    let mut a = stored(&pixels)?;
+    pixels[0][3] = 255;
+    pixels[1][1] = 9;
+    pixels[83] = [3, 0, 4, 255];
+    assert_eq!(display(&pixels[83]), [4., 0., 3.]);
+    let d = mask.compare(
+        &mut a,
+        &mut stored(&pixels)?,
+        display,
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(d["full"]["changed_pixels"], 2);
+    assert_eq!(d["seams"]["pixels"], 21);
+    assert_eq!(d["seams"]["changed_channels"], 2);
+    assert_eq!(d["seams"]["rmse"], (25_f64 / 63.).sqrt());
+    assert_eq!(d["interior"]["max_abs"], 9.);
+    Ok(())
+}
+
+#[test]
+fn single_window_rejects_nan_cancel_and_truncation() -> Result<()> {
+    let s = [segment(None, 17, 1, 0, 1)];
+    let mask = Regions::new([17; 2], 1, [&s, &s])?;
+    let mut pixels = [[1f32; 4]; 289];
+    let mut a = stored(&pixels)?;
+    pixels[288][3] = f32::NAN;
+    let mut b = stored(&pixels)?;
+    let stop = AtomicBool::new(false);
+    let d = mask.compare(&mut a, &mut b, linear, &stop)?;
+    assert!(d["seams"].is_null());
+    assert_eq!(d["interior"]["equal"], true);
+    assert_eq!(d["full"]["pixels"], 289);
+    assert!(
+        mask.compare(&mut a, &mut b, linear, &AtomicBool::new(true))
+            .unwrap_err()
+            .to_string()
+            .contains("取消")
+    );
+    b.set_len(288 * 16)?;
+    assert!(mask.compare(&mut a, &mut b, linear, &stop).is_err());
+    pixels[288][1] = f32::NAN;
+    let err = mask
+        .compare(&mut a, &mut stored(&pixels)?, linear, &stop)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("(16, 16)"));
+    Ok(())
+}

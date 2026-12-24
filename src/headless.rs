@@ -1,5 +1,7 @@
 //! 离屏任务宿主。模型和写入根目录由启动者指定，不让 MCP 客户端任意选择文件系统路径。
 //! 默认输出与视口共用成片会话；显式路径统计只产生诊断数据，不输出视觉成片。
+mod visual;
+
 use crate::render_session::{
     DisplayState, FrozenView, Paging, RenderSession, Request as RenderRequest, pilot_size,
 };
@@ -82,7 +84,7 @@ struct Request {
     /// 另存最后一个先导样本的延迟队列。需要显式缓存检查。
     #[serde(default)]
     cache_queue: bool,
-    /// 同一份只读世界缓存下按相反顺序再渲染一次，比较原始均值和内缝。
+    /// 同一份只读世界缓存下倒序重跑。分别比较重建 HDR、显示 RGB 或原始均值。
     #[serde(default)]
     verify_order: bool,
     /// 同一份世界快照下，改用另一块宽并比较两套网格内缝与其余区域。
@@ -181,6 +183,10 @@ impl Request {
         self.view.resolve(views, min, max, aspect)
     }
 
+    fn comparing(&self) -> bool {
+        self.verify_order || self.compare_tile.is_some()
+    }
+
     fn validate_product(&self, enhanced: bool) -> Result<()> {
         ensure!(
             !self.sample_stats || !self.display_only,
@@ -202,13 +208,30 @@ impl Request {
                 "当前增强插件没有可交换的跨块历史，不能静默改用原生重建"
             );
             ensure!(
-                self.cache_pilot == 0
-                    && self.halo == 0
-                    && self.compare_tile.is_none()
-                    && !self.verify_order,
-                "先导帧数、保护带与原始分块验证开关仅适用于 --sample-stats"
+                self.cache_pilot == 0 && self.halo == 0,
+                "自定先导帧数与保护带仅适用于 --sample-stats"
             );
+            if self.comparing() {
+                ensure!(paged, "成片对照需要 --tile 或自动分页画幅");
+                ensure!(
+                    !self.display_only && self.budget_ms.is_none(),
+                    "成片对照需要固定帧数及线性成片，不支持 --budget-ms 或 --display-only"
+                );
+            }
             ensure!(!paged || !self.signals, "分页成片尚不提供诊断分量");
+        }
+        if self.sample_stats && self.comparing() {
+            ensure!(
+                self.tile.is_some() && self.cache_pilot > 0,
+                "原始分块对照需要 --tile 和正数 --cache-pilot"
+            );
+        }
+        if let Some(other) = self.compare_tile {
+            let max = if self.sample_stats { 1024 } else { 2048 };
+            ensure!(
+                (64..=max).contains(&other) && Some(other) != self.tile && !self.verify_order,
+                "对照边长应在 64 至 {max} 之间、与首遍不同，且不能同时验证顺序"
+            );
         }
         ensure!(
             !enhanced || self.display_only || self.sample_stats,
@@ -410,20 +433,10 @@ impl Host {
             !r.guides || (r.sample_stats && r.tile.is_none()),
             "引导通道需要整帧 --sample-stats"
         );
-        ensure!(!r.verify_order || r.cache_pilot > 0, "顺序验证需要先导快照");
         ensure!(
             r.halo <= 64 && (r.tile.is_some() || r.halo == 0),
             "非法分块邻域"
         );
-        if let Some(other) = r.compare_tile {
-            ensure!(
-                (64..=1024).contains(&other)
-                    && r.cache_pilot > 0
-                    && !r.verify_order
-                    && Some(other) != r.tile,
-                "分块尺寸验证需要同一先导、不同边长，且不能同时验证顺序"
-            );
-        }
         ensure!(
             r.transmission_budget <= 16 && (r.transmission_budget == 0 || r.sample_interfaces),
             "额外透射预算需要常规界面采样，最多16次"
@@ -703,6 +716,9 @@ impl Host {
             }
             // Windows 不允许重命名含有打开的临时底片的目录。工作文件与发布目录同卷、互为兄弟。
             task = Some(RenderRequest::new(plan, paging, &self.root));
+            if r.comparing() {
+                session.trace_pages();
+            }
         }
         let d = core.g.device.clone();
         d.poll(wgpu::PollType::wait_indefinitely())?;
@@ -774,6 +790,7 @@ impl Host {
         clock.mark("render");
         ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
         let mut result = None;
+        let mut comparison = None;
         if let Some(mut film) = film {
             let layers = film.read(&d, &core.g.queue, frames)?;
             clock.mark("readback");
@@ -781,7 +798,22 @@ impl Host {
                 exr(dir, channel, size, rgb)?;
             }
         } else {
-            let published = session.finish(core, task.context("缺少成片请求")?.id)?;
+            let task = task.context("缺少成片请求")?;
+            let published = if r.comparing() {
+                let (first, report) = visual::repeat(
+                    &mut session,
+                    core,
+                    &task,
+                    r.compare_tile,
+                    dir,
+                    &mut clock,
+                    stop,
+                )?;
+                comparison = Some(report);
+                first
+            } else {
+                session.finish(core, task.id)?.clone()
+            };
             if !r.display_only {
                 published.save_linear(&dir.join("linear.exr"))?;
             }
@@ -796,7 +828,7 @@ impl Host {
             }
             clock.mark("signals_write");
         }
-        if let Some(published) = result {
+        if let Some(published) = &result {
             published.save_png(&dir.join("display.png"))?;
             clock.mark("png_write");
         }
@@ -812,6 +844,9 @@ impl Host {
         });
         if let Some(published) = result {
             record["result"] = published.metadata();
+        }
+        if let Some(report) = comparison {
+            record["comparison"] = report;
         }
         record["budget_checks"] = json!(checks);
         let actual = clock.stages["render"];

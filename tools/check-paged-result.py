@@ -1,5 +1,6 @@
 """在 Windows 上逐幅测量正式成片，用独立解码器遍历所有像素。"""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -96,7 +97,8 @@ def measured(command, log, cwd, env):
                 volume_delta_bytes=free-floor)
 
 
-def read_linear(path, size, meta):
+@contextmanager
+def open_linear(path, size, meta):
     w, h = size
     exr = OpenEXR.InputFile(str(path))
     try:
@@ -108,6 +110,14 @@ def read_linear(path, size, meta):
         f32 = Imath.PixelType(Imath.PixelType.FLOAT)
         assert set(head["channels"]) == {"R", "G", "B"}
         assert all(c.type == f32 for c in head["channels"].values())
+        yield exr, f32
+    finally:
+        exr.close()
+
+
+def read_linear(path, size, meta):
+    w, h = size
+    with open_linear(path, size, meta) as (exr, f32):
         total = np.zeros(3, dtype=np.float64)
         lo, hi = np.inf, -np.inf
         for top in range(0, h, 128):
@@ -120,8 +130,6 @@ def read_linear(path, size, meta):
                 lo, hi = min(lo, float(x.min())), max(hi, float(x.max()))
         assert hi > lo and total.sum() > 0
         return dict(mean_rgb=(total/(w*h)).tolist(), minimum=lo, maximum=hi)
-    finally:
-        exr.close()
 
 
 def cut_positions(size, paging):

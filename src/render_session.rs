@@ -1,4 +1,5 @@
 //! 渲染端持有唯一的成片发布权。窗口只持有当前版本；编码器拿不到 Trace、原始均值或后期参数。
+mod comparison;
 mod disk;
 pub(crate) use disk::pilot_size;
 mod encode;
@@ -150,6 +151,7 @@ impl RenderResult {
 #[derive(Default)]
 pub(crate) struct RenderSession {
     pages: Option<paged::Pages>,
+    page_trace: Option<Vec<paged::Schedule>>,
     scene: u64,
     version: u64,
     latest: Option<RenderResult>,
@@ -415,6 +417,10 @@ impl RenderSession {
             ensure!(pages.can_finish(task), "不能完成其他任务或发布未完成的全幅");
             self.end_pages(core);
         }
+        self.seal(task)
+    }
+
+    fn seal(&mut self, task: u64) -> Result<&RenderResult> {
         let result = self.latest.as_mut().context("任务尚无结果")?;
         ensure!(
             task != 0 && result.stamp.task == task && !result.stamp.complete,
