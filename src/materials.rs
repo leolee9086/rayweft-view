@@ -135,29 +135,67 @@ pub(crate) fn same(a: &Recipe, b: &Recipe) -> bool {
             _ => false,
         })
 }
-/// 异步载入只对发起时的这一行有效；向别的材质写入不会使它过期。
-/// 使用引用身份，撤销回同一个值、重建和重复拖入也不会复活旧请求。
+/// 选择器只观察行版本，用户点取消或读队列拒绝时不能废掉原来那次读取。
+/// 每一行独立。常规编辑只递增本行版本；整本重建后按新书的身份隔离。
 #[derive(Clone)]
 pub struct FileIntent {
     row: usize,
+    book: Arc<()>,
+    observed: u64,
     token: Arc<()>,
 }
+
+#[derive(Default)]
+struct ReadState {
+    revision: u64,
+    owner: Option<Arc<()>>,
+}
+impl ReadState {
+    fn invalidate(&mut self) {
+        self.revision += 1;
+        self.owner = None;
+    }
+    fn admit(&mut self, request: &FileIntent, submit: impl FnOnce() -> Result<()>) -> Result<()> {
+        ensure!(
+            self.revision == request.observed,
+            "材质已变更，请重新选择文件"
+        );
+        // 只在队列接收工作后交接。结果经过事件队列，本次调用结束前不会回到文档。
+        submit()?;
+        self.revision += 1;
+        self.owner = Some(request.token.clone());
+        Ok(())
+    }
+    fn owns(&self, request: &FileIntent) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|token| Arc::ptr_eq(token, &request.token))
+    }
+}
+
 impl FileIntent {
-    /// 创建只准备令牌。事件线程确认选择器或解码队列接受任务后再取得该行，
-    /// 因而一次被拒绝的重复点击不会取消正在等待的那份读取。
     pub fn new(world: &World, row: usize) -> Result<Self> {
         let book = world.get_resource::<Book>().context("材质尚未就绪")?;
-        ensure!(row < book.rows.len(), "材质不存在");
+        let state = &book.rows.get(row).context("材质不存在")?.read;
         Ok(Self {
             row,
+            book: book.identity.clone(),
+            observed: state.revision,
             token: Arc::new(()),
         })
     }
-    pub fn accept(&self, world: &mut World) -> Result<()> {
+    /// submit 仅派发后台解码，不能从回调内同步修改文档。
+    pub fn submit(&self, world: &mut World, submit: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut book = world.get_resource_mut::<Book>().context("材质尚未就绪")?;
-        let item = book.rows.get_mut(self.row).context("材质不存在")?;
-        item.intent = Some(self.token.clone());
-        Ok(())
+        ensure!(
+            Arc::ptr_eq(&self.book, &book.identity),
+            "材质已重建，请重新选择文件"
+        );
+        book.rows
+            .get_mut(self.row)
+            .context("材质不存在")?
+            .read
+            .admit(self, submit)
     }
     pub fn row(&self) -> usize {
         self.row
@@ -166,13 +204,59 @@ impl FileIntent {
         world
             .get_resource::<Book>()
             .and_then(|b| b.rows.get(self.row))
-            .and_then(|r| r.intent.as_ref())
-            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+            .is_some_and(|r| r.read.owns(self))
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn only_accepted_reads_replace_the_owner_of_their_row() -> Result<()> {
+        let book = Arc::new(());
+        let observe = |row, state: &ReadState| FileIntent {
+            row,
+            book: book.clone(),
+            observed: state.revision,
+            token: Arc::new(()),
+        };
+        let mut first = ReadState::default();
+        let mut other = ReadState::default();
+        let active = observe(0, &first);
+        first.admit(&active, || Ok(()))?;
+        let sibling = observe(1, &other);
+        other.admit(&sibling, || Ok(()))?;
+        drop(observe(0, &first));
+        let refused = observe(0, &first);
+        let picker = observe(0, &first);
+        assert!(first.admit(&refused, || anyhow::bail!("读队列满")).is_err());
+        assert!(first.owns(&active));
+        assert!(!first.owns(&refused));
+        let drag = observe(0, &first);
+        first.admit(&drag, || Ok(()))?;
+        assert!(
+            first
+                .admit(&picker, || panic!("迟到的选择不得入队"))
+                .is_err()
+        );
+        assert!(first.owns(&drag));
+        assert!(!first.owns(&active));
+        let before_edit = observe(0, &first);
+        first.invalidate();
+        assert!(!first.owns(&drag));
+        assert!(
+            first
+                .admit(&before_edit, || panic!("编辑后不得派发旧请求"))
+                .is_err()
+        );
+        assert!(other.owns(&sibling));
+        Ok(())
     }
 }
 
 struct Row {
-    intent: Option<Arc<()>>,
+    read: ReadState,
     state: SurfaceState,
     original: Recipe,
     current: Recipe,
@@ -180,6 +264,7 @@ struct Row {
 type Change = Vec<(usize, Recipe)>;
 #[derive(Resource, Default)]
 struct Book {
+    identity: Arc<()>,
     gesture: Option<(usize, u64)>,
     rows: Vec<Row>,
     undo: Vec<Change>,
@@ -212,7 +297,7 @@ impl Book {
         }
         // 所有通道提交成功后再使旧读取失效。失败回滚保留原来的控制权。
         for (index, _) in &previous {
-            self.rows[*index].intent = None;
+            self.rows[*index].read.invalidate();
         }
         Ok(previous)
     }
@@ -367,7 +452,7 @@ fn bind_document(world: &mut World, trace: &mut Trace) -> Result<()> {
             (r.clone(), r)
         };
         book.rows.push(Row {
-            intent: None,
+            read: ReadState::default(),
             state,
             original,
             current,
@@ -540,7 +625,7 @@ impl Bridge {
                                 }
                             }
                             for row in &mut book.rows {
-                                row.intent = None;
+                                row.read.invalidate();
                             }
                             layer.enabled = enabled;
                         }
@@ -577,7 +662,7 @@ impl Bridge {
                 // 未改过的行也可能有飞行中的异步请求。重置全部须同时撤销这些意图。
                 if reset_all {
                     for row in &mut book.rows {
-                        row.intent = None;
+                        row.read.invalidate();
                     }
                 }
                 book.gesture = gesture;

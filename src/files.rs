@@ -133,13 +133,16 @@ pub(crate) struct Receipts {
 #[derive(Default)]
 pub(crate) struct Slot(std::cell::Cell<u64>);
 impl Slot {
-    pub(crate) fn claim(&self) -> u64 {
+    /// 票号随回调送回，未进队的申请不会取代上一份真实回执。
+    pub(crate) fn submit(&self, enqueue: impl FnOnce(u64) -> Result<()>) -> Result<()> {
         let next = self.0.get() + 1;
+        enqueue(next)?;
         self.0.set(next);
-        next
+        Ok(())
     }
-    pub(crate) fn accepts(&self, id: u64) -> bool {
-        self.0.get() == id
+    /// 旧成功不能把新状态倒回去，但写入失败即使迟到也要交给调用方。
+    pub(crate) fn accepts<T>(&self, id: u64, reply: &Result<T>) -> bool {
+        reply.is_err() || self.0.get() == id
     }
 }
 
@@ -169,40 +172,49 @@ impl App {
         image: image::RgbaImage,
     ) -> Result<()> {
         let task = self.status.begin("保存截屏");
-        let ticket = self.receipts.capture.claim();
-        self.file_work(
-            Lane::Write,
-            move || {
-                let mut path = source.with_extension("rayweft.png");
-                if path.try_exists()? {
-                    let t = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_millis();
-                    path = source.with_extension(format!("rayweft-{t}.png"));
-                }
-                crate::save_png(&path, image)?;
-                Ok(path)
-            },
-            move |app, reply| {
-                drop(task);
-                if !app.receipts.capture.accepts(ticket) {
-                    return;
-                }
-                match reply {
-                    Ok(path) => {
-                        if let Some(w) = &app.window {
-                            use crate::window_group::InstanceTitle;
-                            w.set_instance_title(&format!("已保存 {}", path.display()));
-                        }
+        self.receipts.capture.submit(|ticket| {
+            self.file_work(
+                Lane::Write,
+                move || {
+                    let mut path = source.with_extension("rayweft.png");
+                    if path.try_exists()? {
+                        let t = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_millis();
+                        path = source.with_extension(format!("rayweft-{t}.png"));
                     }
-                    Err(err) => app.file_error(format!("保存截屏失败：{err:#}")),
-                }
-            },
-        )
+                    crate::save_png(&path, image)?;
+                    Ok(path)
+                },
+                move |app, reply| {
+                    drop(task);
+                    if !app.receipts.capture.accepts(ticket, &reply) {
+                        return;
+                    }
+                    match reply {
+                        Ok(path) => {
+                            if let Some(w) = &app.window {
+                                use crate::window_group::InstanceTitle;
+                                w.set_instance_title(&format!("已保存 {}", path.display()));
+                            }
+                        }
+                        Err(err) => app.file_error(format!("保存截屏失败：{err:#}")),
+                    }
+                },
+            )
+        })
     }
 
     pub(crate) fn file_origin(&self) -> Origin {
         Origin::new(self.active.as_ref().map(|m| m.id), self.generation)
+    }
+
+    fn document_queue(&self) -> DocumentQueue {
+        DocumentQueue {
+            files: self.files.clone(),
+            proxy: self.proxy.clone(),
+            origin: self.file_origin(),
+        }
     }
 
     pub(crate) fn file_work<T: Send + 'static>(
@@ -211,12 +223,7 @@ impl App {
         work: impl FnOnce() -> Result<T> + Send + 'static,
         receive: impl FnOnce(&mut App, Result<T>) + Send + 'static,
     ) -> Result<()> {
-        let origin = self.file_origin();
-        self.app_file_work(lane, work, move |app, reply| {
-            if origin.current(app.file_origin(), app.loading) {
-                receive(app, reply);
-            }
-        })
+        self.document_queue().dispatch(lane, work, receive)
     }
 
     /// 应用级偏好不随文档切换失效。与文档工作共用异常处理和回执通道。
@@ -226,14 +233,50 @@ impl App {
         work: impl FnOnce() -> Result<T> + Send + 'static,
         receive: impl FnOnce(&mut App, Result<T>) + Send + 'static,
     ) -> Result<()> {
-        let proxy = self.proxy.clone();
-        self.files.dispatch(lane, work, move |reply| {
+        self.files.post(&self.proxy, lane, work, receive)
+    }
+}
+
+impl Files {
+    fn post<T: Send + 'static>(
+        &self,
+        proxy: &winit::event_loop::EventLoopProxy<Message>,
+        lane: Lane,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+        receive: impl FnOnce(&mut App, Result<T>) + Send + 'static,
+    ) -> Result<()> {
+        let proxy = proxy.clone();
+        self.dispatch(lane, work, move |reply| {
             if let Err(error) = &reply {
                 eprintln!("文件任务失败：{error:#}");
             }
             let _ = proxy.send_event(Message::Execute(Box::new(move |app| {
                 receive(app, reply);
             })));
+        })
+    }
+}
+
+/// 提交前截取事件投递所需的最小上下文。调用方可同时独占一行 ECS 数据，
+/// 将“受理成功”和“交接令牌”置于同一次事件中，不需要再次借用整个 App。
+struct DocumentQueue {
+    files: Arc<Files>,
+    proxy: winit::event_loop::EventLoopProxy<Message>,
+    origin: Origin,
+}
+
+impl DocumentQueue {
+    fn dispatch<T: Send + 'static>(
+        self,
+        lane: Lane,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+        receive: impl FnOnce(&mut App, Result<T>) + Send + 'static,
+    ) -> Result<()> {
+        let origin = self.origin;
+        self.files.post(&self.proxy, lane, work, move |app, reply| {
+            if origin.current(app.file_origin(), app.loading) {
+                receive(app, reply);
+            }
         })
     }
 }

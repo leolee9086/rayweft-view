@@ -299,15 +299,20 @@ impl App {
         // 旧任务可以写完自己的快照，但不能锁住新文档的控件。
         #[cfg(windows)]
         {
-            self.outliner.model.save_status = None;
+            self.outliner.model.save_selection = None;
+            self.outliner.model.save_status = Default::default();
         }
         if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
             panel.section = Default::default();
-            panel.save_model = false;
+            #[cfg(windows)]
+            {
+                panel.save_model = false;
+                panel.material_file = None;
+            }
             panel.pick = false;
             panel.photo.recall = None;
             panel.tools.direction = None;
-            panel.material.export_status = None;
+            panel.material.export_status = Default::default();
             panel.material.status = None;
             panel.material.error = None;
             panel.photo.write_status.clear();
@@ -826,9 +831,7 @@ impl ApplicationHandler<Message> for App {
                     return;
                 }
                 let Some(model) = &self.active else { return };
-                if let Err(e) = self.material_command(model.id, cmd) {
-                    self.material_error(e);
-                }
+                self.receive_material(model.id, cmd);
                 return;
             }
             Message::Browser(id, r) => {
@@ -1046,6 +1049,28 @@ impl ApplicationHandler<Message> for App {
             }
             return;
         }
+        #[cfg(windows)]
+        let redraw = matches!(event, WindowEvent::RedrawRequested);
+        self.main_window_event(el, event);
+        // 绘制可能因首帧启动光追等原因提前返回。等主视口归还文档，
+        // 在交还事件循环前取走按钮请求，不把点击交给下一帧的模型。
+        #[cfg(windows)]
+        if redraw
+            && !el.exiting()
+            && self
+                .view
+                .as_mut()
+                .and_then(|v| v.panel.as_mut())
+                .is_some_and(|p| std::mem::take(&mut p.save_model))
+            && let Err(e) = self.save_model_dialog()
+        {
+            self.asset_receipt(false, Err(e));
+        }
+    }
+}
+
+impl App {
+    fn main_window_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
         // 自动取证窗口的镜头由脚本驱动；物理鼠标和按键留给正常的交互窗口。
         if self.rt_smoke
             && self.view.as_ref().is_some_and(|v| v.audit.is_some())

@@ -25,7 +25,7 @@ pub struct MaterialPanel {
     pub open: bool,
     pub status: Option<String>,
     /// 资产导出的反馈独立于当前行的编辑错误和绘制提示。
-    pub export_status: Option<(String, bool)>,
+    pub export_status: rayweft_ui::SaveFeedback,
     pub picking: bool,
     pub bucket: bool,
     pub hint: String,
@@ -224,11 +224,24 @@ impl MaterialPanel {
         }
     }
     pub fn show(&mut self, ui: &mut egui::Ui, client: &PanelClient, rt: bool) {
+        if let Some((document, edit)) = self.draw(ui, client, rt) {
+            self.submit(client, document, edit);
+        }
+    }
+
+    /// 使用独立原生窗的宿主可以在归还窗口之后、同一事件内处理文件请求。
+    /// 普通消费者仍可用 show 通过 Cordis 服务提交全部命令。
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        client: &PanelClient,
+        rt: bool,
+    ) -> Option<(u64, Edit)> {
         let ctx = ui.ctx().clone();
         let Some(layer) = client.0.snapshot() else {
             ui.label("当前文档尚无可用的材质层");
             self.cancel();
-            return;
+            return None;
         };
         if self.document != Some(layer.document) {
             self.document = Some(layer.document);
@@ -241,18 +254,23 @@ impl MaterialPanel {
         }
         if !self.open {
             self.cancel();
-            return;
+            return None;
         }
         if ctx.input(|i| i.pointer.any_pressed()) {
             self.gesture = self.gesture.wrapping_add(1);
         }
         self.contents(ui, &layer, rt);
-        if let Some(edit) = self.pending.take() {
-            self.error = client
-                .0
-                .submit(layer.document, edit)
-                .err()
-                .map(|e| e.to_string());
+        self.pending.take().map(|edit| (layer.document, edit))
+    }
+
+    pub fn submit(&mut self, client: &PanelClient, document: u64, edit: Edit) {
+        let export = edit.is_export();
+        let file = edit.is_file_request();
+        match client.0.submit(document, edit) {
+            Err(e) if export => self.export_status.failed(format!("无法开始保存：{e:#}")),
+            Err(e) => self.error = Some(e.to_string()),
+            Ok(()) if !file => self.error = None,
+            Ok(()) => {}
         }
     }
 
@@ -318,6 +336,7 @@ impl MaterialPanel {
                 }
             });
         });
+        self.export_status.show(ui);
         if layer.entries.is_empty() {
             ui.label("没有可编辑材质");
             return;
@@ -445,16 +464,6 @@ impl MaterialPanel {
         // 多排参数保持完整的命中高度，只收紧行间距。
         ui.spacing_mut().item_spacing.y = 5.;
         let i = self.selected;
-        if let Some((msg, failed)) = &self.export_status {
-            if *failed {
-                ui.colored_label(C::LIGHT_RED, msg);
-            } else {
-                ui.label(msg);
-            }
-            if ui.small_button("关闭保存提示").clicked() {
-                self.export_status = None;
-            }
-        }
         if let Some(msg) = &self.error {
             ui.colored_label(C::LIGHT_RED, msg);
         } else if let Some(msg) = &self.status {

@@ -85,7 +85,10 @@ impl ToolPanel {
 pub struct Panel {
     pub tasks: Vec<crate::status::Row>,
     pub shortcuts: bool,
+    #[cfg(windows)]
     pub save_model: bool,
+    #[cfg(windows)]
+    pub material_file: Option<(u64, rayweft_material_api::Edit)>,
     pub navigation: crate::automation::navigation::Navigation,
     pub request_nav: Option<crate::automation::navigation::Navigation>,
     pub boost: bool,
@@ -281,7 +284,10 @@ impl Panel {
     pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let state = egui_state(window);
         Self {
+            #[cfg(windows)]
             save_model: false,
+            #[cfg(windows)]
+            material_file: None,
             shortcuts: false,
             navigation: Default::default(),
             request_nav: None,
@@ -453,7 +459,6 @@ impl Panel {
                             #[cfg(windows)]
                             if ui.button("保存模型…").clicked() {
                                 self.save_model = true;
-                                root.ctx().request_repaint();
                             }
                             if !self.material.picking && self.photo.progress.is_none() {
                                 self.transform.box_toolbar(ui);

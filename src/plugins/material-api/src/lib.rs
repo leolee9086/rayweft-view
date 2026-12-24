@@ -118,6 +118,18 @@ pub enum Edit {
         pixels: Arc<image::RgbaImage>,
     },
 }
+impl Edit {
+    /// 保存反馈独立于材质编辑。排队、选择与最终发布均使用相同分类。
+    pub fn is_export(&self) -> bool {
+        matches!(
+            self,
+            Self::SaveModel | Self::ExportText | Self::ExportBundle | Self::SaveMaterial(_)
+        )
+    }
+    pub fn is_file_request(&self) -> bool {
+        self.is_export() || matches!(self, Self::LoadMaterial(_) | Self::PickMap(..))
+    }
+}
 pub trait MaterialService: Send + Sync {
     fn snapshot(&self) -> Option<Arc<Snapshot>>;
     /// 排队到宿主渲染线程。成功表示已受理，不代表 GPU 已提交。

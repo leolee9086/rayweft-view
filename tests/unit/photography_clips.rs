@@ -504,9 +504,23 @@ fn section_material_live_edit_and_history_reach_camera_rays() -> Result<()> {
     r.settings.emission = [1., 0., 0.];
     r.settings.intensity = 4.;
     let pending = materials::FileIntent::new(&doc.world, 0)?;
-    pending.accept(&mut doc.world)?;
+    pending.submit(&mut doc.world, || Ok(()))?;
+    // 旧解码在途时打开选择框；取消、拒收都不应让它丢掉行所有权。
+    let cancelled = materials::FileIntent::new(&doc.world, 0)?;
+    drop(cancelled);
+    assert!(pending.current(&doc.world));
+    let refused = materials::FileIntent::new(&doc.world, 0)?;
+    let refused = refused.submit(&mut doc.world, || anyhow::bail!("读队列已满"));
+    assert_eq!(refused.unwrap_err().to_string(), "读队列已满");
+    assert!(pending.current(&doc.world));
+    let waiting = materials::FileIntent::new(&doc.world, 0)?;
     bridge.execute(1, &mut doc.world, &mut trace, Edit::ResetAll)?;
     assert!(!pending.current(&doc.world));
+    assert!(
+        waiting
+            .submit(&mut doc.world, || panic!("重置前的选择器不得启动解码"))
+            .is_err()
+    );
     let mut frozen = None;
     for (cmd, channel) in [
         (Edit::Replace(0, Box::new(r)), 0),
@@ -515,14 +529,20 @@ fn section_material_live_edit_and_history_reach_camera_rays() -> Result<()> {
         (Edit::Redo, 1),
     ] {
         let stale = materials::FileIntent::new(&doc.world, 0)?;
-        stale.accept(&mut doc.world)?;
+        stale.submit(&mut doc.world, || Ok(()))?;
         let last = materials::FileIntent::new(&doc.world, 0)?;
         assert!(stale.current(&doc.world), "未获准的读取不应夺权");
         assert!(!last.current(&doc.world));
-        last.accept(&mut doc.world)?;
+        last.submit(&mut doc.world, || Ok(()))?;
         assert!(!stale.current(&doc.world));
         assert!(last.current(&doc.world));
+        let picker = materials::FileIntent::new(&doc.world, 0)?;
         bridge.execute(1, &mut doc.world, &mut trace, cmd)?;
+        assert!(
+            picker
+                .submit(&mut doc.world, || panic!("编辑后不得受理旧选择"))
+                .is_err()
+        );
         assert!(
             !last.current(&doc.world),
             "手改、撤销或重做后不得接收迟到的文件"

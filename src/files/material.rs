@@ -35,16 +35,27 @@ impl App {
         Ok(())
     }
 
+    /// 原生工具窗和 Cordis 外部调用共用相同的错误归属。导出不写入材质编辑错误。
+    pub(crate) fn receive_material(&mut self, id: u64, cmd: MaterialEdit) {
+        #[cfg(windows)]
+        let export = cmd.is_export();
+        if let Err(e) = self.material_command(id, cmd) {
+            #[cfg(windows)]
+            if export {
+                self.asset_receipt(false, Err(e));
+                return;
+            }
+            self.material_error(e);
+        }
+    }
+
     pub(crate) fn material_command(&mut self, id: u64, cmd: MaterialEdit) -> Result<()> {
         if self.active.as_ref().is_none_or(|m| m.id != id) {
             return Ok(());
         }
         #[cfg(windows)]
         match cmd {
-            MaterialEdit::SaveModel
-            | MaterialEdit::ExportText
-            | MaterialEdit::ExportBundle
-            | MaterialEdit::SaveMaterial(_) => return self.save_asset(cmd),
+            _ if cmd.is_export() => return self.save_asset(cmd),
             MaterialEdit::LoadMaterial(i) => return self.pick_material(i, None),
             MaterialEdit::PickMap(i, k) => return self.pick_material(i, Some(k)),
             _ => {}
@@ -71,49 +82,46 @@ impl App {
                 extensions: vec!["mtlx"],
             }
         };
-        self.request_material(index, |app, intent| {
-            app.choose_input(input, move |app, result| {
-                if !app
-                    .active
-                    .as_ref()
-                    .is_some_and(|m| intent.current(&m._document.world))
-                {
-                    return;
-                }
-                let result = result.and_then(|choice| {
-                    let Some(path) = choice else { return Ok(()) };
-                    app.decode_material(intent, move || {
-                        let textures = catalog.snapshot()?;
-                        Ok(if let Some(k) = channel {
-                            MaterialEdit::Map(index, k, textures.load(&path)?.pixels().clone())
-                        } else {
-                            MaterialEdit::Replace(
-                                index,
-                                Box::new(rayweft_view::archive::load_material_with(
-                                    &path, &textures,
-                                )?),
-                            )
-                        })
+        let intent = self.material_intent(index)?;
+        self.choose_input(input, move |app, result| {
+            let result = result.and_then(|choice| {
+                let Some(path) = choice else { return Ok(()) };
+                app.decode_material(intent, move || {
+                    let textures = catalog.snapshot()?;
+                    Ok(if let Some(k) = channel {
+                        MaterialEdit::Map(index, k, textures.load(&path)?.pixels().clone())
+                    } else {
+                        MaterialEdit::Replace(
+                            index,
+                            Box::new(rayweft_view::archive::load_material_with(&path, &textures)?),
+                        )
                     })
-                });
-                if let Err(e) = result {
-                    app.material_error(e);
-                }
-            })
+                })
+            });
+            if let Err(e) = result {
+                app.material_read_error(index, e);
+            }
         })
     }
 
-    fn request_material(
-        &mut self,
-        index: usize,
-        submit: impl FnOnce(&Self, FileIntent) -> Result<()>,
-    ) -> Result<()> {
+    fn material_read_error(&mut self, index: usize, error: anyhow::Error) {
+        let err = error.context(format!("材质行 {} 载入失败", index + 1));
+        if self
+            .view
+            .as_ref()
+            .and_then(|v| v.panel.as_ref())
+            .is_some_and(|p| p.material.selected == index)
+        {
+            self.material_error(err);
+        } else {
+            self.file_error(format!("{err:#}"));
+        }
+    }
+
+    fn material_intent(&self, index: usize) -> Result<FileIntent> {
         ensure!(!self.loading, "等待场景就绪");
         let model = self.active.as_ref().context("等待文档")?;
-        let intent = FileIntent::new(&model._document.world, index)?;
-        submit(self, intent.clone())?;
-        // submit 只借用只读宿主，回执投递到事件队列，不会在本次调用内执行。
-        intent.accept(&mut self.active.as_mut().unwrap()._document.world)
+        FileIntent::new(&model._document.world, index)
     }
 
     pub(crate) fn drop_albedo(
@@ -124,56 +132,48 @@ impl App {
     ) -> Result<()> {
         let id = self.active.as_ref().context("等待文档")?.id;
         let catalog = self.importer.textures.clone();
-        self.request_material(index, |app, intent| {
-            app.decode_material(intent, move || {
-                plugin.decode(id, index, &path, |path| {
-                    Ok(catalog.snapshot()?.load(path)?.pixels().clone())
-                })
+        self.decode_material(self.material_intent(index)?, move || {
+            plugin.decode(id, index, &path, |path| {
+                Ok(catalog.snapshot()?.load(path)?.pixels().clone())
             })
         })
     }
 
     fn decode_material(
-        &self,
+        &mut self,
         intent: FileIntent,
         decode: impl FnOnce() -> Result<MaterialEdit> + Send + 'static,
     ) -> Result<()> {
-        let task = self.status.begin("载入材质与贴图");
-        self.file_work(Lane::Read, decode, move |app, result| {
-            drop(task);
-            let Some(model) = app
-                .active
-                .as_ref()
-                .filter(|m| intent.current(&m._document.world))
-            else {
-                return;
-            };
-            let id = model.id;
-            match result.and_then(|cmd| app.apply_material_edit(id, cmd)) {
-                Ok(()) => {
-                    if let Some(p) = app.view.as_mut().and_then(|v| v.panel.as_mut())
-                        && p.material.selected == intent.row()
-                    {
-                        p.material.error = None;
+        let queue = self.document_queue();
+        let model = self.active.as_mut().context("等待文档")?;
+        let status = &self.status;
+        intent.submit(&mut model._document.world, || {
+            let task = status.begin("载入材质与贴图");
+            let intent = intent.clone();
+            queue.dispatch(Lane::Read, decode, move |app, result| {
+                drop(task);
+                let Some(model) = app
+                    .active
+                    .as_ref()
+                    .filter(|m| intent.current(&m._document.world))
+                else {
+                    return;
+                };
+                let id = model.id;
+                match result.and_then(|cmd| app.apply_material_edit(id, cmd)) {
+                    Ok(()) => {
+                        if let Some(p) = app.view.as_mut().and_then(|v| v.panel.as_mut())
+                            && p.material.selected == intent.row()
+                        {
+                            p.material.error = None;
+                        }
+                        if let Some(v) = &app.view {
+                            v.window.set_instance_title("材质已更新");
+                        }
                     }
-                    if let Some(v) = &app.view {
-                        v.window.set_instance_title("材质已更新");
-                    }
+                    Err(e) => app.material_read_error(intent.row(), e),
                 }
-                Err(e) => {
-                    let err = e.context(format!("材质行 {} 载入失败", intent.row()));
-                    if app
-                        .view
-                        .as_ref()
-                        .and_then(|v| v.panel.as_ref())
-                        .is_some_and(|p| p.material.selected == intent.row())
-                    {
-                        app.material_error(err);
-                    } else {
-                        app.file_error(format!("{err:#}"));
-                    }
-                }
-            }
+            })
         })
     }
 }

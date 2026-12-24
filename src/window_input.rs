@@ -116,11 +116,6 @@ impl App {
             }
             self.material_controls();
             self.navigation_tick()?;
-            if let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut())
-                && std::mem::take(&mut p.save_model)
-            {
-                self.save_model_dialog()?;
-            }
             return Ok(false);
         }
         if !matches!(

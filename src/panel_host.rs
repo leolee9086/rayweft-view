@@ -191,10 +191,7 @@ fn specs() -> Vec<Spec> {
                         .model
                         .show(ui, w, camera, panel.as_deref().map(|p| &p.transform));
                 #[cfg(windows)]
-                if let Some(format) = a.outliner.model.save_selection.take() {
-                    a.outliner.model.error =
-                        a.queue_selection_save(format).err().map(|e| e.to_string());
-                    ui.ctx().request_repaint();
+                if a.outliner.model.save_selection.is_some() {
                     return;
                 }
                 let status = if let Some(marks) = a.outliner.model.marks.take() {
@@ -549,8 +546,28 @@ impl App {
         // 工具窗的点击归当前事件。等 egui 完成所有布局并还回窗口后，
         // 当场冻结选区、机位或线性帧，不借下一次主视口重绘传递命令。
         #[cfg(windows)]
-        if matches!(result, Ok(true)) && matches!(key, "tools" | "photo") {
-            self.panel_output(key);
+        if matches!(result, Ok(true)) {
+            match key {
+                "tree" => {
+                    if let Some(format) = self.outliner.model.save_selection.take()
+                        && let Err(e) = self.queue_selection_save(format)
+                    {
+                        self.asset_receipt(true, Err(e));
+                    }
+                }
+                "material" => {
+                    if let Some((id, cmd)) = self
+                        .view
+                        .as_mut()
+                        .and_then(|v| v.panel.as_mut())
+                        .and_then(|p| p.material_file.take())
+                    {
+                        self.receive_material(id, cmd);
+                    }
+                }
+                "tools" | "photo" => self.panel_output(key),
+                _ => {}
+            }
         }
         if key == "browser" {
             self.dispatch_sky();

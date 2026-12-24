@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 struct Mock {
     commands: Mutex<Vec<Edit>>,
     compare_original: bool,
+    refuse: bool,
 }
 impl MaterialService for Mock {
     fn snapshot(&self) -> Option<Arc<Snapshot>> {
@@ -33,6 +34,7 @@ impl MaterialService for Mock {
     }
     fn submit(&self, id: u64, cmd: Edit) -> anyhow::Result<()> {
         assert_eq!(id, 77);
+        anyhow::ensure!(!self.refuse, "服务忙");
         self.commands.lock().unwrap().push(cmd);
         Ok(())
     }
@@ -48,6 +50,7 @@ fn selection_save_current_material_from_narrow_panel() {
     let mut panel = MaterialPanel::default();
     panel.open = true;
     panel.sample(Some(1));
+    panel.error = Some("需要修正的编辑错误".into());
     let ctx = egui::Context::default();
     let mut draw = |events| {
         ctx.run_ui(
@@ -87,10 +90,52 @@ fn selection_save_current_material_from_narrow_panel() {
             },
         ]);
     }
+    assert_eq!(panel.error.as_deref(), Some("需要修正的编辑错误"));
     assert!(matches!(
         mock.commands.lock().unwrap().as_slice(),
         [Edit::SaveMaterial(1)]
     ));
+}
+
+#[test]
+fn file_requests_keep_save_receipts_separate_from_edit_errors() {
+    let client = |refuse| {
+        PanelClient(Arc::new(Materials(Arc::new(Mock {
+            refuse,
+            ..Default::default()
+        }))))
+    };
+    let mut panel = MaterialPanel::default();
+    panel.error = Some("编辑被拒".into());
+    panel.export_status.saved("已保存甲".into());
+    for export in [
+        Edit::SaveModel,
+        Edit::SaveMaterial(1),
+        Edit::ExportText,
+        Edit::ExportBundle,
+    ] {
+        assert!(export.is_export() && export.is_file_request());
+        panel.submit(&client(true), 77, export);
+        assert_eq!(panel.export_status.failure(), Some("无法开始保存：服务忙"));
+        assert_eq!(panel.export_status.success(), Some("已保存甲"));
+        assert_eq!(panel.error.as_deref(), Some("编辑被拒"));
+    }
+    // 受理后可能取消，也可能真正写成；收件本身不产生任何一种回执。
+    let ready = client(false);
+    for edit in [
+        Edit::SaveMaterial(1),
+        Edit::LoadMaterial(1),
+        Edit::PickMap(1, 0),
+    ] {
+        panel.submit(&ready, 77, edit);
+        assert_eq!(panel.export_status.success(), Some("已保存甲"));
+        assert_eq!(panel.error.as_deref(), Some("编辑被拒"));
+    }
+    panel.export_status.saved("已保存乙".into());
+    panel.submit(&ready, 77, Edit::Reset(1));
+    assert!(panel.error.is_none());
+    assert_eq!(panel.export_status.success(), Some("已保存乙"));
+    assert_eq!(panel.export_status.failure(), Some("无法开始保存：服务忙"));
 }
 
 // 故意不加载内置材质插件，验证两个消费者只依赖公开契约。

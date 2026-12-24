@@ -146,6 +146,15 @@ const PANEL: crate::panel_host::Spec = crate::panel_host::Spec {
         {
             let before = p.material.picking;
             if let Some(client) = a.materials.panel.as_deref().filter(|_| v.trace.is_some()) {
+                #[cfg(windows)]
+                if let Some((id, edit)) = p.material.draw(ui, client, v.enabled) {
+                    if edit.is_file_request() {
+                        p.material_file = Some((id, edit));
+                    } else {
+                        p.material.submit(client, id, edit);
+                    }
+                }
+                #[cfg(not(windows))]
                 p.material.show(ui, client, v.enabled);
             } else {
                 ui.label("当前场景尚无可用的材质绑定");

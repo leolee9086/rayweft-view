@@ -60,6 +60,7 @@ impl App {
     }
 
     pub(super) fn save_asset(&mut self, cmd: MaterialEdit) -> Result<()> {
+        ensure!(!self.loading, "等待场景就绪");
         let (format, only) = match cmd {
             MaterialEdit::SaveModel => (Format::Usdc, None),
             MaterialEdit::ExportText => (Format::Usda, None),
@@ -87,21 +88,25 @@ impl App {
         self.choose_file(request, move |app, choice| {
             let dispatch = choice.and_then(|choice| {
                 let Some(target) = choice else { return Ok(()) };
-                let ticket = app.save_feedback(selection).claim();
-                let task = app.status.begin("导出开放标准资产");
-                app.file_work(
-                    Lane::Write,
-                    move || {
-                        export.publish(&target)?;
-                        Ok(format!("已保存 {}", target.path().display()))
-                    },
-                    move |app, result| {
-                        drop(task);
-                        if app.save_feedback(selection).accepts(ticket) {
-                            app.asset_receipt(selection, result);
-                        }
-                    },
-                )
+                app.save_feedback(selection).submit(|ticket| {
+                    let task = app.status.begin("导出开放标准资产");
+                    app.file_work(
+                        Lane::Write,
+                        move || {
+                            export
+                                .publish(&target)
+                                .with_context(|| format!("写入 {}", target.path().display()))?;
+                            Ok(format!("已保存 {}", target.path().display()))
+                        },
+                        move |app, result| {
+                            drop(task);
+                            // 只让最新成功更新成功栏。任何已受理任务的失败都要明确告知。
+                            if app.save_feedback(selection).accepts(ticket, &result) {
+                                app.asset_receipt(selection, result);
+                            }
+                        },
+                    )
+                })
             });
             if let Err(e) = dispatch {
                 app.asset_receipt(selection, Err(e));
@@ -109,21 +114,26 @@ impl App {
         })
     }
 
-    fn asset_receipt(&mut self, selection: bool, result: Result<String>) {
+    pub(crate) fn asset_receipt(&mut self, selection: bool, result: Result<String>) {
         let (message, failed) = match result {
             Ok(s) => (s, false),
             Err(e) => (format!("保存失败：{e:#}"), true),
         };
-        if let Some(view) = &mut self.view {
-            view.window.set_instance_title(&message);
-            view.window.request_redraw();
-            if selection {
-                self.outliner.model.save_status = Some((message, failed));
-                self.windows.refresh("tree");
-            } else if let Some(panel) = &mut view.panel {
-                panel.material.export_status = Some((message, failed));
-                self.windows.refresh("material");
-            }
+        let Some(view) = &mut self.view else { return };
+        view.window.set_instance_title(&message);
+        view.window.request_redraw();
+        let (key, feedback) = if selection {
+            ("tree", &mut self.outliner.model.save_status)
+        } else if let Some(panel) = &mut view.panel {
+            ("material", &mut panel.material.export_status)
+        } else {
+            return;
+        };
+        if failed {
+            feedback.failed(message);
+        } else {
+            feedback.saved(message);
         }
+        self.windows.refresh(key);
     }
 }

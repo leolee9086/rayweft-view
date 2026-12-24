@@ -111,12 +111,51 @@ async fn worker_failure_is_a_receipt_and_does_not_poison_retry() -> Result<()> {
 fn panel_feedback_keeps_latest_ticket_and_scopes_independent() {
     let first = Slot::default();
     let second = Slot::default();
-    let a = first.claim();
-    let b = second.claim();
-    let newer = first.claim();
-    assert!(first.accepts(newer));
-    assert!(!first.accepts(a));
-    assert!(second.accepts(b));
+    first
+        .submit(|id| {
+            assert_eq!(id, 1);
+            Ok(())
+        })
+        .unwrap();
+    second.submit(|_| Ok(())).unwrap();
+    first.submit(|_| Ok(())).unwrap();
+    assert!(first.accepts(2, &Ok(())));
+    assert!(!first.accepts(1, &Ok(())));
+    assert!(first.accepts::<()>(1, &Err(anyhow::anyhow!("旧写入失败"))));
+    assert!(second.accepts(1, &Ok(())));
+}
+
+#[tokio::test]
+async fn refused_submission_keeps_real_receipt_and_retry_gets_next_ticket() -> Result<()> {
+    let files = Files::new(Handle::current());
+    let slot = Slot::default();
+    let (release, gate) = mpsc::channel();
+    let (done, result) = oneshot::channel();
+    slot.submit(|ticket| {
+        files.dispatch(
+            Lane::Write,
+            move || {
+                gate.recv_timeout(WAIT)?;
+                Ok(41)
+            },
+            move |outcome| done.send((ticket, outcome)).unwrap(),
+        )
+    })?;
+    let full = files.writes.clone().try_acquire_owned()?;
+    let refused = slot
+        .submit(|_| files.dispatch(Lane::Write, || Ok(()), |_| panic!("未受理的任务不应有回执")));
+    assert!(refused.is_err());
+    release.send(())?;
+    let (ticket, outcome) = timeout(WAIT, result).await??;
+    assert!(slot.accepts(ticket, &outcome));
+    assert_eq!(outcome?, 41);
+    drop(full);
+    slot.submit(|next| {
+        assert_eq!(next, ticket + 1);
+        Ok(())
+    })?;
+    assert!(!slot.accepts(ticket, &Ok(())));
+    Ok(())
 }
 
 #[test]

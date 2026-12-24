@@ -1,6 +1,43 @@
 //! 只依赖 egui 的共用控件。宿主与独立编译的面板插件不需要相互依赖。
 use egui::{Align, Color32 as C, Frame, Pos2, Rect, Slider, Stroke, Ui, Widget, vec2};
 
+/// 同一窗口只保留最近的成功和最近的失败。新成功不能替人确认旧错误。
+/// 这里仅管展示；任务顺序和文档归属由宿主判定，关闭窗口也不会撤销工作。
+#[derive(Default)]
+pub struct SaveFeedback {
+    success: Option<String>,
+    failure: Option<String>,
+}
+
+impl SaveFeedback {
+    pub fn saved(&mut self, message: String) {
+        self.success = Some(message);
+    }
+    pub fn failed(&mut self, message: String) {
+        self.failure = Some(message);
+    }
+    pub fn success(&self) -> Option<&str> {
+        self.success.as_deref()
+    }
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+    pub fn show(&mut self, ui: &mut Ui) {
+        if let Some(msg) = &self.failure {
+            ui.colored_label(ui.visuals().error_fg_color, msg);
+            if ui.small_button("关闭保存错误").clicked() {
+                self.failure = None;
+            }
+        }
+        if let Some(msg) = &self.success {
+            ui.label(msg);
+            if ui.small_button("关闭保存提示").clicked() {
+                self.success = None;
+            }
+        }
+    }
+}
+
 pub fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(ui.visuals().faint_bg_color)
