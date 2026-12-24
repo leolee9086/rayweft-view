@@ -969,7 +969,8 @@ pub(super) fn execute_transform(
                     SceneChange::Light(_) | SceneChange::Clip(_) | SceneChange::Drawing(_)
                 );
                 match change {
-                    SceneChange::Drawing(_) | SceneChange::Renamed(_) => Ok((0, false)),
+                    SceneChange::Drawing(_) => Ok((1, false)),
+                    SceneChange::Renamed(_) => Ok((0, false)),
                     SceneChange::Clip(_) => {
                         app.windows.refresh("tree");
                         app.windows.refresh("photo");

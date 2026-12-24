@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use rayweft_view::{
     camera::Frame,
     import::Importers,
-    preview::{Mesh, Preview},
+    preview::{CapLayer, Mesh, Preview},
 };
 use std::{path::Path, time::Instant};
 use wgpu as w;
@@ -51,7 +51,7 @@ pub fn export(
 ) -> Result<()> {
     ensure!(!out.try_exists()?, "目标已存在，请使用新文件名");
     let aspect = options.width as f32 / options.height as f32;
-    let ((raster, images, camera, visibility), (device, queue, preview)) =
+    let ((raster, images, camera, visibility, caps), (device, queue, preview)) =
         std::thread::scope(|scope| -> Result<_> {
             let graphics = scope.spawn(|| -> Result<_> {
                 use rayweft_view::device::{self, Workload};
@@ -70,9 +70,14 @@ pub fn export(
                 .view
                 .resolve(doc.views(), raster.min, raster.max, aspect)?;
             let visibility = doc.shot_visibility(options.view.shot)?;
+            let caps = visibility
+                .as_ref()
+                .map(|v| v.caps(&doc.world))
+                .transpose()?
+                .unwrap_or_default();
             println!("geometry_and_textures={:?}", start.elapsed());
             Ok((
-                (raster, doc.images, camera, visibility),
+                (raster, doc.images, camera, visibility, caps),
                 graphics
                     .join()
                     .map_err(|_| anyhow::anyhow!("GPU initialization failed"))??,
@@ -106,11 +111,14 @@ pub fn export(
         view_formats: &[],
     });
     let mut encoder = device.create_command_encoder(&Default::default());
-    preview.draw(
+    let mut sections = CapLayer::default();
+    sections.upload(caps, &preview, &device, &queue)?;
+    preview.draw_scene(
         &mut encoder,
         &target.create_view(&Default::default()),
         &Preview::depth(&device, size),
-        &mesh,
+        std::slice::from_ref(&mesh),
+        sections.mesh(),
     );
     let img = readback(&device, &queue, encoder, &target).context("preview readback")?;
     println!("preview_readback={:?}", start.elapsed());

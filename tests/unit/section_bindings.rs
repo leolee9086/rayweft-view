@@ -1,6 +1,9 @@
 use super::*;
 use crate::transforms::SceneChange;
 
+#[path = "section_caps.rs"]
+mod caps;
+
 fn pattern(name: &str) -> Result<Arc<Pattern>> {
     Ok(Pattern::parse(&format!("*{name}\n0,0,0.125,0,0.25"), None, Some(1.))?.into())
 }

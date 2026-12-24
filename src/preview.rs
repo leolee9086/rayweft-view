@@ -2,6 +2,8 @@
 use anyhow::{Result, ensure};
 use wgpu::{self as w, util::DeviceExt};
 
+mod caps;
+pub use caps::CapLayer;
 pub mod outline;
 mod visibility;
 pub use visibility::Affected;
@@ -397,6 +399,18 @@ impl Preview {
         depth: &w::TextureView,
         meshes: &[Mesh],
     ) {
+        self.draw_scene(encoder, color, depth, meshes, None);
+    }
+
+    /// 封口和原模型共享同一份深度，近处的未裁对象自然挡住截面。
+    pub fn draw_scene(
+        &self,
+        encoder: &mut w::CommandEncoder,
+        color: &w::TextureView,
+        depth: &w::TextureView,
+        meshes: &[Mesh],
+        caps: Option<&Mesh>,
+    ) {
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("raster preview"),
             color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -425,7 +439,7 @@ impl Preview {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
-        for mesh in meshes {
+        for mesh in meshes.iter().chain(caps) {
             self.draw_batches(&mut pass, mesh, &mesh.batches);
         }
     }

@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "rayweft-view"
-version = "0.1.0-alpha.131"
+version = "0.1.0-alpha.132"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3641,6 +3641,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "spade",
  "stl_io",
  "tempfile",
  "threert-render",

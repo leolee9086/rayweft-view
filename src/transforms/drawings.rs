@@ -1,4 +1,4 @@
-//! 附在框节点上的图示层，既不参与可见性比较，也不进入光追或实体网格。
+//! 框节点保存截面锚点。渲染时从锚点派生表面，不向实体网格写入封口。
 use super::{History, Node, SceneChange, clips, history::Entry};
 use crate::{
     clipping::section::{Pattern, Point},
@@ -36,6 +36,10 @@ impl<T> Binding<T> {
 
 #[derive(Component, Default, Clone, PartialEq)]
 pub(super) struct Drawings(Arc<[Binding<Entity>]>);
+
+pub(crate) fn snapshot(w: &World, id: Entity) -> Option<&Arc<[Binding<Entity>]>> {
+    w.get::<Drawings>(id).map(|items| &items.0)
+}
 
 pub(crate) fn bindings(w: &World, id: Entity) -> &[Binding<Entity>] {
     w.get::<Drawings>(id).map_or(&[], |items| &items.0)

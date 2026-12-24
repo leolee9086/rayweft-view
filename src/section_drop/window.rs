@@ -238,6 +238,7 @@ impl App {
         let view = self.section_view()?;
         let drag = self.section.drag.take().context("已取消图案放置")?;
         let message = drag.apply(&mut self.active.as_mut().unwrap()._document, view, index)?;
+        self.view.as_mut().unwrap().invalidate();
         self.finish_section(message);
         Ok(())
     }

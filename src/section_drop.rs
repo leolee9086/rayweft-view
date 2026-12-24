@@ -465,7 +465,7 @@ impl Drag {
                 .target
                 .apply(self.scene.context("仍在定位截面")?, doc, Some(pattern))?;
         Ok(if changed {
-            format!("已放置「{name}」· 保存场景后可在剖面 SVG 中查看")
+            format!("已放置「{name}」· 剖面填充随场景保存")
         } else {
             format!("此区域已使用「{name}」")
         })

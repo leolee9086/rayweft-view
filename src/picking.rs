@@ -74,7 +74,7 @@ impl Picking {
             let visibility = world.get_resource::<Visibility>().cloned();
             let mut query = world.query::<(Entity, &Node, &Geometry)>();
             let rows = query.iter(world).map(|(e, n, g)| (e, n.global, g));
-            Self::nearest(
+            let front = Self::nearest(
                 rows,
                 &mut bounds,
                 visibility.as_ref(),
@@ -82,8 +82,81 @@ impl Picking {
                 dir,
                 min,
                 f32::INFINITY,
-            )
+            );
+            let Some(scope) = visibility else {
+                return front;
+            };
+            match scope.caps(world) {
+                Ok(caps) => Self::cap_hit(
+                    &caps,
+                    origin,
+                    dir,
+                    min,
+                    front.as_ref().map_or(f32::INFINITY, |h| h.distance),
+                )
+                .or(front),
+                Err(e) => {
+                    eprintln!("无法拾取剖面：{e:#}");
+                    None
+                }
+            }
         })
+    }
+
+    /// 封口与导入网格共用最近距离。与预览一样用双线性重复采样做透明测试，
+    /// 不能让透明墙纸挡住后面的对象，也不能让穿过孔的射线选到方管。
+    fn cap_hit(
+        caps: &crate::clipping::section::Caps,
+        origin: Vec3,
+        dir: Vec3,
+        min: f32,
+        mut best: f32,
+    ) -> Option<Hit> {
+        let mut hit = None;
+        for cap in caps.0.iter() {
+            let inv = cap.transform.inverse();
+            let o = inv.transform_point3(origin);
+            let d = inv.transform_vector3(dir);
+            if d.z == 0. {
+                continue;
+            }
+            let t = -o.z / d.z;
+            if !(t > 0. && t >= min && t < best) {
+                continue;
+            }
+            let q = (o + t * d).truncate();
+            let p = &cap.geometry.0[0];
+            for tri in p.indices.as_chunks::<3>().0 {
+                let [a, b, c] = tri.map(|i| Vec3::from(p.positions[i as usize]).truncate());
+                let ab = b - a;
+                let ac = c - a;
+                let det = ab.perp_dot(ac);
+                if det == 0. {
+                    continue;
+                }
+                let u = (q - a).perp_dot(ac) / det;
+                let v = ab.perp_dot(q - a) / det;
+                if u < 0. || v < 0. || u + v > 1. {
+                    continue;
+                }
+                if let Some(image) = &cap.albedo {
+                    let [a, b, c] = tri.map(|i| glam::Vec2::from(p.uv[i as usize]));
+                    if !covered(image.pixels(), a + (b - a) * u + (c - a) * v) {
+                        break;
+                    }
+                }
+                best = t;
+                hit = Some(Hit {
+                    entity: cap.region.entity,
+                    material: p.material,
+                    distance: t,
+                    normal: -d.z.signum() * cap.frame.outward.as_vec3(),
+                    position: origin + dir * t,
+                });
+                break;
+            }
+        }
+        hit
     }
 
     /// 后台截面拾取使用冻结的实例与过滤表，并把搜索上界收紧到候选切面。
@@ -165,6 +238,20 @@ impl Picking {
         }
         hit
     }
+}
+
+fn covered(image: &image::RgbaImage, uv: glam::Vec2) -> bool {
+    let (w, h) = image.dimensions();
+    let p = uv.rem_euclid(glam::Vec2::ONE) * glam::Vec2::new(w as f32, h as f32)
+        - glam::Vec2::splat(0.5);
+    let f = p - p.floor();
+    let texel = |x: i32, y: i32| {
+        let x = (p.x.floor() as i32 + x).rem_euclid(w as i32);
+        let y = (p.y.floor() as i32 + y).rem_euclid(h as i32);
+        f32::from(image[(x as u32, y as u32)][3])
+    };
+    let row = |y| texel(0, y) * (1. - f.x) + texel(1, y) * f.x;
+    row(0) * (1. - f.y) + row(1) * f.y >= 127.5
 }
 
 #[cfg(test)]

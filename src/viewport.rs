@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use rayweft_view::trace::Trace;
 use rayweft_view::{
     camera::Orbit,
-    preview::{Mesh, Preview, outline},
+    preview::{CapLayer, Mesh, Preview, outline},
     scene::RasterData,
 };
 use std::sync::Arc;
@@ -99,6 +99,7 @@ pub struct Viewport {
     ink: outline::Ink,
     depth: w::TextureView,
     meshes: Vec<Mesh>,
+    caps: CapLayer,
 }
 fn extent(config: &w::SurfaceConfiguration) -> w::Extent3d {
     w::Extent3d {
@@ -206,6 +207,7 @@ impl Viewport {
             ink: outline::Ink::Selection,
             depth,
             meshes: vec![],
+            caps: CapLayer::default(),
         })
     }
     pub fn sync_enhancement(
@@ -440,6 +442,7 @@ impl Viewport {
             self.preview,
             self.depth,
             self.meshes,
+            self.caps,
             self.gpu.take(),
         ));
         if log {
@@ -681,6 +684,7 @@ impl Viewport {
     pub fn install_mesh(&mut self, mesh: Mesh, append: bool) {
         if !append {
             self.meshes.clear();
+            self.caps = CapLayer::default();
         }
         self.outline.reset();
         self.meshes.push(mesh);
@@ -693,6 +697,8 @@ impl Viewport {
     /// 可见性属于场景；没有面板、没有选区、关闭描边时也必须同步。
     fn sync_visibility(&mut self, world: &bevy_ecs::world::World) -> Result<()> {
         let snapshot = world.get_resource::<rayweft_view::clipping::Visibility>();
+        self.caps
+            .sync(world, snapshot, &self.preview, &self.device, &self.queue)?;
         for mesh in &mut self.meshes {
             mesh.sync_visibility(
                 &self.device,
@@ -812,8 +818,13 @@ impl Viewport {
                 &self.queue,
                 camera.matrix(size.width as f32 / size.height as f32),
             );
-            self.preview
-                .draw_all(&mut encoder, &color, &self.depth, &self.meshes);
+            self.preview.draw_scene(
+                &mut encoder,
+                &color,
+                &self.depth,
+                &self.meshes,
+                self.caps.mesh(),
+            );
         }
         if material_inspector.is_some()
             && let Some(style) = self.selection_scene()
@@ -1221,8 +1232,13 @@ impl Viewport {
                 &self.queue,
                 camera.matrix(self.config.width as f32 / self.config.height as f32),
             );
-            self.preview
-                .draw_all(&mut encoder, &color, &self.depth, &self.meshes);
+            self.preview.draw_scene(
+                &mut encoder,
+                &color,
+                &self.depth,
+                &self.meshes,
+                self.caps.mesh(),
+            );
             if let Some(style) = selection {
                 self.paint_selection(&mut encoder, &color, *camera, style);
             }

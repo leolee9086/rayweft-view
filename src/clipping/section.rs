@@ -1,6 +1,9 @@
 //! 从一个生效框面求截面图。图元接缝在实例内部拼接；不同实例即使重叠也各自成图。
-//! 这里只读源网格，不创建封口三角形，也不改变当前机位或光路。
+//! 截交只读源网格；从已绑定实区派生的封口只交给显示、拾取与渲染，不回写 ECS 源模型。
 mod binding;
+mod caps;
+pub(crate) use caps::Cache as CapCache;
+pub use caps::{Cap, Caps};
 mod graph;
 mod pattern;
 mod plane;

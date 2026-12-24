@@ -19,9 +19,11 @@ $name="rayweft-view-$tag-windows-x64"
 $dest=Join-Path $OutputDir $name
 New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -LiteralPath 'target/release/rayweft-view.exe','LICENSE','README.md' -Destination $dest
-Copy-Item -LiteralPath 'presets','third-party' -Destination $dest -Recurse
-$examples=New-Item -ItemType Directory -Path "$dest/examples"
-Copy-Item -LiteralPath 'examples/section-demo.usda','examples/section-demo.pat' -Destination $examples.FullName
+# 运行预设和许可按文件收录。示例由源码仓库单独提供，包外测试也从那里取。
+$presets=New-Item -ItemType Directory -Path "$dest/presets"
+Copy-Item -LiteralPath 'presets/cinematic.json' -Destination $presets.FullName
+$noticesDir=New-Item -ItemType Directory -Path "$dest/third-party"
+Copy-Item -LiteralPath 'third-party/ThreeRT-LICENSE' -Destination $noticesDir.FullName
 $docs=New-Item -ItemType Directory -Path "$dest/docs"
 Copy-Item -LiteralPath 'docs/texture-plugins.md','docs/transform-commands.md','docs/emission-receiver.md','docs/enhanced-tiles.md','docs/render-results.md','docs/clip-volumes.md' -Destination $docs.FullName
 
@@ -88,4 +90,10 @@ foreach($repo in 'dshbox/cordis-rs','DelSkayn/rquickjs','sourcefrog/cargo-mutant
 $unexpected = Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object Name -Match '^(pythonw?[0-9.]*|libpython.*)\.(exe|dll|zip|pyd|lib)$|\.(py|pyc|pyo|pyw|pyd|whl|pyz)$'
 if ($unexpected) { throw "发行包包含解释器或脚本：$($unexpected.FullName)" }
 Compress-Archive -LiteralPath $dest -DestinationPath "$dest.zip"
+# 只读 ZIP 目录，不解压或重算文件摘要。防止测试资产或演示目录重新进入主包。
+$archive=[IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "$dest.zip").Path)
+try {
+    $examples=@($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -match '(^|/)(examples?|samples?|demos?|fixtures?|示例|样例)(/|$)|(^|/)section-demo[.]|[.](pat|usda?|usdc|usdz|skp|glb|gltf|fbx|obj|ply|stl)$' })
+    if ($examples.Count) { throw "发行包不应包含示例或场景文件：$($examples.FullName -join '，')" }
+} finally { $archive.Dispose() }
 Get-FileHash -LiteralPath "$dest.zip" | Format-List
