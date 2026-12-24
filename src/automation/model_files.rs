@@ -3,11 +3,9 @@ use crate::input::{CTRL, Gesture, SHIFT};
 pub(crate) const PIN: Scope = Scope::region("placement.pin", "模型放置点");
 pub(crate) const PROMPT: Scope = Scope::region("open.dialog", "打开模型对话框");
 impl App {
-    pub(crate) fn save_model_dialog(&self) -> Result<()> {
+    pub(crate) fn save_model_dialog(&mut self) -> Result<()> {
         let id = self.active.as_ref().context("等待模型")?.id;
-        self.proxy
-            .send_event(Message::Material(id, Edit::SaveModel))
-            .map_err(|_| anyhow::anyhow!("窗口已关闭"))
+        self.material_command(id, Edit::SaveModel)
     }
 }
 
@@ -25,6 +23,7 @@ struct Save {
 
 pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
+    let files = ctx.try_service::<crate::files::Files>()?;
     bus.register(
         ctx,
         "model_save",
@@ -32,6 +31,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         SHARED,
         move |p: Save| {
             let h = h.clone();
+            let files=files.clone();
             async move {
                 let Save { document, path, material_row, entities } = p;
                 ensure!(entities.is_none() || material_row.is_none(), "选区不能同时指定单材质");
@@ -48,14 +48,14 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
                     let view = app.view.as_ref().context("等待视口")?;
                     model.export_snapshot(material_row, &view.window)
                 }).await?;
-                tokio::task::spawn_blocking(move || {
+                files.run(crate::files::Lane::Write,move || {
                     snapshot.save(&path)?;
                     let mut receipt = json!({"document":document, "path":path, "material_row":material_row});
                     if selected {
                         receipt["selection"] = snapshot.summary();
                     }
                     Ok(Output::Json(receipt))
-                }).await?
+                }).await
             }
         },
     )?;
@@ -97,23 +97,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
             Scope::VIEW,
             Trigger::Press,
             [key(K::KeyO).with(CTRL)],
-            |app: &mut App, _| {
-                if let Some(window) = &app.window
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_parent(window.as_ref())
-                        .add_filter(
-                            "Model or panorama",
-                            &app.importer
-                                .extensions()
-                                .chain(["hdr", "exr"])
-                                .collect::<Vec<_>>(),
-                        )
-                        .pick_file()
-                {
-                    app.open(path);
-                }
-                Ok(())
-            },
+            |app: &mut App, _| app.open_dialog(false),
         )
         .mount(ctx, bus, "file_open_dialog")?;
     }

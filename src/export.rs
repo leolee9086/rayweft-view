@@ -49,7 +49,7 @@ pub fn export(
     start: Instant,
     factory: Option<rayweft_render_device_api::Factory>,
 ) -> Result<()> {
-    ensure!(!out.try_exists()?, "目标已存在，请使用新文件名");
+    let output = rayweft_output::Target::new_file(out)?;
     let aspect = options.width as f32 / options.height as f32;
     let ((raster, images, camera, visibility, caps), (device, queue, preview)) =
         std::thread::scope(|scope| -> Result<_> {
@@ -122,7 +122,7 @@ pub fn export(
     );
     let img = readback(&device, &queue, encoder, &target).context("preview readback")?;
     println!("preview_readback={:?}", start.elapsed());
-    crate::save_png(out, img)?;
+    crate::publish_png(&output, img)?;
     println!("png_ready={:?}", start.elapsed());
     println!(
         "{}",

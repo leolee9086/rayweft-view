@@ -55,6 +55,32 @@ pub(crate) struct Input {
     pub tools: Detector,
     pub document: Option<u64>,
 }
+impl crate::App {
+    pub(crate) fn shortcuts_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(write) = self.input.settings.show(ui, &self.input.rows) else {
+            return;
+        };
+        let queued = self.app_file_work(
+            crate::files::Lane::Write,
+            move || write.write(),
+            Self::shortcuts_saved,
+        );
+        if let Err(e) = queued {
+            self.shortcuts_saved(Err(e));
+        }
+    }
+
+    fn shortcuts_saved(&mut self, outcome: anyhow::Result<settings::Overrides>) {
+        if self.input.settings.finish(&mut self.input.rows, outcome) {
+            self.reset_input();
+            if let Some(view) = &self.view {
+                view.window.request_redraw();
+            }
+        }
+        self.windows.refresh("shortcuts");
+    }
+}
+
 impl Input {
     pub fn cancel_pointer(&mut self) {
         self.press = None;
@@ -147,9 +173,7 @@ impl Input {
             .collect();
         serde_json::Value::Array(rows)
     }
-    pub fn settings_ui(&mut self, ui: &mut egui::Ui) -> bool {
-        self.settings.show(ui, &mut self.rows)
-    }
+
     pub fn recording(&mut self, e: &WindowEvent) -> bool {
         self.settings.record_event(e)
     }

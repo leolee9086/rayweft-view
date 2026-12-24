@@ -194,13 +194,19 @@ fn run_batch(physical: bool) -> Result<()> {
     let mut builder = SceneBuilder::default();
     let (tx, rx) = mpsc::channel();
     let mut writer = Writer::new(move |receipt| tx.send(receipt).unwrap())?;
-    let job = Photography.batch(
-        &session,
-        size,
-        settings(),
-        dir.path().into(),
-        FrozenView::batch(&mut doc, base)?,
-    )?;
+    let views = FrozenView::batch(&mut doc, base)?;
+    let paths = settings().batch_paths(dir.path(), views.len());
+    std::fs::write(&paths[0], b"original")?;
+    std::fs::write(&paths[2], b"original")?;
+    let rayweft_output::Selection::Ready(targets) =
+        rayweft_output::Target::select(paths.clone(), |conflicts| {
+            assert_eq!(conflicts, [&paths[0], &paths[2]]);
+            Ok(rayweft_output::Decision::Replace)
+        })?
+    else {
+        anyhow::bail!("缺少批次目标")
+    };
+    let job = Photography.schedule(&session, size, settings(), views, targets)?;
     let mut active = ActiveShot::new(job, physical, Some(&editor), &mut doc, Path::new(FIXTURE))?;
     // 排队后把深度框挪到前板前方。泄漏当前 ECS 快照就会错误地保留大板。
     Transforms.world_batch(
@@ -238,7 +244,7 @@ fn run_batch(physical: bool) -> Result<()> {
         }
         let result = session.finish(&mut trace.core, shot.request.id)?;
         let stamp = result.stamp;
-        let path = shot.path.clone();
+        let path = shot.target.path().to_owned();
         let (gate, wait) = mpsc::channel();
         writer.photo(1, shot, result, Some(wait))?;
         // 验证封版持有自己的像素，不能靠摄影核心活到文件写完。
@@ -247,9 +253,19 @@ fn run_batch(physical: bool) -> Result<()> {
             assert!(active.split(&mut editor).is_err());
             assert_eq!(editor.core.frame, frame);
         }
+        if i == 0 || i == 2 {
+            assert_eq!(std::fs::read(&path)?, b"original");
+        }
         gate.send(())?;
         let receipt = rx.recv_timeout(WAIT)?;
-        writer.acknowledge();
+        if i == 0 {
+            writer.reset_document();
+        }
+        assert_eq!(
+            writer.acknowledge(&receipt),
+            i != 0,
+            "旧回执仍归还配额，但不得报告到追加后的场景"
+        );
         assert!(!receipt.failed, "{}", receipt.message);
         assert_eq!(receipt.stamp, stamp);
         let meta = metadata(&path)?;
@@ -332,7 +348,7 @@ fn physical_clips_discard_stale_build_and_cancel_pilot_without_losing_preview() 
     assert_eq!(session.page_progress(), Some(PageProgress::Training(1)));
     assert_eq!(job.done, 0);
     active.cancel(&builder, &mut session, Some(&mut editor));
-    assert!(!session.paging() && !active.job.path.try_exists()?);
+    assert!(!session.paging() && !active.job.target.path().try_exists()?);
     assert_eq!(saved, session.latest()?.stamp);
     drop(active);
 
@@ -362,7 +378,7 @@ fn physical_clips_discard_stale_build_and_cancel_pilot_without_losing_preview() 
     );
     assert_eq!(session.latest()?.stamp.task, job.request.id);
     real.cancel(&builder, &mut session, Some(&mut editor));
-    assert!(session.latest().is_err() && !real.job.path.try_exists()?);
+    assert!(session.latest().is_err() && !real.job.target.path().try_exists()?);
     assert_eq!(editor.core.frame, frame);
     Ok(())
 }
@@ -400,7 +416,7 @@ fn physical_clips_reverse_pages_match_film_and_return_to_editor() -> Result<()> 
             }
         }
         let result = session.finish(&mut photo.core, job.request.id)?;
-        let path = job.path.clone();
+        let path = job.target.path().to_owned();
         assert!(!active.advance());
         result.save_linear(&path)?;
         let meta = metadata(&path)?;
@@ -487,6 +503,10 @@ fn section_material_live_edit_and_history_reach_camera_rays() -> Result<()> {
     r.settings.base = [0., 0., 0., 1.];
     r.settings.emission = [1., 0., 0.];
     r.settings.intensity = 4.;
+    let pending = materials::FileIntent::new(&doc.world, 0)?;
+    pending.accept(&mut doc.world)?;
+    bridge.execute(1, &mut doc.world, &mut trace, Edit::ResetAll)?;
+    assert!(!pending.current(&doc.world));
     let mut frozen = None;
     for (cmd, channel) in [
         (Edit::Replace(0, Box::new(r)), 0),
@@ -494,7 +514,19 @@ fn section_material_live_edit_and_history_reach_camera_rays() -> Result<()> {
         (Edit::Undo, 0),
         (Edit::Redo, 1),
     ] {
+        let stale = materials::FileIntent::new(&doc.world, 0)?;
+        stale.accept(&mut doc.world)?;
+        let last = materials::FileIntent::new(&doc.world, 0)?;
+        assert!(stale.current(&doc.world), "未获准的读取不应夺权");
+        assert!(!last.current(&doc.world));
+        last.accept(&mut doc.world)?;
+        assert!(!stale.current(&doc.world));
+        assert!(last.current(&doc.world));
         bridge.execute(1, &mut doc.world, &mut trace, cmd)?;
+        assert!(
+            !last.current(&doc.world),
+            "手改、撤销或重做后不得接收迟到的文件"
+        );
         let view = FrozenView::selected(&mut doc, camera, None)?;
         assert_eq!(view.caps.0.len(), 3);
         let first = frozen.is_none();

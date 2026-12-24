@@ -121,7 +121,7 @@ fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value
             None
         }
         Operation::Save(dst) => {
-            ensure!(!dst.path.try_exists()?, "目标已存在，请使用新文件名");
+            let target = rayweft_output::Target::new_file(dst.path)?;
             if let Some(rows) = &dst.node_rows {
                 ensure!(!rows.is_empty(), "需要指定至少一个节点行号");
                 ensure!(
@@ -131,7 +131,7 @@ fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value
                 return selection::save(
                     importer.open(input)?,
                     selection::Target::Nodes(rows),
-                    &dst.path,
+                    &target,
                 );
             }
             if let Some(row) = dst.material_row {
@@ -139,26 +139,26 @@ fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value
                 return selection::save(
                     importer.open(input)?,
                     selection::Target::Material(row),
-                    &dst.path,
+                    &target,
                 );
             }
-            Some(dst)
+            Some((target, dst.views))
         }
     };
     let mut doc = importer.open(input)?;
     let raster = doc.extract()?;
     let (min, max, triangles) = (raster.min, raster.max, raster.triangles);
     drop(raster);
-    let path = if let Some(dst) = save {
-        if let Some(v) = dst.views {
+    let target = if let Some((target, views)) = save {
+        if let Some(v) = views {
             // 显式世界机位只继承导航尺度，画幅由每个机位独立指定。
             *doc.views_mut() = v.build(Orbit::fit(min, max, 1.))?;
         }
-        Some(dst.path)
+        Some(target)
     } else {
         None
     };
-    let sections = path.is_none().then(|| section::catalog(&mut doc));
+    let sections = target.is_none().then(|| section::catalog(&mut doc));
     let snapshot = doc.export_snapshot(None)?;
     drop(doc);
     let mut report = snapshot.summary();
@@ -167,9 +167,9 @@ fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value
     }
     report["triangles"] = json!(triangles);
     report["bounds"] = json!([min.to_array(), max.to_array()]);
-    if let Some(path) = path {
-        snapshot.save(&path)?;
-        report["path"] = json!(path);
+    if let Some(target) = target {
+        snapshot.publish(&target)?;
+        report["path"] = json!(target.path());
     }
     Ok(report)
 }
@@ -286,6 +286,7 @@ impl Save {
 /// 只读启动时授权的源。在阻塞线程中串行导入；不占用渲染设备或重用上一个任务的文档。
 #[derive(Clone)]
 struct Session {
+    files: Arc<crate::files::Files>,
     importer: Arc<Importers>,
     input: PathBuf,
     root: PathBuf,
@@ -295,17 +296,19 @@ struct Session {
 impl Session {
     async fn execute(
         self,
+        lane: crate::files::Lane,
         task: impl FnOnce(&Importers, &Path, &Path) -> Result<Value> + Send + 'static,
     ) -> Result<Output> {
         let permit = self
             .gate
             .try_acquire_owned()
             .context("已有文档或渲染任务")?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            task(&self.importer, &self.input, &self.root).map(Output::Json)
-        })
-        .await?
+        self.files
+            .run(lane, move || {
+                let _permit = permit;
+                task(&self.importer, &self.input, &self.root).map(Output::Json)
+            })
+            .await
     }
 }
 
@@ -318,6 +321,7 @@ pub fn register(
     gate: &Arc<Semaphore>,
 ) -> Result<()> {
     let session = Session {
+        files: ctx.try_service::<crate::files::Files>()?,
         importer: importer.clone(),
         input: input.into(),
         root: root.into(),
@@ -332,7 +336,7 @@ pub fn register(
         move |query: Inspect| {
             inspect
                 .clone()
-                .execute(move |importer, input, _| run(importer, input, Operation::Inspect(query)))
+                .execute(crate::files::Lane::Model,move |importer, input, _| run(importer, input, Operation::Inspect(query)))
         },
     )?;
     let diagram = session.clone();
@@ -341,7 +345,7 @@ pub fn register(
         "model_section_svg",
         "从生效框面导出带文档图案的 SVG。场景材质只导出轮廓。可只高亮一个实区，或用内联 PAT 或图片临时替代文档图案。保孔，开放线用虚线，不封口；只写启动输出目录中的新文件。",
         &[Source::Automation],
-        move |s:section::Request| diagram.clone().execute(move |importer,input,root|s.export(importer,input,root)),
+        move |s:section::Request| diagram.clone().execute(crate::files::Lane::ModelOutput,move |importer,input,root|s.export(importer,input,root)),
     )?;
     let drawings = session.clone();
     bus.register(
@@ -349,7 +353,7 @@ pub fn register(
         "model_section_save",
         "在单个实区放置 PAT、内联图片或清除填充；也可用 material_row 将场景材质赋给单区或整面。另存到启动目录的新 USD 文件。",
         &[Source::Automation],
-        move |s:section::Save| drawings.clone().execute(move |importer,input,root|s.save(importer,input,root)),
+        move |s:section::Save| drawings.clone().execute(crate::files::Lane::ModelOutput,move |importer,input,root|s.save(importer,input,root)),
     )?;
     bus.register(
         ctx,
@@ -357,7 +361,7 @@ pub fn register(
         "导出整场、选中模型分支（node_rows）或单材质 MTLX（material_row）；仅写入启动目录的新文件，完成才回执。",
         &[Source::Automation],
         move |s: Save| {
-            session.clone().execute(move |importer, input, root| {
+            session.clone().execute(crate::files::Lane::ModelOutput,move |importer, input, root| {
                 run(importer, input, Operation::Save(s.destination(root)?))
             })
         },

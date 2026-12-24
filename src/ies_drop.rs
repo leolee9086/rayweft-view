@@ -1,5 +1,5 @@
 //! 配光解析不占用事件线程。导入完成按文档代次提交，不能写入后来打开的场景。
-use super::{App, Message, window_group::InstanceTitle};
+use super::{App, files::Lane, window_group::InstanceTitle};
 use anyhow::{Context, Result, ensure};
 use glam::Vec3;
 use rayweft_view::light_rig::Photometry;
@@ -26,26 +26,20 @@ impl App {
         // 光度灯从上方照向落点；空白区域使用当前观察目标。
         let position = hit.map_or(center, |h| h.position) + Vec3::Y;
         let api = self.photometry.clone();
-        let proxy = self.proxy.clone();
         let task = self.status.begin("读取 IES 配光");
-        std::thread::Builder::new()
-            .name("ies-load".into())
-            .spawn(move || {
-                let profile = api.load(&path);
+        let input = path.clone();
+        self.file_work(
+            Lane::Read,
+            move || api.load(&input),
+            move |app, profile| {
                 drop(task);
-                let _ = proxy.send_event(Message::Execute(Box::new(move |app| {
-                    if app.active.as_ref().is_none_or(|m| m.id != document) {
-                        return;
-                    }
-                    if let Err(e) =
-                        profile.and_then(|p| app.insert_ies(document, path, p, position))
-                        && let Some(w) = &app.window
-                    {
-                        w.set_instance_title(&format!("IES 导入失败：{e:#}"));
-                    }
-                })));
-            })?;
-        Ok(())
+                if let Err(e) = profile.and_then(|p| app.insert_ies(document, path, p, position))
+                    && let Some(w) = &app.window
+                {
+                    w.set_instance_title(&format!("IES 导入失败：{e:#}"));
+                }
+            },
+        )
     }
     pub fn insert_ies(
         &mut self,

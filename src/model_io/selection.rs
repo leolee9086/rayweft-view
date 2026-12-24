@@ -35,7 +35,11 @@ pub(super) fn catalog(doc: &mut Document, offset: usize) -> Value {
 }
 
 /// 只抽取指定资产，既不用展开整场光栅数据，也不能回报整场包围盒和三角形数。
-pub(super) fn save(mut doc: Document, target: Target<'_>, path: &Path) -> Result<Value> {
+pub(super) fn save(
+    mut doc: Document,
+    target: Target<'_>,
+    output: &rayweft_output::Target,
+) -> Result<Value> {
     let snapshot = match target {
         Target::Nodes(rows) => {
             let ids = ordered(&mut doc);
@@ -52,13 +56,13 @@ pub(super) fn save(mut doc: Document, target: Target<'_>, path: &Path) -> Result
         Target::Material(row) => doc.export_snapshot(Some(row))?,
     };
     drop(doc);
-    snapshot.save(path)?;
+    snapshot.publish(output)?;
     let mut report = snapshot.summary();
     match target {
         Target::Nodes(rows) => report["node_rows"] = json!(rows),
         Target::Material(row) => report["material_row"] = json!(row),
     }
-    report["path"] = json!(path);
+    report["path"] = json!(output.path());
     Ok(report)
 }
 

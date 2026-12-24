@@ -29,6 +29,18 @@ impl ImageDrop {
         path: &Path,
         decode: impl FnOnce(&Path) -> anyhow::Result<Arc<image::RgbaImage>>,
     ) -> anyhow::Result<()> {
+        let edit = self.decode(document, index, path, decode)?;
+        self.0.submit(document, edit)
+    }
+
+    /// 异步宿主先取得数据，再在事件线程核对目标版本并提交；解码线程不持有编辑权。
+    pub fn decode(
+        &self,
+        document: u64,
+        index: usize,
+        path: &Path,
+        decode: impl FnOnce(&Path) -> anyhow::Result<Arc<image::RgbaImage>>,
+    ) -> anyhow::Result<Edit> {
         let snap = self
             .0
             .0
@@ -45,13 +57,10 @@ impl ImageDrop {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        self.0.submit(
-            document,
-            Edit::Albedo {
-                index,
-                label,
-                pixels,
-            },
-        )
+        Ok(Edit::Albedo {
+            index,
+            label,
+            pixels,
+        })
     }
 }

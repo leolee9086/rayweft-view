@@ -1,4 +1,4 @@
-//! 主线程只持有应用状态。切分、前景拾取、栅格化和读文件在同一后台任务中进行。
+//! 悬停仅查询几何；松手后才允许文件服务读取和解码图案。
 use super::*;
 use crate::{App, Message, drop_position, window_group::InstanceTitle};
 use winit::event::WindowEvent;
@@ -275,16 +275,25 @@ impl App {
         };
         let generation = self.section.generation;
         let proxy = self.proxy.clone();
-        rayon::spawn(move || {
-            let reply = work();
+        let deliver = move |result: Result<Reply>| {
             let _ = proxy.send_event(Message::Execute(Box::new(move |app| {
                 if app.section.accepts(generation)
-                    && let Err(e) = app.receive_section(reply)
+                    && let Err(e) = result.and_then(|reply| app.receive_section(reply))
                 {
                     app.finish_section(format!("剖面图案：{e:#}"));
                 }
             })));
-        });
+        };
+        if matches!(drag.stage, Stage::Released(_)) {
+            if let Err(e) =
+                self.files
+                    .dispatch(crate::files::Lane::Read, move || Ok(work()), deliver)
+            {
+                self.finish_section(format!("无法载入剖面图案：{e:#}"));
+            }
+        } else {
+            rayon::spawn(move || deliver(Ok(work())));
+        }
     }
 
     fn receive_section(&mut self, reply: Reply) -> Result<()> {

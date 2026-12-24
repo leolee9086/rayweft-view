@@ -1,0 +1,144 @@
+use super::*;
+
+#[test]
+fn same_original_cannot_commit_twice_while_other_targets_are_independent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("相同.exr");
+    let other = dir.path().join("其它.exr");
+    for p in [&path, &other] {
+        fs::write(p, b"before")?;
+    }
+    let a = approve(&path)?;
+    let b = approve(&path)?;
+    let claim = Commit::begin(a.original.as_ref().unwrap().identity)?;
+    assert!(store(&a).is_err());
+    store(&approve(&other)?)?;
+    assert_eq!(fs::read(&path)?, b"before");
+    drop(claim);
+    store(&b)?;
+    assert!(store(&a).is_err());
+    assert_eq!(fs::read(&path)?, b"replacement");
+    Ok(())
+}
+
+fn approve(path: &Path) -> Result<Target> {
+    let Selection::Ready(mut targets) = Target::select(vec![path.to_owned()], |collision| {
+        assert_eq!(collision, [path]);
+        Ok(Decision::Replace)
+    })?
+    else {
+        anyhow::bail!("缺少目标")
+    };
+    Ok(targets.remove(0))
+}
+
+fn store(target: &Target) -> Result<()> {
+    target.publish(|f| Ok(f.write_all(b"replacement")?))
+}
+
+#[test]
+fn failed_encoding_keeps_original_and_allows_an_explicit_retry() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("柜体.usdz");
+    fs::write(&path, b"original")?;
+    assert!(Target::new_file(&path).is_err());
+    let target = approve(&path)?;
+    let err = target
+        .publish::<()>(|f| {
+            f.write_all(b"truncated")?;
+            assert_eq!(fs::read(&path)?, b"original");
+            anyhow::bail!("模拟编码失败")
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "模拟编码失败");
+    assert_eq!(folder.path().read_dir()?.count(), 1);
+    assert_eq!(fs::read(&path)?, b"original");
+    store(&approve(&path)?)?;
+    assert_eq!(fs::read(&path)?, b"replacement");
+    assert!(store(&target).is_err());
+    Ok(())
+}
+
+#[test]
+fn concurrent_edits_and_late_collisions_keep_the_other_writer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = ["a.png", "b.png", "c.png"].map(|name| dir.path().join(name));
+    fs::write(&paths[0], b"original")?;
+    fs::write(&paths[1], b"original")?;
+    let Selection::Ready(targets) = Target::select(paths.to_vec(), |p| {
+        assert_eq!(p, [&paths[0], &paths[1]]);
+        Ok(Decision::Replace)
+    })?
+    else {
+        anyhow::bail!("缺少目标")
+    };
+    fs::write(&paths[0], b"newer")?;
+    fs::rename(&paths[1], dir.path().join("moved"))?;
+    fs::write(&paths[1], b"parallel")?;
+    fs::write(&paths[2], b"newly created")?;
+    for t in &targets {
+        assert!(store(t).is_err());
+    }
+    assert_eq!(fs::read(&paths[0])?, b"newer");
+    assert_eq!(fs::read(&paths[1])?, b"parallel");
+    assert_eq!(fs::read(&paths[2])?, b"newly created");
+    Ok(())
+}
+
+#[test]
+fn cancelled_or_rejected_batch_never_touches_any_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("a");
+    fs::write(&path, b"original")?;
+    for answer in [Decision::Cancel, Decision::Reselect] {
+        let selection = Target::select(vec![dir.path().join("b"), path.clone()], |_| Ok(answer))?;
+        assert!(matches!(
+            (selection, answer),
+            (Selection::Cancel, Decision::Cancel) | (Selection::Reselect, Decision::Reselect)
+        ));
+    }
+    assert_eq!(dir.path().read_dir()?.count(), 1);
+    assert_eq!(fs::read(path)?, b"original");
+    assert!(Target::select(vec![dir.path().to_owned()], |_| panic!()).is_err());
+    Ok(())
+}
+
+#[test]
+fn readonly_before_or_after_confirmation_preserves_original() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("material.mtlx");
+    fs::write(&path, b"original")?;
+    let target = approve(&path)?;
+    let original = path.metadata()?.permissions();
+    let mut ro = original.clone();
+    ro.set_readonly(true);
+    fs::set_permissions(&path, ro)?;
+    assert!(Target::select(vec![path.clone()], |_| panic!()).is_err());
+    assert!(store(&target).is_err());
+    fs::set_permissions(&path, original)?;
+    assert_eq!(fs::read(&path)?, b"original");
+    store(&approve(&path)?)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_deny_delete_keeps_original_until_lock_is_released() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("photo.exr");
+    fs::write(&path, b"original")?;
+    let target = approve(&path)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)?;
+    let err = store(&target).unwrap_err();
+    assert!(err.to_string().contains("发布"), "{err:#}");
+    assert_eq!(fs::read(&path)?, b"original");
+    drop(lock);
+    assert_eq!(dir.path().read_dir()?.count(), 1);
+    store(&approve(&path)?)?;
+    assert_eq!(fs::read(&path)?, b"replacement");
+    Ok(())
+}

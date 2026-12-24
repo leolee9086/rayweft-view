@@ -1,8 +1,8 @@
 //! 在同一个有界写入线程消费封版快照。完成通知才表示文件已发布；窗口无需等待压缩。
 use super::{RenderResult, Shot, Stamp};
 use anyhow::{Context, Result, ensure};
+use rayweft_output::Target;
 use std::{
-    path::PathBuf,
     sync::mpsc::{Receiver, SyncSender, sync_channel},
     thread::{Builder, JoinHandle},
 };
@@ -12,16 +12,18 @@ const LIMIT: usize = 2;
 
 struct Job {
     result: RenderResult,
-    path: PathBuf,
+    target: Target,
     linear: bool,
     tool: bool,
     document: u64,
+    epoch: u64,
     // 仅实窗审计：故意把编码器的首次读取推迟到新版本发布后。
     gate: Option<Receiver<()>>,
 }
 
 pub(crate) struct Receipt {
     pub document: u64,
+    epoch: u64,
     pub stamp: Stamp,
     pub tool: bool,
     pub message: String,
@@ -34,9 +36,9 @@ impl Job {
             gate.recv().context("验收取消，未读取旧版")?;
         }
         if self.linear {
-            self.result.save_linear(&self.path)
+            self.result.publish_linear(&self.target)
         } else {
-            self.result.save_png(&self.path)
+            self.result.publish_png(&self.target)
         }
     }
     fn finish(self) -> Receipt {
@@ -55,7 +57,7 @@ impl Job {
             stamp.step,
             stamp.accumulated,
             status,
-            self.path.display()
+            self.target.path().display()
         );
         if failed {
             eprintln!("photo_error={message}");
@@ -64,6 +66,7 @@ impl Job {
         }
         Receipt {
             document: self.document,
+            epoch: self.epoch,
             stamp,
             tool: self.tool,
             failed,
@@ -76,6 +79,8 @@ pub(crate) struct Writer {
     tx: Option<SyncSender<Job>>,
     worker: Option<JoinHandle<()>>,
     pending: usize,
+    epoch: u64,
+    tool_pending: bool,
 }
 
 impl Writer {
@@ -90,6 +95,8 @@ impl Writer {
             tx: Some(tx),
             worker: Some(worker),
             pending: 0,
+            epoch: 0,
+            tool_pending: false,
         })
     }
     pub fn full(&self) -> bool {
@@ -98,17 +105,32 @@ impl Writer {
     pub fn busy(&self) -> bool {
         self.pending != 0
     }
-    pub fn acknowledge(&mut self) {
+    /// 追加模型可能保留原文档编号；保留总配额，仅撤销旧反馈的归属。
+    pub fn reset_document(&mut self) {
+        self.epoch += 1;
+        self.tool_pending = false;
+    }
+    pub fn acknowledge(&mut self, receipt: &Receipt) -> bool {
         self.pending -= 1;
+        if receipt.epoch != self.epoch {
+            return false;
+        }
+        if receipt.tool {
+            self.tool_pending = false;
+        }
+        true
     }
     fn enqueue(&mut self, job: Job) -> Result<()> {
         ensure!(!self.full(), "前两张成片正在写入，请稍后重试");
+        let tool = job.tool;
+        ensure!(!tool || !self.tool_pending, "上一份线性成片正在写入");
         self.tx
             .as_ref()
             .context("写入队列已关闭")?
             .try_send(job)
             .map_err(|_| anyhow::anyhow!("成片写入线程不可用"))?;
         self.pending += 1;
+        self.tool_pending |= tool;
         Ok(())
     }
     pub fn photo(
@@ -125,22 +147,24 @@ impl Writer {
         );
         self.enqueue(Job {
             result: result.clone(),
-            path: shot.path.clone(),
+            target: shot.target.clone(),
             linear: shot.settings.exr,
             tool: false,
             document,
+            epoch: self.epoch,
             gate,
         })
     }
-    pub fn export(&mut self, document: u64, result: &RenderResult, path: PathBuf) -> Result<()> {
+    pub fn export(&mut self, document: u64, result: &RenderResult, target: Target) -> Result<()> {
         result.ensure_ready()?;
         ensure!(result.has_hdr(), "该版本不提供线性成片");
         self.enqueue(Job {
             result: result.clone(),
-            path,
+            target,
             linear: true,
             tool: true,
             document,
+            epoch: self.epoch,
             gate: None,
         })
     }

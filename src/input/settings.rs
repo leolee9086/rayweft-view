@@ -3,14 +3,9 @@
 #[path = "../../tests/unit/input/settings.rs"]
 mod tests;
 use super::*;
-use anyhow::{Context as _, Result, ensure};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
-type Overrides = BTreeMap<String, Vec<Chord>>;
+use anyhow::{Result, ensure};
+use std::{collections::BTreeMap, fs, path::PathBuf};
+pub(super) type Overrides = BTreeMap<String, Vec<Chord>>;
 #[derive(Default)]
 pub(super) struct Settings {
     path: PathBuf,
@@ -21,6 +16,7 @@ pub(super) struct Settings {
     message: String,
     detector: Detector,
     confirm_reset: bool,
+    pending: bool,
 }
 struct Recorder {
     name: String,
@@ -38,15 +34,17 @@ fn path() -> PathBuf {
         .map(|p| p.join("Rayweft").join("shortcuts.json"))
         .unwrap_or_default()
 }
-fn save(path: &Path, values: &Overrides) -> Result<()> {
-    let folder = path.parent().context("找不到个人配置目录")?;
-    fs::create_dir_all(folder)?;
-    let mut file = tempfile::NamedTempFile::new_in(folder)?;
-    serde_json::to_writer_pretty(&mut file, values)?;
-    file.flush()?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
+pub(super) struct Save {
+    path: PathBuf,
+    next: Overrides,
+}
+impl Save {
+    pub(super) fn write(self) -> Result<Overrides> {
+        rayweft_output::save_settings(&self.path, |f| {
+            Ok(serde_json::to_writer_pretty(f, &self.next)?)
+        })?;
+        Ok(self.next)
+    }
 }
 
 // 装卸插件与手动改键共用同一冲突规则。个人选择先于默认键；同级按稳定命令名，
@@ -181,7 +179,8 @@ impl Settings {
             row.keys = keys;
         }
     }
-    fn commit(&mut self, rows: &mut [Row], next: Overrides) -> Result<()> {
+    fn prepare(&mut self, rows: &[Row], next: Overrides) -> Result<Save> {
+        ensure!(!self.pending, "上一份改键尚未保存");
         let result = resolve(rows, &next);
         // 允许保留已有冲突并改动无关命令，但不能让一次改键抢走别的命令。
         for conflict in &result.conflicts {
@@ -191,11 +190,27 @@ impl Settings {
                 conflict.reason
             );
         }
-        save(&self.path, &next)?;
-        self.overrides = next;
-        self.apply(rows, result);
-        self.message = "设置已保存，即时生效".into();
-        Ok(())
+        self.pending = true;
+        Ok(Save {
+            path: self.path.clone(),
+            next,
+        })
+    }
+    pub(super) fn finish(&mut self, rows: &mut [Row], outcome: Result<Overrides>) -> bool {
+        self.pending = false;
+        match outcome {
+            Ok(next) => {
+                self.overrides = next;
+                // 写入期间插件可能装卸，不能回填旧行号。
+                self.sync(rows);
+                self.message = "设置已保存，即时生效".into();
+                true
+            }
+            Err(e) => {
+                self.message = format!("未更改：{e:#}");
+                false
+            }
+        }
     }
     pub fn stop(&mut self) {
         self.record = None;
@@ -226,7 +241,11 @@ impl Settings {
                 | WindowEvent::MouseWheel { .. }
         )
     }
-    pub fn show(&mut self, ui: &mut egui::Ui, rows: &mut [Row]) -> bool {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, rows: &[Row]) -> Option<Save> {
+        if self.pending {
+            ui.label("正在保存快捷键…");
+            ui.disable();
+        }
         let mut save = None;
         ui.heading("快捷键与鼠标");
         ui.horizontal_wrapped(|ui| {
@@ -349,12 +368,13 @@ impl Settings {
                     }
                 });
         }
-        if let Some(v) = save {
-            match self.commit(rows, v) {
-                Ok(()) => return true,
-                Err(e) => self.message = format!("未更改：{e}"),
+        let next = save?;
+        match self.prepare(rows, next) {
+            Ok(write) => Some(write),
+            Err(e) => {
+                self.message = format!("未更改：{e}");
+                None
             }
         }
-        false
     }
 }

@@ -88,17 +88,17 @@ impl App {
             .recipe;
         let target_name = &layer.entries.get(target).context("目标材质不存在")?.name;
         if source != target {
-            let trace = v.trace.as_mut().context("请等待光追就绪")?;
-            bridge.execute(
-                m.id,
-                &mut m._document.world,
-                trace,
+            let document = m.id;
+            self.apply_material_edit(
+                document,
                 MaterialEdit::Replace(target, Box::new(recipe.clone())),
             )?;
         }
-        p.material
-            .painted(format!("目标材质槽：{target_name}（共享此槽的面同步变化）"));
-        v.invalidate();
+        if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            panel
+                .material
+                .painted(format!("目标材质槽：{target_name}（共享此槽的面同步变化）"));
+        }
         Ok(Some(target))
     }
     pub(crate) fn material_controls(&mut self) {

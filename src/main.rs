@@ -6,6 +6,7 @@ mod automation;
 mod benchmark;
 mod cache_audit;
 mod camera_options;
+mod files;
 mod final_denoise;
 mod headless;
 mod image_difference;
@@ -17,6 +18,8 @@ mod placement;
 mod render_session;
 mod result_audit;
 mod sample_film;
+#[cfg(windows)]
+mod save_dialog;
 mod section_drop;
 mod status;
 mod surface_pick;
@@ -58,11 +61,16 @@ mod present;
 mod viewport;
 use render_session::FrozenView;
 fn save_png(path: &std::path::Path, img: image::RgbaImage) -> Result<()> {
+    publish_png(&rayweft_output::Target::new_file(path)?, img)
+}
+
+fn publish_png(target: &rayweft_output::Target, img: image::RgbaImage) -> Result<()> {
     use std::io::Write;
-    let mut out = std::io::BufWriter::new(std::fs::File::create_new(path)?);
-    img.write_to(&mut out, image::ImageFormat::Png)?;
-    out.flush()?;
-    Ok(())
+    target.publish(|file| {
+        let mut out = std::io::BufWriter::new(file);
+        img.write_to(&mut out, image::ImageFormat::Png)?;
+        Ok(out.flush()?)
+    })
 }
 use anyhow::{Context as _, Result};
 use cordis::{BoxError, Context, PreparedPlugin};
@@ -96,9 +104,8 @@ enum Message {
     PhotoReady(photography::Built),
     Encoded(photography::Receipt),
     Disconnect,
-    Material(u64, MaterialEdit),
-    DropError(u64, String),
-    Saved(u64, String),
+    Material(files::Origin, MaterialEdit),
+
     ImportStage(u64, &'static str),
     ImportBounds(u64, glam::Vec3),
     Texture(u64, usize, rayweft_view::preview::Albedo),
@@ -230,6 +237,8 @@ struct App {
     overlays: Arc<rayweft_status_overlay::Overlays>,
     outlines: Arc<rayweft_outline::Outlines>,
     svg_slots: Arc<tokio::sync::Semaphore>,
+    files: Arc<files::Files>,
+    receipts: files::Receipts,
     photography: Arc<photography::Photography>,
     materials: MaterialServices,
     window: Option<Arc<Window>>,
@@ -270,7 +279,7 @@ struct App {
     input: input::Input,
     navigation: automation::navigation::Navigation,
     clock: automation::navigation::Clock,
-    capture: bool,
+    capture: Option<files::Origin>,
     smoke_output: Option<PathBuf>,
     tracing: bool,
     parked: Option<Box<Trace>>,
@@ -283,6 +292,31 @@ struct App {
 impl App {
     fn start_import(&mut self, path: PathBuf) {
         self.generation += 1;
+        self.section.reset_document();
+        if let Some(view) = &mut self.view {
+            view.writer.reset_document();
+        }
+        // 旧任务可以写完自己的快照，但不能锁住新文档的控件。
+        #[cfg(windows)]
+        {
+            self.outliner.model.save_status = None;
+        }
+        if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            panel.section = Default::default();
+            panel.save_model = false;
+            panel.pick = false;
+            panel.photo.recall = None;
+            panel.tools.direction = None;
+            panel.material.export_status = None;
+            panel.material.status = None;
+            panel.material.error = None;
+            panel.photo.write_status.clear();
+            panel.photo.write_failure = None;
+            panel.tools.svg_busy = false;
+            panel.tools.svg_message = None;
+            panel.tools.message = None;
+            panel.tools.hdr_message = None;
+        }
         self.load_started = Instant::now();
         self.import_task = Some(self.status.begin("读取模型与材质"));
         self.texture_task = None;
@@ -306,8 +340,8 @@ impl App {
         if let Some(window) = &self.window {
             window.set_instance_title("Rayweft View · Loading…");
         }
-        std::thread::spawn(move || {
-            let load = || -> Result<Loaded> {
+        let notify = proxy.clone();
+        let submitted=self.files.dispatch(files::Lane::Model,move || ->Result<Loaded> {
                 let bounds = |size| {
                     let _ = proxy.send_event(Message::ImportBounds(generation, size));
                 };
@@ -340,9 +374,8 @@ impl App {
                     document,
                     raster,
                 })
-            };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("invalid model: decoder failed")));
+        },move|result| {
+            let proxy=notify;
             // 导入阶段已解析全部纹理。这里仅移交底色上传句柄，文档继续持有其资源。
             let images = result
                 .as_ref()
@@ -368,6 +401,11 @@ impl App {
                 }
             }
         });
+        if let Err(e) = submitted {
+            let _ = self
+                .proxy
+                .send_event(Message::Loaded(generation, Box::new(Err(e))));
+        }
     }
     fn fail(&mut self, el: &ActiveEventLoop, e: anyhow::Error) {
         self.error = Some(e);
@@ -712,13 +750,7 @@ impl ApplicationHandler<Message> for App {
         }
     }
     fn user_event(&mut self, el: &ActiveEventLoop, event: Message) {
-        if matches!(
-            &event,
-            Message::Saved(..)
-                | Message::DropError(..)
-                | Message::Material(..)
-                | Message::Traced(..)
-        ) {
+        if matches!(&event, Message::Material(..) | Message::Traced(..)) {
             self.windows.refresh("material");
         }
         match event {
@@ -742,11 +774,13 @@ impl ApplicationHandler<Message> for App {
                 let Some(view) = &mut self.view else {
                     return;
                 };
-                view.writer.acknowledge();
-                let same = self
-                    .active
-                    .as_ref()
-                    .is_some_and(|m| m.id == receipt.document);
+                let current = view.writer.acknowledge(&receipt);
+                let same = current
+                    && !self.loading
+                    && self
+                        .active
+                        .as_ref()
+                        .is_some_and(|m| m.id == receipt.document);
                 if self.rt_smoke {
                     println!(
                         "audit_encoded={} same_document={same}",
@@ -773,7 +807,7 @@ impl ApplicationHandler<Message> for App {
                 // 旧文档的回执仍释放配额，但绝不更新新文档的成功状态或改写其进度。
                 if same && let Some(panel) = &mut view.panel {
                     if receipt.tool {
-                        panel.tools.message = Some(receipt.message);
+                        panel.tools.hdr_message = Some(receipt.message);
                         self.windows.refresh("tools");
                     } else {
                         panel.photo.written(receipt.message, receipt.failed);
@@ -787,86 +821,13 @@ impl ApplicationHandler<Message> for App {
                 el.exit();
                 return;
             }
-            Message::Saved(id, msg) => {
-                if self.active.as_ref().is_some_and(|m| m.id == id)
-                    && let Some(v) = &mut self.view
-                {
-                    v.window.set_instance_title(&msg);
-                    if let Some(p) = &mut v.panel {
-                        p.material.status = Some(msg);
-                        p.material.error = None;
-                    }
-                    v.window.request_redraw();
+            Message::Material(origin, cmd) => {
+                if !origin.current(self.file_origin(), self.loading) {
+                    return;
                 }
-                return;
-            }
-            Message::DropError(id, msg) => {
-                if let Some(view) = &mut self.view
-                    && self.active.as_ref().is_some_and(|m| m.id == id)
-                {
-                    view.window.set_instance_title(&msg);
-                    if let Some(p) = &mut view.panel {
-                        p.material.error = Some(msg);
-                    }
-                    view.window.request_redraw();
-                }
-                return;
-            }
-            Message::Material(id, cmd) => {
-                if let (Some(view), Some(model)) = (&mut self.view, &mut self.active)
-                    && model.id == id
-                {
-                    #[cfg(windows)]
-                    if matches!(
-                        cmd,
-                        MaterialEdit::SaveModel
-                            | MaterialEdit::ExportBundle
-                            | MaterialEdit::ExportText
-                            | MaterialEdit::SaveMaterial(_)
-                            | MaterialEdit::LoadMaterial(_)
-                            | MaterialEdit::PickMap(_, _)
-                    ) {
-                        if let Err(e) = material_file(
-                            model,
-                            cmd,
-                            &view.window,
-                            self.proxy.clone(),
-                            self.importer.textures.clone(),
-                        ) {
-                            view.window.set_instance_title(&e.to_string());
-                            if let Some(p) = &mut view.panel {
-                                p.material.error = Some(e.to_string());
-                            }
-                        }
-                        return;
-                    }
-                    let target = match &cmd {
-                        MaterialEdit::Albedo { index, .. } => Some(*index),
-                        _ => None,
-                    };
-                    let err = self
-                        .materials
-                        .bridge
-                        .as_ref()
-                        .zip(view.trace.as_mut())
-                        .context("材质编辑需要已就绪的渲染材质服务")
-                        .and_then(|(b, trace)| {
-                            b.execute(id, &mut model._document.world, trace, cmd)
-                        })
-                        .err()
-                        .map(|e| e.to_string());
-                    if let Some(msg) = &err {
-                        view.window.set_instance_title(msg);
-                    } else if target.is_some() {
-                        view.window.set_instance_title("已替换固有色贴图");
-                    }
-                    if let Some(p) = &mut view.panel {
-                        if target.is_some() {
-                            p.material.select(target);
-                        }
-                        p.material.error = err;
-                    }
-                    view.invalidate();
+                let Some(model) = &self.active else { return };
+                if let Err(e) = self.material_command(model.id, cmd) {
+                    self.material_error(e);
                 }
                 return;
             }
@@ -1160,17 +1121,9 @@ impl ApplicationHandler<Message> for App {
                             view.window.set_instance_title("目标表面的材质槽尚未就绪");
                             return;
                         };
-                        let id = model.id;
-                        let proxy = self.proxy.clone();
-                        let catalog = self.importer.textures.clone();
-                        view.window.set_instance_title("正在解码固有色贴图…");
-                        rayon::spawn(move || {
-                            if let Err(e) = plugin.load(id, index, &path, |path| {
-                                Ok(catalog.snapshot()?.load(path)?.pixels().clone())
-                            }) {
-                                let _ = proxy.send_event(Message::DropError(id, format!("{e:#}")));
-                            }
-                        });
+                        if let Err(e) = self.drop_albedo(plugin, index, path) {
+                            self.material_error(e);
+                        }
                     }
                     return;
                 }
@@ -1696,76 +1649,6 @@ impl ApplicationHandler<Message> for App {
                             println!("captured={}", path.display());
                         }
                         if let Some(panel) = &mut view.panel {
-                            #[cfg(windows)]
-                            if std::mem::take(&mut panel.photo.start)
-                                && panel.photo.ready
-                                && view.enabled
-                                && view.trace.is_some()
-                                && view.shot.is_none()
-                            {
-                                let settings = panel.photo.settings;
-                                let ext = if settings.exr { "exr" } else { "png" };
-                                let dialog =
-                                    rfd::FileDialog::new().set_parent(view.window.as_ref());
-                                let selected = if panel.photo.batch {
-                                    dialog.pick_folder()
-                                } else {
-                                    dialog
-                                        .add_filter(ext, &[ext])
-                                        .set_file_name(format!("render.{ext}"))
-                                        .save_file()
-                                };
-                                if let Some(path) = selected {
-                                    // 新任务冻结点击时的活动相机，不复用上一次封版的机位或尺寸。
-                                    let (pose, dims) = (model.camera, [size.width, size.height]);
-                                    let task = if panel.photo.batch {
-                                        FrozenView::batch(&mut model._document, pose).and_then(
-                                            |views| {
-                                                self.photography.batch(
-                                                    &view.session,
-                                                    dims,
-                                                    settings,
-                                                    path,
-                                                    views,
-                                                )
-                                            },
-                                        )
-                                    } else {
-                                        FrozenView::current(&model._document.world, pose).and_then(
-                                            |frozen| {
-                                                self.photography.start(
-                                                    &view.session,
-                                                    frozen,
-                                                    dims,
-                                                    settings,
-                                                    path.with_extension(ext),
-                                                )
-                                            },
-                                        )
-                                    };
-                                    match task.and_then(|job| {
-                                        model.activate_shot(
-                                            job,
-                                            panel.photo.physical_clips,
-                                            view.trace.as_deref(),
-                                        )
-                                    }) {
-                                        Ok(active) => {
-                                            panel.photo.paused = false;
-                                            panel.photo.cancel = false;
-                                            panel.photo.open_cuts = 0;
-                                            panel.photo.preparing = active.preparing();
-                                            panel.photo.sequence = active.job.sequence();
-                                            panel.photo.status.clear();
-                                            panel.photo.progress = Some(active.job.progress());
-                                            view.shot = Some(active);
-                                        }
-                                        Err(e) => panel.photo.status = format!("无法出图：{e}"),
-                                    }
-                                }
-                                view.window.request_redraw();
-                                return;
-                            }
                             if let Some(edit) = panel.photo.recall.take() {
                                 let document = model.id;
                                 if let Err(err) = automation::camera::submit(self, document, edit)
@@ -1777,38 +1660,6 @@ impl ApplicationHandler<Message> for App {
                                 }
                                 return;
                             }
-                            #[cfg(windows)]
-                            if std::mem::take(&mut panel.tools.export_svg) {
-                                let document = model.id;
-                                self.save_svg_dialog(document);
-                                return;
-                            }
-                            #[cfg(windows)]
-                            if std::mem::take(&mut panel.tools.export_hdr)
-                                && panel.tools.hdr_ready
-                                && view.enabled
-                                && view.trace.is_some()
-                            {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_parent(view.window.as_ref())
-                                    .add_filter("线性 OpenEXR", &["exr"])
-                                    .set_file_name("view.exr")
-                                    .save_file()
-                                {
-                                    let path = path.with_extension("exr");
-                                    panel.tools.message = Some(
-                                        match view.session.latest().and_then(|r| {
-                                            view.writer.export(model.id, r, path.clone())
-                                        }) {
-                                            Ok(()) => format!("正在写入 {}", path.display()),
-                                            Err(e) => format!("无法开始写入：{e}"),
-                                        },
-                                    );
-                                    self.windows.refresh("tools");
-                                }
-                                view.window.request_redraw();
-                                return;
-                            }
                             if let Some(viewpoint) = panel.tools.direction.take() {
                                 self.tools.orient(&mut model.camera, viewpoint);
                                 view.window.request_redraw();
@@ -1818,35 +1669,26 @@ impl ApplicationHandler<Message> for App {
                             }
                             #[cfg(windows)]
                             if std::mem::take(&mut panel.pick) {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_parent(view.window.as_ref())
-                                    .add_filter("HDR / EXR", &["hdr", "exr"])
-                                    .pick_file()
-                                {
-                                    self.open(path);
+                                if let Err(e) = self.open_dialog(true) {
+                                    self.file_error(format!("打开全景失败：{e:#}"));
                                 }
                                 return;
                             }
                         }
-                        if self.capture {
-                            self.capture = false;
-                            let mut path = model.path.with_extension("rayweft.png");
-                            if path.exists() {
-                                let t = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis();
-                                path = model.path.with_extension(format!("rayweft-{t}.png"));
-                            }
-                            let status = match view
-                                .capture(&model.camera, &model._document.world)
-                                .and_then(|img| save_png(&path, img))
+                        if let Some(origin) = self.capture.take()
+                            && origin.current(
+                                files::Origin::new(Some(model.id), self.generation),
+                                self.loading,
+                            )
+                        {
+                            let source = model.path.clone();
+                            let image = view.capture(&model.camera, &model._document.world);
+                            if let Err(error) =
+                                image.and_then(|img| self.queue_capture(source, img))
                             {
-                                Ok(()) => format!("Saved {}", path.display()),
-                                Err(e) => format!("Save failed: {e}"),
-                            };
-                            view.window
-                                .set_title(&format!("{} · {status}", model.title));
+                                self.file_error(format!("无法截屏：{error:#}"));
+                            }
+                            return;
                         }
                         if let Some(bench) = &mut self.motion_bench {
                             if self.rt_frames == 0 || self.remaining > 0 {
@@ -2205,11 +2047,20 @@ fn run(
         stdio,
         &materials,
     ))?;
+    // 材质桥也经过事件队列；追加时文档编号不变，必须把入队时的载入代次带过去。
+    let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
     if let Some(b) = &materials.bridge {
         let proxy = events.create_proxy();
+        let generation = latest.clone();
         b.bind(Box::new(move |id, cmd| {
             proxy
-                .send_event(Message::Material(id, cmd))
+                .send_event(Message::Material(
+                    files::Origin::new(
+                        Some(id),
+                        generation.load(std::sync::atomic::Ordering::Acquire),
+                    ),
+                    cmd,
+                ))
                 .map_err(|_| anyhow::anyhow!("窗口已关闭"))
         }));
     }
@@ -2231,6 +2082,8 @@ fn run(
         overlays,
         outlines,
         svg_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        files: ctx.try_service()?,
+        receipts: Default::default(),
         photography,
         materials,
         window: None,
@@ -2242,7 +2095,7 @@ fn run(
         import_task: None,
         texture_task: None,
         progress_tick: start,
-        latest: Arc::default(),
+        latest,
         textures: vec![],
         remaining: 0,
         texture_count: 0,
@@ -2271,7 +2124,7 @@ fn run(
         input: input::Input::new(ctx.try_service()?),
         navigation: Default::default(),
         clock: Default::default(),
-        capture: false,
+        capture: None,
         smoke_output: if smoke {
             args.next().map(PathBuf::from)
         } else {
@@ -2346,63 +2199,7 @@ fn drop_position(
     }
     last.map(|p| (p.x as f32, p.y as f32))
 }
-#[cfg(windows)]
-fn material_file(
-    model: &mut ActiveModel,
-    cmd: MaterialEdit,
-    window: &Window,
-    proxy: EventLoopProxy<Message>,
-    catalog: Arc<rayweft_view::texture_plugins::Catalog>,
-) -> Result<()> {
-    use asset_save::Format;
-    use rayweft_view::archive;
-    let id = model.id;
-    let save = match cmd {
-        MaterialEdit::SaveModel => Some((Format::Usdc, None)),
-        MaterialEdit::ExportText => Some((Format::Usda, None)),
-        MaterialEdit::ExportBundle => Some((Format::Usdz, None)),
-        MaterialEdit::SaveMaterial(i) => Some((Format::Material, Some(i))),
-        _ => None,
-    };
-    if let Some((format, only)) = save {
-        // 默认名使用材质选择器显示的编号，不把材质名中的路径符号交给系统。
-        let suffix = only.map_or_else(|| "导出".to_owned(), |i| format!("材质{}", i + 1));
-        if let Some(path) = format.destination(window, &model.path, &suffix) {
-            let export = model.export_snapshot(only, window)?;
-            asset_save::publish(window, proxy, id, export, path);
-        }
-    } else {
-        let dialog = rfd::FileDialog::new().set_parent(window);
-        let path = if matches!(cmd, MaterialEdit::PickMap(..)) {
-            dialog.add_filter("贴图", &catalog.suffixes()).pick_file()
-        } else {
-            dialog.add_filter("MaterialX", &["mtlx"]).pick_file()
-        };
-        let Some(path) = path else { return Ok(()) };
-        rayon::spawn(move || {
-            let result = (|| -> Result<MaterialEdit> {
-                let textures = catalog.snapshot()?;
-                match cmd {
-                    MaterialEdit::LoadMaterial(i) => Ok(MaterialEdit::Replace(
-                        i,
-                        Box::new(archive::load_material_with(&path, &textures)?),
-                    )),
-                    MaterialEdit::PickMap(i, k) => Ok(MaterialEdit::Map(
-                        i,
-                        k,
-                        textures.load(&path)?.pixels().clone(),
-                    )),
-                    _ => anyhow::bail!("未知材质命令"),
-                }
-            })();
-            let _ = proxy.send_event(match result {
-                Ok(c) => Message::Material(id, c),
-                Err(e) => Message::DropError(id, format!("载入失败：{e:#}")),
-            });
-        });
-    }
-    Ok(())
-}
+
 fn main() -> Result<(), BoxError> {
     let start = Instant::now();
     // 部分 Windows NVIDIA 驱动在屏蔽所有 CUDA 设备后于 vkCreateDevice 内访问冲突。
@@ -2438,6 +2235,7 @@ fn main() -> Result<(), BoxError> {
         .enable_all()
         .build()?;
     let ctx = Context::new();
+    let files = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(files::FilePlugin, ())))?;
     let _transforms = runtime.block_on(ctx.spawn(PreparedPlugin::from_input(
         rayweft_view::transforms::TransformPlugin,
         (),
@@ -2540,7 +2338,9 @@ fn main() -> Result<(), BoxError> {
     if let Some(handle) = nr {
         runtime.block_on(handle.dispose())?;
     }
+    runtime.block_on(ctx.try_service::<files::Files>()?.drain());
     runtime.block_on(plugin.dispose())?;
+    runtime.block_on(files.dispose())?;
     runtime.block_on(photos.dispose())?;
     runtime.block_on(outlines.dispose())?;
     runtime.block_on(overlays.dispose())?;

@@ -33,6 +33,8 @@ struct State {
 pub struct Catalog {
     pub plugins: Vec<&'static Plugin>,
     state: RwLock<State>,
+    // 仅串行化写配置的任务。状态读锁不跨磁盘操作，绘制仍可读取已提交版本。
+    saving: std::sync::Mutex<()>,
     file: Option<PathBuf>,
 }
 impl Catalog {
@@ -59,6 +61,7 @@ impl Catalog {
         Arc::new(Self {
             plugins,
             state: RwLock::new(state),
+            saving: Default::default(),
             file,
         })
     }
@@ -73,22 +76,23 @@ impl Catalog {
     }
     pub fn set_enabled(&self, id: &str, on: bool) -> Result<()> {
         ensure!(self.plugins.iter().any(|p| p.id == id), "未知纹理扩展");
-        let mut s = self.state.write().unwrap();
+        let _save = self
+            .saving
+            .lock()
+            .map_err(|_| anyhow::anyhow!("插件设置写入异常"))?;
+        let s = self.state.read().unwrap();
         ensure!(s.error.is_none(), "配置损坏，未覆盖");
         let mut next = s.disabled.clone();
+        drop(s);
         if on {
             next.remove(id);
         } else {
             next.insert(id.to_owned());
         }
         if let Some(file) = &self.file {
-            let root = file.parent().context("无设置目录")?;
-            std::fs::create_dir_all(root)?;
-            let mut tmp = tempfile::NamedTempFile::new_in(root)?;
-            serde_json::to_writer_pretty(&mut tmp, &next)?;
-            tmp.persist(file)?;
+            rayweft_output::save_settings(file, |f| Ok(serde_json::to_writer_pretty(f, &next)?))?;
         }
-        s.disabled = next;
+        self.state.write().unwrap().disabled = next;
         Ok(())
     }
     pub fn list(&self) -> Value {
@@ -126,6 +130,7 @@ impl Catalog {
         let catalog = Arc::new(Self {
             plugins,
             state: Default::default(),
+            saving: Default::default(),
             file: None,
         });
         catalog.snapshot()?;

@@ -83,19 +83,10 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
             let h = h.clone();
             async move {
                 h.ask(move |app| {
-                    let m = app.active.as_mut().context("等待模型")?;
-                    ensure!(p.document == m.id, "文档已切换");
-                    let v = app.view.as_mut().context("等待窗口")?;
-                    let b = app.materials.bridge.as_ref().context("材质服务未启用")?;
-                    b.execute(
-                        m.id,
-                        &mut m._document.world,
-                        v.trace.as_mut().context("等待材质就绪")?,
+                    app.apply_material_edit(
+                        p.document,
                         if p.redo { Edit::Redo } else { Edit::Undo },
                     )?;
-                    v.invalidate();
-                    v.window.request_redraw();
-                    app.windows.refresh("material");
                     Ok(Output::Json(json!({"document":p.document,"redo":p.redo})))
                 })
                 .await

@@ -1,14 +1,11 @@
 //! 编码边界只接受一种像素视图，不能调渲染器、选择后期或把显示图逆变换成 HDR。
 use super::{RenderResult, pixels};
 use anyhow::{Context, Result, ensure};
+use rayweft_output::Target;
 use std::{fs::File, io::Write, path::Path};
 
 pub(super) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("没有目标目录")?)?;
-    write(tmp.as_file_mut())?;
-    tmp.flush()?;
-    tmp.persist_noclobber(path)?;
-    Ok(())
+    Target::new_file(path)?.publish(write)
 }
 
 /// 显示成片只做 BGRA → RGB 的布局转换。输入可以是整帧，也可以按完整行分带。
@@ -111,8 +108,11 @@ pub(super) fn exr(
 
 impl RenderResult {
     pub fn save_png(&self, path: &Path) -> Result<()> {
+        self.publish_png(&Target::new_file(path)?)
+    }
+    pub fn publish_png(&self, target: &Target) -> Result<()> {
         self.ensure_ready()?;
-        publish(path, |file| {
+        target.publish(|file| {
             png(file, self.size(), self.metadata().to_string(), |write| {
                 if let Some(disk) = &self.pixels.disk {
                     return disk.strips(write);
@@ -124,11 +124,14 @@ impl RenderResult {
         })
     }
     pub fn save_linear(&self, path: &Path) -> Result<()> {
+        self.publish_linear(&Target::new_file(path)?)
+    }
+    pub fn publish_linear(&self, target: &Target) -> Result<()> {
         self.ensure_ready()?;
         self.plan.require_linear()?;
         if let Some(disk) = &self.pixels.disk {
             let mut linear = disk.linear()?;
-            return publish(path, |file| {
+            return target.publish(|file| {
                 exr(
                     file,
                     self.size(),
@@ -143,7 +146,7 @@ impl RenderResult {
             .as_ref()
             .context("该成片仅有显示图，不能导出线性 HDR")?;
         pixels::read(&self.device, &self.queue, hdr, |bytes| {
-            publish(path, |file| {
+            target.publish(|file| {
                 let src: &[[f32; 4]] = bytemuck::cast_slice(bytes);
                 exr(
                     file,

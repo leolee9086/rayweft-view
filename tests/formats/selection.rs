@@ -14,6 +14,18 @@ use rayweft_view::{
 };
 use std::{fs, sync::Arc};
 
+fn approved(path: &std::path::Path) -> Result<rayweft_output::Target> {
+    let rayweft_output::Selection::Ready(mut targets) =
+        rayweft_output::Target::select(vec![path.to_owned()], |conflicts| {
+            assert_eq!(conflicts, [path]);
+            Ok(rayweft_output::Decision::Replace)
+        })?
+    else {
+        anyhow::bail!("没有目标")
+    };
+    Ok(targets.remove(0))
+}
+
 fn mesh(slot: usize) -> Geometry {
     Geometry(
         vec![Primitive {
@@ -141,6 +153,9 @@ fn selection_snapshot_preserves_hierarchy_world_basis_and_shared_mesh() -> Resul
     assert_eq!(report["clip_volumes"], 0);
     assert_eq!(report["materials"], 1);
     assert_eq!(report["textures"], 1);
+    // 两版使用不同贴图。覆盖后分别重开，保证旧目录仍有效且新文件没有串用旧资源。
+    doc.world.resource_mut::<Contents>().items[1].2 = recipe(51);
+    let prior = doc.export_selection(&[assembly])?;
     // 冻结后挪动、再关闭原文档，晚到的写盘任务仍须得到点击时的结果。
     Transforms.world_batch(
         &mut doc.world,
@@ -153,10 +168,11 @@ fn selection_snapshot_preserves_hierarchy_world_basis_and_shared_mesh() -> Resul
     for ext in ["usda", "usd", "usdc", "usdz"] {
         let dir = super::dir();
         let path = dir.path().join(format!("组合另存.{ext}"));
-        frozen.save(&path)?;
+        prior.save(&path)?;
         let before = fs::read(&path)?;
         assert!(frozen.save(&path).is_err());
         assert_eq!(before, fs::read(&path)?);
+        frozen.publish(&approved(&path)?)?;
         let mut copy = Usd.open(&path)?;
         assert!(copy.views().active().is_none() && copy.views().shots().is_empty());
         let w = &mut copy.world;
@@ -195,14 +211,21 @@ fn selection_snapshot_preserves_hierarchy_world_basis_and_shared_mesh() -> Resul
         assert_eq!(items[0].1, "选区材质");
         assert_eq!(items[0].2.maps, recipe(204).maps);
         assert_eq!(copy.extract()?.triangles, 2);
-        if ext == "usdz" {
-            assert_eq!(fs::read_dir(dir.path())?.count(), 1);
-        } else {
-            let entries = fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
-            assert_eq!(entries.len(), 2);
-            let folder = entries.iter().find(|e| e.path().is_dir()).unwrap();
-            assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+        // 单文件包始终只有一个文件。外置格式则保留两套各含一张贴图的目录。
+        let entries = fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
+        let folders = if ext == "usdz" { 0 } else { 2 };
+        assert_eq!(entries.len(), folders + 1);
+        for entry in entries {
+            if entry.path() != path {
+                assert_eq!(fs::read_dir(entry.path())?.count(), 1);
+            }
         }
+        let old = dir.path().join(format!("原稿.{ext}"));
+        fs::write(&old, before)?;
+        let original = Usd.open(&old)?;
+        let old_items = &original.world.resource::<Contents>().items;
+        assert_eq!(old_items.len(), 1);
+        assert_eq!(old_items[0].2.maps, recipe(51).maps);
     }
     Ok(())
 }
@@ -239,7 +262,19 @@ fn selection_rejects_stale_empty_and_transient_targets() -> Result<()> {
     assert!(doc.export_snapshot(Some(2)).is_err());
     assert!(doc.export_selection(&[first])?.save(&path).is_err());
     assert!(!path.exists());
-    doc.export_snapshot(Some(1))?.save(&path)?;
+    doc.export_snapshot(Some(0))?.save(&path)?;
+    let first = load_material(&path)?;
+    assert_ne!(first.maps, recipe(204).maps);
+    let prior = fs::read(&path)?;
+    let export = doc.export_snapshot(Some(1))?;
+    let target = approved(&path)?;
+    export.publish(&target)?;
+    let count = dir.path().read_dir()?.count();
+    assert!(export.publish(&target).is_err());
+    assert_eq!(count, dir.path().read_dir()?.count());
+    let original = dir.path().join("旧材质.mtlx");
+    fs::write(&original, prior)?;
+    assert_eq!(load_material(&original)?.maps, first.maps);
     let material = load_material(&path)?;
     assert_eq!(material.settings, recipe(204).settings);
     assert_eq!(material.maps, recipe(204).maps);

@@ -80,10 +80,12 @@ impl App {
             let proxy = self.proxy.clone();
             let task = matches!(request, Request::Local { .. })
                 .then(|| self.status.begin("解码 HDR 天球"));
-            if let Err((id, e)) = request.dispatch(self.catalog.clone(), move |id, result| {
-                drop(task);
-                let _ = proxy.send_event(Message::Browser(id, result));
-            }) {
+            if let Err((id, e)) =
+                request.dispatch(&self.files, self.catalog.clone(), move |id, result| {
+                    drop(task);
+                    let _ = proxy.send_event(Message::Browser(id, result));
+                })
+            {
                 self.receive_sky(id, Err(e));
             }
         }

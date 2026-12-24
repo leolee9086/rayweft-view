@@ -161,6 +161,11 @@ pub(crate) struct RenderSession {
 }
 
 impl RenderSession {
+    #[cfg(windows)]
+    pub fn scene_version(&self) -> u64 {
+        self.scene
+    }
+
     pub fn latest(&self) -> Result<&RenderResult> {
         self.latest
             .as_ref()

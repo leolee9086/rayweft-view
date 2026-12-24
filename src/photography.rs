@@ -5,6 +5,7 @@ mod writer;
 use crate::render_session::{FrozenView, RenderResult, RenderSession, Request, Stamp};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
+use rayweft_output::Target;
 use rayweft_view::{
     camera::{Orbit, Views},
     transforms::CameraEdit,
@@ -39,6 +40,19 @@ pub struct Settings {
     pub exr: bool,
     pub resolution: Option<[u32; 2]>,
 }
+impl Settings {
+    pub fn extension(self) -> &'static str {
+        if self.exr { "exr" } else { "png" }
+    }
+
+    pub fn batch_paths(self, dir: &std::path::Path, count: usize) -> Vec<PathBuf> {
+        let ext = self.extension();
+        (1..=count)
+            .map(|i| dir.join(format!("view-{i:03}.{ext}")))
+            .collect()
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -425,9 +439,9 @@ pub struct Shot {
     pub request: Request,
     pub done: u32,
     index: usize,
-    pending: std::collections::VecDeque<(FrozenView, PathBuf)>,
+    pending: std::collections::VecDeque<(FrozenView, Target)>,
     settings: Settings,
-    path: PathBuf,
+    target: Target,
 }
 
 impl Photography {
@@ -439,17 +453,12 @@ impl Photography {
         dir: PathBuf,
         views: Vec<FrozenView>,
     ) -> Result<Shot> {
-        let ext = if settings.exr { "exr" } else { "png" };
-        let mut jobs = std::collections::VecDeque::new();
-        for (i, view) in views.into_iter().enumerate() {
-            let path = dir.join(format!("view-{:03}.{ext}", i + 1));
-            ensure!(!path.try_exists()?, "{} 已存在，换一个目录", path.display());
-            jobs.push_back((view, path));
-        }
-        let (view, path) = jobs.pop_front().context("没有机位")?;
-        let mut shot = self.start(session, view, size, settings, path)?;
-        shot.pending = jobs;
-        Ok(shot)
+        let targets = settings
+            .batch_paths(&dir, views.len())
+            .into_iter()
+            .map(Target::new_file)
+            .collect::<Result<_>>()?;
+        self.schedule(session, size, settings, views, targets)
     }
 
     pub fn start(
@@ -460,7 +469,27 @@ impl Photography {
         settings: Settings,
         path: PathBuf,
     ) -> Result<Shot> {
-        ensure!(!path.try_exists()?, "文件已存在，请换一个名称");
+        self.schedule(
+            session,
+            size,
+            settings,
+            vec![view],
+            vec![Target::new_file(path)?],
+        )
+    }
+
+    /// 机位与已确认目标按同一顺序进入队列；提交时不再根据扩展名推测或改名。
+    pub fn schedule(
+        &self,
+        session: &RenderSession,
+        size: [u32; 2],
+        settings: Settings,
+        views: Vec<FrozenView>,
+        targets: Vec<Target>,
+    ) -> Result<Shot> {
+        ensure!(views.len() == targets.len(), "机位和保存位置数量不符");
+        let mut pending: std::collections::VecDeque<_> = views.into_iter().zip(targets).collect();
+        let (view, target) = pending.pop_front().context("没有机位")?;
         ensure!(
             (1..=1 << 24).contains(&settings.frames) && (!settings.timed || settings.seconds > 0),
             "采样帧数或时间超出范围"
@@ -474,15 +503,15 @@ impl Photography {
         };
         let paging =
             crate::render_session::Paging::select(size, None, false, limit, settings.timed);
-        let request = Request::new(plan, paging, path.parent().context("没有目标目录")?);
+        let request = Request::new(plan, paging, target.directory());
         Ok(Shot {
             request,
             index: 1,
-            pending: Default::default(),
+            pending,
             clock: ShotClock::default(),
             done: 0,
             settings,
-            path,
+            target,
         })
     }
 }
@@ -553,19 +582,19 @@ impl Shot {
         }
     }
     pub fn advance(&mut self) -> bool {
-        let Some((view, path)) = self.pending.pop_front() else {
+        let Some((view, target)) = self.pending.pop_front() else {
             return false;
         };
         // 批次创建时已确保所有相机共用目标目录和预算。
         self.request = Request::new(
             self.request.plan.retarget(view, self.request.plan.size),
             self.request.mode(),
-            path.parent().expect("批次目标目录"),
+            target.directory(),
         );
         self.index += 1;
         self.done = 0;
         self.clock = ShotClock::default();
-        self.path = path;
+        self.target = target;
         true
     }
 }

@@ -135,7 +135,44 @@ pub(crate) fn same(a: &Recipe, b: &Recipe) -> bool {
             _ => false,
         })
 }
+/// 异步载入只对发起时的这一行有效；向别的材质写入不会使它过期。
+/// 使用引用身份，撤销回同一个值、重建和重复拖入也不会复活旧请求。
+#[derive(Clone)]
+pub struct FileIntent {
+    row: usize,
+    token: Arc<()>,
+}
+impl FileIntent {
+    /// 创建只准备令牌。事件线程确认选择器或解码队列接受任务后再取得该行，
+    /// 因而一次被拒绝的重复点击不会取消正在等待的那份读取。
+    pub fn new(world: &World, row: usize) -> Result<Self> {
+        let book = world.get_resource::<Book>().context("材质尚未就绪")?;
+        ensure!(row < book.rows.len(), "材质不存在");
+        Ok(Self {
+            row,
+            token: Arc::new(()),
+        })
+    }
+    pub fn accept(&self, world: &mut World) -> Result<()> {
+        let mut book = world.get_resource_mut::<Book>().context("材质尚未就绪")?;
+        let item = book.rows.get_mut(self.row).context("材质不存在")?;
+        item.intent = Some(self.token.clone());
+        Ok(())
+    }
+    pub fn row(&self) -> usize {
+        self.row
+    }
+    pub fn current(&self, world: &World) -> bool {
+        world
+            .get_resource::<Book>()
+            .and_then(|b| b.rows.get(self.row))
+            .and_then(|r| r.intent.as_ref())
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+    }
+}
+
 struct Row {
+    intent: Option<Arc<()>>,
     state: SurfaceState,
     original: Recipe,
     current: Recipe,
@@ -172,6 +209,10 @@ impl Book {
                 return Err(err);
             }
             previous.push((*i, std::mem::replace(&mut row.current, r.clone())));
+        }
+        // 所有通道提交成功后再使旧读取失效。失败回滚保留原来的控制权。
+        for (index, _) in &previous {
+            self.rows[*index].intent = None;
         }
         Ok(previous)
     }
@@ -326,6 +367,7 @@ fn bind_document(world: &mut World, trace: &mut Trace) -> Result<()> {
             (r.clone(), r)
         };
         book.rows.push(Row {
+            intent: None,
             state,
             original,
             current,
@@ -433,6 +475,7 @@ impl Bridge {
                     api::Edit::Drag(i, id, _) => Some((*i, *id)),
                     _ => None,
                 };
+                let reset_all = matches!(&cmd, api::Edit::ResetAll);
                 let changes = match cmd {
                     api::Edit::Emission(i, color, power) => {
                         let mut r = current(i)?;
@@ -496,6 +539,9 @@ impl Bridge {
                                     book.rows[i].current = r;
                                 }
                             }
+                            for row in &mut book.rows {
+                                row.intent = None;
+                            }
                             layer.enabled = enabled;
                         }
                         return Ok(());
@@ -528,6 +574,12 @@ impl Bridge {
                     _ => anyhow::bail!("文件命令需要宿主处理"),
                 };
                 let prev = book.swap(trace, &changes, on)?;
+                // 未改过的行也可能有飞行中的异步请求。重置全部须同时撤销这些意图。
+                if reset_all {
+                    for row in &mut book.rows {
+                        row.intent = None;
+                    }
+                }
                 book.gesture = gesture;
                 if !prev.is_empty() && (gesture.is_none() || gesture != last) {
                     book.undo.push(prev);

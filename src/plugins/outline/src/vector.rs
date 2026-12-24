@@ -5,9 +5,10 @@ mod symbol;
 mod tests;
 mod visibility;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use glam::{DVec2, DVec3, Mat4};
 use mesh::Mesh;
+use rayweft_output::Target;
 use std::{
     io::{BufWriter, Write},
     path::Path,
@@ -188,20 +189,26 @@ impl super::Outlines {
         parts: impl IntoIterator<Item = Part<'a>>,
         angle: f32,
     ) -> Result<Report> {
+        self.publish_svg(&Target::new_file(path)?, parts, angle)
+    }
+
+    pub fn publish_svg<'a>(
+        &self,
+        target: &Target,
+        parts: impl IntoIterator<Item = Part<'a>>,
+        angle: f32,
+    ) -> Result<Report> {
         ensure!(
-            path.extension()
+            target
+                .path()
+                .extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case("svg")),
             "请使用 .svg 文件名"
         );
         ensure!((0.0..=90.0).contains(&angle), "折角应在 0 到 90 度之间");
-        ensure!(!path.try_exists()?, "文件已存在，请使用新文件名");
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(dir).context("无法在目标目录建立矢量稿")?;
         let mesh = Mesh::build(parts, angle as f64)?;
-        let mut out = BufWriter::new(tmp.as_file_mut());
+        target.publish(|file| {
+        let mut out = BufWriter::new(file);
         let sheet = Sheet::new(&mesh);
         writeln!(
             out,
@@ -215,13 +222,11 @@ impl super::Outlines {
         ensure!(segments > 0, "未找到可见线段");
         writeln!(out, "</svg>")?;
         out.flush()?;
-        drop(out);
-        tmp.persist_noclobber(path)
-            .map_err(|e| e.error)
-            .context("请检查目录权限或换用新文件名")?;
+
         Ok(Report {
             triangles: mesh.faces.len(),
             segments,
+        })
         })
     }
 }

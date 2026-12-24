@@ -1,8 +1,8 @@
-//! 主线程只处理选择与路径，发布器在后台持有不可变资产。
-use super::{App, EventLoopProxy, Message, Window};
+//! 在事件线程冻结导出快照；选择目的地与落盘分别由文件服务调度。
+use super::{App, MaterialEdit, files::Lane, save_dialog::Request, window_group::InstanceTitle};
 use anyhow::{Context as _, Result, ensure};
 use rayweft_view::archive::Export;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -36,29 +36,15 @@ impl Format {
         }
     }
 
-    pub(super) fn destination(
-        self,
-        window: &Window,
-        source: &Path,
-        suffix: &str,
-    ) -> Option<PathBuf> {
+    fn request(self, source: &Path, suffix: &str) -> Request {
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         let ext = self.extension();
-        let mut path = rfd::FileDialog::new()
-            .set_parent(window)
-            .add_filter(self.label(), &[ext])
-            .set_file_name(format!("{stem}-{suffix}.{ext}"))
-            .save_file()?;
-        if path.extension().is_none() {
-            path.set_extension(ext);
-        }
-        Some(path)
+        Request::file(self.label(), ext, format!("{stem}-{suffix}.{ext}"))
     }
 }
 
 impl App {
-    /// 在菜单点击的这一帧冻结资产。等 egui 绘制结束才显示系统对话框，
-    /// 中途切换文档则取消请求，绝不对新文档重新解释旧选择。
+    /// 冻结当前选区；对话框打开期间的改选不会改变导出对象。
     pub(super) fn queue_selection_save(&mut self, format: Format) -> Result<()> {
         ensure!(!self.loading, "等待场景就绪");
         let model = self.active.as_mut().context("等待文档")?;
@@ -69,33 +55,75 @@ impl App {
             .context("等待实体树")?;
         let roots = panel.transform.export_roots(&model._document.world)?;
         let export = model._document.export_selection(&roots)?;
-        let id = model.id;
-        self.proxy
-            .send_event(Message::Execute(Box::new(move |app| {
-                let Some(model) = app.active.as_ref().filter(|m| m.id == id) else {
-                    return;
-                };
-                let Some(view) = &app.view else { return };
-                if let Some(path) = format.destination(&view.window, &model.path, "选区") {
-                    publish(&view.window, app.proxy.clone(), id, export, path);
-                }
-            })))
-            .map_err(|_| anyhow::anyhow!("窗口已关闭"))
+        let request = format.request(&model.path, "选区");
+        self.choose_asset(request, export, true)
     }
-}
 
-pub(super) fn publish(
-    window: &Window,
-    proxy: EventLoopProxy<Message>,
-    id: u64,
-    export: Export,
-    path: PathBuf,
-) {
-    window.set_title("正在导出开放标准资产…");
-    rayon::spawn(move || {
-        let _ = proxy.send_event(match export.save(&path) {
-            Ok(()) => Message::Saved(id, format!("已保存 {}", path.display())),
-            Err(e) => Message::DropError(id, format!("保存失败：{e:#}")),
-        });
-    });
+    pub(super) fn save_asset(&mut self, cmd: MaterialEdit) -> Result<()> {
+        let (format, only) = match cmd {
+            MaterialEdit::SaveModel => (Format::Usdc, None),
+            MaterialEdit::ExportText => (Format::Usda, None),
+            MaterialEdit::ExportBundle => (Format::Usdz, None),
+            MaterialEdit::SaveMaterial(i) => (Format::Material, Some(i)),
+            _ => anyhow::bail!("未知保存命令"),
+        };
+        let suffix = only.map_or_else(|| "导出".to_owned(), |i| format!("材质{}", i + 1));
+        let model = self.active.as_mut().context("等待文档")?;
+        let window = &self.view.as_ref().context("等待视口")?.window;
+        let request = format.request(&model.path, &suffix);
+        let export = model.export_snapshot(only, window)?;
+        self.choose_asset(request, export, false)
+    }
+
+    fn save_feedback(&self, selection: bool) -> &crate::files::Slot {
+        if selection {
+            &self.receipts.tree
+        } else {
+            &self.receipts.material
+        }
+    }
+
+    fn choose_asset(&self, request: Request, export: Export, selection: bool) -> Result<()> {
+        self.choose_file(request, move |app, choice| {
+            let dispatch = choice.and_then(|choice| {
+                let Some(target) = choice else { return Ok(()) };
+                let ticket = app.save_feedback(selection).claim();
+                let task = app.status.begin("导出开放标准资产");
+                app.file_work(
+                    Lane::Write,
+                    move || {
+                        export.publish(&target)?;
+                        Ok(format!("已保存 {}", target.path().display()))
+                    },
+                    move |app, result| {
+                        drop(task);
+                        if app.save_feedback(selection).accepts(ticket) {
+                            app.asset_receipt(selection, result);
+                        }
+                    },
+                )
+            });
+            if let Err(e) = dispatch {
+                app.asset_receipt(selection, Err(e));
+            }
+        })
+    }
+
+    fn asset_receipt(&mut self, selection: bool, result: Result<String>) {
+        let (message, failed) = match result {
+            Ok(s) => (s, false),
+            Err(e) => (format!("保存失败：{e:#}"), true),
+        };
+        if let Some(view) = &mut self.view {
+            view.window.set_instance_title(&message);
+            view.window.request_redraw();
+            if selection {
+                self.outliner.model.save_status = Some((message, failed));
+                self.windows.refresh("tree");
+            } else if let Some(panel) = &mut view.panel {
+                panel.material.export_status = Some((message, failed));
+                self.windows.refresh("material");
+            }
+        }
+    }
 }

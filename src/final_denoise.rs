@@ -145,10 +145,10 @@ pub fn develop(
     let denoise_ms = start.elapsed().as_secs_f64() * 1000.;
     let filtered = Rgb32FImage::from_raw(w, h, pixels).context("降噪画幅不符")?;
     let publish = |image: DynamicImage, name: &str, format: ImageFormat| -> Result<()> {
-        let mut tmp = tempfile::NamedTempFile::new_in(out)?;
-        image.write_to(tmp.as_file_mut(), format)?;
-        tmp.persist_noclobber(out.join(name))?;
-        Ok(())
+        rayweft_output::Target::new_file(out.join(name))?.publish(|file| {
+            image.write_to(file, format)?;
+            Ok(())
+        })
     };
     for (name, im) in [("raw.png", &raw), ("final.png", &filtered)] {
         let display = image::RgbImage::from_fn(w, h, |x, y| {
@@ -166,7 +166,10 @@ pub fn develop(
         ImageFormat::OpenExr,
     )?;
     let info = serde_json::json!({"source":source,"size":[w,h],"backend":backend,"filter":"OIDN RT HDR high","guides":guided,"denoise_ms":denoise_ms,"display_ev":gain.log2(),"gain":gain,"auto":ev.is_none(),"white_point":3.0});
-    std::fs::write(out.join("develop.json"), serde_json::to_vec_pretty(&info)?)?;
+    rayweft_output::Target::new_file(out.join("develop.json"))?.publish(|file| {
+        serde_json::to_writer_pretty(file, &info)?;
+        Ok(())
+    })?;
     println!("{info}");
     Ok(())
 }

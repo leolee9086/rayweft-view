@@ -423,6 +423,13 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn reset_document(&mut self) {
+        // 代次不能归零，否则上一份文档的第一次查询可能投到下一份。
+        *self = Self {
+            generation: self.generation + 1,
+            ..Self::default()
+        };
+    }
     fn begin(&mut self, drag: Drag) {
         self.generation += 1;
         self.drag = Some(drag);

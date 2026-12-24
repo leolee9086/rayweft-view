@@ -66,10 +66,21 @@ impl Request {
     // 工作线程只返回数据。下载、解码和写缓存都没有修改场景或宣告成功的权限。
     pub(crate) fn dispatch(
         self,
+        files: &crate::files::Files,
         provider: Arc<Catalog>,
         done: impl FnOnce(u64, Result<Reply>) + Send + 'static,
     ) -> std::result::Result<(), (u64, anyhow::Error)> {
         let id = self.id();
+        // 本地图与其它文件读取共享容量，慢网仍由独立下载线程负责。
+        if matches!(self, Self::Local { .. }) {
+            return files
+                .dispatch(
+                    crate::files::Lane::Read,
+                    move || self.fetch(&provider),
+                    move |reply| done(id, reply),
+                )
+                .map_err(|e| (id, e));
+        }
         std::thread::Builder::new()
             .name("sky-loader".into())
             .spawn(move || {

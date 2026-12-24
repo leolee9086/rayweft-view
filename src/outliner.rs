@@ -29,6 +29,8 @@ pub struct Outline {
     confirm: Option<Entity>,
     pub action: Option<Action>,
     pub error: Option<String>,
+    #[cfg(windows)]
+    pub save_status: Option<(String, bool)>,
 }
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -352,6 +354,18 @@ impl Outline {
                     self.confirm = None;
                 }
             });
+        }
+        #[cfg(windows)]
+        if let Some((msg, failed)) = &self.save_status {
+            let color = if *failed {
+                ui.visuals().error_fg_color
+            } else {
+                ui.visuals().text_color()
+            };
+            ui.colored_label(color, msg);
+            if ui.small_button("关闭保存提示").clicked() {
+                self.save_status = None;
+            }
         }
         if let Some(msg) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, msg);

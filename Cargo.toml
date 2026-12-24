@@ -1,6 +1,6 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.133"
+version = "0.1.0-alpha.134"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
@@ -8,7 +8,7 @@ publish = false
 default-run = "rayweft-view"
 
 [workspace]
-members = ["src/plugins/status-overlay", "src/plugins/outline"]
+members = ["src/plugins/status-overlay", "src/plugins/outline", "src/plugins/output"]
 default-members = ["."]
 exclude = ["src/plugins/calibur-rs"]
 
@@ -34,7 +34,7 @@ path = "tools/sky_probe.rs"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
-rfd = { version = "0.18", default-features = false }
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 cordis-shm = { path = "src/plugins/shm" }
 rayweft-open-dlss-nr = { path = "src/plugins/open-dlss-nr" }
@@ -43,6 +43,7 @@ rayweft-open-dlss-nr = { path = "src/plugins/open-dlss-nr" }
 rayweft-ui = { path = "src/ui-kit" }
 rayweft-status-overlay = { path = "src/plugins/status-overlay" }
 rayweft-outline = { path = "src/plugins/outline" }
+rayweft-output = { path = "src/plugins/output" }
 rayweft-render-device-api = { path = "src/plugins/render-device-api" }
 cordis-commands={path="src/plugins/commands"}
 cordis-mcp={path="src/plugins/mcp"}

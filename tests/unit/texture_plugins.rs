@@ -11,6 +11,7 @@ fn dds_extension_resolves_before_png() -> Result<()> {
     let catalog = Catalog {
         plugins: vec![plugin],
         state: Default::default(),
+        saving: Default::default(),
         file: Some(dir.join("settings.json")),
     };
     // DXT1 单一红色块，外部备用 PNG 故意不存在。

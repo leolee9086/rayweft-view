@@ -1,5 +1,14 @@
 //! 按模式分派、改键持久化和插件路由的行为测试。
 use super::*;
+use std::path::Path;
+
+impl Settings {
+    fn commit(&mut self, rows: &mut [Row], next: Overrides) -> Result<()> {
+        let write = self.prepare(rows, next)?;
+        assert!(self.finish(rows, write.write()));
+        Ok(())
+    }
+}
 use winit::{
     event::{DeviceId, ElementState, MouseButton as M},
     keyboard::KeyCode as K,
@@ -155,6 +164,24 @@ fn record_conflict_search_reload_restore() -> Result<()> {
 }
 
 #[test]
+fn rejected_or_failed_save_leaves_keys_unchanged_and_ready_to_retry() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("shortcuts.json");
+    let (_ctx, mut i) = input(&path)?;
+    let before = i.describe();
+    let next = Overrides::from([("forward".into(), vec![key(K::F7)])]);
+    let write = i.settings.prepare(&i.rows, next.clone())?;
+    assert!(i.settings.prepare(&i.rows, Overrides::new()).is_err());
+    fs::create_dir(&path)?;
+    assert!(!i.settings.finish(&mut i.rows, write.write()));
+    assert_eq!(before, i.describe());
+    fs::remove_dir(&path)?;
+    i.settings.commit(&mut i.rows, next)?;
+    assert_ne!(before, i.describe());
+    Ok(())
+}
+
+#[test]
 fn hotplug_preserves_personal_keys_and_recovers_conflicting_default() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("shortcuts.json");
@@ -163,7 +190,7 @@ fn hotplug_preserves_personal_keys_and_recovers_conflicting_default() -> Result<
         ("forward".into(), vec![key(K::F7)]),
         ("bucket".into(), vec![key(K::F10)]),
     ]);
-    i.settings.commit(&mut i.rows, personal.clone())?;
+    let pending = i.settings.prepare(&i.rows, personal.clone())?;
     let plugin = cordis::Context::new();
     Binding::listen(
         "测点",
@@ -174,6 +201,7 @@ fn hotplug_preserves_personal_keys_and_recovers_conflicting_default() -> Result<
     )
     .mount(&plugin, &i.bus, "probe.mark")?;
     assert!(i.sync());
+    assert!(i.settings.finish(&mut i.rows, pending.write()));
     assert_eq!(i.settings.conflicts.len(), 1);
     assert_eq!(i.hint("probe.mark"), "F8");
     assert_eq!(i.hint("forward"), "F7");

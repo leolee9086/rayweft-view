@@ -24,6 +24,8 @@ impl Plugin for PanelPlugin {
 pub struct MaterialPanel {
     pub open: bool,
     pub status: Option<String>,
+    /// 资产导出的反馈独立于当前行的编辑错误和绘制提示。
+    pub export_status: Option<(String, bool)>,
     pub picking: bool,
     pub bucket: bool,
     pub hint: String,
@@ -443,6 +445,16 @@ impl MaterialPanel {
         // 多排参数保持完整的命中高度，只收紧行间距。
         ui.spacing_mut().item_spacing.y = 5.;
         let i = self.selected;
+        if let Some((msg, failed)) = &self.export_status {
+            if *failed {
+                ui.colored_label(C::LIGHT_RED, msg);
+            } else {
+                ui.label(msg);
+            }
+            if ui.small_button("关闭保存提示").clicked() {
+                self.export_status = None;
+            }
+        }
         if let Some(msg) = &self.error {
             ui.colored_label(C::LIGHT_RED, msg);
         } else if let Some(msg) = &self.status {

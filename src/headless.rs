@@ -932,9 +932,11 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
         &host.gate,
     )?;
     let provider = ctx.try_service::<rayweft_view::catalog::Catalog>()?;
+    let files = ctx.try_service::<crate::files::Files>()?;
     let sky_host = host.clone();
     crate::browser::register(ctx, bus, move |action| {
         let host = sky_host.clone();
+        let files = files.clone();
         let provider = provider.clone();
         async move {
             let mut session = host
@@ -944,7 +946,7 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
             let output = session.browser.command(action)?;
             for work in session.browser.take_requests() {
                 let weak = Arc::downgrade(&host);
-                if let Err((id, e)) = work.dispatch(provider.clone(), move |id, reply| {
+                if let Err((id, e)) = work.dispatch(&files, provider.clone(), move |id, reply| {
                     if let Some(host) = weak.upgrade()
                         && let Ok(mut sky) = host.sky.lock()
                     {

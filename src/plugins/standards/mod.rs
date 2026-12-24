@@ -20,10 +20,10 @@ pub(super) fn publish(
     looks: &[Look],
     lookup: &HashMap<usize, usize>,
     dir: &Path,
-    path: &Path,
+    target: &rayweft_output::Target,
     ext: &str,
 ) -> Result<()> {
-    let parent = path.parent().context("无目录")?;
+    let parent = target.directory();
     let packed = ext == "usdz";
     let mut images = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -52,33 +52,36 @@ pub(super) fn publish(
             fs::rename(p, f.path().join(p.file_name().unwrap()))?;
         }
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    if ext == "mtlx" {
-        std::io::Write::write_all(&mut tmp, graph::xml(&looks[0], resource)?.as_bytes())?;
-    } else {
-        let text = output::stage(export, looks, lookup, resource)?;
-        if ext == "usda" {
-            std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+    // 只有主文件发布成功，新贴图目录才能脱离临时生命周期。
+    // 旧目录可能仍被别的文档引用，覆盖主文件时不动它。
+    target.publish(|tmp| {
+        if ext == "mtlx" {
+            std::io::Write::write_all(tmp, graph::xml(&looks[0], resource)?.as_bytes())?;
         } else {
-            let data = usda::parse(&text)?;
-            if packed {
-                let mut layer = Cursor::new(Vec::new());
-                usdc::CrateWriter::write(&data, &mut layer)?;
-                let mut zip = usdz::ArchiveWriter::new(&mut tmp);
-                zip.add_layer("model.usdc", layer.get_ref())?;
-                for p in images {
-                    zip.add_layer(
-                        &format!("textures/{}", p.file_name().unwrap().to_string_lossy()),
-                        &fs::read(p)?,
-                    )?;
-                }
-                zip.finish()?;
+            let text = output::stage(export, looks, lookup, resource)?;
+            if ext == "usda" {
+                std::io::Write::write_all(tmp, text.as_bytes())?;
             } else {
-                usdc::CrateWriter::write(&data, &mut tmp)?;
+                let data = usda::parse(&text)?;
+                if packed {
+                    let mut layer = Cursor::new(Vec::new());
+                    usdc::CrateWriter::write(&data, &mut layer)?;
+                    let mut zip = usdz::ArchiveWriter::new(tmp);
+                    zip.add_layer("model.usdc", layer.get_ref())?;
+                    for p in images {
+                        zip.add_layer(
+                            &format!("textures/{}", p.file_name().unwrap().to_string_lossy()),
+                            &fs::read(p)?,
+                        )?;
+                    }
+                    zip.finish()?;
+                } else {
+                    usdc::CrateWriter::write(&data, tmp)?;
+                }
             }
         }
-    }
-    tmp.persist_noclobber(path)?;
+        Ok(())
+    })?;
     if let Some(f) = folder {
         let _ = f.keep();
     }

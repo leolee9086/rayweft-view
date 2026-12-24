@@ -1,0 +1,242 @@
+//! 组合根持有一个文件服务。模型读取、普通读取、编码分别限流，避免大任务
+//! 占满交互通道。所有后台工作只交数据；只有事件线程可以改文档和面板。
+use crate::{App, Message};
+use anyhow::{Context as _, Result};
+use cordis::{Context, Plugin, Service, service::ServicePublishError};
+use std::{convert::Infallible, sync::Arc};
+use tokio::{runtime::Handle, sync::Semaphore};
+
+mod material;
+const WRITE_LIMIT: u32 = 2;
+
+pub(crate) struct FilePlugin;
+impl Plugin for FilePlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = ServicePublishError;
+    fn prepare(&self, (): ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+    async fn apply(&self, ctx: Context, _: &()) -> Result<(), ServicePublishError> {
+        let _service = ctx.provide(Arc::new(Files::new(Handle::current())))?;
+        Ok(())
+    }
+}
+
+pub(crate) struct Files {
+    runtime: Handle,
+    models: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
+    writes: Arc<Semaphore>,
+    #[cfg(windows)]
+    pub(crate) dialogs: crate::save_dialog::Dialogs,
+}
+
+impl Service for Files {
+    const NAME: &'static str = "rayweft/files/v1";
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Lane {
+    Model,
+    ModelOutput,
+    Read,
+    Write,
+}
+
+impl Files {
+    fn new(runtime: Handle) -> Self {
+        Self {
+            runtime,
+            models: Arc::new(Semaphore::new(1)),
+            reads: Arc::new(Semaphore::new(4)),
+            writes: Arc::new(Semaphore::new(WRITE_LIMIT as usize)),
+            #[cfg(windows)]
+            dialogs: Default::default(),
+        }
+    }
+
+    /// 事件循环退出后再排空已接收的写盘任务。只等待写入持有的许可，
+    /// 不等待选择器、普通解码或可能永不返回的标准输入。
+    pub(crate) async fn drain(&self) {
+        self.models.close();
+        self.reads.close();
+        #[cfg(windows)]
+        self.dialogs.close();
+        if let Ok(_all) = self.writes.acquire_many(WRITE_LIMIT).await {
+            self.writes.close();
+        }
+    }
+
+    /// 许可跟随实际工作，不能因为请求方退出就提前归还。队列满时告知调用者重试，
+    /// 不在后台积压无限份导出快照。成功入队与写盘成功是两个不同的结果。
+    fn launch<T: Send + 'static>(
+        &self,
+        lane: Lane,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<tokio::task::JoinHandle<Result<T>>> {
+        let slots = match lane {
+            Lane::Model | Lane::ModelOutput => &self.models,
+            Lane::Read => &self.reads,
+            Lane::Write => &self.writes,
+        };
+        // 无窗口导出在同一个任务中重建模型并写文件，两个预算都要计入。
+        let output = matches!(lane, Lane::ModelOutput)
+            .then(|| self.writes.clone().try_acquire_owned())
+            .transpose()
+            .context("文件写入已满或已关闭")?;
+        let permit = slots
+            .clone()
+            .try_acquire_owned()
+            .context("文件任务已满，请稍后重试")?;
+        Ok(self.runtime.spawn_blocking(move || {
+            let _permits = (permit, output);
+            work()
+        }))
+    }
+
+    pub async fn run<T: Send + 'static>(
+        &self,
+        lane: Lane,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.launch(lane, work)?
+            .await
+            .context("文件工作线程异常退出")?
+    }
+
+    pub fn dispatch<T: Send + 'static>(
+        &self,
+        lane: Lane,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+        done: impl FnOnce(Result<T>) + Send + 'static,
+    ) -> Result<()> {
+        let job = self.launch(lane, work)?;
+        self.runtime.spawn(async move {
+            done(job.await.context("文件工作线程异常退出").and_then(|v| v));
+        });
+        Ok(())
+    }
+}
+
+/// 一个反馈位置只归属于最近一次正式提交。凭据只决定反馈显示，不撤销写入。
+#[derive(Default)]
+pub(crate) struct Receipts {
+    #[cfg(windows)]
+    pub(crate) tree: Slot,
+    #[cfg(windows)]
+    pub(crate) material: Slot,
+    pub(crate) capture: Slot,
+}
+
+#[derive(Default)]
+pub(crate) struct Slot(std::cell::Cell<u64>);
+impl Slot {
+    pub(crate) fn claim(&self) -> u64 {
+        let next = self.0.get() + 1;
+        self.0.set(next);
+        next
+    }
+    pub(crate) fn accepts(&self, id: u64) -> bool {
+        self.0.get() == id
+    }
+}
+
+/// 文档编号保护切换，载入代次保护同一文档的追加、重建与中途失败。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    document: Option<u64>,
+    generation: u64,
+}
+impl Origin {
+    pub(crate) fn new(document: Option<u64>, generation: u64) -> Self {
+        Self {
+            document,
+            generation,
+        }
+    }
+
+    pub(crate) fn current(self, now: Self, loading: bool) -> bool {
+        !loading && self == now
+    }
+}
+
+impl App {
+    pub(crate) fn queue_capture(
+        &self,
+        source: std::path::PathBuf,
+        image: image::RgbaImage,
+    ) -> Result<()> {
+        let task = self.status.begin("保存截屏");
+        let ticket = self.receipts.capture.claim();
+        self.file_work(
+            Lane::Write,
+            move || {
+                let mut path = source.with_extension("rayweft.png");
+                if path.try_exists()? {
+                    let t = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis();
+                    path = source.with_extension(format!("rayweft-{t}.png"));
+                }
+                crate::save_png(&path, image)?;
+                Ok(path)
+            },
+            move |app, reply| {
+                drop(task);
+                if !app.receipts.capture.accepts(ticket) {
+                    return;
+                }
+                match reply {
+                    Ok(path) => {
+                        if let Some(w) = &app.window {
+                            use crate::window_group::InstanceTitle;
+                            w.set_instance_title(&format!("已保存 {}", path.display()));
+                        }
+                    }
+                    Err(err) => app.file_error(format!("保存截屏失败：{err:#}")),
+                }
+            },
+        )
+    }
+
+    pub(crate) fn file_origin(&self) -> Origin {
+        Origin::new(self.active.as_ref().map(|m| m.id), self.generation)
+    }
+
+    pub(crate) fn file_work<T: Send + 'static>(
+        &self,
+        lane: Lane,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+        receive: impl FnOnce(&mut App, Result<T>) + Send + 'static,
+    ) -> Result<()> {
+        let origin = self.file_origin();
+        self.app_file_work(lane, work, move |app, reply| {
+            if origin.current(app.file_origin(), app.loading) {
+                receive(app, reply);
+            }
+        })
+    }
+
+    /// 应用级偏好不随文档切换失效。与文档工作共用异常处理和回执通道。
+    pub(crate) fn app_file_work<T: Send + 'static>(
+        &self,
+        lane: Lane,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+        receive: impl FnOnce(&mut App, Result<T>) + Send + 'static,
+    ) -> Result<()> {
+        let proxy = self.proxy.clone();
+        self.files.dispatch(lane, work, move |reply| {
+            if let Err(error) = &reply {
+                eprintln!("文件任务失败：{error:#}");
+            }
+            let _ = proxy.send_event(Message::Execute(Box::new(move |app| {
+                receive(app, reply);
+            })));
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

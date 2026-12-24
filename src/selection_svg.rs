@@ -21,6 +21,10 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub fn write(self, path: &Path) -> Result<Report> {
+        self.publish(&rayweft_output::Target::new_file(path)?)
+    }
+
+    fn publish(self, target: &rayweft_output::Target) -> Result<Report> {
         let parts = self.items.iter().flat_map(|(world, g)| {
             g.0.iter().map(move |p| Part {
                 world: *world,
@@ -28,12 +32,13 @@ impl Snapshot {
                 indices: &p.indices,
             })
         });
-        self.outlines.export_svg(path, parts, self.angle)
+        self.outlines.publish_svg(target, parts, self.angle)
     }
 }
 
 impl App {
     pub(crate) fn svg_selection(&mut self, document: u64) -> Result<Snapshot> {
+        ensure!(!self.loading, "等待场景就绪");
         let model = self.active.as_mut().context("请先打开模型")?;
         ensure!(model.id == document, "文档已切换，请重新选择模型");
         let permit = self
@@ -71,7 +76,7 @@ impl App {
     }
 
     #[cfg(windows)]
-    fn svg_message(&mut self, message: String, busy: bool) {
+    pub(crate) fn svg_message(&mut self, message: String, busy: bool) {
         if let Some(view) = &mut self.view {
             if let Some(panel) = &mut view.panel {
                 panel.tools.svg_message = Some(message);
@@ -88,39 +93,38 @@ impl App {
             Ok(s) => s,
             Err(e) => return self.svg_message(e.to_string(), false),
         };
-        let Some(view) = &self.view else { return };
-        let Some(path) = rfd::FileDialog::new()
-            .set_parent(view.window.as_ref())
-            .add_filter("七视图矢量稿", &["svg"])
-            .set_file_name("选区七视图.svg")
-            .save_file()
-        else {
-            return;
-        };
-        let path = path.with_extension("svg");
-        self.svg_message("正在计算选区的七视图可见线…".into(), true);
-        let proxy = self.proxy.clone();
-        let task = self.status.begin("导出选区七视图");
-        let job = std::thread::Builder::new()
-            .name("outline-svg".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    snapshot.write(&path)
-                }));
-                let text = match result {
-                    Ok(Ok(report)) => {
-                        format!("已保存 {} 条可见线段：{}", report.segments, path.display())
-                    }
-                    Ok(Err(e)) => format!("导出失败：{e:#}"),
-                    Err(_) => "矢量稿计算中断，请检查选区".into(),
-                };
-                drop(task);
-                let _ = proxy.send_event(crate::Message::Execute(Box::new(move |app| {
-                    app.svg_message(text, false)
-                })));
+        let request = crate::save_dialog::Request::file("七视图矢量稿", "svg", "选区七视图.svg");
+        let dialog = self.choose_file(request, move |app, choice| {
+            let job = choice.and_then(|target| {
+                let Some(target) = target else { return Ok(()) };
+                let task = app.status.begin("导出选区七视图");
+                app.file_work(
+                    crate::files::Lane::Write,
+                    move || {
+                        let report = snapshot.publish(&target)?;
+                        Ok(format!(
+                            "已保存 {} 条可见线段：{}",
+                            report.segments,
+                            target.path().display()
+                        ))
+                    },
+                    move |app, result| {
+                        drop(task);
+                        app.svg_message(
+                            result.unwrap_or_else(|e| format!("导出失败：{e:#}")),
+                            false,
+                        );
+                    },
+                )?;
+                app.svg_message("正在计算选区的七视图可见线…".into(), true);
+                Ok(())
             });
-        if let Err(e) = job {
-            self.svg_message(format!("无法启动导出：{e}"), false);
+            if let Err(e) = job {
+                app.svg_message(format!("无法导出：{e:#}"), false);
+            }
+        });
+        if let Err(e) = dialog {
+            self.svg_message(format!("无法选择目标：{e:#}"), false);
         }
     }
 }

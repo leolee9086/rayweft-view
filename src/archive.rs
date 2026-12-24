@@ -149,7 +149,13 @@ impl Export {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let ext = path
+        self.publish(&rayweft_output::Target::new_file(path)?)
+    }
+
+    /// 快照只负责编码，目标持有本次选择的覆盖范围。
+    pub fn publish(&self, target: &rayweft_output::Target) -> Result<()> {
+        let ext = target
+            .path()
             .extension()
             .and_then(|x| x.to_str())
             .unwrap_or_default()
@@ -162,8 +168,7 @@ impl Export {
             },
             "请选择匹配的标准文件扩展名"
         );
-        ensure!(!path.try_exists()?, "目标已存在，请使用新文件名");
-        let dir = tempfile::tempdir_in(path.parent().context("目标目录缺失")?)?;
+        let dir = tempfile::tempdir_in(target.directory())?;
         let mut textures = HashMap::new();
         let mut looks = Vec::new();
         let mut lookup = HashMap::new();
@@ -188,7 +193,7 @@ impl Export {
                 maps,
             });
         }
-        standards::publish(self, &looks, &lookup, dir.path(), path, &ext)
+        standards::publish(self, &looks, &lookup, dir.path(), target, &ext)
     }
 }
 pub fn load_material(path: &Path) -> Result<Recipe> {

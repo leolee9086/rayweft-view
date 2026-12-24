@@ -8,16 +8,23 @@ pub(crate) use theme::tool_panel;
 use winit::{event::WindowEvent, window::Window};
 
 use rayweft_view::view_tools::Direction;
+/// 工具窗在一次绘制中只会提交一个导出动作，绘制完立即取走。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolExport {
+    Svg,
+    Linear,
+}
+
 #[derive(Default)]
 pub struct ToolPanel {
     pub direction: Option<Direction>,
     pub fullscreen: bool,
     pub frame_args: Option<(rayweft_view::camera::Orbit, [u32; 2])>,
-    pub export_hdr: bool,
-    pub export_svg: bool,
+    pub(crate) export: Option<ToolExport>,
     pub svg_message: Option<String>,
     pub svg_busy: bool,
     pub hdr_ready: bool,
+    pub hdr_message: Option<String>,
     pub message: Option<String>,
     pub selection: rayweft_view::preview::outline::Style,
     pub visible: bool,
@@ -54,9 +61,10 @@ impl ToolPanel {
                 .add_enabled(self.hdr_ready, egui::Button::new("保存线性 EXR…"))
                 .clicked()
             {
-                self.export_hdr = true;
+                self.export = Some(ToolExport::Linear);
             }
             ui.small("实时光追重建帧，不含界面、显示映射与神经增强。");
+            if let Some(message)=&self.hdr_message {ui.label(message);}
             if let Some(message) = &self.message {
                 ui.label(message);
             }
@@ -66,7 +74,7 @@ impl ToolPanel {
             {
                 ui.separator();
                 if ui.add_enabled(!self.svg_busy, egui::Button::new("导出选区七视图 SVG…")).clicked() {
-                    self.export_svg = true;
+                    self.export = Some(ToolExport::Svg);
                 }
                 ui.small("前后左右、顶底和等轴测，同一比例。仅计算选区内几何遮挡，沿用最小折角。");
                 if let Some(message) = &self.svg_message { ui.label(message); }
@@ -91,6 +99,7 @@ pub struct Panel {
     pub plugins_visible: bool,
     plugin_filter: String,
     plugin_message: String,
+    plugin_pending: bool,
     pub tools: ToolPanel,
     pub photo: crate::photography::Controls,
     pub transform: crate::transform_panel::Editor,
@@ -104,8 +113,42 @@ pub struct Panel {
     pub request_enhancement: Option<bool>,
     pub pick: bool,
 }
+impl crate::App {
+    pub(crate) fn texture_plugins_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) else {
+            return;
+        };
+        let Some((id, on)) = panel.plugins_ui(ui) else {
+            return;
+        };
+        panel.plugin_pending = true;
+        panel.plugin_message = "正在写入插件设置…".into();
+        let catalog = self.importer.textures.clone();
+        let queued = self.app_file_work(
+            crate::files::Lane::Write,
+            move || catalog.set_enabled(id, on),
+            Self::plugins_saved,
+        );
+        if let Err(e) = queued {
+            self.plugins_saved(Err(e));
+        }
+    }
+
+    fn plugins_saved(&mut self, outcome: anyhow::Result<()>) {
+        if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            panel.plugin_pending = false;
+            panel.plugin_message = match outcome {
+                Ok(()) => "下次打开模型生效；当前文档保持不变。".into(),
+                Err(e) => format!("无法保存：{e:#}"),
+            };
+            self.windows.refresh("plugins");
+        }
+    }
+}
+
 impl Panel {
-    pub fn plugins_ui(&mut self, ui: &mut egui::Ui) {
+    fn plugins_ui(&mut self, ui: &mut egui::Ui) -> Option<(&'static str, bool)> {
+        let mut change = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(catalog) = &self.texture_plugins {
                 ui.add(
@@ -127,11 +170,14 @@ impl Panel {
                     ui.separator();
                     let mut on = catalog.enabled(plugin.id);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.checkbox(&mut on, plugin.title).changed() {
-                            self.plugin_message = match catalog.set_enabled(plugin.id, on) {
-                                Ok(()) => "下次打开模型生效；当前文档保持不变。".into(),
-                                Err(e) => format!("无法保存：{e:#}"),
-                            };
+                        if ui
+                            .add_enabled(
+                                !self.plugin_pending,
+                                egui::Checkbox::new(&mut on, plugin.title),
+                            )
+                            .changed()
+                        {
+                            change = Some((plugin.id, on));
                         }
                         ui.small(if !on {
                             "已禁用"
@@ -155,6 +201,7 @@ impl Panel {
                 ui.label("尚无插件目录");
             }
         });
+        change
     }
     pub fn environment_ui(&mut self, ui: &mut egui::Ui, sky: Option<&Lighting>) {
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -252,6 +299,7 @@ impl Panel {
             plugins_visible: false,
             plugin_filter: String::new(),
             plugin_message: String::new(),
+            plugin_pending: false,
             tools: ToolPanel::default(),
             photo: Default::default(),
             transform: Default::default(),
@@ -525,15 +573,16 @@ impl Panel {
 pub(crate) fn ui_context() -> egui::Context {
     let ctx = egui::Context::default();
     theme::configure(&ctx);
-    // 只在本机读取系统字体，安装包不分发商业字体。
-    let root = std::env::var_os("WINDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "C:/Windows".into())
-        .join("Fonts");
-    if let Some(bytes) = ["msyh.ttc", "simhei.ttf", "simsun.ttc"]
-        .iter()
-        .find_map(|name| std::fs::read(root.join(name)).ok())
-    {
+    // 首个界面初始化一次系统字体。其它面板共享字节，不再为每个新窗口读盘。
+    static FONTS: std::sync::OnceLock<Option<FontDefinitions>> = std::sync::OnceLock::new();
+    if let Some(fonts) = FONTS.get_or_init(|| {
+        let root = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "C:/Windows".into())
+            .join("Fonts");
+        let bytes = ["msyh.ttc", "simhei.ttf", "simsun.ttc"]
+            .iter()
+            .find_map(|name| std::fs::read(root.join(name)).ok())?;
         let mut fonts = FontDefinitions::default();
         fonts
             .font_data
@@ -541,7 +590,9 @@ pub(crate) fn ui_context() -> egui::Context {
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             fonts.families.entry(family).or_default().push("zh".into());
         }
-        ctx.set_fonts(fonts);
+        Some(fonts)
+    }) {
+        ctx.set_fonts(fonts.clone());
     }
     ctx
 }

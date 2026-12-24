@@ -50,6 +50,19 @@ fn cube_has_no_diagonals_hidden_back_edges_or_raster_images() {
     }
     assert!(!xml.contains("<image"));
     assert!(Outlines.export_svg(&path, [cube()], 35.).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), xml);
+    std::fs::write(&path, b"old").unwrap();
+    let rayweft_output::Selection::Ready(targets) =
+        Target::select(vec![path.clone()], |conflicts| {
+            assert_eq!(conflicts, [&path]);
+            Ok(rayweft_output::Decision::Replace)
+        })
+        .unwrap()
+    else {
+        panic!("缺少覆盖目标")
+    };
+    let replaced = Outlines.publish_svg(&targets[0], [cube()], 35.).unwrap();
+    assert_eq!(replaced.segments, report.segments);
     assert_eq!(std::fs::read_to_string(path).unwrap(), xml);
 }
 

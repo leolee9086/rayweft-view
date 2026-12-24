@@ -270,12 +270,29 @@ struct InsertIes {
 fn ies(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     let api = ctx.try_service::<rayweft_view::light_rig::PhotometricLights>()?;
-    bus.register(ctx,"ies_add","在当前文档添加独立 IES 灯，path 为绝对路径，position 为世界坐标米；默认向下，bound 表示渲染绑定",SHARED,move|p:InsertIes|{let h=h.clone();let api=api.clone();async move{
-ensure!(p.path.is_absolute(),"请使用绝对路径");let path=p.path.clone();let profile=tokio::task::spawn_blocking(move||api.load(&path)).await??;
-h.ask(move|app|Ok(Output::Json(app.insert_ies(p.document,p.path,profile,p.position.into())?))).await}})
+    let files = ctx.try_service::<crate::files::Files>()?;
+    bus.register(ctx, "ies_add", "在当前文档添加独立 IES 灯，path 为绝对路径，position 为世界坐标米；默认向下，bound 表示渲染绑定", SHARED, move |p: InsertIes| {
+        let h=h.clone();
+        let api=api.clone();
+        let files=files.clone();
+        async move {
+            ensure!(p.path.is_absolute(),"请使用绝对路径");
+            let origin=h.ask(move|app| {
+                ensure!(!app.loading && app.active.as_ref().is_some_and(|m|m.id==p.document),"文档已切换");
+                Ok(app.file_origin())
+            }).await?;
+            let path=p.path.clone();
+            let profile=files.run(crate::files::Lane::Read,move||api.load(&path)).await?;
+            h.ask(move|app| {
+                ensure!(origin.current(app.file_origin(),app.loading),"场景已重新载入");
+                Ok(Output::Json(app.insert_ies(p.document,p.path,profile,p.position.into())?))
+            }).await
+        }
+    })
 }
 fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
+    let files = ctx.try_service::<crate::files::Files>()?;
     bus.register(
         ctx,
         "viewer_export_selection_svg",
@@ -283,12 +300,15 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         SHARED,
         move |args: SelectionSvg| {
             let h = h.clone();
+            let files = files.clone();
             async move {
                 let SelectionSvg { document, path } = args;
                 ensure!(path.is_absolute(), "请使用绝对路径");
                 let snapshot = h.ask(move |app| app.svg_selection(document)).await?;
                 let target = path.clone();
-                let report = tokio::task::spawn_blocking(move || snapshot.write(&target)).await??;
+                let report = files
+                    .run(crate::files::Lane::Write, move || snapshot.write(&target))
+                    .await?;
                 Ok(Output::Json(json!({
                     "document":document, "path":path, "views":7,
                     "triangles":report.triangles, "segments":report.segments
@@ -1089,8 +1109,8 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         Trigger::Press,
         [key(K::KeyS).with(crate::input::CTRL)],
         |a: &mut App, _| {
-            ensure!(a.active.is_some(), "等待模型");
-            a.capture = true;
+            ensure!(a.active.is_some() && !a.loading, "等待模型");
+            a.capture = Some(a.file_origin());
             Ok(())
         },
     )

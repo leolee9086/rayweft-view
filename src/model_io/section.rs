@@ -433,12 +433,12 @@ fn save(
     face: Side,
     edit: Edit,
 ) -> Result<Value> {
-    ensure!(!path.try_exists()?, "目标已存在，请使用新文件名");
+    let target = rayweft_output::Target::new_file(path)?;
     let mut doc = importer.open(input)?;
     let changed = edit.apply(&mut doc, shot.map(NonZeroUsize::get), face.face(number))?;
     let snapshot = doc.export_snapshot(None)?;
     drop(doc);
-    snapshot.save(path)?;
+    snapshot.publish(&target)?;
     let mut result = snapshot.summary();
     result["path"] = json!(path);
     result["changed"] = json!(changed);
@@ -463,23 +463,21 @@ fn export(
             .is_some_and(|s| s.eq_ignore_ascii_case("svg")),
         "请使用 .svg 文件名"
     );
-    ensure!(!path.try_exists()?, "目标已存在，请使用新文件名");
-    let dir = path.parent().context("缺少输出目录")?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).context("无法在目标目录建立截面稿")?;
+    let target = rayweft_output::Target::new_file(path)?;
     let section = importer
         .open(input)?
         .section(shot.map(NonZeroUsize::get), face.face(number))?;
-    let out = BufWriter::new(tmp.as_file_mut());
-    let stats = match hatch {
-        Some(h) => section.write_pattern_svg(out, &h.pattern, h.at_m)?,
-        None if let Some(at) = highlight => section.write_highlight_svg(out, at)?,
-        None => section.write_svg(out)?,
-    };
+    let stats = target.publish(|file| {
+        let out = BufWriter::new(file);
+        match hatch {
+            Some(h) => section.write_pattern_svg(out, &h.pattern, h.at_m),
+            None if let Some(at) = highlight => section.write_highlight_svg(out, at),
+            None => section.write_svg(out),
+        }
+    })?;
     let frame = section.frame;
-    let result = json!({"path":path,"shot":shot,"box":number,"face":face,"section":stats,
-        "frame":{"origin_m":frame.world([0.,0.]).to_array(),"u":frame.u.to_array(),"v":frame.v.to_array(),"outward":frame.outward.to_array()}});
-    tmp.persist_noclobber(path)
-        .map_err(|e| e.error)
-        .context("截面发布失败，请检查目录或换新文件名")?;
-    Ok(result)
+    Ok(
+        json!({"path":path,"shot":shot,"box":number,"face":face,"section":stats,
+        "frame":{"origin_m":frame.world([0.,0.]).to_array(),"u":frame.u.to_array(),"v":frame.v.to_array(),"outward":frame.outward.to_array()}}),
+    )
 }

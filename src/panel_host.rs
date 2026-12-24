@@ -288,11 +288,7 @@ fn specs() -> Vec<Spec> {
                 };
                 let current = photo_view(v.shot.as_ref(), model.camera, v.window.inner_size());
                 p.photo.show(ui, current, &mut model._document.world);
-                if prev != p.photo.paused
-                    || p.photo.start
-                    || p.photo.cancel
-                    || p.photo.recall.is_some()
-                {
+                if prev != p.photo.paused || p.photo.cancel || p.photo.recall.is_some() {
                     v.window.request_redraw();
                 }
             }
@@ -304,12 +300,7 @@ fn specs() -> Vec<Spec> {
             |a, ui| a.browser.show(ui)
         ),
         panel!("shortcuts", "快捷键与鼠标", shortcuts, |a, ui| {
-            if a.input.settings_ui(ui) {
-                a.reset_input();
-                if let Some(v) = &a.view {
-                    v.window.request_redraw();
-                }
-            }
+            a.shortcuts_ui(ui);
         }),
         panel!("tools", "查看工具", tools.visible, |a, ui| {
             if let Some(v) = &mut a.view
@@ -322,8 +313,6 @@ fn specs() -> Vec<Spec> {
                     || selection != p.tools.selection
                     || p.tools.fullscreen
                     || p.tools.direction.is_some()
-                    || p.tools.export_hdr
-                    || p.tools.export_svg
                 {
                     v.window.request_redraw();
                 }
@@ -334,9 +323,7 @@ fn specs() -> Vec<Spec> {
             "导入插件 · glTF 纹理",
             plugins_visible,
             |a, ui| {
-                if let Some(p) = a.view.as_mut().and_then(|v| v.panel.as_mut()) {
-                    p.plugins_ui(ui);
-                }
+                a.texture_plugins_ui(ui);
             }
         ),
         panel!("environment", "环境光照", open, |a, ui| {
@@ -559,6 +546,12 @@ impl App {
             l.frames += 1;
         }
         self.windows.live.insert(key, l);
+        // 工具窗的点击归当前事件。等 egui 完成所有布局并还回窗口后，
+        // 当场冻结选区、机位或线性帧，不借下一次主视口重绘传递命令。
+        #[cfg(windows)]
+        if matches!(result, Ok(true)) && matches!(key, "tools" | "photo") {
+            self.panel_output(key);
+        }
         if key == "browser" {
             self.dispatch_sky();
         }
