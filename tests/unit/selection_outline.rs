@@ -49,6 +49,30 @@ fn nested_selection_deduplicates_and_invalidates_only_the_changed_layer() {
     assert!(o.selected.is_empty());
 }
 
+#[test]
+fn filter_hints_never_expand_mesh_children_or_leak_into_selection() {
+    let mut w = World::new();
+    let a = w
+        .spawn((node(None, 0, Mat4::IDENTITY), sample_geometry()))
+        .id();
+    let b = w
+        .spawn((node(Some(a), 1, Mat4::IDENTITY), sample_geometry()))
+        .id();
+    let mut o = Outline::default();
+    let ids = std::sync::Arc::new(HashSet::from([a]));
+    for _ in 0..2 {
+        o.sync_instances(1, &Trees, &mut w, &ids, &[]);
+        assert_eq!(o.selected, *ids);
+        o.sync_instances(1, &Trees, &mut w, &ids, &[]);
+        assert!(!o.footprint.stale());
+        o.sync(1, &Trees, &mut w, [a].into_iter(), &[]);
+        assert_eq!(o.selected, HashSet::from([a, b]));
+    }
+    o.sync_instances(1, &Trees, &mut w, &ids, &[]);
+    o.sync(1, &Trees, &mut w, std::iter::empty(), &[]);
+    assert!(o.selected.is_empty());
+}
+
 fn sample_geometry() -> Geometry {
     Geometry(
         vec![crate::scene::Primitive {

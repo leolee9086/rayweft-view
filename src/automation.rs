@@ -971,6 +971,7 @@ pub(super) fn execute_transform(
                 match change {
                     SceneChange::Drawing(_) | SceneChange::Renamed(_) => Ok((0, false)),
                     SceneChange::Clip(_) => {
+                        app.windows.refresh("tree");
                         app.windows.refresh("photo");
                         Ok((1, false))
                     }
@@ -1045,6 +1046,9 @@ pub(super) fn execute_transform(
         .get_resource::<rayweft_view::camera::Views>()
         .is_some_and(|v| &old_clips != v.current_clips());
     let updated = updated + usize::from(camera_changed || clips_changed);
+    if clips_changed {
+        app.windows.refresh("tree");
+    }
     if clips_changed || camera_changed || app.trees.revision(w) != old_revision {
         app.windows.refresh("photo");
     }

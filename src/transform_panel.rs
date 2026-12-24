@@ -6,7 +6,9 @@ pub(crate) mod lamp_markers;
 mod lights;
 mod modifiers;
 mod scrub;
+mod selection;
 use crate::input::{Binding, Gesture, Scope, Trigger, key, mouse};
+pub(crate) use selection::Marks;
 pub(crate) const HANDLE: Scope = Scope::region("transform.handle", "变换手柄");
 pub(crate) const GRAB: Scope = Scope::region("transform.grab", "手柄拖动中");
 pub(crate) const NUMERIC: Scope = Scope::region("properties.drag", "属性数值拖动");
@@ -168,11 +170,10 @@ impl Editor {
     pub fn forget(&mut self, id: bevy_ecs::entity::Entity) {
         let handle = id.to_bits().to_string();
         if self.marked.remove(&handle) {
-            self.gizmo.invalidate_frame();
+            self.marks_changed();
             if self.marked_camera.is_some_and(|(camera, _)| camera == id) {
                 self.marked_camera = None;
             }
-            self.invalidate_center();
             if self.marked.is_empty() {
                 self.fix_pivot();
             }
@@ -392,6 +393,9 @@ impl Editor {
             )
             .on_hover_text("增减选项、松开手柄或撤销后自动居中。拖动期间始终使用按下时的中心。");
         let changed = old_len != self.marked.len();
+        if changed {
+            self.marks_changed();
+        }
         if self.marked.is_empty() {
             self.fix_pivot();
         } else if take_center || (follow && (changed || toggle.changed())) {
@@ -482,7 +486,8 @@ impl Editor {
                         if !self.marked.is_empty() && !self.marked.contains(&row.entity) {
                             ui.small("手柄只操作当前框，多选保留给过滤。将框加入多选可一起变换。");
                         }
-                        clip.show(ui, &row.entity, &self.marked, &mut self.pending);
+                        details_changed |=
+                            clip.show(ui, &row.entity, &self.marked, &mut self.pending);
                     }
                     if let Some(lamp) = &mut self.lamp
                         && row.kind == "light"

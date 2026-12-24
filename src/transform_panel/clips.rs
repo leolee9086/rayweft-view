@@ -1,4 +1,5 @@
 //! 属性面板持有当前框的边界草稿；应用后仍由文档事务提供下一份快照。
+mod targets;
 use super::{Action, Marked};
 use bevy_ecs::{
     entity::Entity,
@@ -17,6 +18,7 @@ pub(super) struct Controls {
     world: WorldId,
     id: Entity,
     saved: Clip,
+    lists: targets::Lists,
     // 关闭一个面时保留输入值，便于在应用前反复切换。
     enabled: [[bool; 3]; 2],
     values: [[f32; 3]; 2],
@@ -48,6 +50,9 @@ impl Controls {
             {
                 return false;
             }
+            if !std::sync::Arc::ptr_eq(&s.saved.filter, &config.filter) {
+                s.lists.sync(&config.filter);
+            }
             s.saved = config.clone();
             if shape_changed {
                 s.reset();
@@ -58,10 +63,12 @@ impl Controls {
             world: w.id(),
             id,
             saved: config.clone(),
+            lists: targets::Lists::default(),
             enabled: [[false; 3]; 2],
             values: [[0.; 3]; 2],
         };
         s.reset();
+        s.lists.sync(&config.filter);
         *slot = Some(s);
         true
     }
@@ -124,57 +131,15 @@ impl Controls {
         }
     }
 
-    fn targets(&self, ui: &mut egui::Ui, marked: &Marked, pending: &mut Option<Action>) {
-        let filter = &self.saved.filter;
-        let count = filter
-            .include
-            .as_ref()
-            .map_or_else(|| "全部".to_owned(), |v| v.len().to_string());
-        ui.label(format!(
-            "包含 {count} · 排除 {} · 多选 {}",
-            filter.exclude.len(),
-            marked.len()
-        ));
-        ui.horizontal_wrapped(|ui| {
-            // 点击时才冻结名单，之后切换行或清空多选不影响框。
-            let set = |filter| {
-                self.change(Edit {
-                    filter: Some(filter),
-                    ..Default::default()
-                })
-            };
-            if ui
-                .add_enabled(!marked.is_empty(), egui::Button::new("包含多选"))
-                .clicked()
-            {
-                let mut t = Targets::snapshot(filter);
-                t.include = Some(marked.iter().cloned().collect());
-                *pending = Some(set(t));
-            }
-            if ui
-                .add_enabled(!marked.is_empty(), egui::Button::new("排除多选"))
-                .clicked()
-            {
-                let mut t = Targets::snapshot(filter);
-                t.exclude = marked.iter().cloned().collect();
-                *pending = Some(set(t));
-            }
-            if ui.button("恢复全部").clicked() {
-                *pending = Some(set(Targets::default()));
-            }
-        });
-        ui.weak("在世界多选中加入网格，点击替换对应名单。排除优先。");
-    }
-
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
         handle: &str,
         marked: &Marked,
         pending: &mut Option<Action>,
-    ) {
+    ) -> bool {
         if handle.parse::<u64>().ok() != Some(self.id.to_bits()) {
-            return;
+            return false;
         }
         ui.push_id(self.id, |ui| {
             let mut enabled = self.saved.enabled;
@@ -185,8 +150,10 @@ impl Controls {
                 }));
             }
             self.bounds(ui, pending);
-            self.targets(ui, marked, pending);
+            let changed = self.targets(ui, marked, pending);
             ui.separator();
-        });
+            changed
+        })
+        .inner
     }
 }

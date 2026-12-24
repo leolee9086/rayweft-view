@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "transform_panel/clip_lists.rs"]
+mod clip_lists;
+
 // 从实际绘制的文本定位操作点。没有渲染出按钮时测试应失败，不能从编辑器内取测试矩形。
 pub(super) fn label_center(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
     label_position(frame, |text| text == label).unwrap_or_else(|| panic!("未找到可见控件：{label}"))
@@ -405,12 +408,13 @@ fn clip_controls_render_and_freeze_multi_selection_on_submit() -> anyhow::Result
     let mut editor = Editor::default();
     editor.focus_entity(Some(row));
     assert!(editor.sync_modifiers(&Modifiers::default(), &w, Some(clip_id)));
-    editor.marked.insert(left.to_bits().to_string());
+    editor.change_marks(&w, Marks::Toggle(left))?;
+    editor.prepare_targets(&rayweft_view::hierarchy::Trees, &mut w);
     let frame = frames();
     let shown = frame(&mut editor, vec![]);
     assert!(label_position(&shown, |text| text.contains("局部边界（米）")).is_some());
     assert!(label_position(&shown, |text| text == "启用裁剪").is_some());
-    assert!(label_position(&shown, |text| text == "包含多选").is_some());
+    assert!(label_position(&shown, |text| text == "替换包含").is_some());
 
     let click = |editor: &mut Editor, label: &str| {
         let shown = frame(editor, vec![]);
@@ -443,7 +447,7 @@ fn clip_controls_render_and_freeze_multi_selection_on_submit() -> anyhow::Result
     };
 
     // 提交时复制当前名单；提交前清空世界多选也不能改变已经排队的操作。
-    click(&mut editor, "包含多选");
+    click(&mut editor, "替换包含");
     editor.marked.clear();
     commit(&mut editor, &mut w)?;
     let selected = rayweft_view::transforms::clips::clip(&w, clip_id).unwrap();

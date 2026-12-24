@@ -153,6 +153,37 @@ fn toolbar_creates_a_fitted_clip_operation() -> anyhow::Result<()> {
 }
 
 #[test]
+fn range_tracks_visible_entities_and_never_adds_the_focused_box() -> anyhow::Result<()> {
+    use rayweft_view::transforms::Transforms;
+    let mut w = World::new();
+    let group = Transforms.group(&mut w, None, "左侧")?;
+    let hidden = Transforms.group(&mut w, Some(group), "折叠后隐藏")?;
+    let current = Transforms.group(&mut w, None, "当前项")?;
+    let end = Transforms.group(&mut w, None, "右侧")?;
+    let tree = Trees.get(&mut w);
+    let mut o = Outline {
+        selected: Some(current),
+        ..Default::default()
+    };
+    o.rebuild(tree);
+    assert!(
+        matches!(o.mark_rows(o.positions[&hidden], false, true), Marks::Toggle(id) if id == hidden)
+    );
+    o.collapsed.insert(group);
+    o.rebuild(tree);
+    assert!(matches!(o.mark_rows(o.positions[&end], true, true), Marks::Toggle(id) if id == end));
+    assert!(
+        matches!(o.mark_rows(o.positions[&group], true, true), Marks::Extend(ids) if ids == [group, end])
+    );
+    o.filter = "侧".into();
+    o.rebuild(tree);
+    assert!(
+        matches!(o.mark_rows(o.positions[&group], true, false), Marks::Extend(ids) if ids == [group, end])
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "十万节点定位计时"]
 fn large_selection() {
     let mut w = World::new();

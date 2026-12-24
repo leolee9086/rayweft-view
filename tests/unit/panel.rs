@@ -404,11 +404,18 @@ fn active_camera_marker_tracks_binding_not_name_or_selection() -> Result<()> {
     let (mut w, mut tree) = scene()?;
     let camera = active_camera(&w);
     assert_ne!(camera, tree.selected);
-    let forest = Trees.get(&mut w);
+    let lamp = Trees
+        .get(&mut w)
+        .nodes
+        .values()
+        .find(|n| n.name.as_ref().starts_with("草坪灯"))
+        .unwrap()
+        .id;
+    let editor = crate::transform_panel::Editor::default();
     let mut draw = |events, camera| {
         let mut clicked = None;
         let out = frame(&ctx, [410., 660., 1.], events, |ui| {
-            clicked = tree.show(ui, forest, camera)
+            clicked = tree.show(ui, &mut w, camera, Some(&editor))
         });
         (out, clicked)
     };
@@ -426,12 +433,6 @@ fn active_camera_marker_tracks_binding_not_name_or_selection() -> Result<()> {
     assert_eq!(hit, camera);
     let (_, hit) = draw(click(tag.center()), camera);
     assert_eq!(hit, camera);
-    let lamp = forest
-        .nodes
-        .values()
-        .find(|n| n.name.as_ref().starts_with("草坪灯"))
-        .unwrap()
-        .id;
     let (switched, _) = draw(vec![], Some(lamp));
     assert!((label(&switched, "当前相机").center().y - tag.center().y - 37.).abs() < 2.);
     let (out, _) = draw(vec![], None);
@@ -449,7 +450,6 @@ fn active_camera_marker_tracks_binding_not_name_or_selection() -> Result<()> {
 fn panel_pixels() -> Result<()> {
     use rayweft_view::{
         device::{self, Workload},
-        hierarchy::Trees,
         transforms::active_camera,
     };
     let gpu = device::open(Workload::Raster, None, |_| {})?;
@@ -513,7 +513,7 @@ fn panel_pixels() -> Result<()> {
     let (mut panel, client) = material();
     let (mut world, mut tree) = scene()?;
     let cam = active_camera(&world);
-    let forest = Trees.get(&mut world);
+    let editor = crate::transform_panel::Editor::default();
     for (mode, size) in [
         ("default", [410., 660., 1.]),
         ("narrow", [320., 540., 1.25]),
@@ -523,7 +523,7 @@ fn panel_pixels() -> Result<()> {
             panel.show(ui, &client, true)
         })?;
         render(&format!("tree-{mode}"), size, &mut |ui| {
-            tree.show(ui, forest, cam);
+            tree.show(ui, &mut world, cam, Some(&editor));
         })?;
     }
     Ok(())

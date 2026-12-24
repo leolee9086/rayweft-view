@@ -11,8 +11,8 @@ use wgpu as w;
 
 use crate::scene::{Geometry, Node, bounds::Bounds};
 use bevy_ecs::prelude::Mut;
-pub use rayweft_outline::Style;
 use rayweft_outline::{Box3, Footprint, Layer};
+pub use rayweft_outline::{Ink, Style};
 pub fn descendants(tree: &Forest, roots: &[Entity]) -> HashSet<Entity> {
     let mut todo = roots.to_vec();
     let mut visited = HashSet::new();
@@ -33,6 +33,7 @@ pub fn descendants(tree: &Forest, roots: &[Entity]) -> HashSet<Entity> {
 #[derive(Default)]
 pub struct Outline {
     roots: Vec<Entity>,
+    instances: Option<std::sync::Arc<HashSet<Entity>>>,
     revision: Option<(u64, u64)>,
     selected: HashSet<Entity>,
     footprint: Footprint,
@@ -55,6 +56,7 @@ impl Outline {
     /// 新批次即便只包含遮挡者也会改变可见性。文档实体编号可在另一文档重用。
     pub fn reset(&mut self) {
         self.revision = None;
+        self.instances = None;
         self.layer.release();
         self.selected.clear();
         self.footprint.invalidate();
@@ -109,7 +111,7 @@ impl Outline {
         let stamp = (document, trees.revision(world));
         // 不在每次光追累积时复制选区、展开层级或扫描批次。
         let mut n = 0;
-        let mut change = self.revision != Some(stamp);
+        let mut change = self.instances.take().is_some() || self.revision != Some(stamp);
         for id in roots {
             if self.roots.get(n) != Some(&id) {
                 self.roots.truncate(n);
@@ -129,6 +131,39 @@ impl Outline {
         } else {
             descendants(trees.get(world), &self.roots)
         };
+        self.rebuild(world, meshes);
+    }
+    /// 裁剪过滤已经是提交时展开过的实例名单。网格本身也能有孩子，不能再递归一次。
+    /// 同一份不可变快照在静止累积和仅换提示色时复用已有批次。
+    pub fn sync_instances(
+        &mut self,
+        document: u64,
+        trees: &Trees,
+        world: &mut World,
+        ids: &std::sync::Arc<HashSet<Entity>>,
+        meshes: &[Mesh],
+    ) {
+        let stamp = (document, trees.revision(world));
+        if self.revision == Some(stamp)
+            && self
+                .instances
+                .as_ref()
+                .is_some_and(|old| std::sync::Arc::ptr_eq(old, ids))
+        {
+            self.refresh(world);
+            return;
+        }
+        self.roots.clear();
+        self.instances = Some(ids.clone());
+        if self.revision == Some(stamp) && self.selected == **ids {
+            self.refresh(world);
+            return;
+        }
+        self.revision = Some(stamp);
+        self.selected.clone_from(ids);
+        self.rebuild(world, meshes);
+    }
+    fn rebuild(&mut self, world: &mut World, meshes: &[Mesh]) {
         self.footprint.invalidate();
         self.refresh(world);
         if self.selected.is_empty() {

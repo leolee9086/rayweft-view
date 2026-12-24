@@ -96,6 +96,7 @@ pub struct Viewport {
     config: w::SurfaceConfiguration,
     preview: Preview,
     outline: outline::Outline,
+    ink: outline::Ink,
     depth: w::TextureView,
     meshes: Vec<Mesh>,
 }
@@ -202,6 +203,7 @@ impl Viewport {
             config,
             preview,
             outline: outline::Outline::new(layer),
+            ink: outline::Ink::Selection,
             depth,
             meshes: vec![],
         })
@@ -710,20 +712,37 @@ impl Viewport {
         trees: &rayweft_view::hierarchy::Trees,
         world: &mut bevy_ecs::world::World,
     ) {
-        let Some(panel) = &self.panel else {
+        let Some(panel) = &mut self.panel else {
             return;
         };
         if !panel.tools.selection.enabled() || self.shot.is_some() {
             self.outline.release();
             return;
         }
-        let roots = panel.transform.outline_roots(trees.selected(world));
-        self.outline
-            .sync(document, trees, world, roots, &self.meshes);
+        let active = trees.selected(world);
+        let editor = &mut panel.transform;
+        editor.prepare_targets(trees, world);
+        if let Some((ink, ids)) = editor.clip_hint(world, active) {
+            self.ink = ink;
+            self.outline
+                .sync_instances(document, trees, world, ids, &self.meshes);
+        } else {
+            self.ink = outline::Ink::Selection;
+            self.outline.sync(
+                document,
+                trees,
+                world,
+                editor.outline_roots(active),
+                &self.meshes,
+            );
+        }
     }
     // 只在呈现目标合成，面板与手柄还会覆盖在笔触上。摄影输出可能使用另外的相机。
     fn selection_scene(&self) -> Option<outline::Style> {
-        let style = self.panel.as_ref()?.tools.selection;
+        let style = outline::Style {
+            ink: self.ink,
+            ..self.panel.as_ref()?.tools.selection
+        };
         if self.shot.is_some() || self.session.held() || !self.outline.active(style) {
             return None;
         }

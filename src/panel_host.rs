@@ -184,9 +184,21 @@ fn specs() -> Vec<Spec> {
                 };
                 let document = m.id;
                 let camera = rayweft_view::transforms::active_camera(&m._document.world);
-                let tree = a.trees.get(&mut m._document.world);
-                let click = a.outliner.model.show(ui, tree, camera);
-                let status = if let Some(id) = click {
+                let w = &mut m._document.world;
+                let panel = a.view.as_mut().and_then(|v| v.panel.as_mut());
+                let click =
+                    a.outliner
+                        .model
+                        .show(ui, w, camera, panel.as_deref().map(|p| &p.transform));
+                let status = if let Some(marks) = a.outliner.model.marks.take() {
+                    let Some(p) = panel else { return };
+                    let status = p.transform.change_marks(w, marks);
+                    if status.is_ok() {
+                        p.transform.prepare_targets(&a.trees, w);
+                        a.windows.refresh("properties");
+                    }
+                    status
+                } else if let Some(id) = click {
                     a.select_node(id).map(drop)
                 } else if let Some(action) = a.outliner.model.action.take() {
                     let operation = matches!(&action, crate::transform_panel::Action::Operation(_));
@@ -237,14 +249,24 @@ fn specs() -> Vec<Spec> {
             show: |a, ui| {
                 if let Some(v) = &mut a.view
                     && let Some(p) = &mut v.panel
-                    && p.transform.show(ui, |marked| {
+                {
+                    if let Some(m) = a.active.as_mut() {
+                        p.transform
+                            .prepare_targets(&a.trees, &mut m._document.world);
+                    }
+                    let before = p.transform.checked_count();
+                    let repaint = p.transform.show(ui, |marked| {
                         ensure!(!a.loading, "等待场景就绪");
                         let model = a.active.as_ref().context("等待文档")?;
                         a.transforms
                             .selection_center_handles(&model._document.world, marked)
-                    })
-                {
-                    v.window.request_redraw();
+                    });
+                    if before != p.transform.checked_count() {
+                        a.windows.refresh("tree");
+                    }
+                    if repaint {
+                        v.window.request_redraw();
+                    }
                 }
             },
         },

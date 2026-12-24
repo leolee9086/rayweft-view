@@ -33,8 +33,30 @@ impl Outlines {
     }
 }
 
+/// 仅在视口最终合成时换墨色，编辑提示不影响工程或所选项导图。
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    #[default]
+    Selection,
+    Candidate,
+    Include,
+    Exclude,
+}
+
+impl Ink {
+    fn linear_rgb(self) -> [f32; 3] {
+        match self {
+            Self::Selection => [0.; 3],
+            Self::Candidate => [0.035, 0.65, 1.],
+            Self::Include => [0.08, 0.95, 0.34],
+            Self::Exclude => [1., 0.09, 0.54],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
+    pub ink: Ink,
     /// 线宽为完整的物理像素宽度，与相机及工作画幅无关。
     pub contour: f32,
     pub crease: f32,
@@ -45,6 +67,7 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
+            ink: Ink::Selection,
             contour: 2.1,
             crease: 1.25,
             contour_opacity: 1.,

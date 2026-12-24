@@ -1,6 +1,8 @@
-use crate::transform_panel::Action;
+use crate::transform_panel::{Action, Editor, Marks};
 use bevy_ecs::entity::Entity;
+use bevy_ecs::world::World;
 use rayweft_view::hierarchy::Forest;
+use rayweft_view::{clipping::Filter, transforms::clips::clip};
 use std::collections::HashSet;
 #[derive(Default)]
 pub struct Outliner {
@@ -12,6 +14,8 @@ pub struct Outliner {
 pub struct Outline {
     pub selected: Option<Entity>,
     collapsed: HashSet<Entity>,
+    anchor: Option<Entity>,
+    pub marks: Option<Marks>,
     positions: std::collections::HashMap<Entity, usize>,
     visible: Vec<(Entity, usize)>,
     dirty: bool,
@@ -57,6 +61,43 @@ impl TreeEdit {
 fn handle(id: Entity) -> String {
     id.to_bits().to_string()
 }
+// 机位挑选的是框，下面显示的是框的模型名单。未点名模型时仍须区分两种相反的范围。
+fn badge(w: &World, id: Entity, filter: Option<&Filter>) -> Option<(&'static str, egui::Color32)> {
+    use egui::Color32;
+    if let Some(c) = clip(w, id) {
+        let f = &c.filter;
+        let unbound = f.exclude.is_empty() && f.include.as_ref().is_none_or(HashSet::is_empty);
+        let in_view = w
+            .get_resource::<rayweft_view::camera::Views>()
+            .is_none_or(|views| views.current_clips().includes(id));
+        let label = match (unbound, c.enabled, in_view) {
+            (true, false, _) => "未绑定·停用",
+            (true, _, false) => "未绑定·机位未用",
+            (true, _, _) if f.include.is_none() => "未绑定·全裁",
+            (true, _, _) => "未绑定·不裁",
+            (false, false, _) => "已停用",
+            (false, _, false) => "机位未用",
+            _ => "裁剪框",
+        };
+        return Some((
+            label,
+            if unbound {
+                Color32::LIGHT_RED
+            } else {
+                Color32::LIGHT_BLUE
+            },
+        ));
+    }
+    let f = filter?;
+    if f.exclude.contains(&id) {
+        Some(("排除", Color32::from_rgb(255, 124, 201)))
+    } else if f.include.as_ref().is_some_and(|s| s.contains(&id)) {
+        Some(("包含", Color32::from_rgb(82, 226, 154)))
+    } else {
+        None
+    }
+}
+
 // 先给右侧状态留位置，再省略过长的名称。折叠按钮与名称的点击区域分离，
 // 徽标留在行内，选中灯具时也能看清实际驱动视口的相机。
 fn node_row(
@@ -65,9 +106,16 @@ fn node_row(
     current: bool,
     selected: bool,
     height: f32,
+    badge: Option<(&str, egui::Color32)>,
+    checkbox: bool,
 ) -> egui::Response {
+    let space = if checkbox {
+        ui.spacing().interact_size.x.max(ui.spacing().icon_width) + ui.spacing().item_spacing.x
+    } else {
+        0.
+    };
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
+        egui::vec2((ui.available_width() - space).max(1.), height),
         egui::Sense::click(),
     );
     let v = ui.visuals();
@@ -94,6 +142,15 @@ fn node_row(
             v.extreme_bg_color,
         );
         name.max.x = badge.left() - 8.;
+    } else if let Some((label, color)) = badge {
+        let tag = ui.painter().text(
+            name.right_center(),
+            egui::Align2::RIGHT_CENTER,
+            label,
+            egui::TextStyle::Small.resolve(ui.style()),
+            color,
+        );
+        name.max.x = tag.left() - 8.;
     } else if node.mesh || !node.children.is_empty() {
         let hint = if node.mesh {
             "网格".to_owned()
@@ -114,6 +171,12 @@ fn node_row(
         );
         name.max.x = tag.left() - 8.;
     }
+    let mut text = egui::RichText::new(node.name.as_ref());
+    if let Some((_, color)) = badge
+        && color == egui::Color32::LIGHT_RED
+    {
+        text = text.color(color);
+    }
     let title = ui
         .new_child(
             egui::UiBuilder::new()
@@ -121,7 +184,7 @@ fn node_row(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         )
         .add(
-            egui::Label::new(node.name.as_ref())
+            egui::Label::new(text)
                 .selectable(false)
                 .truncate()
                 .show_tooltip_when_elided(false),
@@ -329,15 +392,43 @@ impl Outline {
                 self.dirty |= self.collapsed.remove(&p.id);
             }
         }
+        if self.selected != Some(id) {
+            self.anchor = None;
+        }
         self.selected = Some(id);
         self.scroll = true;
+    }
+    fn mark_rows(&mut self, i: usize, extend: bool, filtering: bool) -> Marks {
+        let id = self.visible[i].0;
+        // 锚点保存实体而非行号，折叠或搜索隐藏锚点后从当前行重新开始。
+        if extend && let Some(&a) = self.anchor.as_ref().and_then(|e| self.positions.get(e)) {
+            let ids = self.visible[a.min(i)..=a.max(i)]
+                .iter()
+                .map(|r| r.0)
+                .filter(|&e| !filtering || Some(e) != self.selected)
+                .collect();
+            return Marks::Extend(ids);
+        }
+        self.anchor = Some(id);
+        Marks::Toggle(id)
     }
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        t: &Forest,
+        w: &mut World,
         camera: Option<Entity>,
+        editor: Option<&Editor>,
     ) -> Option<Entity> {
+        rayweft_view::hierarchy::Trees.get(w);
+        let w: &World = w;
+        let t = w.resource::<Forest>();
+        let filter = self
+            .selected
+            .and_then(|id| clip(w, id))
+            .map(|c| c.filter.as_ref());
+        if editor.is_none_or(|editor| editor.checked_count() == 0) {
+            self.anchor = None;
+        }
         let mut clicked = None;
         ui.horizontal_wrapped(|ui| {
             ui.heading("场景");
@@ -378,6 +469,21 @@ impl Outline {
                 self.dirty = true;
             }
         });
+        if let Some(editor) = editor {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("勾选 {}", editor.checked_count()));
+                if ui
+                    .add_enabled(editor.checked_count() > 0, egui::Button::new("清空勾选"))
+                    .clicked()
+                {
+                    self.marks = Some(Marks::Clear);
+                    self.anchor = None;
+                }
+                ui.weak("Ctrl 切换 · Shift 连选").on_hover_text(
+                    "勾选或按 Ctrl 点名称，不切换属性。Shift 从上个勾选行起追加当前列表中的区间。",
+                );
+            });
+        }
         ui.separator();
         if self.dirty {
             self.rebuild(t);
@@ -433,9 +539,31 @@ impl Outline {
                             self.dirty = true;
                             ui.ctx().request_repaint();
                         }
-                        if node_row(ui, n, Some(id) == camera, self.selected == Some(id), row)
-                            .clicked()
+                        let response = node_row(
+                            ui,
+                            n,
+                            Some(id) == camera,
+                            self.selected == Some(id),
+                            row,
+                            badge(w, id, filter),
+                            editor.is_some(),
+                        );
+                        let toggle = if let Some(editor) = editor {
+                            let mut checked = editor.checked(id);
+                            ui.checkbox(&mut checked, "")
+                                .on_hover_text(format!("勾选「{}」，保留当前属性和手柄", n.name))
+                                .changed()
+                        } else {
+                            false
+                        };
+                        let keys = ui.input(|input| input.modifiers);
+                        if toggle
+                            || (response.clicked()
+                                && editor.is_some()
+                                && (keys.command || keys.ctrl || keys.shift))
                         {
+                            self.marks = Some(self.mark_rows(i, keys.shift, filter.is_some()));
+                        } else if response.clicked() {
                             clicked = Some(id);
                         }
                     });

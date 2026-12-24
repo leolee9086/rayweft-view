@@ -18,6 +18,8 @@ pub(super) struct Renderer {
     blend: w::RenderPipeline,
     camera: w::Buffer,
     params: w::Buffer,
+    tint: w::Buffer,
+    ink: Option<super::Ink>,
     geometry: w::BindGroup,
     images: Option<Images>,
 }
@@ -182,6 +184,8 @@ impl Renderer {
         });
         Self {
             format,
+            tint: uniform(16),
+            ink: None,
             planes,
             blockers,
             resolve,
@@ -270,7 +274,16 @@ impl Renderer {
                 params(2),
             ],
         );
-        let blend = bind(&self.blend.get_bind_group_layout(0), &[view(0, &mask)]);
+        let blend = bind(
+            &self.blend.get_bind_group_layout(0),
+            &[
+                view(0, &mask),
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: self.tint.as_entire_binding(),
+                },
+            ],
+        );
         Images {
             size,
             tile,
@@ -295,6 +308,21 @@ impl Renderer {
         color: &w::TextureView,
         mut dirty: Dirty,
     ) {
+        // 同一批模型从勾选切到名单时，只改静帧合成，不重新录制深度和笔触。
+        let ink = scene.style.ink;
+        if self.ink != Some(ink) {
+            let [r, g, b] = ink.linear_rgb();
+            scene.queue.write_buffer(
+                &self.tint,
+                0,
+                bytemuck::cast_slice(&[r, g, b, f32::from(ink != super::Ink::Selection)]),
+            );
+            self.ink = Some(ink);
+        }
+        let style = super::Style {
+            ink: super::Ink::Selection,
+            ..scene.style
+        };
         let parts = &selection.parts;
         let blockers = selection.blockers;
         let size = scene.size;
@@ -302,8 +330,7 @@ impl Renderer {
             .images
             .as_ref()
             .filter(|im| im.size == size && blockers == im.rest.is_some());
-        let resolve =
-            dirty.front || dirty.rest || old.is_none_or(|im| im.style != Some(scene.style));
+        let resolve = dirty.front || dirty.rest || old.is_none_or(|im| im.style != Some(style));
         if resolve {
             let super::Camera { view, projection } = scene.camera;
             let vp = projection * view;
@@ -323,11 +350,10 @@ impl Renderer {
             let im = self.images.as_mut().unwrap();
             im.tile = tile;
             im.region = region;
-            im.style = Some(scene.style);
+            im.style = Some(style);
             scene
                 .queue
                 .write_buffer(&self.camera, 0, bytemuck::cast_slice(&vp.to_cols_array()));
-            let style = scene.style;
             let scale = im.scale as f32;
             let focal = 0.5 * size[1] as f32 * scale * projection.y_axis.y;
             let params = [

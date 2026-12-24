@@ -93,6 +93,7 @@ fn outline_clip_pixels() -> anyhow::Result<()> {
         only(object),
     )?;
     let section = Visibility::new(vec![remove(wall)?, half]);
+    let ink = std::cell::Cell::new(Ink::Selection);
     let mut draw = |vis: Option<&Visibility>, show: bool| -> anyhow::Result<_> {
         let mut changes = Vec::new();
         meshes[0].sync_visibility(d, q, &preview, vis, |id| {
@@ -112,7 +113,10 @@ fn outline_clip_pixels() -> anyhow::Result<()> {
                     format,
                     size,
                     camera,
-                    style: Style::default(),
+                    style: Style {
+                        ink: ink.get(),
+                        ..Default::default()
+                    },
                 },
                 &mut encoder,
                 &color,
@@ -141,6 +145,22 @@ fn outline_clip_pixels() -> anyhow::Result<()> {
     assert!(diff(&plain, &base) > 1000);
     let lines = diff(&shown, &plain);
     assert!(lines > 100);
+    // 只换色不应再次跑遮挡、线型求解，也不能仅凭像素有变化就判颜色正确。
+    for (tone, channel) in [(Ink::Candidate, 2), (Ink::Include, 1), (Ink::Exclude, 0)] {
+        ink.set(tone);
+        let (hint, counts, _, _) = draw(Some(&open), true)?;
+        assert_eq!(counts, [1, 2, 2]);
+        let primary = hint
+            .pixels()
+            .filter(|p| {
+                (0..3).all(|i| i == channel || i16::from(p[channel]) - i16::from(p[i]) > 10)
+            })
+            .count();
+        assert!(primary > 100 && diff(&shown, &hint) > 100);
+        eprintln!("{tone:?}: colored={primary} cached={counts:?}");
+    }
+    ink.set(Ink::Selection);
+    assert_eq!(diff(&shown, &draw(Some(&open), true)?.0), 0);
     for _ in 0..4 {
         let (again, counts, changes, _) = draw(Some(&open), true)?;
         assert_eq!(diff(&again, &shown), 0);
@@ -163,6 +183,7 @@ fn outline_clip_pixels() -> anyhow::Result<()> {
     let (again, counts, _, _) = draw(Some(&open), true)?;
     assert_eq!(counts, [4, 2, 5]);
     assert_eq!(diff(&again, &shown), 0);
+    ink.set(Ink::Exclude);
     let (restored, counts, _, _) = draw(None, true)?;
     assert_eq!(counts, [4, 3, 6]);
     assert_eq!(diff(&restored, &base), 0);
