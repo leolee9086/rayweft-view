@@ -11,9 +11,15 @@ pub struct ToolWindow {
 }
 impl ToolWindow {
     pub fn new(el: &ActiveEventLoop, v: &Viewport, title: &str) -> Result<Self> {
+        use winit::raw_window_handle::HasWindowHandle;
+        // 在事件线程向本视口借用句柄。本次创建后不缓存它，重开时重新取。
+        let owner = v
+            .window
+            .window_handle()
+            .context("无法取得工具窗所属的视口")?;
         let window = Arc::new(
             el.create_window(
-                crate::window_group::tool_attributes(title)
+                crate::window_group::tool_attributes(title, owner.as_raw())?
                     .with_min_inner_size(winit::dpi::LogicalSize::new(320., 360.))
                     .with_inner_size(winit::dpi::LogicalSize::new(410., 660.)),
             )?,

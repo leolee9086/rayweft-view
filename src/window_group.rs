@@ -41,10 +41,26 @@ pub fn attributes(title: &str) -> WindowAttributes {
     attrs
 }
 
-/// 只是展开辅助窗口时保持视口焦点，否则同一命令刚开启的吸管、
-/// 正在拖动的手柄都会收到失焦取消。用户主动点入工具窗仍然正常切换焦点。
-pub fn tool_attributes(title: &str) -> WindowAttributes {
-    attributes(title).with_active(false)
+/// Windows 的所属窗口只排在自己的视口前，能移到视口外，最小化时随主窗隐藏。
+/// 不用全局置顶，也不用子窗口；前者会遮住其他程序，后者会被视口边缘裁切。
+/// 创建时不主动拿焦点，避免中断吸管或手柄。点击面板仍可正常操作。
+pub fn tool_attributes(
+    title: &str,
+    owner: winit::raw_window_handle::RawWindowHandle,
+) -> anyhow::Result<WindowAttributes> {
+    let attrs = attributes(title).with_active(false);
+    #[cfg(windows)]
+    let attrs = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        use winit::raw_window_handle::RawWindowHandle;
+        let RawWindowHandle::Win32(viewport) = owner else {
+            anyhow::bail!("工具窗的所属视口不是 Win32 窗口");
+        };
+        attrs.with_owner_window(viewport.hwnd.get())
+    };
+    #[cfg(not(windows))]
+    let _ = owner;
+    Ok(attrs)
 }
 
 #[cfg(test)]
