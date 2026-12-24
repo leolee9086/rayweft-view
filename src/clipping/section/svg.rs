@@ -1,5 +1,10 @@
 //! 图纸按切面正交坐标计米，移至局部原点后翻转竖轴。路径始终来自同一份 Section。
-use super::{Pattern, Point, Region, RegionId, Section, plot::Plot};
+use super::{
+    Pattern, Point, Region, RegionId, Section,
+    pattern::{Content, Family},
+    plot::Plot,
+    tile::Tile,
+};
 use anyhow::{Result, ensure};
 use glam::DVec2;
 use std::io::Write;
@@ -30,6 +35,9 @@ fn is_zero(n: &usize) -> bool {
 pub struct HatchReport {
     pub name: String,
     pub unit_m: f64,
+    /// 图片按整幅宽度计米，高度由校正方向后的像素比例给出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_px: Option<[u32; 2]>,
     pub regions: usize,
     pub strokes: usize,
     pub dots: usize,
@@ -55,6 +63,7 @@ struct Hatch<'a> {
 struct Ink {
     plot: Plot,
     count: usize,
+    temporary_tile: Option<usize>,
 }
 
 impl Sheet {
@@ -100,15 +109,54 @@ impl Sheet {
 }
 
 impl Ink {
+    /// 框面原点映到图纸的坐标，加上实例锚点的位移。SVG 纵轴向下，
+    /// 只翻转相位，不倒置图片。用原生平铺，整面临时填充也只内嵌一次。
+    fn picture(
+        &mut self,
+        out: &mut impl Write,
+        sheet: &Sheet,
+        tile: &Tile,
+        temporary: bool,
+    ) -> Result<usize> {
+        self.count += 1;
+        self.plot.images += 1;
+        if let Some(id) = self.temporary_tile {
+            return Ok(id);
+        }
+        let id = self.count;
+        self.temporary_tile = temporary.then_some(id);
+        let [w, h] = tile.size_m;
+        let x = (self.plot.offset.x - sheet.left).rem_euclid(w);
+        let y = (sheet.top - self.plot.offset.y).rem_euclid(h);
+        write!(
+            out,
+            r#"<defs><pattern id="tile-{id}" patternUnits="userSpaceOnUse" width="{w}" height="{h}" patternTransform="translate({x} {y})">"#
+        )?;
+        write!(
+            out,
+            r#"<image xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}" preserveAspectRatio="none" xlink:href="data:image/png;base64,"#
+        )?;
+        {
+            let mut encoder = base64::write::EncoderWriter::new(
+                &mut *out,
+                &base64::engine::general_purpose::STANDARD,
+            );
+            encoder.write_all(&tile.png)?;
+            encoder.finish()?;
+        }
+        writeln!(out, r#""/></pattern></defs>"#)?;
+        Ok(id)
+    }
+
     fn draw(
         &mut self,
         sheet: &Sheet,
         out: &mut impl Write,
         region: &Region,
         pattern: &Pattern,
+        families: &[Family],
     ) -> Result<()> {
-        let width = pattern
-            .families
+        let width = families
             .iter()
             .map(|f| f.spacing * 0.22)
             .fold(f64::INFINITY, f64::min);
@@ -226,28 +274,60 @@ impl Section {
                     entity: part.entity,
                     index,
                 };
-                let color = if highlight == Some(id) {
-                    "#ffbd45"
-                } else {
-                    "#d9e7ed"
-                };
-                write!(out, r#"<path fill="{color}" fill-rule="evenodd" d=""#)?;
+                // 临时图案仅供本次出图，不能与已有填充叠加。未填区仍使用底色。
+                let saved = self
+                    .fills
+                    .get(&id)
+                    .filter(|r| !r.conflict && hatch.is_none());
+                let pattern = hatch
+                    .as_ref()
+                    .filter(|t| t.target.is_none_or(|target| target == id))
+                    .map(|t| t.pattern)
+                    .or_else(|| saved.map(|r| r.pattern.as_ref()));
+                let (lines, dots) = (ink.plot.strokes, ink.plot.dots);
+                ink.plot.offset = saved.map_or(DVec2::ZERO, |r| r.offset);
+                match pattern.map(|p| &p.content) {
+                    Some(Content::Image(tile)) => {
+                        // 直接作实区填色，透明像素下没有灰底，边线仍在图案上方。
+                        let tile_id = ink.picture(&mut out, &sheet, tile, hatch.is_some())?;
+                        if highlight == Some(id) {
+                            write!(
+                                out,
+                                r##"<path stroke="#ffbd45" stroke-width="{}" "##,
+                                sheet.pen * 4.
+                            )?;
+                        } else {
+                            write!(out, "<path ")?;
+                        }
+                        write!(
+                            out,
+                            r#"fill="url(#tile-{tile_id})" fill-rule="evenodd" d=""#
+                        )?;
+                    }
+                    _ => {
+                        let color = if highlight == Some(id) {
+                            "#ffbd45"
+                        } else {
+                            "#d9e7ed"
+                        };
+                        write!(out, r#"<path fill="{color}" fill-rule="evenodd" d=""#)?;
+                    }
+                }
                 for ring in region {
                     sheet.path(&mut out, ring)?;
                     write!(out, "Z ")?;
                 }
                 writeln!(out, r#""/>"#)?;
-                if let Some(temp) = &hatch {
-                    if temp.target.is_none_or(|target| target == id) {
-                        ink.draw(&sheet, &mut out, region, temp.pattern)?;
-                    }
-                } else if let Some(fill) = self.fills.get(&id).filter(|r| !r.conflict) {
-                    let (lines, dots) = (ink.plot.strokes, ink.plot.dots);
-                    ink.plot.offset = fill.offset;
-                    ink.draw(&sheet, &mut out, region, &fill.pattern)?;
+                if let Some(pattern) = pattern
+                    && let Content::Pat { families, .. } = &pattern.content
+                {
+                    ink.draw(&sheet, &mut out, region, pattern, families)?;
+                }
+                if let Some(fill) = saved {
                     stats.fills.push(HatchReport {
                         name: fill.pattern.name().into(),
                         unit_m: fill.pattern.unit_m(),
+                        image_px: fill.pattern.image_size(),
                         regions: 1,
                         strokes: ink.plot.strokes - lines,
                         dots: ink.plot.dots - dots,
@@ -277,12 +357,13 @@ impl Section {
         if let Some(temp) = hatch {
             ensure!(ink.count > 0, "该截面只有开放线，没有可填充的区域");
             ensure!(
-                ink.plot.strokes + ink.plot.dots > 0,
+                ink.plot.strokes + ink.plot.dots + ink.plot.images > 0,
                 "图案未落入实区，请调整间距或原点"
             );
             stats.hatch = Some(HatchReport {
                 name: temp.pattern.name().into(),
                 unit_m: temp.pattern.unit_m(),
+                image_px: temp.pattern.image_size(),
                 regions: ink.count,
                 strokes: ink.plot.strokes,
                 dots: ink.plot.dots,

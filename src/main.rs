@@ -573,6 +573,7 @@ impl App {
                 panel.material = Default::default();
                 panel.photo = Default::default();
                 panel.transform = Default::default();
+                panel.section = Default::default();
             }
             if let Some(b) = &self.materials.bridge {
                 b.clear();

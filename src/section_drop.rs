@@ -1,4 +1,4 @@
-//! 系统拖入 PAT：悬停只查几何，收到释放后才打开文件。每次手势至多一份
+//! 系统拖入 PAT 或截面图片：悬停只查几何，收到释放后才打开文件。每次手势至多一份
 //! 后台求交和一份最新点；放下的坐标优先，迟到的预览不能代替最后一次命中。
 mod mask;
 #[cfg(test)]
@@ -77,15 +77,50 @@ impl Preview {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    Pat,
+    Image(f64),
+}
+
+impl Source {
+    fn route(path: &Path, width: Option<f64>) -> Option<Self> {
+        let ext = path.extension()?;
+        if ext.eq_ignore_ascii_case("pat") {
+            return Some(Self::Pat);
+        }
+        // 显式开启后只接管这三种静态图片；HDR/EXR 始终交给天球。
+        let width = width?;
+        ["png", "jpg", "jpeg", "webp"]
+            .iter()
+            .any(|s| ext.eq_ignore_ascii_case(s))
+            .then_some(Self::Image(width))
+    }
+
+    fn load(self, path: &Path) -> Result<Loaded> {
+        Ok(match self {
+            Self::Pat => Loaded::Pat(Library::load(path)?),
+            Self::Image(width) => Loaded::Image(Pattern::read_image(path, width)?.into()),
+        })
+    }
+}
+
+enum Loaded {
+    Pat(Library),
+    Image(Arc<Pattern>),
+}
+
 enum Stage {
     Hover,
     Released(Sample),
     Choose(Library),
+    Picture(Arc<Pattern>),
 }
 
 struct Drag {
     document: u64,
     path: PathBuf,
+    source: Source,
     stage: Stage,
     // 后台独占缓存期间为空；同手势不会并行排队多次切分。
     scene: Option<DropScene>,
@@ -98,14 +133,15 @@ struct Reply {
     scene: DropScene,
     sample: Sample,
     released: bool,
-    outcome: Result<(Preview, Option<Library>)>,
+    outcome: Result<(Preview, Option<Loaded>)>,
 }
 
 impl Drag {
-    fn new(document: u64, path: PathBuf, doc: &mut Document) -> Result<Self> {
+    fn new(document: u64, path: PathBuf, source: Source, doc: &mut Document) -> Result<Self> {
         Ok(Self {
             document,
             path,
+            source,
             stage: Stage::Hover,
             scene: Some(doc.drop_scene()?),
             preview: None,
@@ -116,16 +152,19 @@ impl Drag {
 
     fn start(&mut self, sample: Sample) -> Option<impl FnOnce() -> Reply + Send + 'static + use<>> {
         let released = matches!(self.stage, Stage::Released(_));
-        if matches!(self.stage, Stage::Choose(_)) || (!released && self.last == Some(sample)) {
+        if matches!(self.stage, Stage::Choose(_) | Stage::Picture(_))
+            || (!released && self.last == Some(sample))
+        {
             return None;
         }
         let mut scene = self.scene.take()?;
         self.last = Some(sample);
         let old = self.preview.take();
+        let source = self.source;
         let path = released.then(|| self.path.clone());
         Some(move || {
             let outcome = Preview::at(&mut scene, sample, old).and_then(|preview| {
-                let library = path.as_deref().map(Library::load).transpose()?;
+                let library = path.as_deref().map(|p| source.load(p)).transpose()?;
                 Ok((preview, library))
             });
             Reply {
@@ -138,8 +177,53 @@ impl Drag {
     }
 }
 
+/// 模式只属于当前视口。宽度可再次沿用，但投放意图不跨文件手势。
+struct PictureMode {
+    armed: bool,
+    width_m: f64,
+}
+
+impl Default for PictureMode {
+    fn default() -> Self {
+        Self {
+            armed: false,
+            width_m: Pattern::DEFAULT_WIDTH_M,
+        }
+    }
+}
+
+impl PictureMode {
+    fn width(&self) -> Option<f64> {
+        self.armed.then_some(self.width_m)
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .selectable_label(self.armed, "截面图片")
+            .on_hover_text(
+                "仅下一次把 PNG、JPEG 或 WebP 拖到截面时填图。再点取消；普通拖图仍贴材质。",
+            )
+            .clicked()
+        {
+            self.armed = !self.armed;
+        }
+        if self.armed {
+            ui.label("平铺宽度");
+            ui.add(
+                egui::DragValue::new(&mut self.width_m)
+                    .speed(0.01)
+                    .range(0.000001..=1_000_000.)
+                    .max_decimals(6)
+                    .suffix(" 米"),
+            );
+            ui.colored_label(Color32::LIGHT_YELLOW, "拖一张图片到封闭截面 · 仅本次");
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Overlay {
+    picture: PictureMode,
     texture: Option<(Arc<egui::ColorImage>, egui::TextureHandle, View)>,
     hint: String,
     names: Arc<[String]>,
@@ -147,6 +231,10 @@ pub(crate) struct Overlay {
 }
 
 impl Overlay {
+    pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui) {
+        self.picture.toolbar(ui);
+    }
+
     pub fn modal(&self) -> bool {
         !self.names.is_empty()
     }
@@ -225,20 +313,32 @@ impl Overlay {
     }
 }
 
-/// 一次系统手势的文件通常逐条抵达。已知是多选时拒绝其中所有 PAT，
+/// 一次系统手势的文件通常逐条抵达。已知是多选时拒绝其中所有截面填充，
 /// 仍把同批普通模型交还原有队列。没有悬停通知的平台也支持直接放下。
 #[derive(Default)]
 struct Batch {
     count: usize,
     multiple: bool,
-    pat: bool,
+    ours: bool,
+    width: Option<f64>,
 }
 
 impl Batch {
-    fn hover(&mut self, pat: bool) {
+    /// 同一次系统拖入在首个悬停冻结意图，即使切换了文档或收起工具条，
+    /// 后到的松手也不能误作普通贴图。无悬停的平台以松手时状态为准。
+    fn route(&self, path: &Path, width: Option<f64>) -> Option<Source> {
+        Source::route(path, if self.count == 0 { width } else { self.width })
+    }
+
+    fn hover(&mut self, path: &Path, width: Option<f64>) -> Option<Source> {
+        if self.count == 0 {
+            self.width = width;
+        }
+        let source = self.route(path, width);
         self.count += 1;
-        self.pat |= pat;
+        self.ours |= source.is_some();
         self.multiple = self.count > 1;
+        source
     }
     fn drop_one(&mut self) -> bool {
         let single = !self.multiple;
@@ -308,13 +408,22 @@ impl Drag {
             );
             let (preview, library) = outcome?;
             self.preview = Some(preview);
-            let library = library.context("未读取图案")?;
-            let single = library.names.len() == 1;
-            self.stage = Stage::Choose(library);
-            return Ok(if single {
-                Update::Apply(0)
-            } else {
+            let loaded = library.context("未读取截面填充")?;
+            let choose = match loaded {
+                Loaded::Image(image) => {
+                    self.stage = Stage::Picture(image);
+                    false
+                }
+                Loaded::Pat(lib) => {
+                    let choose = lib.names.len() > 1;
+                    self.stage = Stage::Choose(lib);
+                    choose
+                }
+            };
+            return Ok(if choose {
                 Update::Choose
+            } else {
+                Update::Apply(0)
             });
         }
         let current = match current {
@@ -340,13 +449,17 @@ impl Drag {
     }
 
     fn apply(self, doc: &mut Document, view: View, index: usize) -> Result<String> {
-        let Stage::Choose(library) = self.stage else {
-            anyhow::bail!("尚未放下图案")
-        };
         let preview = self.preview.context("没有选中截面")?;
         ensure!(preview.view == view, "机位或画幅已改变，请重新拖入图案");
-        let pattern = library.compile(index)?;
-        let name = pattern.name().to_owned();
+        let pattern = match self.stage {
+            Stage::Choose(library) => library.compile(index)?,
+            Stage::Picture(image) if index == 0 => image,
+            _ => anyhow::bail!("尚未选定截面填充"),
+        };
+        let name = match pattern.image_size() {
+            Some([w, h]) => format!("截面图片 {w}×{h} · 宽 {} 米", pattern.unit_m()),
+            None => pattern.name().to_owned(),
+        };
         let changed =
             preview
                 .target

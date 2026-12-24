@@ -25,8 +25,11 @@ fn named_pat_units_shift_and_bad_siblings() -> Result<()> {
     assert!(Pattern::parse(library, None, None).is_err());
     let p = Pattern::parse(library, Some("bond 2"), None)?;
     assert_eq!(p.name(), "Bond 2");
-    assert_eq!(p.families.len(), 2);
-    let line = &p.families[0];
+    let pattern::Content::Pat { families, .. } = &p.content else {
+        panic!("PAT 必须编译为线族");
+    };
+    assert_eq!(families.len(), 2);
+    let line = &families[0];
     assert_eq!(line.direction, DVec2::Y);
     assert_eq!(line.origin, DVec2::new(0.5, 1.5) * 0.0254);
     assert_eq!(line.shift, -2. * 0.0254);

@@ -259,7 +259,7 @@ pub fn register(
     bus.register(
         ctx,
         "model_section_svg",
-        "从生效框面导出带文档图案的 SVG。可只高亮一个实区，或用内联 PAT 临时替代文档图案。保孔，开放线用虚线，不封口；只写启动输出目录中的新文件。",
+        "从生效框面导出带文档图案的 SVG。可只高亮一个实区，或用内联 PAT 或图片临时替代文档图案。保孔，开放线用虚线，不封口；只写启动输出目录中的新文件。",
         &[Source::Automation],
         move |s:section::Request| diagram.clone().execute(move |importer,input,root|s.export(importer,input,root)),
     )?;
@@ -267,7 +267,7 @@ pub fn register(
     bus.register(
         ctx,
         "model_section_save",
-        "在指定截面放置或替换一个区域的 PAT，或清除该区域图案。保留其他区域，另存到启动目录的新 USD 文件。",
+        "在指定截面放置或替换一个区域的 PAT 或内联图片，或清除该区域图案。保留其他区域，另存到启动目录的新 USD 文件。",
         &[Source::Automation],
         move |s:section::Save| drawings.clone().execute(move |importer,input,root|s.save(importer,input,root)),
     )?;

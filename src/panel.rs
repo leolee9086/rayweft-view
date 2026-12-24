@@ -409,6 +409,7 @@ impl Panel {
                             }
                             if !self.material.picking && self.photo.progress.is_none() {
                                 self.transform.box_toolbar(ui);
+                                self.section.toolbar(ui);
                             }
                             if ui.button("实体树").clicked() {
                                 self.tree_request = true;

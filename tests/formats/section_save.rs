@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "section_picture.rs"]
+mod picture;
+
 #[test]
 fn section_append_keeps_each_drawing_in_its_own_batch() -> Result<()> {
     use rayweft_view::{archive::Usd, clipping::slice::Face, import::ModelFormat};

@@ -1,6 +1,9 @@
 //! PAT 只在真实截面的实区落笔。所有行号、点划相位在裁短前由切面原点决定，
 //! 不以轮廓最小点、图纸左上角或每段截线的起点作为零点。
-use super::{Pattern, Point, Region, Section, Segment, pattern::Family};
+use super::{
+    Pattern, Point, Region, Section, Segment,
+    pattern::{Content, Family},
+};
 use anyhow::{Context, Result, ensure};
 use bevy_ecs::entity::Entity;
 use glam::DVec2;
@@ -82,6 +85,8 @@ pub(super) struct Plot {
     pub offset: DVec2,
     pub strokes: usize,
     pub dots: usize,
+    /// 图片直接用偶奇路径平铺，不展开成逐个像素或逐块笔画。
+    pub images: usize,
 }
 
 impl Plot {
@@ -98,10 +103,17 @@ impl Plot {
         pattern: &Pattern,
         mut emit: impl FnMut(Segment) -> Result<()>,
     ) -> Result<()> {
+        let families = match &pattern.content {
+            Content::Pat { families, .. } => families,
+            Content::Image(_) => {
+                self.images += 1;
+                return Ok(());
+            }
+        };
         let size = region.iter().map(Vec::len).sum::<usize>();
         let mut spans = Vec::new();
         let mut hits = Vec::new();
-        for line in &pattern.families {
+        for line in families {
             self.charge(size)?;
             spans.clear();
             let base = line.origin + self.offset;

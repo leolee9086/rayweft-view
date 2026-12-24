@@ -7,6 +7,7 @@ mod plane;
 mod plot;
 mod svg;
 mod target;
+mod tile;
 pub use pattern::Pattern;
 pub use plot::RegionId;
 pub use svg::{HatchReport, Report};

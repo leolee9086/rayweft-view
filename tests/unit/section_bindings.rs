@@ -61,6 +61,63 @@ fn section_preflight_charges_the_whole_sheet_but_excludes_the_replaced_pattern()
 }
 
 #[test]
+fn section_picture_follows_instance_in_sheet_space_and_tiles_all_regions_once() -> Result<()> {
+    let mut doc = document();
+    let mesh = Geometry(walls(1.).into());
+    let host = spawn(&mut doc, mesh.clone(), Mat4::IDENTITY);
+    spawn(&mut doc, mesh, Mat4::from_translation(Vec3::X * -4.));
+    mount(&mut doc)?;
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(4, 2, image::Rgba([128, 30, 50, 128]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    let ink = Arc::new(Pattern::image(&png, 1.)?);
+    let mut out = vec![];
+    let report = doc
+        .section(None, FACE)?
+        .write_pattern_svg(&mut out, &ink, None)?;
+    assert_eq!(report.hatch.unwrap().regions, 2);
+    let all = String::from_utf8(out)?;
+    assert_eq!(all.matches("data:image/png").count(), 1);
+    assert_eq!(all.matches("url(#tile-1)").count(), 2);
+    doc.edit_section(None, FACE, [0., 0.], Some(ink), |_, _| Ok(()))?;
+    doc.edit_section(
+        None,
+        FACE,
+        [-4., 0.],
+        Some(pattern("另一个实例")?),
+        |_, _| Ok(()),
+    )?;
+    let initial = svg(&mut doc)?;
+    // 固定左边和顶部，让图片所在实例向右下平移。图片原点要一起移动，另一个实例的线不动。
+    Transforms.world_batch(
+        &mut doc.world,
+        &[host],
+        Mat4::from_translation(Vec3::new(0.25, 0.125, 0.)),
+        |_, _| Ok(()),
+    )?;
+    let mut data = vec![];
+    let stats = doc.section(None, FACE)?.write_svg(&mut data)?;
+    let xml = String::from_utf8(data)?;
+    assert!(xml.contains(r#"patternTransform="translate(0.25 0.125)""#));
+    assert_eq!(stats.fills.len(), 2);
+    assert!(
+        stats
+            .fills
+            .iter()
+            .any(|f| f.image_px == Some([4, 2]) && f.at_m == Some([0.25, -0.125]))
+    );
+    assert!(
+        stats
+            .fills
+            .iter()
+            .any(|f| f.name == "另一个实例" && f.strokes > 0)
+    );
+    replay(&mut doc, false)?;
+    assert_eq!(svg(&mut doc)?, initial);
+    Ok(())
+}
+
+#[test]
 fn section_anchors_ignore_other_boxes_slots_and_lenses() -> Result<()> {
     let mut doc = document();
     spawn(&mut doc, Geometry(walls(2.).into()), Mat4::IDENTITY);

@@ -107,7 +107,7 @@ pub(super) struct Request {
     number: NonZeroUsize,
     /// 框局部坐标的下界或上界。
     face: Side,
-    /// 可选的截面填充。只接收 PAT 原文，不读取客户端提供的路径。
+    /// 可选的截面填充。只接收 PAT 原文或内联图片，不读取客户端提供的路径。
     hatch: Option<Hatch>,
     /// 仅高亮一个实区，按米制 [u,v] 选点。与临时 hatch 互斥。
     highlight_m: Option<Point>,
@@ -140,7 +140,7 @@ impl Save {
             self.shot,
             self.number,
             self.face,
-            Edit::new(self.hatch, self.clear_at_m)?,
+            Edit::new(self.hatch.map(Hatch::prepare).transpose()?, self.clear_at_m)?,
         )
     }
 }
@@ -151,11 +151,11 @@ struct Edit {
 }
 
 impl Edit {
-    fn new(hatch: Option<Hatch>, clear: Option<Point>) -> Result<Self> {
+    fn new(hatch: Option<Placement>, clear: Option<Point>) -> Result<Self> {
         match (hatch, clear) {
             (Some(h), None) => Ok(Self {
                 at: h.at_m.context("保存填充需要指定区域内部的 at_m 选点")?,
-                pattern: Some(Pattern::parse(&h.pat, h.pattern.as_deref(), h.unit_m)?),
+                pattern: Some(h.pattern),
             }),
             (None, Some(at)) => Ok(Self { at, pattern: None }),
             _ => anyhow::bail!("请选择放置图案或清除选定区域，不能同时执行"),
@@ -163,17 +163,54 @@ impl Edit {
     }
 }
 
+/// MCP 只收内联内容。文件路径只存在于本机 CLI，不能借用这个入口读任意文件。
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Hatch {
-    /// PAT 正文（非文件路径）；没有单位声明时按毫米解释。
-    pat: String,
-    /// 图案名称；包含多个条目时必填。
-    pattern: Option<String>,
-    /// 每 PAT 单位对应的实际米数；指定后覆盖文件声明。
-    unit_m: Option<f64>,
-    /// 框面原点起算的 [u, v] 米数。省略时对全部实区应用。
+#[serde(untagged, deny_unknown_fields)]
+enum Hatch {
+    Lines {
+        /// PAT 正文（非文件路径）；没有单位声明时按毫米解释。
+        pat: String,
+        /// 图案名称；包含多个条目时必填。
+        pattern: Option<String>,
+        /// 每 PAT 单位对应的实际米数；指定后覆盖文件声明。
+        unit_m: Option<f64>,
+        /// 框面原点起算的 [u, v] 米数。临时出图省略时对全部实区应用。
+        at_m: Option<Point>,
+    },
+    Picture {
+        /// PNG、JPEG 或 WebP 的标准 Base64，不带 data: 前缀。
+        image_base64: String,
+        /// 整幅平铺宽度（米），默认 1 米，按原宽高比铺排。
+        width_m: Option<f64>,
+        at_m: Option<Point>,
+    },
+}
+
+struct Placement {
+    pattern: Pattern,
     at_m: Option<Point>,
+}
+
+impl Hatch {
+    fn prepare(self) -> Result<Placement> {
+        let (pattern, at_m) = match self {
+            Self::Lines {
+                pat,
+                pattern,
+                unit_m,
+                at_m,
+            } => (Pattern::parse(&pat, pattern.as_deref(), unit_m)?, at_m),
+            Self::Picture {
+                image_base64,
+                width_m,
+                at_m,
+            } => (
+                Pattern::inline_image(&image_base64, width_m.unwrap_or(Pattern::DEFAULT_WIDTH_M))?,
+                at_m,
+            ),
+        };
+        Ok(Placement { pattern, at_m })
+    }
 }
 
 impl Request {
@@ -186,7 +223,10 @@ impl Request {
             self.shot,
             self.number,
             self.face,
-            (self.hatch, self.highlight_m),
+            (
+                self.hatch.map(Hatch::prepare).transpose()?,
+                self.highlight_m,
+            ),
         )
     }
 }
@@ -200,6 +240,7 @@ pub(super) fn cli(
     let path = std::path::absolute(PathBuf::from(args.next().context("需要新输出文件路径")?))?;
     let (mut shot, mut number, mut face) = (None, None, None);
     let (mut pat, mut pattern, mut unit_m, mut at_m) = (None, None, None, None);
+    let (mut image, mut width_m) = (None, None);
     let (mut clear, mut highlight) = (false, None);
     while let Some(flag) = args.next() {
         let arg = flag.to_str().context("参数名无效")?;
@@ -221,6 +262,10 @@ pub(super) fn cli(
                 face = Some(serde_json::from_value(Value::String(value))?)
             }
             "--pat" if pat.is_none() => pat = Some(value),
+            "--image" if image.is_none() => image = Some(value),
+            "--width-m" if width_m.is_none() => {
+                width_m = Some(value.parse().context("--width-m 需要图片平铺宽度（米）")?)
+            }
             "--pattern" if pattern.is_none() => pattern = Some(value),
             "--unit-m" if unit_m.is_none() => {
                 unit_m = Some(value.parse().context("--unit-m 需要每单位米数")?)
@@ -247,18 +292,45 @@ pub(super) fn cli(
     }
     let number = number.context("请指定 --box 生效框序号")?;
     let face = face.context("请指定 --face，如 y-min")?;
-    ensure!(!clear || pat.is_none(), "清除图案不能同时指定 --pat");
+    ensure!(
+        !(pat.is_some() && image.is_some()),
+        "--pat 与 --image 只能选择一个"
+    );
+    let filling = pat.is_some() || image.is_some();
+    ensure!(!clear || !filling, "清除图案不能同时指定填充");
+    ensure!(
+        !filling || highlight.is_none(),
+        "高亮与临时图案不能同时指定"
+    );
+    ensure!(
+        image.is_some() || width_m.is_none(),
+        "--width-m 需要 --image"
+    );
+    ensure!(
+        pat.is_some() || (pattern.is_none() && unit_m.is_none()),
+        "--pattern 和 --unit-m 需要 --pat"
+    );
+    ensure!(!persist || at_m.is_some(), "另存截面需要 --at-m");
     let hatch = if let Some(path) = pat {
-        Some(Hatch {
-            pat: read_pat(Path::new(&path))?,
-            pattern,
-            unit_m,
-            at_m,
-        })
+        Some(
+            Hatch::Lines {
+                pat: read_pat(Path::new(&path))?,
+                pattern,
+                unit_m,
+                at_m,
+            }
+            .prepare()?,
+        )
+    } else if let Some(path) = image {
+        let pattern = Pattern::read_image(
+            Path::new(&path),
+            width_m.unwrap_or(Pattern::DEFAULT_WIDTH_M),
+        )?;
+        Some(Placement { pattern, at_m })
     } else {
         ensure!(
-            pattern.is_none() && unit_m.is_none() && (at_m.is_none() || clear),
-            "请用 --pat 指定填充图案文件"
+            at_m.is_none() || clear,
+            "请用 --pat 或 --image 指定填充文件"
         );
         None
     };
@@ -321,7 +393,7 @@ fn export(
     shot: Option<NonZeroUsize>,
     number: NonZeroUsize,
     face: Side,
-    (hatch, highlight): (Option<Hatch>, Option<Point>),
+    (hatch, highlight): (Option<Placement>, Option<Point>),
 ) -> Result<Value> {
     ensure!(
         hatch.is_none() || highlight.is_none(),
@@ -333,18 +405,14 @@ fn export(
         "请使用 .svg 文件名"
     );
     ensure!(!path.try_exists()?, "目标已存在，请使用新文件名");
-    let pattern = hatch
-        .as_ref()
-        .map(|h| Pattern::parse(&h.pat, h.pattern.as_deref(), h.unit_m))
-        .transpose()?;
     let dir = path.parent().context("缺少输出目录")?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).context("无法在目标目录建立截面稿")?;
     let section = importer
         .open(input)?
         .section(shot.map(NonZeroUsize::get), face.face(number))?;
     let out = BufWriter::new(tmp.as_file_mut());
-    let stats = match pattern {
-        Some(ref p) => section.write_pattern_svg(out, p, hatch.and_then(|h| h.at_m))?,
+    let stats = match hatch {
+        Some(h) => section.write_pattern_svg(out, &h.pattern, h.at_m)?,
         None if let Some(at) = highlight => section.write_highlight_svg(out, at)?,
         None => section.write_svg(out)?,
     };

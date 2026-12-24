@@ -6,10 +6,19 @@ use glam::DVec2;
 #[derive(Debug, PartialEq)]
 pub struct Pattern {
     name: String,
-    /// 只保留选中条目的可解析正文，不把图案库的路径、注释或其他条目带进存档。
-    pub(crate) source: String,
     unit_m: f64,
-    pub(super) families: Vec<Family>,
+    pub(super) content: Content,
+}
+
+/// 共享框面、实例、锚点与历史。图片不能伪装成零笔画的 PAT，反之亦然。
+#[derive(Debug, PartialEq)]
+pub(super) enum Content {
+    /// 只保留选中条目，不把库的路径、注释或其他条目带进存档。
+    Pat {
+        source: String,
+        families: Vec<Family>,
+    },
+    Image(super::tile::Tile),
 }
 
 #[derive(Debug, PartialEq)]
@@ -56,8 +65,32 @@ impl Pattern {
         &self.name
     }
 
+    /// PAT 为每单位米数，图片为一整幅的宽度。
     pub fn unit_m(&self) -> f64 {
         self.unit_m
+    }
+
+    pub(super) fn from_tile(tile: super::tile::Tile, width_m: f64) -> Self {
+        Self {
+            name: "截面图片".into(),
+            unit_m: width_m,
+            content: Content::Image(tile),
+        }
+    }
+
+    pub fn image_size(&self) -> Option<[u32; 2]> {
+        match &self.content {
+            Content::Image(tile) => Some(tile.pixels),
+            Content::Pat { .. } => None,
+        }
+    }
+
+    /// 存档只允许二选一。具体表示由图案模块封装，避免外部构造未校验的填充。
+    pub(crate) fn payload(&self) -> (&'static str, &[u8]) {
+        match &self.content {
+            Content::Pat { source, .. } => ("patBase64", source.as_bytes()),
+            Content::Image(tile) => ("pngBase64", &tile.png),
+        }
     }
 
     /// 只解析选中的条目。库里别的图案即使损坏，也不应阻止这个图案出图。
@@ -118,9 +151,8 @@ impl Pattern {
         ensure!(!families.is_empty(), "PAT 图案 {title} 没有线族");
         Ok(Self {
             name: title.into(),
-            source,
             unit_m,
-            families,
+            content: Content::Pat { source, families },
         })
     }
 }

@@ -13,6 +13,9 @@ use std::fs;
 #[path = "../formats/section_fixture.rs"]
 mod model;
 
+#[path = "section_picture.rs"]
+mod picture;
+
 const FACE: Face = Face {
     volume: 0,
     axis: 2,
@@ -51,7 +54,7 @@ fn scene(root: &Path) -> Result<(Document, View)> {
 }
 
 fn release(doc: &mut Document, view: View, path: &Path) -> Result<(Drag, Update)> {
-    let mut drag = Drag::new(1, path.to_owned(), doc)?;
+    let mut drag = Drag::new(1, path.to_owned(), Source::Pat, doc)?;
     let end = Sample { view, pixel: RIM };
     drag.release(end);
     let reply = drag.start(end).unwrap()();
@@ -67,12 +70,12 @@ fn release_beats_an_inflight_hole_and_a_late_cancel_cannot_reopen() -> Result<()
     let mut state = State::default();
     let hole = Sample { view, pixel: HOLE };
     let end = Sample { view, pixel: RIM };
-    state.begin(Drag::new(1, path.clone(), &mut doc)?);
+    state.begin(Drag::new(1, path.clone(), Source::Pat, &mut doc)?);
     let old = state.generation;
     let old_task = state.drag.as_mut().unwrap().start(end).unwrap();
     state.drag = None;
     assert!(!state.accepts(old));
-    state.begin(Drag::new(1, path.clone(), &mut doc)?);
+    state.begin(Drag::new(1, path.clone(), Source::Pat, &mut doc)?);
     let (preview, library) = old_task().outcome?;
     assert!(library.is_none() && preview.mask[(475, 300)].a() > 0);
     assert!(!state.accepts(old) && state.accepts(state.generation));
@@ -105,7 +108,7 @@ fn release_beats_an_inflight_hole_and_a_late_cancel_cannot_reopen() -> Result<()
 fn preview_keeps_hole_tracks_the_lens_and_shares_only_the_same_projection() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (mut doc, view) = scene(temp.path())?;
-    let mut drag = Drag::new(1, temp.path().join("不存在.pat"), &mut doc)?;
+    let mut drag = Drag::new(1, temp.path().join("不存在.pat"), Source::Pat, &mut doc)?;
     let mut previous = None;
     for (view, pixel) in [
         (view, RIM),
@@ -335,7 +338,7 @@ fn bundled_scene_picks_three_distinct_regions_and_reprojects_the_saved_fill() ->
     };
     let xs = [-0.4, 4., 2.5, -2., 3.3];
     for (choice, x) in xs[..3].iter().enumerate() {
-        let mut drag = Drag::new(1, path.clone(), &mut doc)?;
+        let mut drag = Drag::new(1, path.clone(), Source::Pat, &mut doc)?;
         let s = Sample {
             view,
             pixel: project(*x),
@@ -529,13 +532,13 @@ fn damaged_or_oversized_pat_never_reaches_selection_or_changes_the_drawing() -> 
 fn multiple_files_are_not_repeated_replacements() {
     let mut batch = Batch::default();
     for first in [true, false] {
-        batch.hover(first);
-        batch.hover(true);
-        assert!(batch.pat);
+        batch.hover(Path::new(if first { "a.pat" } else { "b.usd" }), None);
+        batch.hover(Path::new("c.pat"), None);
+        assert!(batch.ours);
         assert!(!batch.drop_one());
         assert!(!batch.drop_one());
-        assert!(!batch.pat);
-        batch.hover(true);
+        assert!(!batch.ours);
+        batch.hover(Path::new("c.pat"), None);
         assert!(batch.drop_one());
     }
     assert!(batch.drop_one());

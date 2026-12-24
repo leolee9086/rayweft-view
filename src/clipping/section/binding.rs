@@ -141,7 +141,7 @@ impl Document {
             }
             plot.draw(&part.regions[id.index], &pattern, |_| Ok(()))?;
             ensure!(
-                plot.strokes + plot.dots > 0,
+                plot.strokes + plot.dots + plot.images > 0,
                 "图案未落入实区，请调整间距或原点"
             );
             section.check_remaining(id, &mut plot)?;

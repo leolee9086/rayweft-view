@@ -3,11 +3,6 @@ use super::*;
 use crate::{App, Message, drop_position, window_group::InstanceTitle};
 use winit::event::WindowEvent;
 
-fn pat(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("pat"))
-}
-
 impl App {
     fn section_hint(&mut self, message: String) {
         if let Some(v) = &mut self.view
@@ -78,10 +73,10 @@ impl App {
         Ok(Sample { view, pixel })
     }
 
-    fn begin_section(&mut self, path: &Path) -> Result<()> {
+    fn begin_section(&mut self, path: &Path, source: Source) -> Result<()> {
         self.section_view()?;
         let m = self.active.as_mut().unwrap();
-        let drag = Drag::new(m.id, path.to_owned(), &mut m._document)?;
+        let drag = Drag::new(m.id, path.to_owned(), source, &mut m._document)?;
         let v = self.view.as_mut().unwrap();
         if v.panel.is_none() {
             v.toggle_panel(true);
@@ -92,13 +87,16 @@ impl App {
         Ok(())
     }
 
-    fn release_section(&mut self, path: &Path) -> Result<()> {
+    fn release_section(&mut self, path: &Path, source: Source) -> Result<()> {
         if self.section.drag.is_none() {
-            self.begin_section(path)?;
+            self.begin_section(path, source)?;
         }
         let sample = self.section_sample(self.section_view()?, None)?;
         let drag = self.section.drag.as_mut().unwrap();
-        ensure!(drag.path == path, "拖入文件已变化，请重新拖入");
+        ensure!(
+            drag.path == path && drag.source == source,
+            "拖入文件已变化，请重新拖入"
+        );
         let moved = drag.last != Some(sample) || drag.preview.is_none();
         drag.release(sample);
         if moved {
@@ -111,23 +109,26 @@ impl App {
     /// 返回 true 表示本次文件事件已消费，不能再交给模型导入或材质投放。
     pub(crate) fn section_event(&mut self, event: &WindowEvent) -> bool {
         let busy = self.section.drag.as_ref().is_some_and(Drag::waiting);
+        let width = self
+            .view
+            .as_ref()
+            .and_then(|v| v.panel.as_ref())
+            .and_then(|p| p.section.picture.width());
         let result = match event {
             WindowEvent::HoveredFile(path) => {
-                self.section.batch.hover(pat(path));
+                let source = self.section.batch.hover(path, width);
                 if busy {
                     return true;
                 }
-                if self.section.batch.multiple && self.section.batch.pat {
-                    self.finish_section("一次只能拖入一个 PAT 文件".into());
-                    return pat(path);
+                if self.section.batch.multiple && self.section.batch.ours {
+                    self.finish_section("一次只能拖入一个截面填充文件".into());
+                    return source.is_some();
                 }
-                if !pat(path) {
-                    return false;
-                }
-                self.begin_section(path)
+                let Some(source) = source else { return false };
+                self.begin_section(path, source)
             }
             WindowEvent::HoveredFileCancelled => {
-                let ours = self.section.batch.pat;
+                let ours = self.section.batch.ours;
                 self.section.batch = Batch::default();
                 if ours && !busy {
                     self.finish_section(String::new());
@@ -136,7 +137,8 @@ impl App {
             }
             WindowEvent::DroppedFile(path) => {
                 // 已开始但被换文档、出图或过滤变化取消的手势，不能在新场景上重建。
-                let cancelled = self.section.batch.pat && self.section.drag.is_none();
+                let cancelled = self.section.batch.ours && self.section.drag.is_none();
+                let source = self.section.batch.route(path, width);
                 let single = self.section.batch.drop_one();
                 if busy {
                     if let Some(w) = &self.window {
@@ -144,13 +146,18 @@ impl App {
                     }
                     return true;
                 }
-                if !pat(path) {
-                    return false;
+                let Some(source) = source else { return false };
+                if matches!(source, Source::Image(_))
+                    && let Some(v) = &mut self.view
+                    && let Some(p) = &mut v.panel
+                {
+                    p.section.picture.armed = false;
+                    v.window.request_redraw();
                 }
                 if !single || cancelled {
                     return true;
                 }
-                self.release_section(path)
+                self.release_section(path, source)
             }
             _ => return false,
         };

@@ -29,11 +29,12 @@ pub(super) fn write(o: &mut String, drawings: &[Binding<usize>], nodes: &[Object
         )?;
         writeln!(o, " custom double[] rayweft:atM = {:?}", b.at)?;
         writeln!(o, " custom double rayweft:unitM = {:?}", b.pattern.unit_m())?;
-        // 不让 USD 的转义规则改写 PAT 的行分隔、引号、反斜杠或非 ASCII 名称。
+        // 与原图案保持相同关系和相位；图片自包含，不把源路径交给重开进程。
+        let (field, bytes) = b.pattern.payload();
         writeln!(
             o,
-            r#" custom string rayweft:patBase64 = "{}""#,
-            STANDARD.encode(&b.pattern.source)
+            r#" custom string rayweft:{field} = "{}""#,
+            STANDARD.encode(bytes)
         )?;
         writeln!(o, "}}")?;
     }
@@ -63,25 +64,32 @@ pub(super) fn read(
             Some(Value::DoubleVec(local)),
             Some(Value::DoubleVec(at)),
             Some(Value::Double(unit)),
-            Some(Value::String(source)),
         ) = (
             attr(d, &p, "rayweft:axis")?,
             attr(d, &p, "rayweft:upper")?,
             attr(d, &p, "rayweft:local")?,
             attr(d, &p, "rayweft:atM")?,
             attr(d, &p, "rayweft:unitM")?,
-            attr(d, &p, "rayweft:patBase64")?,
         )
         else {
             anyhow::bail!("截面图案参数不完整 {p}")
         };
-        ensure!(
-            source.len() <= Pattern::MAX_BYTES.div_ceil(3) * 4,
-            "截面图案过大 {p}"
-        );
-        let source = STANDARD.decode(source).context("截面图案编码损坏")?;
-        let pattern = Pattern::parse(std::str::from_utf8(&source)?, None, Some(unit))
-            .with_context(|| format!("无效的截面图案 {p}"))?;
+        let pattern = match (
+            attr(d, &p, "rayweft:patBase64")?,
+            attr(d, &p, "rayweft:pngBase64")?,
+        ) {
+            (Some(Value::String(source)), None) => {
+                ensure!(
+                    source.len() <= Pattern::MAX_BYTES.div_ceil(3) * 4,
+                    "截面图案过大 {p}"
+                );
+                let source = STANDARD.decode(source).context("截面图案编码损坏")?;
+                Pattern::parse(std::str::from_utf8(&source)?, None, Some(unit))
+            }
+            (None, Some(Value::String(png))) => Pattern::stored_png(&png, unit),
+            _ => anyhow::bail!("截面填充必须且只能提供一种内容 {p}"),
+        }
+        .with_context(|| format!("无效的截面填充 {p}"))?;
         let [x, y, z] = local[..] else {
             anyhow::bail!("实例局部锚点维数错误 {p}")
         };
