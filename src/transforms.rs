@@ -382,7 +382,7 @@ impl History {
     }
 }
 // 只走选项及其祖先。查中心和实际拖动必须用同一组根，不能把已随父级移动的节点再算一次。
-fn for_each_root(
+pub(crate) fn for_each_root(
     w: &World,
     ids: &[Entity],
     mut visit: impl FnMut(Entity, &Node) -> Result<()>,
@@ -557,12 +557,12 @@ impl WorldDrag {
     }
 }
 impl Transforms {
-    /// 保留输入顺序。未给枢轴的手势仍使用首项，不受后续根节点去重影响。
     /// 拖动或动画预览时，世界矩阵不代表已提交的编辑基。
     pub fn editing_idle(&self, w: &World) -> bool {
         w.get_resource::<History>().is_none_or(History::idle)
     }
 
+    /// 保留输入顺序。未给枢轴的手势仍使用首项，不受后续根节点去重影响。
     pub fn resolve_selection(
         &self,
         w: &World,

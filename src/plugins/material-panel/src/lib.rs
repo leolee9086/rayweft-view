@@ -257,9 +257,30 @@ impl MaterialPanel {
     // 原生宿主已提供标题栏、关闭按钮、底板和边距。这里只保留常驻的材质选择器，
     // 编辑区和材质列表二选一，各自使用余下的整个客户区，避免双层滚动。
     fn contents(&mut self, ui: &mut Ui, layer: &rayweft_material_api::Snapshot, rt: bool) {
+        // 菜单和直达按钮都指向本帧显示的材质，列表缩短时先修正行号。
+        self.selected = self.selected.min(layer.entries.len().saturating_sub(1));
         ui.horizontal(|ui| {
-            ui.heading("材质");
-            ui.weak(format!("/ {}", layer.entries.len()));
+            // 复用标题行，不能再挤掉表面参数区的最后一条渐变。窄窗已有原生标题。
+            let width = ui.available_width();
+            if width >= 400. || layer.entries.is_empty() {
+                ui.heading("材质");
+            }
+            if let Some(entry) = layer.entries.get(self.selected) {
+                if ui
+                    .button("另存当前材质…")
+                    .on_hover_text(format!(
+                        "另存 #{} {} 的编辑值为 MaterialX，即使关闭覆盖也保留修改。",
+                        self.selected + 1,
+                        entry.name
+                    ))
+                    .clicked()
+                {
+                    self.pending = Some(Edit::SaveMaterial(self.selected));
+                }
+                if width >= 350. {
+                    ui.weak(format!("#{} / {}", self.selected + 1, layer.entries.len()));
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("保存与导入", |ui| {
                     ui.set_min_width(175.);
@@ -271,7 +292,15 @@ impl MaterialPanel {
                         ("保存材质  ·  MaterialX", Edit::SaveMaterial(self.selected)),
                         ("载入材质  ·  MaterialX", Edit::LoadMaterial(self.selected)),
                     ] {
-                        if ui.button(label).clicked() {
+                        let needs_row =
+                            matches!(cmd, Edit::SaveMaterial(_) | Edit::LoadMaterial(_));
+                        if ui
+                            .add_enabled(
+                                !needs_row || !layer.entries.is_empty(),
+                                egui::Button::new(label),
+                            )
+                            .clicked()
+                        {
                             self.pending = Some(cmd);
                             ui.close();
                         }
@@ -291,7 +320,6 @@ impl MaterialPanel {
             ui.label("没有可编辑材质");
             return;
         }
-        self.selected = self.selected.min(layer.entries.len() - 1);
         let i = self.selected;
         let e = &layer.entries[i];
         ui.horizontal(|ui| {

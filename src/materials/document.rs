@@ -137,15 +137,45 @@ pub(super) fn edited_contents(world: &World, only: Option<usize>) -> Result<Cont
 impl Document {
     /// `only` 是材质面板行号；整个模型按稳定的文档编号保存，允许追加和重建尚未结束。
     pub fn export_snapshot(&mut self, only: Option<usize>) -> Result<Export> {
+        let contents = self.export_contents(only, None)?;
+        Export::capture(&mut self.world, contents, only.is_none())
+    }
+
+    /// 与单材质另存共用同一行序。编辑器绑定后按面板而非磁盘槽号查询。
+    pub fn material_names(&self) -> Result<Vec<String>> {
+        if let Some((layer, _)) = edited(&self.world)? {
+            return Ok(layer
+                .entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect());
+        }
+        Ok(self
+            .export_contents(None, None)?
+            .items
+            .into_iter()
+            .map(|(_, name, _)| name)
+            .collect())
+    }
+
+    /// 选区按稳定槽位过滤，不能对过滤后的行号套用材质面板索引。
+    pub(crate) fn export_contents(
+        &self,
+        only: Option<usize>,
+        used: Option<&std::collections::HashSet<usize>>,
+    ) -> Result<Contents> {
+        let needed = |id| used.is_none_or(|set| set.contains(&id));
         let world = &self.world;
         if only.is_some() && world.contains_resource::<Book>() {
-            let contents = edited_contents(world, only)?;
-            return Export::capture(&mut self.world, contents, false);
+            return edited_contents(world, only);
         }
         let mut slots = BTreeMap::new();
         if let Some(source) = world.get_resource::<Originals>() {
             let names = world.get_resource::<Names>();
             for (&id, r) in &source.0 {
+                if !needed(id) {
+                    continue;
+                }
                 let label = names
                     .and_then(|n| n.0.get(&id))
                     .filter(|n| !n.trim().is_empty())
@@ -156,6 +186,9 @@ impl Document {
         }
         if let Some(palette) = world.get_resource::<Palette>() {
             for (&id, m) in palette.0.iter() {
+                if !needed(id) {
+                    continue;
+                }
                 let mut r = Recipe {
                     settings: m.settings(),
                     ..Default::default()
@@ -176,6 +209,9 @@ impl Document {
         if let Some((layer, book)) = edited(world)? {
             enabled = layer.enabled;
             for (e, row) in layer.entries.iter().zip(&book.rows) {
+                if !needed(e.index()) {
+                    continue;
+                }
                 let r = if enabled { &row.current } else { &row.original };
                 slots
                     .entry(e.index())
@@ -188,7 +224,9 @@ impl Document {
                 enabled = imported.enabled;
             }
             for (id, label, r) in &imported.items {
-                slots.insert(*id, (label.clone(), r.clone()));
+                if needed(*id) {
+                    slots.insert(*id, (label.clone(), r.clone()));
+                }
             }
         }
         let items = slots
@@ -197,6 +235,6 @@ impl Document {
             .filter(|(i, _)| only.is_none_or(|n| *i == n))
             .map(|(_, (id, (label, r)))| (id, label, r))
             .collect();
-        Export::capture(&mut self.world, Contents { enabled, items }, only.is_none())
+        Ok(Contents { enabled, items })
     }
 }

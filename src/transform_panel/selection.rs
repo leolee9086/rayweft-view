@@ -23,6 +23,18 @@ impl Editor {
         self.marked.len()
     }
 
+    /// 导出只看实际勾选；没有勾选时才使用文档主选。裁剪提示和手柄目标不参与。
+    #[cfg(windows)]
+    pub(crate) fn export_roots(&self, w: &World) -> anyhow::Result<Vec<Entity>> {
+        if !self.marked.is_empty() {
+            return Transforms.resolve_selection(w, &self.marked);
+        }
+        let id = Trees
+            .selected(w)
+            .ok_or_else(|| anyhow::anyhow!("请先选中模型或勾选分支"))?;
+        Ok(vec![id])
+    }
+
     pub(super) fn marks_changed(&mut self) {
         self.gizmo.invalidate_frame();
         self.invalidate_center();
@@ -82,7 +94,7 @@ impl Editor {
         Ok(())
     }
 
-    /// 提示层只改变视口中的颜色和对象。手柄与选中导出仍读 outline_roots。
+    /// 提示层只改变视口中的颜色和对象，不改变手柄、描边导出或模型另存的目标。
     pub(crate) fn clip_hint(
         &self,
         w: &World,

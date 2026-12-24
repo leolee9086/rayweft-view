@@ -16,6 +16,8 @@ pub struct Outline {
     collapsed: HashSet<Entity>,
     anchor: Option<Entity>,
     pub marks: Option<Marks>,
+    #[cfg(windows)]
+    pub save_selection: Option<crate::asset_save::Format>,
     positions: std::collections::HashMap<Entity, usize>,
     visible: Vec<(Entity, usize)>,
     dirty: bool,
@@ -478,6 +480,22 @@ impl Outline {
                 {
                     self.marks = Some(Marks::Clear);
                     self.anchor = None;
+                }
+                #[cfg(windows)]
+                {
+                    let marked = editor.checked_count() > 0;
+                    let selected = rayweft_view::hierarchy::Trees.selected(w).is_some();
+                    ui.add_enabled_ui(marked || selected, |ui| {
+                        let label = if marked { "另存勾选…" } else { "另存选中…" };
+                        ui.menu_button(label, |ui| {
+                            for format in crate::asset_save::Format::MODELS {
+                                if ui.button(format.label()).clicked() {
+                                    self.save_selection = Some(format);
+                                    ui.close();
+                                }
+                            }
+                        }).response.on_hover_text("保存完整模型分支，保留世界位置，不带机位和裁剪框。勾选时只保存勾选，不额外加入主选。");
+                    });
                 }
                 ui.weak("Ctrl 切换 · Shift 连选").on_hover_text(
                     "勾选或按 Ctrl 点名称，不切换属性。Shift 从上个勾选行起追加当前列表中的区间。",

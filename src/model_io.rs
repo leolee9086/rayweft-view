@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 
 mod pat;
 mod section;
+mod selection;
 pub(crate) use pat::read_pat;
 
 #[derive(Deserialize, JsonSchema)]
@@ -83,42 +84,89 @@ impl ViewSet {
 
 struct Destination {
     path: PathBuf,
+    node_rows: Option<Vec<usize>>,
     views: Option<ViewSet>,
     material_row: Option<usize>,
 }
 
-fn run(importer: &Importers, input: &Path, save: Option<Destination>) -> Result<Value> {
-    if let Some(dst) = &save {
-        ensure!(!dst.path.try_exists()?, "目标已存在，请使用新文件名");
-        ensure!(
-            dst.views.is_none() || dst.material_row.is_none(),
-            "单材质不能带机位"
-        );
-    }
+enum Operation {
+    Inspect(Inspect),
+    Save(Destination),
+}
+
+fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value> {
+    let save = match operation {
+        Operation::Inspect(query) => {
+            ensure!(
+                query.node_offset.is_none() || query.material_offset.is_none(),
+                "请分别查询节点和材质"
+            );
+            if let Some(offset) = query.node_offset {
+                let page = selection::catalog(&mut importer.open(input)?, offset);
+                return Ok(json!({"node_page":page}));
+            }
+            if let Some(offset) = query.material_offset {
+                let names = importer.open(input)?.material_names()?;
+                let items: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(128)
+                    .map(|(row, name)| json!({"row":row, "name":name}))
+                    .collect();
+                return Ok(
+                    json!({"material_page":{"offset":offset,"total":names.len(),"items":items}}),
+                );
+            }
+            None
+        }
+        Operation::Save(dst) => {
+            ensure!(!dst.path.try_exists()?, "目标已存在，请使用新文件名");
+            if let Some(rows) = &dst.node_rows {
+                ensure!(!rows.is_empty(), "需要指定至少一个节点行号");
+                ensure!(
+                    dst.views.is_none() && dst.material_row.is_none(),
+                    "选区不能带机位或单独指定材质"
+                );
+                return selection::save(
+                    importer.open(input)?,
+                    selection::Target::Nodes(rows),
+                    &dst.path,
+                );
+            }
+            if let Some(row) = dst.material_row {
+                ensure!(dst.views.is_none(), "单材质不能带机位");
+                return selection::save(
+                    importer.open(input)?,
+                    selection::Target::Material(row),
+                    &dst.path,
+                );
+            }
+            Some(dst)
+        }
+    };
     let mut doc = importer.open(input)?;
     let raster = doc.extract()?;
     let (min, max, triangles) = (raster.min, raster.max, raster.triangles);
     drop(raster);
-    let (path, only) = if let Some(dst) = save {
+    let path = if let Some(dst) = save {
         if let Some(v) = dst.views {
             // 显式世界机位只继承导航尺度，画幅由每个机位独立指定。
             *doc.views_mut() = v.build(Orbit::fit(min, max, 1.))?;
         }
-        (Some(dst.path), dst.material_row)
+        Some(dst.path)
     } else {
-        (None, None)
+        None
     };
     let sections = path.is_none().then(|| section::catalog(&mut doc));
-    let snapshot = doc.export_snapshot(only)?;
+    let snapshot = doc.export_snapshot(None)?;
     drop(doc);
     let mut report = snapshot.summary();
     if let Some(sections) = sections {
         report["sections"] = sections;
     }
-    if only.is_none() {
-        report["triangles"] = json!(triangles);
-        report["bounds"] = json!([min.to_array(), max.to_array()]);
-    }
+    report["triangles"] = json!(triangles);
+    report["bounds"] = json!([min.to_array(), max.to_array()]);
     if let Some(path) = path {
         snapshot.save(&path)?;
         report["path"] = json!(path);
@@ -139,13 +187,14 @@ pub fn cli(
         );
         return Ok(());
     }
-    let save = if mode == "--save-model" {
+    let operation = if mode == "--save-model" {
         // 相对的单文件名也要有可用的父目录，供标准发布器暂存。
         let path = std::path::absolute(PathBuf::from(args.next().context("需要新输出文件")?))?;
         let mut dst = Destination {
             path,
             views: None,
             material_row: None,
+            node_rows: None,
         };
         if let Some(arg) = args.next() {
             match arg.to_str() {
@@ -157,21 +206,49 @@ pub fn cli(
                     let row = args.next().context("需要从 0 开始的材质行号")?;
                     dst.material_row = Some(row.to_string_lossy().parse()?);
                 }
-                _ => anyhow::bail!("请指定 --views 或 --material-row"),
+                Some("--nodes") => {
+                    let rows = args.next().context("需要逗号分隔的节点行号")?;
+                    dst.node_rows = Some(
+                        rows.to_string_lossy()
+                            .split(',')
+                            .map(|s| s.trim().parse::<usize>())
+                            .collect::<std::result::Result<_, _>>()
+                            .context("节点行号应为从 0 开始的整数")?,
+                    );
+                }
+                _ => anyhow::bail!("请指定 --views、--nodes 或 --material-row"),
             }
         }
-        Some(dst)
+        Operation::Save(dst)
     } else {
-        None
+        let mut query = Inspect::default();
+        if let Some(arg) = args.next() {
+            let offset = args
+                .next()
+                .map(|v| v.to_string_lossy().parse())
+                .transpose()?
+                .unwrap_or(0);
+            match arg.to_str() {
+                Some("--nodes") => query.node_offset = Some(offset),
+                Some("--materials") => query.material_offset = Some(offset),
+                _ => anyhow::bail!("请指定 --nodes 或 --materials 和可选的起始行号"),
+            }
+        }
+        Operation::Inspect(query)
     };
     ensure!(args.next().is_none(), "多余的文档参数");
-    println!("{}", run(importer, &input, save)?);
+    println!("{}", run(importer, &input, operation)?);
     Ok(())
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Inspect {}
+struct Inspect {
+    /// 指定时只列出节点，从 0 开始，每页最多 128 行。
+    node_offset: Option<usize>,
+    /// 指定时只列出材质行号和名称，每页最多 128 行。不能与 node_offset 同用。
+    material_offset: Option<usize>,
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +257,8 @@ struct Save {
     name: String,
     /// 指定时替换本次导出的全部机位。不修改源文件。
     views: Option<ViewSet>,
+    /// 从 model_inspect 的 node_page 选择节点行号，保存各自完整的模型分支。
+    node_rows: Option<Vec<usize>>,
     /// 仅保存单个 MaterialX 时使用，从 0 开始。
     material_row: Option<usize>,
 }
@@ -198,6 +277,7 @@ impl Save {
         Ok(Destination {
             path: output_path(root, &self.name)?,
             views: self.views,
+            node_rows: self.node_rows,
             material_row: self.material_row,
         })
     }
@@ -247,12 +327,12 @@ pub fn register(
     bus.register(
         ctx,
         "model_inspect",
-        "读取几何、材质、机位及各机位生效的独立框与可用截面，不创建设备。",
+        "读取几何、材质、机位及各机位生效的独立框与可用截面；传 node_offset 或 material_offset 时分别列出源模型节点或材质（每页 128 行，从 0 开始）。",
         &[Source::Automation],
-        move |_: Inspect| {
+        move |query: Inspect| {
             inspect
                 .clone()
-                .execute(|importer, input, _| run(importer, input, None))
+                .execute(move |importer, input, _| run(importer, input, Operation::Inspect(query)))
         },
     )?;
     let diagram = session.clone();
@@ -274,11 +354,11 @@ pub fn register(
     bus.register(
         ctx,
         "model_save",
-        "从源模型导出新 USD 或单材质 MTLX；仅写入启动目录，完成才回执。",
+        "导出整场、选中模型分支（node_rows）或单材质 MTLX（material_row）；仅写入启动目录的新文件，完成才回执。",
         &[Source::Automation],
         move |s: Save| {
             session.clone().execute(move |importer, input, root| {
-                run(importer, input, Some(s.destination(root)?))
+                run(importer, input, Operation::Save(s.destination(root)?))
             })
         },
     )

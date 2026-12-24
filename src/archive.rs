@@ -36,19 +36,44 @@ pub struct Export {
     // 只保留导出快照内的活动框。后台存盘不再接触文档，也不写入运行时句柄。
     clip_nodes: HashMap<Entity, usize>,
 }
+mod selection;
 #[path = "plugins/standards/mod.rs"]
 mod standards;
+
+// 同一个网格只嵌入一次。指针只在本次冻结期间用作共享身份，不写入模型。
+#[derive(Default)]
+struct Meshes {
+    ids: HashMap<*const Primitive, usize>,
+    items: Vec<Geometry>,
+}
+
+impl Meshes {
+    fn intern(&mut self, g: &Geometry) -> usize {
+        *self
+            .ids
+            .entry(Arc::as_ptr(&g.0) as *const Primitive)
+            .or_insert_with(|| {
+                self.items.push(g.clone());
+                self.items.len() - 1
+            })
+    }
+}
+
 impl Export {
-    /// 仅复制节点和共享引用。即使保存期间切换模型，后台仍持有完整快照。
-    pub fn capture(world: &mut World, contents: Contents, model: bool) -> Result<Self> {
-        let mut out = Self {
+    fn new(contents: Contents) -> Self {
+        Self {
             contents,
             views: Default::default(),
             nodes: vec![],
             meshes: vec![],
             clips: vec![],
             clip_nodes: HashMap::new(),
-        };
+        }
+    }
+
+    /// 仅复制节点和共享引用。即使保存期间切换模型，后台仍持有完整快照。
+    pub fn capture(world: &mut World, contents: Contents, model: bool) -> Result<Self> {
+        let mut out = Self::new(contents);
         if !model {
             ensure!(out.contents.items.len() == 1, "需要一个材质");
             return Ok(out);
@@ -67,19 +92,12 @@ impl Export {
             .enumerate()
             .map(|(i, (id, ..))| (id, i))
             .collect();
-        let mut slots = HashMap::new();
+        let mut meshes = Meshes::default();
         for (id, n, label, g) in q.iter(world) {
             if Some(id) == camera {
                 continue;
             }
-            let mesh = g.map(|g| {
-                *slots
-                    .entry(Arc::as_ptr(&g.0) as *const Primitive)
-                    .or_insert_with(|| {
-                        out.meshes.push(g.clone());
-                        out.meshes.len() - 1
-                    })
-            });
+            let mesh = g.map(|g| meshes.intern(g));
             let parent = n
                 .parent
                 .map(|p| ids.get(&p).copied().context("无效父节点"))
@@ -91,6 +109,7 @@ impl Export {
                 parent,
             });
         }
+        out.meshes = meshes.items;
         out.clips = crate::transforms::clips::records(world, &ids)?;
         for frame in out.views.shots().iter().chain(out.views.active.iter()) {
             frame.clips().check_world(world)?;

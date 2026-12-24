@@ -19,6 +19,8 @@ struct Save {
     path: std::path::PathBuf,
     /// 保存单个 MaterialX 时指定材质面板行号（从 0 开始）。
     material_row: Option<usize>,
+    /// 由当前文档 entity_tree 返回的模型或组合句柄。不能与 material_row 同用。
+    entities: Option<Vec<String>>,
 }
 
 pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
@@ -26,23 +28,33 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
     bus.register(
         ctx,
         "model_save",
-        "另存当前文档到新 USD/USDA/USDC/USDZ，含当前相机与书签；单材质用 MTLX。不弹框，写入成功后才返回。",
+        "另存整场到新 USD/USDA/USDC/USDZ，含当前相机与书签；指定 entities 则只存模型分支。单材质用 material_row 和 MTLX。不弹框，写入成功后才返回。",
         SHARED,
         move |p: Save| {
             let h = h.clone();
             async move {
-                let Save { document, path, material_row } = p;
+                let Save { document, path, material_row, entities } = p;
+                ensure!(entities.is_none() || material_row.is_none(), "选区不能同时指定单材质");
+                let selected = entities.is_some();
                 ensure!(path.is_absolute(), "请使用绝对路径");
                 let snapshot = h.ask(move |app| {
                     ensure!(!app.loading, "等待场景就绪");
                     let model = app.active.as_mut().context("等待文档")?;
                     ensure!(model.id == document, "文档已切换");
+                    if let Some(handles) = entities {
+                        let ids = app.transforms.resolve_selection(&model._document.world, handles)?;
+                        return model._document.export_selection(&ids);
+                    }
                     let view = app.view.as_ref().context("等待视口")?;
                     model.export_snapshot(material_row, &view.window)
                 }).await?;
                 tokio::task::spawn_blocking(move || {
                     snapshot.save(&path)?;
-                    Ok(Output::Json(json!({"document":document, "path":path, "material_row":material_row})))
+                    let mut receipt = json!({"document":document, "path":path, "material_row":material_row});
+                    if selected {
+                        receipt["selection"] = snapshot.summary();
+                    }
+                    Ok(Output::Json(receipt))
                 }).await?
             }
         },

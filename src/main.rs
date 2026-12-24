@@ -1,5 +1,7 @@
 // stdio 会话独占 stdout，普通启动保留基准脚本依赖的输出。
 macro_rules! println { ($($t:tt)*)=>{rayweft_view::diagnostic!($($t)*)} }
+#[cfg(windows)]
+mod asset_save;
 mod automation;
 mod benchmark;
 mod cache_audit;
@@ -2345,55 +2347,31 @@ fn material_file(
     proxy: EventLoopProxy<Message>,
     catalog: Arc<rayweft_view::texture_plugins::Catalog>,
 ) -> Result<()> {
+    use asset_save::Format;
     use rayweft_view::archive;
     let id = model.id;
-    let dialog = rfd::FileDialog::new().set_parent(window);
-    let (label, extension) = match cmd {
-        MaterialEdit::SaveModel => ("OpenUSD 二进制模型", "usdc"),
-        MaterialEdit::ExportText => ("OpenUSD 文本场景", "usda"),
-        MaterialEdit::ExportBundle => ("OpenUSD 单文件交付", "usdz"),
-        MaterialEdit::SaveMaterial(_) => ("MaterialX OpenPBR", "mtlx"),
-        _ => ("", ""),
+    let save = match cmd {
+        MaterialEdit::SaveModel => Some((Format::Usdc, None)),
+        MaterialEdit::ExportText => Some((Format::Usda, None)),
+        MaterialEdit::ExportBundle => Some((Format::Usdz, None)),
+        MaterialEdit::SaveMaterial(i) => Some((Format::Material, Some(i))),
+        _ => None,
     };
-    let save = !extension.is_empty();
-    let path = if save {
-        let stem = model.path.file_stem().unwrap_or_default().to_string_lossy();
-        dialog
-            .add_filter(label, &[extension])
-            .set_file_name(format!(
-                "{stem}-{}.{extension}",
-                if extension == "mtlx" {
-                    "材质"
-                } else {
-                    "导出"
-                }
-            ))
-            .save_file()
-    } else if matches!(cmd, MaterialEdit::PickMap(..)) {
-        dialog.add_filter("贴图", &catalog.suffixes()).pick_file()
+    if let Some((format, only)) = save {
+        // 默认名使用材质选择器显示的编号，不把材质名中的路径符号交给系统。
+        let suffix = only.map_or_else(|| "导出".to_owned(), |i| format!("材质{}", i + 1));
+        if let Some(path) = format.destination(window, &model.path, &suffix) {
+            let export = model.export_snapshot(only, window)?;
+            asset_save::publish(window, proxy, id, export, path);
+        }
     } else {
-        dialog.add_filter("MaterialX", &["mtlx"]).pick_file()
-    };
-    let Some(mut path) = path else { return Ok(()) };
-    if save && path.extension().is_none() {
-        path.set_extension(extension);
-    }
-    if save {
-        let only = if let MaterialEdit::SaveMaterial(i) = cmd {
-            Some(i)
+        let dialog = rfd::FileDialog::new().set_parent(window);
+        let path = if matches!(cmd, MaterialEdit::PickMap(..)) {
+            dialog.add_filter("贴图", &catalog.suffixes()).pick_file()
         } else {
-            None
+            dialog.add_filter("MaterialX", &["mtlx"]).pick_file()
         };
-        let export = model.export_snapshot(only, window)?;
-        window.set_title("正在导出开放标准资产…");
-        rayon::spawn(move || {
-            let result = export.save(&path);
-            let _ = proxy.send_event(match result {
-                Ok(()) => Message::Saved(id, format!("已保存 {}", path.display())),
-                Err(e) => Message::DropError(id, format!("保存失败：{e:#}")),
-            });
-        });
-    } else {
+        let Some(path) = path else { return Ok(()) };
         rayon::spawn(move || {
             let result = (|| -> Result<MaterialEdit> {
                 let textures = catalog.snapshot()?;

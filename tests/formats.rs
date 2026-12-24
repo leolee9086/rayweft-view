@@ -8,6 +8,8 @@ mod clip_archive;
 mod physical_clips;
 #[path = "formats/section_svg.rs"]
 mod section_svg;
+#[path = "formats/selection.rs"]
+mod selection;
 
 fn dir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()

@@ -54,30 +54,101 @@ fn chinese_input_and_rename_history() -> anyhow::Result<()> {
     Ok(())
 }
 
+use egui::Pos2;
+fn text_center(frame: &egui::FullOutput, expected: &str) -> Pos2 {
+    fn find(shape: &egui::Shape, expected: &str) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == expected => {
+                Some(text.visual_bounding_rect().center())
+            }
+            egui::Shape::Vec(items) => items.iter().find_map(|item| find(item, expected)),
+            _ => None,
+        }
+    }
+    frame
+        .shapes
+        .iter()
+        .find_map(|shape| find(&shape.shape, expected).filter(|p| shape.clip_rect.contains(*p)))
+        .unwrap_or_else(|| panic!("未找到按钮：{expected}"))
+}
+
+#[cfg(windows)]
+#[test]
+fn selection_save_uses_marks_then_primary_never_whole_scene() -> anyhow::Result<()> {
+    use crate::asset_save::Format;
+    use egui::{Event, PointerButton};
+    use rayweft_view::transforms::Transforms;
+    let mut w = World::new();
+    let current = Transforms.group(&mut w, None, "属性目标")?;
+    let marked = Transforms.group(&mut w, None, "模型组合")?;
+    let mut editor = Editor::default();
+    assert!(editor.export_roots(&w).is_err());
+    Trees.select(&mut w, current)?;
+    assert_eq!(editor.export_roots(&w)?, [current]);
+    for (i, format) in Format::MODELS.into_iter().enumerate() {
+        if i == 1 {
+            editor.change_marks(&w, Marks::Toggle(marked))?;
+        }
+        let label = if i == 0 {
+            "另存选中…"
+        } else {
+            "另存勾选…"
+        };
+        let expected = if i == 0 { current } else { marked };
+        let mut outline = Outline {
+            selected: Some(current),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut draw = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(390., 720.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    outline.show(ui, &mut w, None, Some(&editor));
+                },
+            )
+        };
+        for target in [label, format.label()] {
+            let _ = draw(vec![]);
+            let frame = draw(vec![]);
+            let pos = text_center(&frame, target);
+            for pressed in [true, false] {
+                let _ = draw(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+        }
+        assert_eq!(outline.save_selection, Some(format));
+        assert_eq!(editor.export_roots(&w)?, [expected]);
+        assert_eq!(Trees.selected(&w), Some(current));
+    }
+    Transforms.delete_branch(&mut w, marked, |_, _| Ok(()))?;
+    assert!(editor.export_roots(&w).is_err());
+    editor.change_marks(&w, Marks::Clear)?;
+    assert_eq!(editor.export_roots(&w)?, [current]);
+    Ok(())
+}
+
 #[test]
 fn toolbar_creates_a_fitted_clip_operation() -> anyhow::Result<()> {
-    use egui::{Event, PointerButton, Pos2};
+    use egui::{Event, PointerButton};
     use rayweft_view::{
         scene::{Geometry, Node, Primitive},
         transforms::{SceneChange, Transforms, clips::clip},
     };
-
-    fn text_center(frame: &egui::FullOutput, expected: &str) -> Pos2 {
-        fn find(shape: &egui::Shape, expected: &str) -> Option<Pos2> {
-            match shape {
-                egui::Shape::Text(text) if text.galley.text() == expected => {
-                    Some(text.visual_bounding_rect().center())
-                }
-                egui::Shape::Vec(items) => items.iter().find_map(|item| find(item, expected)),
-                _ => None,
-            }
-        }
-        frame
-            .shapes
-            .iter()
-            .find_map(|shape| find(&shape.shape, expected).filter(|p| shape.clip_rect.contains(*p)))
-            .unwrap_or_else(|| panic!("未找到按钮：{expected}"))
-    }
 
     for label in ["新建裁剪框", "按选中建框"] {
         let mut w = World::new();

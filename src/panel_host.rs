@@ -190,6 +190,13 @@ fn specs() -> Vec<Spec> {
                     a.outliner
                         .model
                         .show(ui, w, camera, panel.as_deref().map(|p| &p.transform));
+                #[cfg(windows)]
+                if let Some(format) = a.outliner.model.save_selection.take() {
+                    a.outliner.model.error =
+                        a.queue_selection_save(format).err().map(|e| e.to_string());
+                    ui.ctx().request_repaint();
+                    return;
+                }
                 let status = if let Some(marks) = a.outliner.model.marks.take() {
                     let Some(p) = panel else { return };
                     let status = p.transform.change_marks(w, marks);

@@ -4,7 +4,10 @@ use rayweft_material_api::{Edit, Entry, Factors, MaterialService, Materials, Sna
 use rayweft_material_panel::{MaterialPanel, PanelClient, PanelPlugin};
 use std::sync::{Arc, Mutex};
 #[derive(Default)]
-struct Mock(Mutex<Vec<Edit>>);
+struct Mock {
+    commands: Mutex<Vec<Edit>>,
+    compare_original: bool,
+}
 impl MaterialService for Mock {
     fn snapshot(&self) -> Option<Arc<Snapshot>> {
         let f = Factors {
@@ -14,23 +17,82 @@ impl MaterialService for Mock {
         };
         Some(Arc::new(Snapshot {
             document: 77,
-            enabled: true,
-            entries: vec![Entry {
-                name: "木饰面".into(),
-                value: f,
-                original: f,
-                albedo: None,
-                recipe: Default::default(),
-                changed: false,
-            }],
+            enabled: !self.compare_original,
+            entries: ["木饰面", "磨砂玻璃"]
+                .into_iter()
+                .map(|name| Entry {
+                    name: name.into(),
+                    value: f,
+                    original: f,
+                    albedo: None,
+                    recipe: Default::default(),
+                    changed: false,
+                })
+                .collect(),
         }))
     }
     fn submit(&self, id: u64, cmd: Edit) -> anyhow::Result<()> {
         assert_eq!(id, 77);
-        self.0.lock().unwrap().push(cmd);
+        self.commands.lock().unwrap().push(cmd);
         Ok(())
     }
 }
+#[test]
+fn selection_save_current_material_from_narrow_panel() {
+    use egui::{Event, PointerButton, Pos2, Shape};
+    let mock = Arc::new(Mock {
+        compare_original: true,
+        ..Default::default()
+    });
+    let client = PanelClient(Arc::new(Materials(mock.clone())));
+    let mut panel = MaterialPanel::default();
+    panel.open = true;
+    panel.sample(Some(1));
+    let ctx = egui::Context::default();
+    let mut draw = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(268., 520.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |root| panel.show(root, &client, true),
+        )
+    };
+    let _ = draw(vec![]);
+    let frame = draw(vec![]);
+    let pos = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "另存当前材质…" => {
+                let rect = t.visual_bounding_rect();
+                assert!(s.clip_rect.contains_rect(rect));
+                Some(rect.center())
+            }
+            _ => None,
+        })
+        .expect("应显示当前材质另存入口");
+    for pressed in [true, false] {
+        let _ = draw(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    assert!(matches!(
+        mock.commands.lock().unwrap().as_slice(),
+        [Edit::SaveMaterial(1)]
+    ));
+}
+
 // 故意不加载内置材质插件，验证两个消费者只依赖公开契约。
 #[tokio::test]
 async fn independent_consumers() -> Result<(), cordis::BoxError> {
@@ -67,7 +129,7 @@ async fn independent_consumers() -> Result<(), cordis::BoxError> {
     })?;
     assert!(textures.active("image/png"));
     assert!(
-        matches!(mock.0.lock().unwrap().pop(),Some(Edit::Albedo{index:0,pixels,..}) if pixels.width()==4)
+        matches!(mock.commands.lock().unwrap().pop(),Some(Edit::Albedo{index:0,pixels,..}) if pixels.width()==4)
     );
     dropper.dispose().await?;
     Ok(())
