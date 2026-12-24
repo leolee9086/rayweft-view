@@ -208,53 +208,6 @@ impl FileIntent {
     }
 }
 
-#[cfg(test)]
-mod file_tests {
-    use super::*;
-
-    #[test]
-    fn only_accepted_reads_replace_the_owner_of_their_row() -> Result<()> {
-        let book = Arc::new(());
-        let observe = |row, state: &ReadState| FileIntent {
-            row,
-            book: book.clone(),
-            observed: state.revision,
-            token: Arc::new(()),
-        };
-        let mut first = ReadState::default();
-        let mut other = ReadState::default();
-        let active = observe(0, &first);
-        first.admit(&active, || Ok(()))?;
-        let sibling = observe(1, &other);
-        other.admit(&sibling, || Ok(()))?;
-        drop(observe(0, &first));
-        let refused = observe(0, &first);
-        let picker = observe(0, &first);
-        assert!(first.admit(&refused, || anyhow::bail!("读队列满")).is_err());
-        assert!(first.owns(&active));
-        assert!(!first.owns(&refused));
-        let drag = observe(0, &first);
-        first.admit(&drag, || Ok(()))?;
-        assert!(
-            first
-                .admit(&picker, || panic!("迟到的选择不得入队"))
-                .is_err()
-        );
-        assert!(first.owns(&drag));
-        assert!(!first.owns(&active));
-        let before_edit = observe(0, &first);
-        first.invalidate();
-        assert!(!first.owns(&drag));
-        assert!(
-            first
-                .admit(&before_edit, || panic!("编辑后不得派发旧请求"))
-                .is_err()
-        );
-        assert!(other.owns(&sibling));
-        Ok(())
-    }
-}
-
 struct Row {
     read: ReadState,
     state: SurfaceState,
@@ -865,4 +818,51 @@ pub fn row_for_hit(world: &World, hit: &crate::picking::Hit) -> Option<usize> {
         .entries
         .binary_search_by_key(&i, Entry::index)
         .ok()
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn only_accepted_reads_replace_the_owner_of_their_row() -> Result<()> {
+        let book = Arc::new(());
+        let observe = |row, state: &ReadState| FileIntent {
+            row,
+            book: book.clone(),
+            observed: state.revision,
+            token: Arc::new(()),
+        };
+        let mut first = ReadState::default();
+        let mut other = ReadState::default();
+        let active = observe(0, &first);
+        first.admit(&active, || Ok(()))?;
+        let sibling = observe(1, &other);
+        other.admit(&sibling, || Ok(()))?;
+        drop(observe(0, &first));
+        let refused = observe(0, &first);
+        let picker = observe(0, &first);
+        assert!(first.admit(&refused, || anyhow::bail!("读队列满")).is_err());
+        assert!(first.owns(&active));
+        assert!(!first.owns(&refused));
+        let drag = observe(0, &first);
+        first.admit(&drag, || Ok(()))?;
+        assert!(
+            first
+                .admit(&picker, || panic!("迟到的选择不得入队"))
+                .is_err()
+        );
+        assert!(first.owns(&drag));
+        assert!(!first.owns(&active));
+        let before_edit = observe(0, &first);
+        first.invalidate();
+        assert!(!first.owns(&drag));
+        assert!(
+            first
+                .admit(&before_edit, || panic!("编辑后不得派发旧请求"))
+                .is_err()
+        );
+        assert!(other.owns(&sibling));
+        Ok(())
+    }
 }
