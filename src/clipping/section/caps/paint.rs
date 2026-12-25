@@ -14,7 +14,7 @@ use std::{collections::HashMap, sync::Arc};
 use tiny_skia::{Color, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 pub(super) struct Painter<'a> {
-    world: &'a bevy_ecs::world::World,
+    source: &'a super::Source,
     images: HashMap<usize, Arc<image::RgbaImage>>,
 }
 
@@ -25,9 +25,9 @@ pub(super) struct Surface {
 }
 
 impl<'a> Painter<'a> {
-    pub fn new(world: &'a bevy_ecs::world::World) -> Self {
+    pub fn new(source: &'a super::Source) -> Self {
         Self {
-            world,
+            source,
             images: HashMap::new(),
         }
     }
@@ -63,7 +63,7 @@ impl<'a> Painter<'a> {
                 }
             }
             Content::Pat { families, .. } => &Hatch(families),
-            Content::Material(id) => &SceneMaterial(crate::materials::effective(self.world, *id)?),
+            Content::Material(id) => &SceneMaterial(self.source.material(*id)?),
         };
         let generated = generator.generate(domain)?;
         let uv: Vec<_> = points.iter().map(|&p| generated.mapping.uv(p)).collect();

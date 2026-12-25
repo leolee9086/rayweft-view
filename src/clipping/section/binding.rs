@@ -8,8 +8,8 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use bevy_ecs::world::World;
-use glam::DVec2;
+use bevy_ecs::{entity::Entity, world::World};
+use glam::{DVec2, Mat4};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -90,15 +90,26 @@ impl Section {
 
     pub(super) fn resolve(&mut self, world: &World) {
         let Some(owner) = self.owner else { return };
+        self.resolve_bindings(drawings::bindings(world, owner), |host| {
+            world.get::<Node>(host).map(|node| node.global)
+        });
+    }
+
+    // 文档编辑读取当前姿态；摄影使用点击时的姿态。命中、休眠和冲突规则只保留一份。
+    pub(super) fn resolve_bindings(
+        &mut self,
+        bindings: &[Binding<Entity>],
+        matrix: impl Fn(Entity) -> Option<Mat4>,
+    ) {
         let face = self.frame.face;
-        for (index, b) in drawings::bindings(world, owner).iter().enumerate() {
+        for (index, b) in bindings.iter().enumerate() {
             if b.axis != face.axis || b.upper != face.upper {
                 continue;
             }
-            let Some(node) = world.get::<Node>(b.host) else {
+            let Some(global) = matrix(b.host) else {
                 continue;
             };
-            let at = self.frame.projector(node.global)(b.local);
+            let at = self.frame.projector(global)(b.local);
             // 区域丢失、锚点变成孔或落在边上都保留原记录。不找最近区域，不猜测。
             let Some(id) = self
                 .instances

@@ -278,6 +278,63 @@ fn caps_repeat_top_down_at_world_scale_and_keep_anchor_phase() -> Result<()> {
 }
 
 #[test]
+fn photo_uses_frozen_materials_and_defers_errors_until_visible() -> Result<()> {
+    use crate::archive::Contents;
+    use rayweft_material_api::Recipe;
+    let mut doc = document();
+    let host = spawn(&mut doc, Geometry(walls(1.).into()), Mat4::IDENTITY);
+    let owner = mount(&mut doc)?;
+    let mut recipe = Recipe::default();
+    recipe.settings.rough = 0.25;
+    doc.world.insert_resource(Contents {
+        enabled: true,
+        items: vec![(17, "截面".into(), recipe)],
+    });
+    doc.paint_section_face(None, FACE, 17, |_, _| Ok(()))?;
+    let freeze = |doc: &Document| {
+        doc.world
+            .resource::<Visibility>()
+            .clone()
+            .plan_caps(&doc.world)
+    };
+    let cold = freeze(&doc);
+    let preview = current(&doc)?;
+    let hot = freeze(&doc);
+    doc.world.resource_mut::<Contents>().items[0]
+        .2
+        .settings
+        .rough = 0.8;
+    let changed = current(&doc)?;
+    assert_eq!(changed.0[0].generated.recipe.settings.rough, 0.8);
+    // 首次求值不占用预览锁、不读新的材质、不把旧值写回。缓存命中不再切网格。
+    let scope = doc.world.resource::<Visibility>();
+    {
+        let _held = scope.2.lock().unwrap();
+        let (_, caps) = cold.finish(&|| Ok(()))?;
+        assert_eq!(caps.0[0].generated.recipe.settings.rough, 0.25);
+        assert!(caps != preview);
+        let (_, reused) = hot.finish(&|| panic!("命中后不应再次求值"))?;
+        assert!(reused == preview);
+        let (_, independent) = freeze(&doc).finish(&|| Ok(()))?;
+        assert_eq!(independent.0[0].generated.recipe.settings.rough, 0.8);
+        assert!(independent != changed);
+    }
+    assert!(current(&doc)? == changed);
+    doc.world.remove_resource::<Contents>();
+    let invalid = freeze(&doc);
+    let mut cfg = clips::clip(&doc.world, owner).unwrap().clone();
+    Arc::make_mut(&mut cfg.filter).exclude.insert(host);
+    Transforms.configure_clip(&mut doc.world, owner, cfg, |_, _| Ok(()))?;
+    assert!(freeze(&doc).finish(&|| Ok(()))?.1.0.is_empty());
+    let err = invalid
+        .finish(&|| Ok(()))
+        .err()
+        .context("活动槽缺失应报错")?;
+    assert!(err.to_string().contains("缺少截面材质槽 17"));
+    Ok(())
+}
+
+#[test]
 fn material_face_has_one_history_entry_and_tracks_only_referenced_recipes() -> Result<()> {
     use crate::{archive::Contents, transforms::drawings};
     use rayweft_material_api::{Recipe, generation::Response};

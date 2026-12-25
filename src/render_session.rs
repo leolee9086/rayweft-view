@@ -166,6 +166,15 @@ impl RenderSession {
         self.scene
     }
 
+    #[cfg(windows)]
+    pub fn ensure_scene(&self, captured: u64) -> Result<()> {
+        ensure!(
+            self.scene == captured,
+            "等待期间场景已编辑，请按新场景重新出图"
+        );
+        Ok(())
+    }
+
     pub fn latest(&self) -> Result<&RenderResult> {
         self.latest
             .as_ref()

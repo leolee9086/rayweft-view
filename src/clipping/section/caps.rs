@@ -19,11 +19,9 @@ pub(crate) struct Cache {
 
 struct Source {
     world: bevy_ecs::world::WorldId,
-    layers: Vec<(
-        bevy_ecs::entity::Entity,
-        Arc<[drawings::Binding<bevy_ecs::entity::Entity>]>,
-    )>,
-    materials: BTreeMap<usize, Option<rayweft_material_api::Recipe>>,
+    // 按框槽位对齐；缺少绘图层的框也必须占位，不能把后续绑定移到前一框。
+    layers: Vec<Option<Arc<[drawings::Binding<bevy_ecs::entity::Entity>]>>>,
+    materials: BTreeMap<usize, Result<rayweft_material_api::Recipe>>,
     hosts: BTreeMap<bevy_ecs::entity::Entity, Option<(Mat4, Geometry)>>,
 }
 
@@ -33,14 +31,16 @@ impl Source {
         let mut hosts = BTreeMap::new();
         let mut materials = BTreeMap::new();
         for &id in scope.1.iter() {
-            let Some(layer) = drawings::snapshot(world, id) else {
+            let layer = drawings::snapshot(world, id);
+            layers.push(layer.cloned());
+            let Some(layer) = layer else {
                 continue;
             };
             for b in layer.iter() {
                 if let Some(id) = b.pattern.material_slot() {
                     materials
                         .entry(id)
-                        .or_insert_with(|| crate::materials::effective(world, id).ok().cloned());
+                        .or_insert_with(|| crate::materials::effective(world, id).cloned());
                 }
                 hosts.entry(b.host).or_insert_with(|| {
                     Some((
@@ -49,7 +49,6 @@ impl Source {
                     ))
                 });
             }
-            layers.push((id, layer.clone()));
         }
         Self {
             world: world.id(),
@@ -59,11 +58,18 @@ impl Source {
         }
     }
 
+    // 绑定可能休眠。冻结解析结果，但只在真正绘制这个槽时报告错误。
+    fn material(&self, slot: usize) -> Result<&rayweft_material_api::Recipe> {
+        self.materials[&slot]
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("{err:#}"))
+    }
+
     fn materials_current(&self, world: &World) -> bool {
         self.materials.iter().all(|(&slot, old)| {
             match (old, crate::materials::effective(world, slot)) {
-                (Some(a), Ok(b)) => crate::materials::same(a, b),
-                (None, Err(_)) => true,
+                (Ok(a), Ok(b)) => crate::materials::same(a, b),
+                (Err(_), Err(_)) => true,
                 _ => false,
             }
         })
@@ -72,8 +78,12 @@ impl Source {
     fn geometry_current(&self, world: &World, scope: &Visibility) -> bool {
         self.world == world.id()
             && self.layers.len() == scope.1.len()
-            && self.layers.iter().all(|(id, old)| {
-                drawings::snapshot(world, *id).is_some_and(|now| Arc::ptr_eq(now, old))
+            && self.layers.iter().zip(scope.1.iter()).all(|(old, &id)| {
+                match (old, drawings::snapshot(world, id)) {
+                    (Some(old), Some(now)) => Arc::ptr_eq(now, old),
+                    (None, None) => true,
+                    _ => false,
+                }
             })
             && self.hosts.iter().all(|(&id, before)| {
                 match (world.get::<Node>(id).zip(world.get::<Geometry>(id)), before) {
@@ -87,7 +97,44 @@ impl Source {
     }
 }
 
+/// 把名单与对应的输入成对移交；求值不读取世界，也不读写视口的缓存。
+pub struct CapPlan {
+    scope: Visibility,
+    input: Input,
+}
+
+enum Input {
+    Ready(Caps),
+    Compute(Source),
+}
+
+impl CapPlan {
+    pub fn finish(self, check: &impl Fn() -> Result<()>) -> Result<(Visibility, Caps)> {
+        let caps = match self.input {
+            Input::Ready(caps) => caps,
+            Input::Compute(source) => source.evaluate(&self.scope, check)?,
+        };
+        Ok((self.scope, caps))
+    }
+}
+
 impl Visibility {
+    /// 取景只复用仍有效的成品。预览正占用缓存时也不排队，单独冻结源数据。
+    pub fn plan_caps(self, world: &World) -> CapPlan {
+        let input = if self.1.is_empty() {
+            Input::Ready(Caps::default())
+        } else if let Ok(cache) = self.2.try_lock()
+            && cache.source.as_ref().is_some_and(|source| {
+                source.geometry_current(world, &self) && source.materials_current(world)
+            })
+        {
+            Input::Ready(cache.caps.clone())
+        } else {
+            Input::Compute(Source::new(world, &self))
+        };
+        CapPlan { scope: self, input }
+    }
+
     pub fn caps(&self, world: &World) -> Result<Caps> {
         if self.1.is_empty() {
             return Ok(Caps::default());
@@ -111,7 +158,7 @@ impl Visibility {
             }
         }
         let source = Source::new(world, self);
-        let caps = Caps::evaluate(world, Some(self))?;
+        let caps = source.evaluate(self, &|| Ok(()))?;
         *cache = Cache {
             source: Some(source),
             caps,
@@ -168,16 +215,19 @@ impl Caps {
         let Some(scope) = visibility else {
             return Ok(Self::default());
         };
+        Source::new(world, scope).evaluate(scope, &|| Ok(()))
+    }
+}
+
+impl Source {
+    fn evaluate(&self, scope: &Visibility, check: &impl Fn() -> Result<()>) -> Result<Caps> {
         let mut output = Vec::new();
-        let mut paint = paint::Painter::new(world);
-        for (volume, placed) in scope.boxes().iter().enumerate() {
-            let Some(owner) = scope.owner(volume) else {
+        let mut paint = paint::Painter::new(self);
+        for (volume, (layer, placed)) in self.layers.iter().zip(scope.boxes()).enumerate() {
+            let Some(bindings) = layer.as_deref().filter(|b| !b.is_empty()) else {
                 continue;
             };
-            let bindings = drawings::bindings(world, owner);
-            if bindings.is_empty() {
-                continue;
-            }
+            check()?;
             let (lo, hi) = placed.shape.bounds();
             // 同一宿主可能有多个落点；每个框面只求交一次。关闭的面、被删节点和
             // 被过滤的实例保持休眠，重新启用后沿原局部锚点恢复。
@@ -186,16 +236,15 @@ impl Caps {
                 if (if b.upper { hi } else { lo })[b.axis].is_none() || !placed.applies(b.host) {
                     continue;
                 }
-                if let (Some(n), Some(g)) =
-                    (world.get::<Node>(b.host), world.get::<Geometry>(b.host))
-                {
+                if let Some((global, g)) = &self.hosts[&b.host] {
                     faces
                         .entry((b.axis, b.upper))
                         .or_insert_with(BTreeMap::new)
-                        .insert(b.host, (b.host, n.global, g, None));
+                        .insert(b.host, (b.host, *global, g, None));
                 }
             }
             for ((axis, upper), rows) in faces {
+                check()?;
                 let frame = Frame::new(
                     scope,
                     Face {
@@ -204,8 +253,8 @@ impl Caps {
                         upper,
                     },
                 )?;
-                let mut cut = Section::cut(scope, frame, rows.into_values())?;
-                cut.resolve(world);
+                let mut cut = Section::cut_checked(scope, frame, rows.into_values(), check)?;
+                cut.resolve_bindings(bindings, |id| self.hosts[&id].as_ref().map(|(m, _)| *m));
                 for part in &cut.instances {
                     for (index, region) in part.regions.iter().enumerate() {
                         let id = RegionId {
@@ -215,12 +264,13 @@ impl Caps {
                         let Some(fill) = cut.fills.get(&id).filter(|f| !f.conflict) else {
                             continue;
                         };
+                        check()?;
                         output.push(Cap::build(frame, id, region, &mut paint, fill)?);
                     }
                 }
             }
         }
-        Ok(Self(output.into()))
+        Ok(Caps(output.into()))
     }
 }
 

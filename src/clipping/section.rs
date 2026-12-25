@@ -3,7 +3,7 @@
 mod binding;
 mod caps;
 pub(crate) use caps::Cache as CapCache;
-pub use caps::{Cap, Caps};
+pub use caps::{Cap, CapPlan, Caps};
 mod graph;
 mod pattern;
 mod plane;
@@ -98,10 +98,21 @@ impl Section {
         frame: Frame,
         rows: impl Iterator<Item = (Entity, glam::Mat4, &'a Geometry, Option<&'a Arc<str>>)>,
     ) -> Result<Self> {
+        Self::cut_checked(scope, frame, rows, &|| Ok(()))
+    }
+
+    // 正在处理的单个网格不强行中断，下一实例开始前交还取消权。
+    fn cut_checked<'a>(
+        scope: &Visibility,
+        frame: Frame,
+        rows: impl Iterator<Item = (Entity, glam::Mat4, &'a Geometry, Option<&'a Arc<str>>)>,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Self> {
         let face = frame.face;
         let mut instances = Vec::new();
         let mut boxes = HashMap::new();
         for (id, global, mesh, label) in rows {
+            check()?;
             if !scope.boxes()[face.volume].applies(id) {
                 continue;
             }

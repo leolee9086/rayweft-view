@@ -296,6 +296,9 @@ impl App {
         self.files.dialogs.revoke();
         self.section.reset_document();
         if let Some(view) = &mut self.view {
+            // 文档队列会直接丢弃上一代的回执，不能指望它替新文档清理等待状态。
+            #[cfg(windows)]
+            view.cancel_preparation("正在切换模型，已取消摄影准备");
             view.writer.reset_document();
         }
         // 旧任务可以写完自己的快照，但不能锁住新文档的控件。
@@ -661,6 +664,11 @@ impl App {
 }
 impl ApplicationHandler<Message> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if let Some(view) = &mut self.view {
+            // 事件循环先于服务和设备退出，不让这段时间继续准备后面的机位。
+            view.preparation.cancel();
+        }
         self.windows.clear();
         // 此时事件线程仍可操作原生窗口。不要等 Cordis 服务和 GPU 驱动析构完才响应关闭。
         if let Some(window) = self.window.take() {

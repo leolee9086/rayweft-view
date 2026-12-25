@@ -96,6 +96,23 @@ fn click(at: Pos2) -> Vec<Event> {
 }
 
 #[test]
+fn photography_can_cancel_before_a_render_job_or_drawable_view_exists() {
+    let ctx = ui_context();
+    let mut photo = crate::photography::Controls::default();
+    let mut world = bevy_ecs::world::World::new();
+    let mut draw = |events| {
+        frame(&ctx, [320., 240., 1.25], events, |ui| {
+            photo.show(ui, None, &mut world, true);
+        })
+    };
+    draw(vec![]);
+    let layout = draw(vec![]);
+    label(&layout, "正在准备机位和截面");
+    draw(click(label(&layout, "取消出图").center()));
+    assert!(photo.cancel && !photo.start && photo.progress.is_none());
+}
+
+#[test]
 fn photography_clip_checkboxes_freeze_and_recall_the_same_named_frame() -> Result<()> {
     use rayweft_view::{
         camera::{Orbit, Views},
@@ -131,7 +148,7 @@ fn photography_clip_checkboxes_freeze_and_recall_the_same_named_frame() -> Resul
     let b = make()?;
     let mut draw = |world: &mut bevy_ecs::world::World, events| -> Result<_> {
         let out = frame(&ctx, [320., 750., 1.25], events, |ui| {
-            photo.show(ui, Some((cam, [960, 540])), world);
+            photo.show(ui, Some((cam, [960, 540])), world, false);
         });
         if let Some(edit) = photo.recall.take() {
             Transforms.edit_camera(world, edit)?;
@@ -179,7 +196,7 @@ fn photography_lens_fields_commit_exact_values_and_independent_gestures() -> Res
     let cam = Orbit::fit(-glam::Vec3::ONE, glam::Vec3::ONE, 1.).with_vertical_fov(38.03819)?;
     let mut draw = |cam, events| {
         let out = frame(&ctx, [320., 570., 1.25], events, |ui| {
-            photo.show(ui, Some((cam, [960, 540])), &mut world);
+            photo.show(ui, Some((cam, [960, 540])), &mut world, false);
         });
         (out, photo.recall.take())
     };

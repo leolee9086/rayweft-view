@@ -1,6 +1,10 @@
 //! 摄像出图：只调度额外的采样工作并分发已发布的成片。
 mod physical;
+#[cfg(any(windows, test))]
+mod views;
 pub(crate) use physical::{ActiveShot, Built, SceneBuilder};
+#[cfg(any(windows, test))]
+pub(crate) use views::{PhotoViews, Preparation};
 mod writer;
 use crate::render_session::{FrozenView, RenderResult, RenderSession, Request, Stamp};
 use anyhow::{Context as _, Result, ensure};
@@ -225,9 +229,17 @@ impl Controls {
         ui: &mut egui::Ui,
         view: Option<(Orbit, [u32; 2])>,
         world: &mut bevy_ecs::world::World,
+        preparing_views: bool,
     ) {
         let ready = self.ready;
         egui::ScrollArea::vertical().show(ui,|ui|{
+                if preparing_views {
+                    ui.label("正在准备机位和截面 · 不计入采样预算");
+                    if ui.button("取消出图").clicked() {
+                        self.cancel = true;
+                    }
+                    return;
+                }
                 let Some((camera, [w, h])) = view else {
                     ui.label("请先打开模型");
                     return;

@@ -130,6 +130,166 @@ fn batch_shares_only_matching_members_not_cameras() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn background_capture_outlives_world_but_not_its_owner() -> Result<(), cordis::BoxError> {
+    use crate::{
+        files::{FilePlugin, Files, Lane},
+        photography::{PhotoViews, Preparation},
+    };
+    use cordis::PreparedPlugin;
+    use tokio::{sync::oneshot, time::timeout};
+    const WAIT: Duration = Duration::from_secs(10);
+    let ctx = cordis::Context::new();
+    let handle = ctx
+        .spawn(PreparedPlugin::from_input(FilePlugin, ()))
+        .await?;
+    let files = ctx.try_service::<Files>()?;
+    let (mut doc, base, side) = fixture()?;
+    let batch = PhotoViews::batch(&mut doc, base)?;
+    assert_eq!(batch.len(), 6);
+    let mut owner = Preparation::default();
+    let (ready, started) = oneshot::channel();
+    let (release, hold) = mpsc::channel();
+    let (done, reply) = oneshot::channel();
+    owner.submit(|ticket| {
+        let worker = ticket.clone();
+        files.dispatch(
+            Lane::Read,
+            move || {
+                ready.send(std::thread::current().id()).unwrap();
+                hold.recv_timeout(WAIT)?;
+                worker.run(batch)
+            },
+            move |result| {
+                let _ = done.send((ticket, result));
+            },
+        )
+    })?;
+    assert_ne!(timeout(WAIT, started).await??, std::thread::current().id());
+    assert!(owner.submit(|_| panic!("不应重复提交")).is_err());
+    shift(&mut doc, side)?;
+    recall(&mut doc, 1)?;
+    let single = PhotoViews::current(&doc.world, base);
+    drop(doc);
+    release.send(())?;
+    let (ticket, old) = timeout(WAIT, reply).await??;
+    let old = old?.context("旧机位丢失")?;
+    check(&old, 10.);
+    // 结果已排队时撤回，晚到的成功与失败都无权接管下一次准备。
+    assert!(owner.cancel());
+    let (done, fresh) = oneshot::channel();
+    owner.submit(|next| {
+        let worker = next.clone();
+        files.dispatch(
+            Lane::Read,
+            move || worker.run(single),
+            move |result| {
+                let _ = done.send((next, result));
+            },
+        )
+    })?;
+    let (next, result) = timeout(WAIT, fresh).await??;
+    assert!(owner.accept(ticket.clone(), Ok(Some(old))).is_none());
+    assert!(
+        owner
+            .accept(ticket, Err(anyhow::anyhow!("旧机位解析失败")))
+            .is_none()
+    );
+    assert!(owner.busy());
+    let views = owner
+        .accept(next.clone(), result)
+        .context("新任务被旧回执撤回")??;
+    assert!(
+        owner
+            .accept(next, Err(anyhow::anyhow!("重复回执")))
+            .is_none()
+    );
+    assert_eq!(views.len(), 1);
+    assert!((area(&views[0]) - 6.).abs() < 1e-5);
+    files.drain().await;
+    assert!(
+        owner
+            .submit(|_| files.dispatch(Lane::Read, || Ok(()), |_| unreachable!()))
+            .is_err()
+    );
+    assert!(!owner.busy());
+    handle.dispose().await?;
+    Ok(())
+}
+
+#[test]
+fn revoked_work_stops_before_next_group_and_cannot_clear_retry() -> Result<()> {
+    use crate::photography::{PhotoViews, Preparation};
+    let (mut doc, base, _) = fixture()?;
+    let mut owner = Preparation::default();
+    let mut failed = None;
+    owner.submit(|ticket| {
+        failed = Some(ticket);
+        Ok(())
+    })?;
+    let failure = owner.accept(failed.unwrap(), Err(anyhow::anyhow!("图片解码失败")));
+    assert!(matches!(failure, Some(Err(e)) if e.to_string() == "图片解码失败"));
+    assert!(!owner.busy());
+    let mut old = None;
+    owner.submit(|ticket| {
+        old = Some(ticket);
+        Ok(())
+    })?;
+    let old = old.unwrap();
+    let batch = PhotoViews::batch(&mut doc, base)?;
+    assert!(owner.cancel());
+    let mut next = None;
+    owner.submit(|ticket| {
+        next = Some(ticket);
+        Ok(())
+    })?;
+    let result = old.clone().run(batch);
+    assert!(matches!(&result, Ok(None)));
+    assert!(owner.accept(old, result).is_none());
+    assert!(owner.busy());
+    drop(owner);
+    assert!(
+        next.unwrap()
+            .run(PhotoViews::batch(&mut doc, base)?)?
+            .is_none()
+    );
+
+    // 直接在同一份求值器内撤回，不能只在整批结束时丢弃结果。
+    let calls = std::cell::Cell::new(0);
+    let batch = PhotoViews::batch(&mut doc, base)?;
+    let result = batch.finish(&|| {
+        calls.set(calls.get() + 1);
+        anyhow::ensure!(calls.get() < 2, "中止准备");
+        Ok(())
+    });
+    assert_eq!(
+        result.err().context("撤回后仍生成了机位")?.to_string(),
+        "中止准备"
+    );
+    assert_eq!(calls.get(), 2);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn photography_requires_the_same_document_and_scene_after_both_waits() -> Result<()> {
+    use crate::files::Origin;
+    let mut session = RenderSession::default();
+    let document = Origin::new(Some(2), 5);
+    let scene = session.scene_version();
+    let accepted = |session: &RenderSession, current, loading| {
+        document.current(current, loading) && session.ensure_scene(scene).is_ok()
+    };
+    assert!(accepted(&session, document, false));
+    assert!(!accepted(&session, document, true));
+    // 追加保留模型号，重开有新的模型号；两种切换都能丢弃上一代的回执。
+    assert!(!accepted(&session, Origin::new(Some(2), 6), false));
+    assert!(!accepted(&session, Origin::new(Some(3), 6), false));
+    session.invalidate("scene");
+    assert!(!accepted(&session, document, false));
+    session.ensure_scene(session.scene_version())
+}
+
 #[test]
 fn moved_intersection_survives_history_and_reopen_without_mutating_old_batch() -> Result<()> {
     let (mut doc, base, side) = fixture()?;

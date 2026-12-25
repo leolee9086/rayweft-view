@@ -275,16 +275,17 @@ fn specs() -> Vec<Spec> {
             },
         },
         panel!("photo", "摄像出图", photo.open, |a, ui| {
-            if let Some(v) = &mut a.view
-                && let Some(p) = &mut v.panel
-            {
+            if let Some(v) = &mut a.view {
+                let preparing_views = v.preparing_views();
+                let Some(p) = &mut v.panel else { return };
                 let prev = p.photo.paused;
                 let Some(model) = a.active.as_mut() else {
                     ui.label("请先打开模型");
                     return;
                 };
                 let current = photo_view(v.shot.as_ref(), model.camera, v.window.inner_size());
-                p.photo.show(ui, current, &mut model._document.world);
+                p.photo
+                    .show(ui, current, &mut model._document.world, preparing_views);
                 if prev != p.photo.paused || p.photo.cancel || p.photo.recall.is_some() {
                     v.window.request_redraw();
                 }
@@ -362,6 +363,7 @@ struct PhotoStamp {
     sequence: (usize, usize),
     paused: bool,
     preparing: bool,
+    preparing_views: bool,
     open_cuts: usize,
     displayed: Option<crate::render_session::Stamp>,
     ready: bool,
@@ -453,6 +455,7 @@ impl App {
                 sequence: p.photo.sequence,
                 paused: p.photo.paused,
                 preparing: p.photo.preparing,
+                preparing_views: v.preparing_views(),
                 open_cuts: p.photo.open_cuts,
                 displayed: p.photo.displayed,
                 ready: p.photo.ready,

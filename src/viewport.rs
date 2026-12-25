@@ -59,6 +59,8 @@ fn shot_refresh_due(
 }
 
 pub struct Viewport {
+    #[cfg(windows)]
+    pub preparation: crate::photography::Preparation,
     pub shot: Option<crate::photography::ActiveShot>,
     scene_builder: crate::photography::SceneBuilder,
     pub session: crate::render_session::RenderSession,
@@ -172,6 +174,8 @@ impl Viewport {
             panel: None,
             writer: crate::photography::Writer::new(notify)?,
             overlay,
+            #[cfg(windows)]
+            preparation: Default::default(),
             shot: None,
             scene_builder: Default::default(),
             session: Default::default(),
@@ -354,6 +358,17 @@ impl Viewport {
             && (size.width, size.height) == (self.config.width, self.config.height)
             && self.last_view.as_ref() == Some(&view)
     }
+    pub fn preparing_views(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.preparation.busy()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     pub fn toggle_panel(&mut self, show: bool) {
         if let Some(panel) = &mut self.panel {
             panel.open = show || !panel.open;
@@ -366,7 +381,22 @@ impl Viewport {
         }
         self.window.request_redraw();
     }
+    #[cfg(windows)]
+    pub(crate) fn cancel_preparation(&mut self, reason: &str) {
+        if !self.preparation.cancel() {
+            return;
+        }
+        // 还未交给摄影核心，不要动当前预览、分页、样本或已封版的结果。
+        if let Some(panel) = self.panel.as_mut() {
+            panel.photo.cancel = false;
+            panel.photo.status = reason.into();
+        }
+        self.window.request_redraw();
+    }
+
     pub fn cancel_shot(&mut self, reason: &str) {
+        #[cfg(windows)]
+        self.cancel_preparation(reason);
         let Some(mut active) = self.shot.take() else {
             return;
         };

@@ -1,35 +1,55 @@
 //! 在按钮点击时冻结机位和设置；等对话框期间场景有变，要求重新发起。
 use super::{App, Context, Request, Result, Settings, Target, ensure};
-use crate::render_session::FrozenView;
+use crate::{files::Lane, photography::PhotoViews, render_session::FrozenView};
 
 struct Plan {
     scene: u64,
     physical: bool,
     settings: Settings,
     size: [u32; 2],
-    views: Vec<FrozenView>,
 }
 
 impl Plan {
-    fn start(self, app: &mut App, targets: Vec<Target>) -> Result<()> {
-        let model = app.active.as_mut().context("等待文档")?;
-        let view = app.view.as_mut().context("等待视口")?;
+    fn check(&self, view: &crate::Viewport) -> Result<()> {
         ensure!(
-            view.enabled && view.trace.is_some() && view.shot.is_none(),
+            view.enabled && view.trace.is_some() && view.shot.is_none() && !view.preparing_views(),
             "出图状态已变化，请重新选择"
         );
-        ensure!(
-            view.session.scene_version() == self.scene,
-            "等待期间场景已编辑，请按新场景重新出图"
-        );
+        view.session.ensure_scene(self.scene)
+    }
+
+    fn prepare(self, app: &mut App, views: PhotoViews, targets: Vec<Target>) -> Result<()> {
+        let queue = app.document_queue();
+        let view = app.view.as_mut().context("等待视口")?;
+        self.check(view)?;
+        view.preparation.submit(|ticket| {
+            let worker = ticket.clone();
+            queue.dispatch(
+                Lane::Read,
+                move || worker.run(views),
+                move |app, reply| {
+                    let Some(view) = &mut app.view else { return };
+                    let Some(result) = view.preparation.accept(ticket, reply) else {
+                        return;
+                    };
+                    if let Err(e) = result.and_then(|views| self.start(app, views, targets)) {
+                        app.photo_error(e);
+                    }
+                },
+            )
+        })?;
+        app.windows.refresh("photo");
+        Ok(())
+    }
+
+    fn start(self, app: &mut App, views: Vec<FrozenView>, targets: Vec<Target>) -> Result<()> {
+        let model = app.active.as_mut().context("等待文档")?;
+        let view = app.view.as_mut().context("等待视口")?;
+        self.check(view)?;
         let panel = view.panel.as_mut().context("摄影控制器已关闭")?;
-        let job = app.photography.schedule(
-            &view.session,
-            self.size,
-            self.settings,
-            self.views,
-            targets,
-        )?;
+        let job =
+            app.photography
+                .schedule(&view.session, self.size, self.settings, views, targets)?;
         let active = model.activate_shot(job, self.physical, view.trace.as_deref())?;
         panel.photo.paused = false;
         panel.photo.cancel = false;
@@ -51,6 +71,10 @@ impl App {
         let Some(view) = &mut self.view else { return };
         let Some(panel) = &mut view.panel else { return };
         match key {
+            "photo" if panel.photo.cancel && view.preparation.busy() => {
+                view.cancel_preparation("已取消出图");
+                self.windows.refresh("photo");
+            }
             "photo" if std::mem::take(&mut panel.photo.start) => {
                 let size = view.window.inner_size();
                 if let Err(error) = self.photo_dialog([size.width, size.height]) {
@@ -85,6 +109,7 @@ impl App {
             view.enabled
                 && view.trace.is_some()
                 && view.shot.is_none()
+                && !view.preparing_views()
                 && panel.photo.ready
                 && !size.contains(&0),
             "出图状态已变化，请重新选择"
@@ -92,8 +117,8 @@ impl App {
         let settings = panel.photo.settings;
         let ext = settings.extension();
         let (request, views) = if panel.photo.batch {
-            let views = FrozenView::batch(&mut model._document, model.camera)?;
-            ensure!(!views.is_empty(), "没有机位");
+            let views = PhotoViews::batch(&mut model._document, model.camera)?;
+            ensure!(views.len() > 0, "没有机位");
             (
                 Request::Batch {
                     settings,
@@ -104,11 +129,10 @@ impl App {
         } else {
             (
                 Request::file(ext, ext, format!("render.{ext}")),
-                vec![FrozenView::current(&model._document.world, model.camera)?],
+                PhotoViews::current(&model._document.world, model.camera),
             )
         };
         let plan = Plan {
-            views,
             settings,
             size,
             scene: view.session.scene_version(),
@@ -116,7 +140,7 @@ impl App {
         };
         output.choose_output(self, request, move |app, reply| {
             if let Err(e) = reply.and_then(|choice| match choice {
-                Some(targets) => plan.start(app, targets),
+                Some(targets) => plan.prepare(app, views, targets),
                 None => Ok(()),
             }) {
                 app.photo_error(e);

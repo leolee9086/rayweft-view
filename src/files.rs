@@ -209,7 +209,7 @@ impl App {
         Origin::new(self.active.as_ref().map(|m| m.id), self.generation)
     }
 
-    fn document_queue(&self) -> DocumentQueue {
+    pub(crate) fn document_queue(&self) -> DocumentQueue {
         DocumentQueue {
             files: self.files.clone(),
             proxy: self.proxy.clone(),
@@ -259,14 +259,14 @@ impl Files {
 
 /// 提交前截取事件投递所需的最小上下文。调用方可同时独占一行 ECS 数据，
 /// 将“受理成功”和“交接令牌”置于同一次事件中，不需要再次借用整个 App。
-struct DocumentQueue {
+pub(crate) struct DocumentQueue {
     files: Arc<Files>,
     proxy: winit::event_loop::EventLoopProxy<Message>,
     origin: Origin,
 }
 
 impl DocumentQueue {
-    fn dispatch<T: Send + 'static>(
+    pub(crate) fn dispatch<T: Send + 'static>(
         self,
         lane: Lane,
         work: impl FnOnce() -> Result<T> + Send + 'static,
