@@ -175,7 +175,7 @@ internal sealed class Reader
         return slot;
     }
 
-    private static Mesh RenderMesh(GeometryBase geometry)
+    private Mesh RenderMesh(GeometryBase geometry)
     {
         var direct = geometry as Mesh;
         if (direct != null) return direct;
@@ -187,7 +187,9 @@ internal sealed class Reader
             foreach (var face in solid.Faces)
             {
                 var part = face.GetMesh(MeshType.Render);
-                if (part == null || part.Faces.Count == 0) return null;
+                // 缺一面就按整件求值，以免相邻面的共享边出现两套采样。
+                if (part == null || part.Faces.Count == 0 || part.Vertices.Count == 0)
+                    return Mesher.Generate(solid,model.Settings.ModelAbsoluteTolerance);
                 parts.Add(part);
             }
             var joined = new Mesh();
@@ -195,7 +197,26 @@ internal sealed class Reader
             return joined;
         }
         var extrusion = geometry as Extrusion;
-        return extrusion == null ? null : extrusion.GetMesh(MeshType.Render);
+        if (extrusion != null)
+        {
+            var cached = extrusion.GetMesh(MeshType.Render);
+            if (cached != null && cached.Faces.Count != 0 && cached.Vertices.Count != 0) return cached;
+            using (var brep = extrusion.ToBrep(true)) return Mesher.Generate(brep,model.Settings.ModelAbsoluteTolerance);
+        }
+        var surface = geometry as Surface;
+        if (surface != null)
+        {
+            using (var brep = surface.ToBrep()) return Mesher.Generate(brep,model.Settings.ModelAbsoluteTolerance);
+        }
+        var subd = geometry as SubD;
+        if (subd == null) throw new InvalidDataException("不支持的几何类型：" + geometry.ObjectType);
+        // 细分原件的副本，避免块的下一处引用再次细分同一对象。
+        using (var copy = (SubD)subd.Duplicate())
+        {
+            int levels = copy.Faces.Count < 4096 ? 3 : copy.Faces.Count < 65536 ? 2 : 1;
+            if (!copy.Subdivide(levels)) throw new InvalidDataException("SubD 细分失败");
+            return Mesh.CreateFromSubDControlNetWithTextureCoordinates(copy);
+        }
     }
 
     private void Visit(File3dmObject item, int parent, int inherited, Color inheritedColor)
@@ -210,8 +231,6 @@ internal sealed class Reader
         var layer = model.AllLayers.FindIndex(a.LayerIndex);
         var row = LayerRow(layer, parent < 0);
         if (row < 0) return;
-        if (surface && !(shape is Extrusion))
-            throw new InvalidDataException("3DM 含无可用渲染网格的曲面或 SubD，请先在 Rhino 中转换为网格再另存");
         if (parent < 0) parent = row;
         int material = a.MaterialSource == ObjectMaterialSource.MaterialFromObject ? a.MaterialIndex :
             a.MaterialSource == ObjectMaterialSource.MaterialFromParent ? inherited :
@@ -240,9 +259,17 @@ internal sealed class Reader
         int index;
         if (!instances.TryGetValue(key, out index))
         {
-            var mesh = RenderMesh(shape);
-            if (mesh == null || mesh.Faces.Count == 0 || mesh.Vertices.Count == 0)
-                throw new InvalidDataException("3DM 缺少完整的渲染网格，请在 Rhino 的着色视图生成网格后另存，不要选小文件模式");
+            Mesh mesh;
+            try
+            {
+                mesh = RenderMesh(shape);
+                if (mesh == null || mesh.Faces.Count == 0 || mesh.Vertices.Count == 0)
+                    throw new InvalidDataException("对象没有可显示的三角面");
+            }
+            catch (Exception e)
+            {
+                throw new InvalidDataException("3DM " + shape.ObjectType + "「" + (label ?? "") + "」" + a.ObjectId + "：" + e.Message,e);
+            }
             if (mesh.Normals.Count != mesh.Vertices.Count)
             {
                 mesh = mesh.DuplicateMesh();
@@ -285,7 +312,10 @@ internal sealed class Reader
             if (mapped)
             {
                 var uv = mesh.TextureCoordinates[i];
-                writer.Write(uv.X); writer.Write(1f - uv.Y);
+                // 未指定纹理映射的 SubD 控制网会返回等长的 NaN 坐标，按缺失 UV 写入。
+                // 不丢掉同一网格上其他已有效映射的顶点，也不放宽位置、法线检查。
+                if (uv.IsValid) { writer.Write(uv.X); writer.Write(1f - uv.Y); }
+                else writer.Write(0L);
             }
             else writer.Write(0L);
         }
@@ -300,7 +330,7 @@ internal sealed class Reader
     {
         foreach (var item in model.Objects)
             if (!item.Attributes.IsInstanceDefinitionObject) Visit(item, -1, -1, Color.LightGray);
-        if (meshes.Count == 0) throw new InvalidDataException("3DM 中没有可见的模型网格，请先在 Rhino 中生成渲染网格再另存");
+        if (meshes.Count == 0) throw new InvalidDataException("3DM 中没有可见的曲面、挤出体、细分体或网格");
         if (missingImages != 0) Console.Error.WriteLine("有 {0} 个贴图引用无法解析，使用材质底色。请嵌入贴图或放在模型旁。", missingImages);
         var json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
         var header = new { nodes = nodes, materials = materials, images = images.Count, meshes = meshes.Count };

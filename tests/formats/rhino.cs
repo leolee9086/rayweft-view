@@ -73,9 +73,42 @@ internal static class Fixture
         using (var bare = new File3dm())
         {
             // 不能因为已有一个可用的三角形就静默漏掉其余可见曲面。
+            bare.Settings.ModelUnitSystem = UnitSystem.Millimeters;
             bare.Objects.AddMesh(Face(false));
             bare.Objects.AddBrep(box);
             Write(bare, args[0], "缺网格.3dm");
+        }
+        using (var parts = new File3dm())
+        {
+            parts.Settings.ModelUnitSystem = UnitSystem.Millimeters;
+            int layer = parts.AllLayers.AddLayer("加工件", Color.Gray);
+            var cylinder = new Cylinder(new Circle(Plane.WorldXY, 1000), 2000);
+            var pipe = Extrusion.CreatePipeExtrusion(cylinder, 400, true, true);
+            if (pipe == null || parts.Objects.AddExtrusion(pipe, Attr(layer,"通孔管")) == Guid.Empty)
+                throw new Exception("无法生成空心管");
+            var sphere = new Sphere(new Point3d(4000,0,0), 1000);
+            parts.Objects.AddBrep(Brep.CreateFromSphere(sphere), Attr(layer,"球面"));
+            var torus = new Torus(Plane.WorldXY, 1600, 400);
+            var nurbs = NurbsSurface.CreateFromTorus(torus);
+            nurbs.Translate(8000,0,0);
+            parts.Objects.AddSurface(nurbs, Attr(layer,"双周期面"));
+            var part = Attr(layer,"无缓存块内盒");
+            part.MaterialSource = ObjectMaterialSource.MaterialFromParent;
+            var assembly = parts.AllInstanceDefinitions.Add("箱体", "", Point3d.Origin, box, part);
+            int red = parts.AllMaterials.AddMaterial(new Material { Name = "框红", DiffuseColor = Color.Red });
+            var block = Attr(layer, "箱体实例");
+            block.MaterialSource = ObjectMaterialSource.MaterialFromObject;
+            block.MaterialIndex = red;
+            for (int i = 0; i < 2; i++)
+                parts.Objects.AddInstanceObject(assembly, Transform.Translation(12000+i*6000,0,0), block.Duplicate());
+            var outline = new PolylineCurve(new [] {
+                new Point3d(0,0,0), new Point3d(2000,0,0), new Point3d(2000,1000,0),
+                new Point3d(1000,1000,0), new Point3d(1000,2000,0), new Point3d(0,2000,0), Point3d.Origin
+            });
+            parts.Objects.AddExtrusion(Extrusion.Create(outline,1000,true),Attr(layer,"凹角"));
+            var subdivision = SubD.CreateFromCylinder(cylinder,8,3,SubDEndCapStyle.Quads,SubDEdgeTag.Crease,SubDComponentLocation.ControlNet);
+            parts.Objects.AddSubD(subdivision,Attr(layer,"细分体"));
+            Write(parts, args[0], "曲面.3dm");
         }
     }
 }

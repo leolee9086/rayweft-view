@@ -1,10 +1,9 @@
 //! 可重建的截面快照。只枚举有绑定的框面和宿主，不扫描整场，也不创建新的场景节点。
 use super::{Face, Frame, Geometry, Node, Point, Region, RegionId, Section, Visibility};
 use crate::{scene::Primitive, texture::Texture, transforms::drawings};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use bevy_ecs::world::World;
 use glam::{DVec2, Mat4};
-use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 use std::{collections::BTreeMap, sync::Arc};
 
 mod paint;
@@ -325,56 +324,10 @@ impl Cap {
     }
 }
 
-/// 约束 Delaunay 先保留内外环边，再从凸包外侧传播奇偶性。只跨环边翻转；
-/// 无需逐三角形做浮点中心点检测，凹口、多孔和窄缝也不会被扇形补平。
+/// 封口与三维参数面共用环和孔的判定，封口不需要另加内部采样。
 pub(super) fn triangulate(region: &Region) -> Result<(Vec<Point>, Vec<u32>)> {
-    let mut vertices = Vec::new();
-    let mut edges = Vec::new();
-    for ring in region {
-        ensure!(ring.len() >= 3, "截面环缺少顶点");
-        let base = vertices.len();
-        for (i, &[x, y]) in ring.iter().enumerate() {
-            vertices.push(Point2::new(x, y));
-            edges.push([base + i, base + (i + 1) % ring.len()]);
-        }
-    }
-    let mut conflict = false;
-    let mesh = ConstrainedDelaunayTriangulation::<_>::try_bulk_load_cdt(vertices, edges, |_| {
-        conflict = true
-    })
-    .context("截面约束三角剖分失败")?;
-    ensure!(!conflict, "截面轮廓边相交，无法生成封口");
-    let points: Vec<_> = mesh
-        .vertices()
-        .map(|v| {
-            let p = v.position();
-            [p.x, p.y]
-        })
-        .collect();
-    u32::try_from(points.len()).context("截面顶点过多")?;
-    let mut parity = vec![None; mesh.num_all_faces()];
-    parity[mesh.outer_face().index()] = Some(false);
-    let mut pending: Vec<_> = mesh
-        .convex_hull()
-        .map(|e| (e.rev().face(), e.is_constraint_edge()))
-        .collect();
-    let mut indices = Vec::new();
-    while let Some((face, inside)) = pending.pop() {
-        if let Some(known) = parity[face.index()] {
-            ensure!(known == inside, "截面环的内外关系不一致");
-            continue;
-        }
-        parity[face.index()] = Some(inside);
-        let triangle = face.as_inner().context("截面外域未标记")?;
-        if inside {
-            indices.extend(triangle.vertices().map(|v| v.index() as u32));
-        }
-        pending.extend(
-            triangle
-                .adjacent_edges()
-                .map(|e| (e.rev().face(), inside ^ e.is_constraint_edge())),
-        );
-    }
-    ensure!(!indices.is_empty(), "截面实区没有可绘制的三角形");
+    let points: Vec<_> = region.iter().flatten().copied().collect();
+    let sizes: Vec<_> = region.iter().map(Vec::len).collect();
+    let indices = rayweft_regions::triangles(&points, &sizes)?;
     Ok((points, indices))
 }

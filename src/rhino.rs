@@ -26,7 +26,7 @@ impl ModelFormat for Rhino {
         textures: &crate::texture_plugins::Snapshot<'_>,
         notify: &(dyn Fn(&'static str) + Sync),
     ) -> Result<Document> {
-        notify("读取 Rhino 渲染网格、块和材质");
+        notify("读取 Rhino 曲面、网格、块和材质");
         // 嵌入图只在本次导入的私有目录解包；进程异常退出也由宿主收回。
         let temp = tempfile::Builder::new().prefix("rayweft-3dm-").tempdir()?;
         let mut cmd = Command::new(&self.0);

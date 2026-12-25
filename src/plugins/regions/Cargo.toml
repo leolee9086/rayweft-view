@@ -1,0 +1,13 @@
+[package]
+name = "rayweft-regions"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+anyhow = "1"
+spade = "2.15"

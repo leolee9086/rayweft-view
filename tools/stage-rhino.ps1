@@ -37,7 +37,11 @@ Install-Notice 'opennurbs' '00bdd2ce8f3e4cd3d4921343909bbe123b2e9d58' 'DE437CD42
 Install-Notice 'draco' '9036ecd96bfe9746046117607bc17366894ec8e1' 'D3709B0FB4B8A94BBB1D02B8A2E484F258B0D9C5C5A01F940391F3FE662CD1A4'
 
 $source=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "../src/plugins/rhino/Reader.cs")).Path
+$mesher=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "../src/plugins/rhino/Mesher.cs")).Path
+# 使用发布构建目录中的本机库。此脚本也在 cargo test 内运行，不递归启动构建。
+$regions=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "../target/release/rayweft_regions.dll")).Path
+Copy-Item -LiteralPath $regions -Destination $Destination
 $compiler=Join-Path $env:WINDIR "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 $library=Join-Path $Destination "Rhino3dm.dll"
 $reader=Join-Path $Destination "rayweft-3dm.exe"
-& $compiler /nologo /codepage:65001 /platform:x64 /optimize+ /target:exe /warnaserror+ /r:System.Drawing.dll /r:System.Web.Extensions.dll "/r:$library" "/out:$reader" $source
+& $compiler /nologo /codepage:65001 /platform:x64 /optimize+ /target:exe /warnaserror+ /r:System.Drawing.dll /r:System.Web.Extensions.dll "/r:$library" "/out:$reader" $source $mesher
