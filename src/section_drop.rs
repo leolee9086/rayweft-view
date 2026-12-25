@@ -99,22 +99,30 @@ impl Source {
 
     fn load(self, path: &Path) -> Result<Loaded> {
         Ok(match self {
-            Self::Pat => Loaded::Pat(Library::load(path)?),
-            Self::Image(width) => Loaded::Image(Pattern::read_image(path, width)?.into()),
+            Self::Pat => {
+                let lib = Library::load(path)?;
+                // 单项与图片一起在本次读取中完成；多项只列名称，坏条目不能拖累其它选择。
+                if lib.names.len() == 1 {
+                    Loaded::Ready(lib.compile(0)?)
+                } else {
+                    Loaded::Choose(lib)
+                }
+            }
+            Self::Image(width) => Loaded::Ready(Pattern::read_image(path, width)?.into()),
         })
     }
 }
 
 enum Loaded {
-    Pat(Library),
-    Image(Arc<Pattern>),
+    Choose(Library),
+    Ready(Arc<Pattern>),
 }
 
 enum Stage {
     Hover,
     Released(Sample),
     Choose(Library),
-    Picture(Arc<Pattern>),
+    Compiling,
 }
 
 struct Drag {
@@ -152,7 +160,7 @@ impl Drag {
 
     fn start(&mut self, sample: Sample) -> Option<impl FnOnce() -> Reply + Send + 'static + use<>> {
         let released = matches!(self.stage, Stage::Released(_));
-        if matches!(self.stage, Stage::Choose(_) | Stage::Picture(_))
+        if matches!(self.stage, Stage::Choose(_) | Stage::Compiling)
             || (!released && self.last == Some(sample))
         {
             return None;
@@ -246,6 +254,8 @@ impl Brush {
 pub(crate) struct Overlay {
     brush: Option<Brush>,
     pending: Option<u64>,
+    // 只锁定互斥的截面工具，后台读取不把整个视口变成模态窗口。
+    drop_ticket: Option<u64>,
     picture: PictureMode,
     texture: Option<(Arc<egui::ColorImage>, egui::TextureHandle, View)>,
     hint: String,
@@ -256,6 +266,9 @@ pub(crate) struct Overlay {
 impl Overlay {
     /// 行号只在按下时从材质面板取；后台携带文档槽，绝不携带易过期的行号。
     pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, row: Option<usize>) {
+        if self.drop_ticket.is_some() {
+            return;
+        }
         if self.pending.is_some() {
             if ui.button("取消截面赋材").clicked() {
                 self.cancel_brush();
@@ -384,6 +397,8 @@ struct Batch {
     count: usize,
     multiple: bool,
     ours: bool,
+    // 忙时拒收覆盖同一手势中的所有文件，不能在旧任务结束后重新放行。
+    refused: bool,
     width: Option<f64>,
 }
 
@@ -422,19 +437,112 @@ pub(crate) struct State {
     notice_until: Option<Instant>,
 }
 
+/// 普通文件可以继续分流；已取消或已拒绝的手势必须在这里消费到底。
+#[derive(Debug, PartialEq)]
+enum FileAction<'a> {
+    Pass,
+    Consume,
+    Busy,
+    Multiple { consume: bool },
+    Begin(&'a Path, Source),
+    Release(&'a Path, Source),
+    Cancel,
+    Changed,
+}
+
 impl State {
     pub(crate) fn reset_document(&mut self) {
-        // 代次不能归零，否则上一份文档的第一次查询可能投到下一份。
-        *self = Self {
-            generation: self.generation + 1,
-            ..Self::default()
-        };
+        // 文档和面板结束，系统手势却可能还在。保留批次到最后一次松手或系统取消，
+        // 防止旧图片变成贴图、旧 PAT 在新文档重新开始。
+        self.generation += 1;
+        self.drag = None;
+        self.notice_until = None;
     }
-    fn begin(&mut self, drag: Drag) {
+
+    fn hover<'a>(&mut self, path: &'a Path, width: Option<f64>) -> FileAction<'a> {
+        let source = self.batch.hover(path, width);
+        self.batch.refused |= self.drag.as_ref().is_some_and(Drag::waiting);
+        if self.batch.refused {
+            return FileAction::Consume;
+        }
+        if self.batch.multiple && self.batch.ours {
+            return FileAction::Multiple {
+                consume: source.is_some(),
+            };
+        }
+        source.map_or(FileAction::Pass, |s| FileAction::Begin(path, s))
+    }
+
+    fn cancel_hover(&mut self) -> FileAction<'static> {
+        let batch = std::mem::take(&mut self.batch);
+        if batch.refused {
+            return FileAction::Consume;
+        }
+        if !batch.ours {
+            return FileAction::Pass;
+        }
+        // 系统取消的是新悬停，不能关闭先前已松手的列表或清空其它操作的提示。
+        if self.drag.as_ref().is_some_and(|d| !d.waiting()) {
+            FileAction::Cancel
+        } else {
+            FileAction::Consume
+        }
+    }
+
+    fn dropped<'a>(&mut self, path: &'a Path, width: Option<f64>) -> FileAction<'a> {
+        let source = self.batch.route(path, width);
+        let ours = self.batch.ours;
+        let refused = self.batch.refused;
+        let single = self.batch.drop_one();
+        if self.drag.as_ref().is_some_and(Drag::waiting) {
+            return FileAction::Busy;
+        }
+        if refused {
+            return FileAction::Consume;
+        }
+        if single && ours {
+            let Some(drag) = &self.drag else {
+                return FileAction::Consume;
+            };
+            if drag.path != path || source != Some(drag.source) {
+                return FileAction::Changed;
+            }
+        }
+        match source {
+            Some(s) if single => FileAction::Release(path, s),
+            Some(_) => FileAction::Consume,
+            None => FileAction::Pass,
+        }
+    }
+
+    fn begin(&mut self, drag: Drag, overlay: &mut Overlay) {
         self.generation += 1;
         self.drag = Some(drag);
         self.notice_until = None;
+        overlay.cancel_brush();
+        overlay.drop_ticket = Some(self.generation);
     }
+
+    /// 拒收、取消和成功共用同一处归还工具、清理选择与高亮。
+    fn finish(&mut self, overlay: Option<&mut Overlay>, message: String) -> bool {
+        self.drag = None;
+        self.notice_until = (!message.is_empty()).then(|| Instant::now() + Duration::from_secs(5));
+        overlay.is_some_and(|p| {
+            let unlock = p.drop_ticket.take().is_some();
+            p.hint(message) || unlock
+        })
+    }
+
+    fn brush_ticket(&mut self) -> Result<u64> {
+        ensure!(self.drag.is_none(), "请先完成截面文件投放");
+        self.generation += 1;
+        Ok(self.generation)
+    }
+
+    fn owns_panel(&self, overlay: Option<&Overlay>) -> bool {
+        overlay.is_some_and(|p| p.drop_ticket == Some(self.generation))
+    }
+
     fn accepts(&self, generation: u64) -> bool {
         self.generation == generation && self.drag.is_some()
     }
@@ -445,12 +553,16 @@ enum Update {
     Hint(String),
     Show,
     Choose,
-    Apply(usize),
+    Apply(Arc<Pattern>),
 }
 
 impl Drag {
     fn waiting(&self) -> bool {
         !matches!(self.stage, Stage::Hover)
+    }
+
+    fn processing(&self) -> bool {
+        matches!(self.stage, Stage::Released(_) | Stage::Compiling)
     }
 
     fn release(&mut self, sample: Sample) {
@@ -479,22 +591,12 @@ impl Drag {
             );
             let (preview, library) = outcome?;
             self.preview = Some(preview);
-            let loaded = library.context("未读取截面填充")?;
-            let choose = match loaded {
-                Loaded::Image(image) => {
-                    self.stage = Stage::Picture(image);
-                    false
-                }
-                Loaded::Pat(lib) => {
-                    let choose = lib.names.len() > 1;
+            return Ok(match library.context("未读取截面填充")? {
+                Loaded::Ready(pattern) => Update::Apply(pattern),
+                Loaded::Choose(lib) => {
                     self.stage = Stage::Choose(lib);
-                    choose
+                    Update::Choose
                 }
-            };
-            return Ok(if choose {
-                Update::Choose
-            } else {
-                Update::Apply(0)
             });
         }
         let current = match current {
@@ -519,14 +621,21 @@ impl Drag {
         }
     }
 
-    fn apply(self, doc: &mut Document, view: View, index: usize) -> Result<String> {
+    /// 一次选择只能提交一次。把已经读到的整库移给后台；这里不再访问文件，
+    /// 文件被替换、移动或删除都不会改变列表中那一项的内容。
+    fn choose(
+        &mut self,
+        index: usize,
+    ) -> Result<impl FnOnce() -> Result<Arc<Pattern>> + Send + use<>> {
+        let Stage::Choose(lib) = std::mem::replace(&mut self.stage, Stage::Compiling) else {
+            anyhow::bail!("没有待选择的图案库");
+        };
+        Ok(move || lib.compile(index))
+    }
+
+    fn apply(self, doc: &mut Document, view: View, pattern: Arc<Pattern>) -> Result<String> {
         let preview = self.preview.context("没有选中截面")?;
         ensure!(preview.view == view, "机位或画幅已改变，请重新拖入图案");
-        let pattern = match self.stage {
-            Stage::Choose(library) => library.compile(index)?,
-            Stage::Picture(image) if index == 0 => image,
-            _ => anyhow::bail!("尚未选定截面填充"),
-        };
         let name = match pattern.image_size() {
             Some([w, h]) => format!("截面图片 {w}×{h} · 宽 {} 米", pattern.unit_m()),
             None => pattern.name().to_owned(),
@@ -551,6 +660,13 @@ fn over_panel(ctx: &egui::Context, [x, y]: [f32; 2]) -> bool {
 }
 
 impl Overlay {
+    /// 确认后收起列表，但保留已核准的截面高亮直到完成或取消。
+    fn processing(&mut self, message: &str) {
+        self.names = Arc::default();
+        self.selected = None;
+        self.hint = format!("{message}… · Esc 取消");
+    }
+
     fn hint(&mut self, message: String) -> bool {
         let changed = self.texture.take().is_some() || self.modal() || self.hint != message;
         self.names = Arc::default();

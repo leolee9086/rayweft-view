@@ -3,6 +3,11 @@ use super::*;
 use crate::{App, Message, drop_position, window_group::InstanceTitle};
 use winit::event::WindowEvent;
 
+fn escape(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::KeyboardInput { event: key, .. }
+        if key.state.is_pressed() && !key.repeat && key.logical_key == winit::keyboard::NamedKey::Escape)
+}
+
 impl App {
     fn section_hint(&mut self, message: String) {
         if let Some(v) = &mut self.view
@@ -14,15 +19,21 @@ impl App {
     }
 
     fn finish_section(&mut self, message: String) {
-        self.section.drag = None;
-        self.section.notice_until =
-            (!message.is_empty()).then(|| Instant::now() + Duration::from_secs(5));
         if !message.is_empty()
             && let Some(w) = &self.window
         {
             w.set_instance_title(&message);
         }
-        self.section_hint(message);
+        let overlay = self
+            .view
+            .as_mut()
+            .and_then(|v| v.panel.as_mut())
+            .map(|p| &mut p.section);
+        if self.section.finish(overlay, message)
+            && let Some(v) = &self.view
+        {
+            v.window.request_redraw();
+        }
     }
 
     fn section_view(&self) -> Result<View> {
@@ -51,6 +62,11 @@ impl App {
         );
         if let Some(d) = &self.section.drag {
             ensure!(m.id == d.document, "已切换场景，请重新拖入图案");
+            ensure!(
+                self.section
+                    .owns_panel(v.panel.as_ref().map(|p| &p.section)),
+                "截面投放面板已关闭或重建"
+            );
         }
         let s = v.window.inner_size();
         Ok(View {
@@ -82,8 +98,8 @@ impl App {
             v.toggle_panel(true);
             v.panel.as_mut().unwrap().open = false;
         }
-        v.panel.as_mut().unwrap().section.cancel_brush();
-        self.section.begin(drag);
+        self.section
+            .begin(drag, &mut v.panel.as_mut().unwrap().section);
         self.section_hint("正在定位剖面…".into());
         Ok(())
     }
@@ -94,73 +110,69 @@ impl App {
         }
         let sample = self.section_sample(self.section_view()?, None)?;
         let drag = self.section.drag.as_mut().unwrap();
-        ensure!(
-            drag.path == path && drag.source == source,
-            "拖入文件已变化，请重新拖入"
-        );
         let moved = drag.last != Some(sample) || drag.preview.is_none();
         drag.release(sample);
-        if moved {
-            self.section_hint("正在核对落点…".into());
+        let v = self.view.as_mut().unwrap();
+        let overlay = &mut v.panel.as_mut().unwrap().section;
+        if matches!(source, Source::Image(_)) {
+            overlay.picture.armed = false;
         }
+        if moved {
+            overlay.texture = None;
+        }
+        overlay.processing("正在核对落点并读取截面填充");
+        v.window.request_redraw();
         self.query_section(sample);
         Ok(())
     }
 
-    /// 返回 true 表示本次文件事件已消费，不能再交给模型导入或材质投放。
+    /// 已消费的文件不能再交给普通模型或材质入口；等待期间允许 Esc 撤回。
     pub(crate) fn section_event(&mut self, event: &WindowEvent) -> bool {
-        let busy = self.section.drag.as_ref().is_some_and(Drag::waiting);
+        // 列表的 Esc 仍交给 egui。非模态的文件读取与编译只认取消键，不拦截导航。
+        if self.section.drag.as_ref().is_some_and(Drag::processing)
+            && escape(event)
+            && self
+                .view
+                .as_ref()
+                .and_then(|v| v.panel.as_ref())
+                .is_some_and(|p| {
+                    p.prompt.is_none() && !p.transform.grabbing() && !p.material.picking
+                })
+        {
+            self.finish_section(String::new());
+            return true;
+        }
         let width = self
             .view
             .as_ref()
             .and_then(|v| v.panel.as_ref())
             .and_then(|p| p.section.picture.width());
-        let result = match event {
-            WindowEvent::HoveredFile(path) => {
-                let source = self.section.batch.hover(path, width);
-                if busy {
-                    return true;
-                }
-                if self.section.batch.multiple && self.section.batch.ours {
-                    self.finish_section("一次只能拖入一个截面填充文件".into());
-                    return source.is_some();
-                }
-                let Some(source) = source else { return false };
-                self.begin_section(path, source)
-            }
-            WindowEvent::HoveredFileCancelled => {
-                let ours = self.section.batch.ours;
-                self.section.batch = Batch::default();
-                if ours && !busy {
-                    self.finish_section(String::new());
-                }
-                return ours;
-            }
-            WindowEvent::DroppedFile(path) => {
-                // 已开始但被换文档、出图或过滤变化取消的手势，不能在新场景上重建。
-                let cancelled = self.section.batch.ours && self.section.drag.is_none();
-                let source = self.section.batch.route(path, width);
-                let single = self.section.batch.drop_one();
-                if busy {
-                    if let Some(w) = &self.window {
-                        w.set_instance_title("请先完成当前剖面图案选择");
-                    }
-                    return true;
-                }
-                let Some(source) = source else { return false };
-                if matches!(source, Source::Image(_))
-                    && let Some(v) = &mut self.view
-                    && let Some(p) = &mut v.panel
-                {
-                    p.section.picture.armed = false;
-                    v.window.request_redraw();
-                }
-                if !single || cancelled {
-                    return true;
-                }
-                self.release_section(path, source)
-            }
+        let action = match event {
+            WindowEvent::HoveredFile(path) => self.section.hover(path, width),
+            WindowEvent::HoveredFileCancelled => self.section.cancel_hover(),
+            WindowEvent::DroppedFile(path) => self.section.dropped(path, width),
             _ => return false,
+        };
+        let result = match action {
+            FileAction::Pass => return false,
+            FileAction::Consume => return true,
+            FileAction::Busy => {
+                if let Some(w) = &self.window {
+                    w.set_instance_title("请先完成当前截面投放或按 Esc 取消");
+                }
+                return true;
+            }
+            FileAction::Multiple { consume } => {
+                self.finish_section("一次只能拖入一个截面填充文件".into());
+                return consume;
+            }
+            FileAction::Cancel => {
+                self.finish_section(String::new());
+                return true;
+            }
+            FileAction::Changed => Err(anyhow::anyhow!("拖入文件已变化，请重新拖入")),
+            FileAction::Begin(path, source) => self.begin_section(path, source),
+            FileAction::Release(path, source) => self.release_section(path, source),
         };
         if let Err(e) = result {
             self.finish_section(format!("剖面图案：{e:#}"));
@@ -170,17 +182,14 @@ impl App {
 
     /// 在 egui 处理完面板事件后、导航按键开始捕获前调用。只消费视口内的落笔。
     pub(crate) fn section_brush(&mut self, event: &WindowEvent) -> Result<bool> {
-        use winit::{
-            event::{ElementState::Pressed, MouseButton},
-            keyboard::{Key, NamedKey},
-        };
+        use winit::event::{ElementState::Pressed, MouseButton};
         let Some(v) = self.view.as_mut() else {
             return Ok(false);
         };
         let Some(p) = v.panel.as_mut().filter(|p| p.section.painting()) else {
             return Ok(false);
         };
-        if matches!(event, WindowEvent::KeyboardInput{event:k,..} if k.state==Pressed && k.logical_key==Key::Named(NamedKey::Escape))
+        if escape(event)
             || matches!(
                 event,
                 WindowEvent::MouseInput {
@@ -221,8 +230,7 @@ impl App {
         let document = m.id;
         let slot = m._document.material_slot(row)?;
         let mut scene = m._document.drop_scene()?;
-        self.section.generation += 1;
-        let ticket = self.section.generation;
+        let ticket = self.section.brush_ticket()?;
         let v = self.view.as_mut().unwrap();
         v.panel.as_mut().unwrap().section.pending = Some(ticket);
         v.window.request_redraw();
@@ -274,25 +282,45 @@ impl App {
             return;
         };
         let generation = self.section.generation;
-        let proxy = self.proxy.clone();
-        let deliver = move |result: Result<Reply>| {
-            let _ = proxy.send_event(Message::Execute(Box::new(move |app| {
-                if app.section.accepts(generation)
-                    && let Err(e) = result.and_then(|reply| app.receive_section(reply))
-                {
-                    app.finish_section(format!("剖面图案：{e:#}"));
-                }
-            })));
-        };
         if matches!(drag.stage, Stage::Released(_)) {
-            if let Err(e) =
-                self.files
-                    .dispatch(crate::files::Lane::Read, move || Ok(work()), deliver)
-            {
+            if let Err(e) = self.section_read(move || Ok(work()), Self::receive_section) {
                 self.finish_section(format!("无法载入剖面图案：{e:#}"));
             }
         } else {
-            rayon::spawn(move || deliver(Ok(work())));
+            // 悬停不读文件，不占用普通读槽。
+            let proxy = self.proxy.clone();
+            rayon::spawn(move || {
+                let reply = work();
+                let _ = proxy.send_event(Message::Execute(Box::new(move |app| {
+                    app.section_reply(generation, Ok(reply), Self::receive_section);
+                })));
+            });
+        }
+    }
+
+    /// 读取和按名称编译共用文档队列。文档没换时也要核对本次手势；
+    /// 旧操作即使失败，也不能关闭新操作的面板。
+    fn section_read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+        receive: fn(&mut Self, T) -> Result<()>,
+    ) -> Result<()> {
+        let generation = self.section.generation;
+        self.file_work(crate::files::Lane::Read, work, move |app, result| {
+            app.section_reply(generation, result, receive);
+        })
+    }
+
+    fn section_reply<T>(
+        &mut self,
+        generation: u64,
+        result: Result<T>,
+        receive: fn(&mut Self, T) -> Result<()>,
+    ) {
+        if self.section.accepts(generation)
+            && let Err(e) = result.and_then(|value| receive(self, value))
+        {
+            self.finish_section(format!("剖面图案：{e:#}"));
         }
     }
 
@@ -320,7 +348,7 @@ impl App {
                 }
             }
             Update::Hint(text) => self.section_hint(text),
-            Update::Apply(index) => self.choose_section(index)?,
+            Update::Apply(pattern) => self.apply_section(pattern)?,
             Update::Show | Update::Choose => {
                 let v = self.view.as_mut().unwrap();
                 let p = v.panel.as_mut().context("交互面板已关闭")?;
@@ -343,9 +371,27 @@ impl App {
     }
 
     fn choose_section(&mut self, index: usize) -> Result<()> {
+        let work = self
+            .section
+            .drag
+            .as_mut()
+            .context("已取消图案放置")?
+            .choose(index)?;
+        self.section_read(work, Self::apply_section)?;
+        let v = self.view.as_mut().unwrap();
+        v.panel
+            .as_mut()
+            .unwrap()
+            .section
+            .processing("正在准备截面图案");
+        v.window.request_redraw();
+        Ok(())
+    }
+
+    fn apply_section(&mut self, pattern: Arc<Pattern>) -> Result<()> {
         let view = self.section_view()?;
         let drag = self.section.drag.take().context("已取消图案放置")?;
-        let message = drag.apply(&mut self.active.as_mut().unwrap()._document, view, index)?;
+        let message = drag.apply(&mut self.active.as_mut().unwrap()._document, view, pattern)?;
         self.view.as_mut().unwrap().invalidate();
         self.finish_section(message);
         Ok(())
@@ -371,17 +417,20 @@ impl App {
             }
         };
         if drag.waiting() {
-            let decision = self.view.as_mut()?.panel.as_mut()?.section.selected.take();
-            if let Some(index) = decision {
-                if let Some(index) = index {
+            if drag.last.is_some_and(|s| s.view != view) {
+                self.finish_section("机位或画幅已改变，请重新拖入图案".into());
+                return self.section.notice_until;
+            }
+            // section_view 已验证面板仍属于本次投放。
+            let overlay = &mut self.view.as_mut().unwrap().panel.as_mut().unwrap().section;
+            match overlay.selected.take() {
+                Some(Some(index)) => {
                     if let Err(e) = self.choose_section(index) {
                         self.finish_section(format!("剖面图案：{e:#}"));
                     }
-                } else {
-                    self.finish_section(String::new());
                 }
-            } else if drag.last.is_some_and(|s| s.view != view) {
-                self.finish_section("机位或画幅已改变，请重新拖入图案".into());
+                Some(None) => self.finish_section(String::new()),
+                None => {}
             }
             return self.section.notice_until;
         }

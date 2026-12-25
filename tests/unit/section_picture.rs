@@ -85,8 +85,8 @@ fn section_picture_waits_for_valid_release_then_shares_history_with_pat() -> Res
         let sample = Sample { view, pixel };
         d.release(sample);
         let reply = d.start(sample).unwrap()();
-        d.receive(reply, Ok(sample))?;
-        d.apply(doc, view, 0)?;
+        let pattern = ready(d.receive(reply, Ok(sample))?);
+        d.apply(doc, view, pattern)?;
         Ok(())
     };
     fs::write(&path, b"bad")?;
@@ -96,17 +96,17 @@ fn section_picture_waits_for_valid_release_then_shares_history_with_pat() -> Res
     assert_eq!(doc.export_snapshot(None)?.summary()["section_fills"], 0);
     drag.release(end);
     let reply = drag.start(end).unwrap()();
-    assert!(matches!(drag.receive(reply, Ok(end))?, Update::Apply(0)));
+    let pattern = ready(drag.receive(reply, Ok(end))?);
     fs::rename(&path, dir.path().join("已经移走"))?;
-    assert!(drag.apply(&mut doc, view, 0)?.contains("5×3"));
+    assert!(drag.apply(&mut doc, view, pattern)?.contains("5×3"));
     let mut before = vec![];
     let stat = doc.section(None, FACE)?.write_svg(&mut before)?;
     assert_eq!(stat.fills[0].image_px, Some([5, 3]));
     assert_eq!(stat.fills[0].unit_m, 0.75);
     let pat = dir.path().join("替换.pat");
     fs::write(&pat, ONE)?;
-    let (drag, _) = release(&mut doc, view, &pat)?;
-    drag.apply(&mut doc, view, 0)?;
+    let (drag, step) = release(&mut doc, view, &pat)?;
+    drag.apply(&mut doc, view, ready(step))?;
     let mut after = vec![];
     assert_eq!(
         doc.section(None, FACE)?.write_svg(&mut after)?.fills[0].image_px,

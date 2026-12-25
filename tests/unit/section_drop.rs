@@ -16,6 +16,55 @@ mod model;
 #[path = "section_picture.rs"]
 mod picture;
 
+#[test]
+fn document_switch_must_not_reinterpret_a_pending_picture_drop() {
+    let path = Path::new("落点.png");
+    let mut state = State::default();
+    let source = Some(Source::Image(0.75));
+    assert_eq!(
+        state.hover(path, Some(0.75)),
+        FileAction::Begin(path, Source::Image(0.75))
+    );
+    state.reset_document();
+    assert_eq!(state.batch.route(path, None), source);
+    assert!(state.batch.ours && state.drag.is_none());
+    assert_eq!(state.dropped(path, Some(2.)), FileAction::Consume);
+    assert_eq!(
+        state.dropped(path, Some(2.)),
+        FileAction::Release(path, Source::Image(2.))
+    );
+}
+
+#[test]
+fn document_switch_must_not_restart_a_pending_pat_drop() {
+    let mut state = State::default();
+    let path = Path::new("填充.pat");
+    assert_eq!(
+        state.hover(path, None),
+        FileAction::Begin(path, Source::Pat)
+    );
+    state.reset_document();
+    assert!(state.batch.ours && state.drag.is_none());
+    assert_eq!(state.dropped(path, None), FileAction::Consume);
+    assert_eq!(
+        state.dropped(path, None),
+        FileAction::Release(path, Source::Pat)
+    );
+}
+
+fn ready(update: Update) -> Arc<Pattern> {
+    let Update::Apply(pattern) = update else {
+        panic!("单项或图片应在读取回执中直接可用");
+    };
+    pattern
+}
+
+// 无窗单元测试按次序执行与窗口相同的选择和后台工作。实际分槽另测。
+fn apply_choice(mut drag: Drag, doc: &mut Document, view: View, index: usize) -> Result<String> {
+    let pattern = drag.choose(index)?()?;
+    drag.apply(doc, view, pattern)
+}
+
 const FACE: Face = Face {
     volume: 0,
     axis: 2,
@@ -68,14 +117,21 @@ fn release_beats_an_inflight_hole_and_a_late_cancel_cannot_reopen() -> Result<()
     let (mut doc, view) = scene(temp.path())?;
     let path = temp.path().join("甲.PAT");
     let mut state = State::default();
+    let mut overlay = Overlay::default();
     let hole = Sample { view, pixel: HOLE };
     let end = Sample { view, pixel: RIM };
-    state.begin(Drag::new(1, path.clone(), Source::Pat, &mut doc)?);
+    state.begin(
+        Drag::new(1, path.clone(), Source::Pat, &mut doc)?,
+        &mut overlay,
+    );
     let old = state.generation;
     let old_task = state.drag.as_mut().unwrap().start(end).unwrap();
-    state.drag = None;
+    state.finish(Some(&mut overlay), String::new());
     assert!(!state.accepts(old));
-    state.begin(Drag::new(1, path.clone(), Source::Pat, &mut doc)?);
+    state.begin(
+        Drag::new(1, path.clone(), Source::Pat, &mut doc)?,
+        &mut overlay,
+    );
     let (preview, library) = old_task().outcome?;
     assert!(library.is_none() && preview.mask[(475, 300)].a() > 0);
     assert!(!state.accepts(old) && state.accepts(state.generation));
@@ -88,10 +144,10 @@ fn release_beats_an_inflight_hole_and_a_late_cancel_cannot_reopen() -> Result<()
     assert!(matches!(drag.receive(late,Ok(end))?,Update::Retry(s) if s==end));
     fs::write(&path, ONE)?;
     let reply = drag.start(end).unwrap()();
-    assert!(matches!(drag.receive(reply, Ok(end))?, Update::Apply(0)));
-    assert!(drag.apply(&mut doc, view, 0)?.contains("横线"));
-    let (again, _) = release(&mut doc, view, &path)?;
-    assert!(again.apply(&mut doc, view, 0)?.contains("已使用"));
+    let pattern = ready(drag.receive(reply, Ok(end))?);
+    assert!(drag.apply(&mut doc, view, pattern)?.contains("横线"));
+    let (again, step) = release(&mut doc, view, &path)?;
+    assert!(again.apply(&mut doc, view, ready(step))?.contains("已使用"));
     Transforms.replay_with(&mut doc.world, false, |_, _| Ok(()))?;
     assert!(
         doc.section(None, FACE)?
@@ -164,7 +220,8 @@ fn changed_camera_filter_or_invalid_selection_never_writes_history() -> Result<(
     fs::write(&path, LIB)?;
     let (drag, _) = release(&mut doc, view, &path)?;
     assert!(
-        drag.apply(
+        apply_choice(
+            drag,
             &mut doc,
             View {
                 size: [1600, 1200],
@@ -176,7 +233,8 @@ fn changed_camera_filter_or_invalid_selection_never_writes_history() -> Result<(
     );
     let (drag, _) = release(&mut doc, view, &path)?;
     assert!(
-        drag.apply(
+        apply_choice(
+            drag,
             &mut doc,
             View {
                 camera: view.camera.with_vertical_fov(60.)?,
@@ -187,11 +245,11 @@ fn changed_camera_filter_or_invalid_selection_never_writes_history() -> Result<(
         .is_err()
     );
     let (drag, _) = release(&mut doc, view, &path)?;
-    assert!(drag.apply(&mut doc, view, 0).is_err());
+    assert!(apply_choice(drag, &mut doc, view, 0).is_err());
     let (drag, _) = release(&mut doc, view, &path)?;
     let other = doc.views().shot(2)?;
     Transforms.edit_camera(&mut doc.world, CameraEdit::Bookmark(other))?;
-    assert!(drag.apply(&mut doc, view, 1).is_err());
+    assert!(apply_choice(drag, &mut doc, view, 1).is_err());
     assert_eq!(doc.export_snapshot(None)?.summary()["section_fills"], 0);
     Ok(())
 }
@@ -221,7 +279,7 @@ fn frame(
     })
 }
 
-fn button(output: &egui::FullOutput, text: &str) -> Pos2 {
+fn button_position(output: &egui::FullOutput, text: &str) -> Option<Pos2> {
     fn locate(s: &Shape, text: &str) -> Option<Pos2> {
         match s {
             Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
@@ -233,7 +291,10 @@ fn button(output: &egui::FullOutput, text: &str) -> Pos2 {
         .shapes
         .iter()
         .find_map(|s| locate(&s.shape, text).filter(|p| s.clip_rect.contains(*p)))
-        .unwrap_or_else(|| panic!("找不到按钮：{text}"))
+}
+
+fn button(output: &egui::FullOutput, text: &str) -> Pos2 {
+    button_position(output, text).unwrap_or_else(|| panic!("找不到按钮：{text}"))
 }
 
 #[test]
@@ -298,7 +359,7 @@ fn library_click_cancel_escape_and_reopen_without_the_original_file() -> Result<
         assert_eq!(selected, (label == "竖线").then_some(1));
         assert_eq!(doc.export_snapshot(None)?.summary()["section_fills"], 0);
         if let Some(i) = selected {
-            drag.apply(&mut doc, view, i)?;
+            apply_choice(drag, &mut doc, view, i)?;
             break;
         }
     }
@@ -351,7 +412,7 @@ fn bundled_scene_picks_three_distinct_regions_and_reprojects_the_saved_fill() ->
             let [px, py] = project(*point);
             assert_eq!(mask[(px as usize, py as usize)].a() > 0, i == choice);
         }
-        drag.apply(&mut doc, view, [0, 2, 3][choice])?;
+        apply_choice(drag, &mut doc, view, [0, 2, 3][choice])?;
     }
     let mut before = vec![];
     let report = doc.section(None, face)?.write_svg(&mut before)?;
@@ -436,7 +497,7 @@ fn legacy_library_and_unicode_files_apply_the_same_region_and_survive_reopen() -
         };
         assert_eq!(lib.source, text);
         assert_eq!(&*lib.names, ["横纹", "竖线"]);
-        drag.apply(&mut doc, view, 1)?;
+        apply_choice(drag, &mut doc, view, 1)?;
         assert_eq!(fs::read(&path)?, bytes);
         let mut svg = Vec::new();
         let report = doc.section(None, FACE)?.write_svg(&mut svg)?;
@@ -452,8 +513,7 @@ fn legacy_library_and_unicode_files_apply_the_same_region_and_survive_reopen() -
     let (mut doc, view) = scene(temp.path())?;
     fs::write(&path, b"*\x95\x32\x82\x36\r\n0,0,0,0,200")?;
     let (drag, step) = release(&mut doc, view, &path)?;
-    assert!(matches!(step, Update::Apply(0)));
-    drag.apply(&mut doc, view, 0)?;
+    drag.apply(&mut doc, view, ready(step))?;
     let saved = temp.path().join("扩展字.usdz");
     doc.export_snapshot(None)?.save(&saved)?;
     fs::remove_file(path)?;
@@ -498,7 +558,8 @@ fn damaged_or_oversized_pat_never_reaches_selection_or_changes_the_drawing() -> 
     let path = temp.path().join("库.pat");
     let (mut doc, view) = scene(temp.path())?;
     fs::write(&path, ONE)?;
-    release(&mut doc, view, &path)?.0.apply(&mut doc, view, 0)?;
+    let (drag, step) = release(&mut doc, view, &path)?;
+    drag.apply(&mut doc, view, ready(step))?;
     let mut expected = Vec::new();
     doc.section(None, FACE)?.write_svg(&mut expected)?;
     for bytes in [
@@ -525,6 +586,189 @@ fn damaged_or_oversized_pat_never_reaches_selection_or_changes_the_drawing() -> 
     let mut actual = Vec::new();
     doc.section(None, FACE)?.write_svg(&mut actual)?;
     assert_eq!(expected, actual);
+    Ok(())
+}
+
+#[test]
+fn refused_batch_stays_refused_but_mixed_drops_keep_their_models() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut doc, view) = scene(temp.path())?;
+    let (pat, model) = (Path::new("图案.pat"), Path::new("零件.usda"));
+    let mut state = State::default();
+    let mut overlay = Overlay::default();
+    let mut drag = Drag::new(1, pat.into(), Source::Pat, &mut doc)?;
+    drag.release(Sample { view, pixel: RIM });
+    state.begin(drag, &mut overlay);
+    let active = state.generation;
+    assert_eq!(state.dropped(model, None), FileAction::Busy);
+    assert_eq!(state.hover(pat, None), FileAction::Consume);
+    assert_eq!(state.cancel_hover(), FileAction::Consume);
+    assert!(state.accepts(active));
+    assert_eq!(state.hover(model, None), FileAction::Consume);
+    state.finish(Some(&mut overlay), String::new());
+    assert_eq!(state.hover(pat, None), FileAction::Consume);
+    assert_eq!(state.dropped(pat, None), FileAction::Consume);
+    assert_eq!(state.dropped(model, None), FileAction::Consume);
+    // 下一批不继承拒收；若模型先到，开始加载也不改变同批剩余图片的用途。
+    let image = Path::new("饰面.png");
+    assert_eq!(state.hover(model, Some(2.)), FileAction::Pass);
+    assert_eq!(
+        state.hover(image, None),
+        FileAction::Multiple { consume: true }
+    );
+    assert_eq!(state.dropped(model, None), FileAction::Pass);
+    state.reset_document();
+    assert_eq!(state.dropped(image, None), FileAction::Consume);
+    assert_eq!(state.dropped(image, None), FileAction::Pass);
+    assert_eq!(state.hover(pat, None), FileAction::Begin(pat, Source::Pat));
+    state.begin(
+        Drag::new(2, pat.into(), Source::Pat, &mut doc)?,
+        &mut overlay,
+    );
+    assert_eq!(state.dropped(model, None), FileAction::Changed);
+    state.finish(Some(&mut overlay), String::new());
+    assert_eq!(state.dropped(model, None), FileAction::Pass);
+    Ok(())
+}
+
+#[test]
+fn processing_blocks_brush_until_cancellation_and_drops_the_old_receipt() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut doc, view) = scene(temp.path())?;
+    let path = temp.path().join("图案.pat");
+    fs::write(&path, LIB)?;
+    let mut state = State::default();
+    let mut overlay = Overlay {
+        brush: Some(Brush::Region),
+        pending: Some(state.brush_ticket()?),
+        ..Default::default()
+    };
+    let end = Sample { view, pixel: RIM };
+    let ctx = egui::Context::default();
+    let bar = |overlay: &mut Overlay| {
+        ctx.run_ui(egui::RawInput::default(), |root| {
+            overlay.toolbar(root, Some(1))
+        })
+    };
+    state.begin(
+        Drag::new(1, path.clone(), Source::Pat, &mut doc)?,
+        &mut overlay,
+    );
+    assert!(!overlay.painting() && state.owns_panel(Some(&overlay)));
+    assert!(!state.owns_panel(None) && !state.owns_panel(Some(&Overlay::default())));
+    assert!(!state.drag.as_ref().unwrap().processing());
+    let ticket = state.generation;
+    let drag = state.drag.as_mut().unwrap();
+    drag.release(end);
+    let old = drag.start(end).unwrap();
+    assert!(drag.processing());
+    assert!(state.brush_ticket().is_err() && state.accepts(ticket));
+    assert!(button_position(&bar(&mut overlay), "截面材质").is_none());
+    overlay.processing("读取");
+    assert!(!overlay.modal() && overlay.hint.contains("Esc"));
+    assert!(state.finish(Some(&mut overlay), String::new()));
+    assert!(overlay.hint.is_empty() && state.brush_ticket().is_ok());
+    assert!(button_position(&bar(&mut overlay), "截面材质").is_some());
+    state.begin(Drag::new(1, path, Source::Pat, &mut doc)?, &mut overlay);
+    let (_, late) = old().outcome?;
+    assert!(matches!(late, Some(Loaded::Choose(_))));
+    assert!(!state.accepts(ticket) && state.accepts(state.generation));
+    state.reset_document();
+    assert!(!state.owns_panel(Some(&overlay)));
+    assert_eq!(doc.export_snapshot(None)?.summary()["section_fills"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_read_lane_rejects_choice_and_late_compile_cannot_take_the_retry()
+-> Result<(), cordis::BoxError> {
+    use crate::files::{FilePlugin, Files, Lane};
+    use cordis::{Context, PreparedPlugin};
+    use std::{sync::mpsc, thread};
+    use tokio::{sync::oneshot, time::timeout};
+    const WAIT: Duration = Duration::from_secs(10);
+    let ctx = Context::new();
+    let service = ctx
+        .spawn(PreparedPlugin::from_input(FilePlugin, ()))
+        .await?;
+    let files = ctx.try_service::<Files>()?;
+    let temp = tempfile::tempdir()?;
+    let (mut doc, view) = scene(temp.path())?;
+    let path = temp.path().join("待选.pat");
+    fs::write(&path, LIB)?;
+    let end = Sample { view, pixel: RIM };
+    let mut state = State::default();
+    let mut overlay = Overlay::default();
+    let (drag, _) = release(&mut doc, view, &path)?;
+    state.begin(drag, &mut overlay);
+    let old = state.generation;
+    let work = state.drag.as_mut().unwrap().choose(1)?;
+    assert!(state.drag.as_ref().unwrap().processing());
+    // 四个阻塞工作都真正占住普通读槽；不靠延迟或任务调度的相对快慢。
+    let mut gates = Vec::new();
+    for _ in 0..4 {
+        let (tx, rx) = mpsc::channel();
+        let (done, result) = oneshot::channel();
+        files.dispatch(
+            Lane::Read,
+            move || Ok(rx.recv_timeout(WAIT)?),
+            move |r| done.send(r).unwrap(),
+        )?;
+        gates.push((tx, result));
+    }
+    let rejected = files.dispatch(Lane::Read, work, |_| panic!("拒收不得产生回执"));
+    let reason = rejected.unwrap_err().to_string();
+    assert!(reason.contains("已满"));
+    state.finish(Some(&mut overlay), reason);
+    assert!(!state.accepts(old) && overlay.drop_ticket.is_none());
+    assert_eq!(doc.export_snapshot(None)?.summary()["section_fills"], 0);
+    for (tx, res) in gates {
+        tx.send(())?;
+        timeout(WAIT, res).await???;
+    }
+
+    let mut drag = Drag::new(1, path.clone(), Source::Pat, &mut doc)?;
+    drag.release(end);
+    let load = drag.start(end).unwrap();
+    let here = thread::current().id();
+    let (worker, reply) = files
+        .run(Lane::Read, move || Ok((thread::current().id(), load())))
+        .await?;
+    assert_ne!(here, worker);
+    assert!(matches!(drag.receive(reply, Ok(end))?, Update::Choose));
+    state.begin(drag, &mut overlay);
+    assert!(state.notice_until.is_none());
+    let cancelled = state.generation;
+    let compile = state.drag.as_mut().unwrap().choose(1)?;
+    fs::write(&path, ONE)?;
+    let (tx, rx) = mpsc::channel();
+    let (done, result) = oneshot::channel();
+    files.dispatch(
+        Lane::Read,
+        move || {
+            rx.recv_timeout(WAIT)?;
+            Ok((thread::current().id(), compile()?))
+        },
+        move |r| {
+            assert!(done.send(r).is_ok());
+        },
+    )?;
+    state.finish(Some(&mut overlay), String::new());
+    let (retry, step) = release(&mut doc, view, &path)?;
+    state.begin(retry, &mut overlay);
+    tx.send(())?;
+    let (worker, pattern) = timeout(WAIT, result).await???;
+    assert_ne!(here, worker);
+    assert_eq!(pattern.name(), "竖线");
+    assert!(!state.accepts(cancelled) && state.accepts(state.generation));
+    let retry = state.drag.take().unwrap();
+    assert!(retry.apply(&mut doc, view, ready(step))?.contains("横线"));
+    state.finish(Some(&mut overlay), String::new());
+    let report = doc.section(None, FACE)?.write_svg(Vec::new())?;
+    assert_eq!(report.fills.len(), 1);
+    assert_eq!(report.fills[0].name, "横线");
+    files.drain().await;
+    service.dispose().await?;
     Ok(())
 }
 
