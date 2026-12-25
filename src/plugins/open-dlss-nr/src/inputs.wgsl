@@ -1,10 +1,10 @@
 struct Params {
     size: vec2<u32>, trace_size: vec2<u32>,
-    exposure: f32, automatic: u32, reset: u32, pad: u32,
+    exposure: f32, automatic: u32, reset: u32, still: u32,
 }
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> radiance: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> motion: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> guide: array<f32>;
 @group(0) @binding(3) var<storage, read> ae: array<vec4<f32>>;
 @group(0) @binding(4) var hdr: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var velocity: texture_storage_2d<rgba32uint, write>;
@@ -23,7 +23,15 @@ fn pack(@builtin(global_invocation_id) id: vec3<u32>) {
     let rgb = clamp(radiance[pixel].rgb * exposure, vec3<f32>(0.0), vec3<f32>(65504.0));
     // 运动缓冲按追踪尺寸紧排，位移单位却是输出像素。上一帧减当前帧，NDC 的 y 向上。
     let q = min(vec2<u32>((vec2<f32>(id.xy)+0.5)*vec2<f32>(params.trace_size)/size),params.trace_size-1u);
-    let v = motion[q.y*params.trace_size.x+q.x];
+    let index = q.y*params.trace_size.x+q.x;
+    var v: vec4<f32>;
+    if params.still != 0u {
+        // 静帧只需要判定背景。正距离为前景；重置标记令所有像素拒绝借用上一窗。
+        v = vec4<f32>(0.0,0.0,guide[index],0.0);
+    } else {
+        let p = index*4u;
+        v = vec4<f32>(guide[p],guide[p+1u],guide[p+2u],guide[p+3u]);
+    }
     // HDR 的 alpha 只在桥内传递覆盖信息，不是材质透明度。
     // 仅对未命中且无反应区标记的背景使用原始显示变换。首帧、失去历史、
     // 极远几何和透明介质都不能仅因重投影无效而绕过前景增强。

@@ -3,6 +3,7 @@ use std::io::Write;
 
 fn segment(edge: Option<u32>, work: u32, count: u32, first_frame: u32, frames: u32) -> Schedule {
     Schedule {
+        enhancement: None,
         pilot_frames: 32,
         pilot_size: [513; 2],
         edge,
@@ -17,7 +18,20 @@ fn segment(edge: Option<u32>, work: u32, count: u32, first_frame: u32, frames: u
 #[test]
 fn real_cuts_merge_repeated_origins_and_bisect_automatic_overlaps() -> Result<()> {
     // 513 的有效原点依次是 0、32、96、160、224、248。64 和末尾两个名义边界均已合并。
+    use crate::render_session::windows::spans;
     let fixed = segment(Some(64), 265, 6, 0, 1);
+    let windows = spans(513, 0, &fixed)?;
+    assert_eq!(
+        windows.iter().map(|s| s.origin).collect::<Vec<_>>(),
+        [0, 32, 96, 160, 224, 248]
+    );
+    let cuts = |length, axis, segment: &Schedule| -> Result<Vec<u32>> {
+        Ok(spans(length, axis, segment)?
+            .iter()
+            .skip(1)
+            .map(|s| s.start)
+            .collect())
+    };
     assert_eq!(cuts(513, 0, &fixed)?, [128, 192, 256, 320, 384]);
     let auto = segment(None, 529, 3, 0, 1);
     assert_eq!(cuts(1001, 0, &auto)?, [380, 616]);

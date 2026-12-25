@@ -84,6 +84,10 @@ impl Paging {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageProgress {
     Training(u32),
+    Enhancing {
+        done: u32,
+        total: u32,
+    },
     Rendering {
         from: u32,
         to: u32,
@@ -96,6 +100,7 @@ impl std::fmt::Display for PageProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             Self::Training(n) => write!(f, "全景缓存预热 {n}/{PILOT} · 不计入成片"),
+            Self::Enhancing { done, total } => write!(f, "全幅增强 · 工作窗 {done}/{total}"),
             Self::Rendering {
                 from,
                 to,
@@ -107,7 +112,17 @@ impl std::fmt::Display for PageProgress {
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
+pub(super) struct Enhancement {
+    pub work: [u32; 2],
+    pub grid: [u32; 2],
+    pub halo: u32,
+    pub blend: u32,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
 pub(super) struct Schedule {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) enhancement: Option<Enhancement>,
     pub(super) pilot_frames: u32,
     pub(super) pilot_size: [u32; 2],
     // 只有显式指定核心边长时才是等距核心。自动网格由工作尺寸和窗数确定真实交界。
@@ -128,6 +143,10 @@ pub(super) struct Pages {
     published: u32,
     layout: Option<NativeLayout>,
     epoch: Option<NativeEpoch>,
+    current: Option<Schedule>,
+    capture_distance: bool,
+    capture: Option<enhance::Capture>,
+    pending: Option<enhance::Pending>,
     history: Option<NativeHistory>,
 }
 
@@ -141,6 +160,10 @@ impl Pages {
             published: 0,
             layout: None,
             epoch: None,
+            current: None,
+            capture_distance: false,
+            capture: None,
+            pending: None,
             history: None,
         }
     }
@@ -148,6 +171,7 @@ impl Pages {
     pub(super) fn can_finish(&self, task: u64) -> bool {
         self.task == task
             && self.epoch.is_none()
+            && self.pending.is_none()
             && self.published > 0
             && self.published == self.done
     }
@@ -214,6 +238,10 @@ impl RenderSession {
 
     pub fn page_progress(&self) -> Option<PageProgress> {
         let p = self.pages.as_ref()?;
+        if let Some(pending) = &p.pending {
+            let (done, total) = pending.progress();
+            return Some(PageProgress::Enhancing { done, total });
+        }
         if let Some(epoch) = &p.epoch {
             let (done, total) = epoch.progress();
             return Some(PageProgress::Rendering {
@@ -257,11 +285,11 @@ impl RenderSession {
             self.render(core, request, next, state, pass)?;
             return Ok(Some(next));
         };
-        ensure!(
-            pass.is_none() && state == DisplayState::Ready && !request.plan.enhanced(),
-            "增强插件不提供跨块历史，不能以原生渲染替代；请改用支持的画幅或关闭增强后重新预览"
-        );
-        let result = self.advance_page(core, request, done, *mode, scratch);
+        let result = if state == DisplayState::Ready && pass.is_some() == request.plan.enhanced() {
+            self.advance_page(core, request, done, *mode, scratch, pass)
+        } else {
+            Err(anyhow::anyhow!("分页成片与增强插件状态不符"))
+        };
         if result.is_err() {
             self.end_pages(core);
         }
@@ -275,6 +303,7 @@ impl RenderSession {
         done: u32,
         mode: Paging,
         scratch: &std::path::Path,
+        pass: Option<&mut Box<dyn FramePass>>,
     ) -> Result<Option<u32>> {
         let plan = &request.plan;
         ensure!(
@@ -283,15 +312,22 @@ impl RenderSession {
         );
         if self.pages.is_none() {
             ensure!(done == 0, "缺失上一段历史");
-            plan.require_linear()?;
+            let capture_distance = if let Some(plugin) = pass.as_ref() {
+                enhance::needs_capture(plugin.as_ref(), plan.size)?
+            } else {
+                plan.require_linear()?;
+                false
+            };
             core.validate_native_film()?;
             ensure!(
-                Profile::capture(core, None)? == plan.profile,
+                Profile::capture(core, plan.profile.display_provider)? == plan.profile,
                 "渲染配置已更改，请重新预览"
             );
             let pilot = if core.has_film_cache() { PILOT } else { 0 };
             self.spare = None;
-            self.pages = Some(Pages::new(request.id, mode, pilot));
+            let mut pages = Pages::new(request.id, mode, pilot);
+            pages.capture_distance = capture_distance;
+            self.pages = Some(pages);
             if pilot > 0 {
                 let [w, h] = pilot_size(plan.size);
                 core.resize(w, h)?;
@@ -315,10 +351,27 @@ impl RenderSession {
             }
             return Ok(None);
         }
+        let exposure = plan
+            .profile
+            .optics
+            .fixed_exposure()
+            .context("尚不支持跨块自动曝光")?;
+        if let Some(pending) = &mut pages.pending {
+            let plugin = pass.context("缺少分块增强插件")?;
+            // 读回后即隔离插件历史，包括失败、用户取消后马上回到同尺寸视口的情况。
+            let ready = pending.step(core, plugin.as_mut(), exposure);
+            plugin.suspend();
+            if !ready? {
+                return Ok(None);
+            }
+            let pending = pages.pending.take().unwrap();
+            let schedule = pending.schedule;
+            return self.publish_page(core, request, schedule, exposure, pending.finish(core)?);
+        }
         let done = pages.done;
         if pages.epoch.is_none() {
             ensure!(
-                Profile::capture(core, None)? == plan.profile,
+                Profile::capture(core, plan.profile.display_provider)? == plan.profile,
                 "积分或重建配置在段间改变"
             );
             // 先导冻结后再读一次真实余量。整次任务固定分配和相位，不随瞬时负载反复缩放。
@@ -349,28 +402,45 @@ impl RenderSession {
                 linear,
                 (next < mode.limit).then_some(&open_swap),
             )?);
+            let epoch = pages.epoch.as_ref().unwrap();
+            let (work, grid) = epoch.geometry();
+            let schedule = Schedule {
+                pilot_frames: if core.has_film_cache() { PILOT } else { 0 },
+                pilot_size: pilot_size(plan.size),
+                edge: mode.edge,
+                work,
+                grid,
+                reverse: mode.reverse,
+                first_frame: done,
+                frames: samples,
+                enhancement: None,
+            };
+            if mode.needs_output(next) && pages.capture_distance {
+                pages.capture = Some(enhance::Capture::new(core, plan.size, &schedule, scratch)?);
+            }
+            pages.current = Some(schedule);
         }
-        if !pages.epoch.as_mut().unwrap().step(core)? {
+        let epoch = pages.epoch.as_mut().unwrap();
+        let sealed = epoch.step(core)?;
+        let schedule = pages.current.as_ref().unwrap();
+        if let Some(capture) = &mut pages.capture {
+            let submitted = epoch.progress().0;
+            let frames = u64::from(epoch.samples());
+            if submitted.is_multiple_of(frames) {
+                capture.save(core, schedule, submitted / frames)?;
+            }
+        }
+        if !sealed {
             return Ok(None);
         }
         let epoch = pages.epoch.take().unwrap();
-        let samples = epoch.samples();
-        let next = done + samples;
-        let (work, grid) = epoch.geometry();
+        let schedule = pages.current.take().unwrap();
+        let next = done + epoch.samples();
         ensure!(
-            Profile::capture(core, None)? == plan.profile,
+            Profile::capture(core, plan.profile.display_provider)? == plan.profile,
             "工作窗改变了渲染配置"
         );
-        let schedule = Schedule {
-            pilot_frames: if core.has_film_cache() { PILOT } else { 0 },
-            pilot_size: pilot_size(plan.size),
-            edge: mode.edge,
-            work,
-            grid,
-            reverse: mode.reverse,
-            first_frame: done,
-            frames: samples,
-        };
+
         if let Some(trace) = &mut self.page_trace {
             trace.push(schedule);
         }
@@ -380,17 +450,38 @@ impl RenderSession {
             return Ok(None);
         }
         let (linear, history) = epoch.seal()?;
-        let first = pages.published == 0;
         pages.history = history;
         pages.done = next;
+        if let Some(plugin) = pass {
+            pages.pending = Some(enhance::Pending::new(
+                core,
+                plugin.as_ref(),
+                plan.size,
+                linear,
+                pages.capture.take(),
+                schedule,
+                scratch,
+            )?);
+            return Ok(None);
+        }
+        let pixels = disk::Disk::develop(core, plan, linear, next - 1, exposure, scratch)?;
+        self.publish_page(core, request, schedule, exposure, pixels)
+    }
+
+    fn publish_page(
+        &mut self,
+        core: &LiveCore,
+        request: &Request,
+        schedule: Schedule,
+        exposure: DisplayExposure,
+        pixels: Arc<Pixels>,
+    ) -> Result<Option<u32>> {
+        let plan = &request.plan;
+        let pages = self.pages.as_mut().unwrap();
+        let next = pages.done;
+        let first = pages.published == 0;
         pages.published = next;
-        let exposure = plan
-            .profile
-            .optics
-            .fixed_exposure()
-            .context("尚不支持跨块自动曝光")?;
         let frame = next - 1;
-        let pixels = disk::Disk::develop(core, plan, linear, frame, exposure, scratch)?;
         let transition = if first {
             Some(
                 self.latest

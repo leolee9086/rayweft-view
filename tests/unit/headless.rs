@@ -208,8 +208,9 @@ fn visual_and_raw_are_distinct_contracts() -> Result<()> {
     assert!(
         job("large --tile 511 --display-only")?
             .validate_product(true)
-            .is_err()
+            .is_ok()
     );
+    assert!(job("large --tile 511")?.validate_product(true).is_err());
     assert!(
         job("large --tile 511 --halo 16")?
             .validate_product(false)

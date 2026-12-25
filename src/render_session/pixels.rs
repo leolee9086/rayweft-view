@@ -75,9 +75,26 @@ pub(super) fn read<T>(
     src: &w::Buffer,
     f: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
-    let staging = target(d, "成片读回", src.size(), w::BufferUsages::MAP_READ);
-    let mut encoder = d.create_command_encoder(&Default::default());
-    encoder.copy_buffer_to_buffer(src, 0, &staging, 0, src.size());
+    let staging = staging(d, src.size());
+    let encoder = d.create_command_encoder(&Default::default());
+    transfer(d, q, encoder, src, &staging, src.size(), f)
+}
+
+pub(super) fn staging(d: &w::Device, bytes: u64) -> w::Buffer {
+    target(d, "成片读回", bytes, w::BufferUsages::MAP_READ)
+}
+
+/// 提交采集与复制，仅读取当前矩形。消费完毕解除映射，同一暂存可服务下一窗。
+pub(super) fn transfer<T>(
+    d: &w::Device,
+    q: &w::Queue,
+    mut encoder: w::CommandEncoder,
+    src: &w::Buffer,
+    staging: &w::Buffer,
+    bytes: u64,
+    f: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    encoder.copy_buffer_to_buffer(src, 0, staging, 0, bytes);
     let submission = q.submit([encoder.finish()]);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     staging
@@ -90,6 +107,10 @@ pub(super) fn read<T>(
         timeout: None,
     })?;
     rx.recv()??;
-    let bytes = staging.slice(..).get_mapped_range()?;
-    f(&bytes)
+    let result = {
+        let mapped = staging.slice(..).get_mapped_range()?;
+        f(&mapped[..bytes as usize])
+    };
+    staging.unmap();
+    result
 }

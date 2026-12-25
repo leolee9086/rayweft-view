@@ -346,10 +346,10 @@ impl Controls {
                     }
                 });
                 let tiled = crate::render_session::needs_tiles(dim);
-                let valid=dim.iter().all(|n|*n>0 && *n<=32768) && !((tiled || self.settings.exr) && self.display_only);
+                let valid=dim.iter().all(|n|*n>0 && *n<=32768) && !(self.settings.exr && self.display_only);
                 if tiled {
-                    if self.display_only { ui.label("增强插件没有跨块历史，请调小画幅或关闭增强后重新预览。"); }
-                    else { ui.small("全幅分块 · 仅展示覆盖全图的版本。按时间出图至少完成一轮，可能超过预算。请预留临时磁盘空间。"); }
+                    if self.display_only { ui.label("全幅采样后分窗增强 · 输出 PNG，增强进度按工作窗显示。"); }
+                    ui.small("全幅分块 · 仅展示覆盖全图的版本。按时间出图至少完成一轮，可能超过预算。请预留临时磁盘空间。");
                 }
                 if dim[0] as u64 * h as u64 != dim[1] as u64 * w as u64 {
                     ui.small("画幅比例已改变，保持垂直视角，左右取景范围会变化。");

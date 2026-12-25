@@ -241,6 +241,16 @@ impl Drop for Pass {
     }
 }
 impl FramePass for Pass {
+    fn tile_spec(&self) -> Option<rayweft_render_device_api::TileSpec> {
+        // 64 像素真实上下文 + 过渡区的一半，常规步长 768。
+        (!self.probe).then_some(rayweft_render_device_api::TileSpec {
+            limit: [960; 2],
+            alignment: 8,
+            halo: 64,
+            blend: 64,
+            guide: rayweft_render_device_api::TileGuide::FirstDistance,
+        })
+    }
     fn preparation_status(&self) -> Option<&'static str> {
         self.downloading
             .load(Ordering::Acquire)
@@ -401,13 +411,13 @@ impl FramePass for Pass {
                 .images
                 .initialize_output(e);
         }
-        self.reset |= reset;
+        self.reset |= reset || source.tile.is_some();
         self.film_origin = source.film_origin;
         self.targets
             .as_mut()
             .context("未准备帧资源")?
             .images
-            .encode(d, q, e, source, self.reset);
+            .encode(d, q, e, source, self.reset)?;
         Ok(())
     }
     fn submit(&mut self, d: &w::Device, q: &w::Queue) -> Result<Option<&w::Buffer>> {

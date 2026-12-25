@@ -3,7 +3,10 @@ mod comparison;
 mod disk;
 pub(crate) use disk::pilot_size;
 mod encode;
+mod enhance;
+pub(crate) use enhance::pass_size;
 mod paged;
+mod windows;
 pub(crate) use paged::{PageProgress, Paging};
 mod pixels;
 mod plan;
@@ -131,7 +134,12 @@ impl RenderResult {
         &self.pixels.display
     }
     pub fn has_hdr(&self) -> bool {
-        (self.pixels.linear.is_some() || self.pixels.disk.is_some())
+        (self.pixels.linear.is_some()
+            || self
+                .pixels
+                .disk
+                .as_ref()
+                .is_some_and(disk::Disk::has_linear))
             && self.plan.profile.optics.supports_replay()
     }
     pub fn metadata(&self) -> serde_json::Value {
@@ -211,11 +219,7 @@ impl RenderSession {
             (1..=32768).contains(&w) && (1..=32768).contains(&h),
             "输出边长应在 1 到 32768 之间"
         );
-        if needs_tiles(size) {
-            ensure!(
-                !current.plan.enhanced(),
-                "增强插件不支持跨块历史，请调小画幅或关闭增强后重新预览"
-            );
+        if needs_tiles(size) && !current.plan.enhanced() {
             current.plan.require_linear()?;
         }
         Ok(current.plan.retarget(view, size))
@@ -310,7 +314,8 @@ impl RenderSession {
                         encoder,
                         Sources {
                             radiance: frame.radiance,
-                            motion: frame.motion,
+                            guide: rayweft_render_device_api::Guide::Motion(frame.motion),
+                            tile: None,
                             auto_exposure: frame.auto_exposure,
                             trace_size: frame.trace_size,
                             film_origin: [0; 2],

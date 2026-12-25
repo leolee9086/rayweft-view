@@ -112,7 +112,13 @@ impl Images {
         encoder: &mut w::CommandEncoder,
         source: Sources<'_>,
         reset: bool,
-    ) {
+    ) -> anyhow::Result<()> {
+        use rayweft_render_device_api::Guide;
+        let (guide, still) = match source.guide {
+            Guide::Motion(buffer) => (buffer, 0),
+            Guide::FirstDistance(buffer) => (buffer, 1),
+            Guide::None => anyhow::bail!("NR 需要动态重投影或静帧首击引导"),
+        };
         let (w, h) = (self.hdr.width(), self.hdr.height());
         let [tw, th] = source.trace_size;
         let values = [
@@ -123,13 +129,13 @@ impl Images {
             source.exposure.to_bits(),
             source.automatic as u32,
             reset as u32,
-            0,
+            still,
         ];
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&values));
         let bindings = [
             self.params.as_entire_binding(),
             source.radiance,
-            source.motion,
+            guide,
             source.auto_exposure,
             w::BindingResource::TextureView(&self.hdr_view),
             w::BindingResource::TextureView(&self.motion_view),
@@ -167,6 +173,7 @@ impl Images {
                     state: w::TextureUses::RESOURCE,
                 }),
         );
+        Ok(())
     }
 }
 use rayweft_render_device_api::Sources;

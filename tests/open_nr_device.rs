@@ -116,7 +116,8 @@ fn replay(
             &mut e,
             Sources {
                 radiance: hdr.as_entire_binding(),
-                motion: mv.as_entire_binding(),
+                guide: rayweft_render_device_api::Guide::Motion(mv.as_entire_binding()),
+                tile: None,
                 auto_exposure: ae.as_entire_binding(),
                 trace_size: size,
                 film_origin: [if tiles { [0, 672, 0][frame / 4] } else { 0 }, 0],

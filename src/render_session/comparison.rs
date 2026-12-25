@@ -9,48 +9,6 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-/// 对应锁定 ThreeRT 的 NativeLayout。只从实际工作尺寸、网格与段长还原归属，
-/// 并用实际窗数反查；固定边长时重复原点已在引擎中合并，不应计为缝。
-fn cuts(length: u32, axis: usize, segment: &Schedule) -> Result<Vec<u32>> {
-    let work = segment.work[axis];
-    let count = segment.grid[axis];
-    ensure!(
-        work > 0 && work <= length && count > 0 && count <= length,
-        "非法工作窗几何"
-    );
-    let travel = length - work;
-    ensure!(travel.is_multiple_of(8), "工作窗原点相位错误");
-    let mut cuts = Vec::with_capacity(count as usize - 1);
-    let halo = 80 + 16 * segment.frames;
-    if let Some(edge) = segment.edge {
-        ensure!(
-            edge > 0 && travel == (length.saturating_sub(edge + 2 * halo + 7) & !7),
-            "固定窗尺寸与分段邻域不符"
-        );
-        let mut last = 0;
-        for x in (edge..length).step_by(edge as usize) {
-            let origin = (x.saturating_sub(halo) & !7).min(travel);
-            if origin != last {
-                cuts.push(x);
-                last = origin;
-            }
-        }
-        ensure!(last == travel, "末窗没有覆盖画幅边界");
-    } else if count > 1 {
-        // 自动模式在相邻实际工作窗的重叠区中点切换，不按等距块边长估算。
-        let origin = |i| 8 * (i * (travel / 8) / (count - 1));
-        for i in 1..count {
-            let (a, b) = (origin(i - 1), origin(i));
-            ensure!(a < b && a + work >= b + 2 * halo, "自动工作窗重叠不足");
-            cuts.push((a + work + b) / 2);
-        }
-    } else {
-        ensure!(travel == 0, "单窗与全幅尺寸不符");
-    }
-    ensure!(cuts.len() + 1 == count as usize, "内缝与实际网格不符");
-    Ok(cuts)
-}
-
 struct Regions {
     axes: [Vec<bool>; 2],
 }
@@ -68,7 +26,11 @@ impl Regions {
                 );
                 next += segment.frames;
                 for (axis, mask) in axes.iter_mut().enumerate() {
-                    for p in cuts(size[axis], axis, segment)? {
+                    for span in super::windows::spans(size[axis], axis, segment)?
+                        .into_iter()
+                        .skip(1)
+                    {
+                        let p = span.start;
                         let lo = p.saturating_sub(RADIUS) as usize;
                         let hi = (p + RADIUS).min(size[axis]) as usize;
                         mask[lo..hi].fill(true);

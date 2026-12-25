@@ -296,7 +296,10 @@ fn run_batch(physical: bool) -> Result<()> {
     Ok(())
 }
 
-const FILM: [u32; 2] = [640, 360];
+// 六帧末段每侧有 176 像素真实邻域，半幅还需容纳相位补齐和至少一步位移。
+// 保持 16:9 且取 384 像素核心，让两段都确实有两个不同原点。
+const FILM: [u32; 2] = [768, 432];
+const MID: u32 = FILM[0] / 2;
 
 fn single(
     doc: &mut Document,
@@ -310,7 +313,7 @@ fn single(
     let path = dir.join(if paged { "逆序.exr" } else { "整幅.exr" });
     let mut job = Photography.start(session, view, FILM, settings(), path)?;
     if paged {
-        let mode = Paging::select(FILM, Some(320), true, job.settings.frames, false);
+        let mode = Paging::select(FILM, Some(MID), true, job.settings.frames, false);
         job.request = Request::new(job.request.plan.clone(), mode, dir);
     }
     ActiveShot::new(job, true, Some(editor), doc, Path::new(FIXTURE))
@@ -424,7 +427,10 @@ fn physical_clips_reverse_pages_match_film_and_return_to_editor() -> Result<()> 
         result.save_linear(&path)?;
         let meta = metadata(&path)?;
         if paged {
-            assert_eq!(published, [2, 4, 8]);
+            // 固定预算只额外发布早期机位确认，后 6 帧在同一段内完成。
+            assert_eq!(published, [2, 8]);
+            assert_eq!(meta["paging"]["first_frame"], 2);
+            assert_eq!(meta["paging"]["frames"], 6);
             assert_eq!(meta["paging"]["grid"], serde_json::json!([2, 1]));
             assert_eq!(meta["paging"]["reverse"], true);
             assert_eq!(meta["paging"]["pilot_frames"], 32);
@@ -438,7 +444,10 @@ fn physical_clips_reverse_pages_match_film_and_return_to_editor() -> Result<()> 
         assert!(!session.paging());
         let image = image::open(path)?.to_rgb32f();
         assert_eq!(image.dimensions(), FILM.into());
-        assert!(image.get_pixel(300, 180).0[0] < 0.1 && image.get_pixel(340, 180).0[0] > 0.3);
+        let cy = FILM[1] / 2;
+        assert!(
+            image.get_pixel(MID - 24, cy).0[0] < 0.1 && image.get_pixel(MID + 24, cy).0[0] > 0.3
+        );
         images.push(image);
     }
     let mut sum = 0.;
@@ -451,7 +460,7 @@ fn physical_clips_reverse_pages_match_film_and_return_to_editor() -> Result<()> 
             assert!(d.is_finite());
             sum += f64::from(d);
             peak = peak.max(d);
-            if (316..324).contains(&x) {
+            if (MID - 4..MID + 4).contains(&x) {
                 seam += f64::from(d);
             }
         }

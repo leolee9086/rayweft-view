@@ -1109,7 +1109,6 @@ impl Viewport {
             });
         let paging = shot.as_ref().and_then(|j| j.request.mode());
         if paging.is_some() {
-            anyhow::ensure!(self.enhancement.is_none(), "增强插件没有可交换的跨块历史");
             if !self.session.paging() {
                 trace.update(pose, crate::render_session::pilot_size(dim))?;
             }
@@ -1128,7 +1127,8 @@ impl Viewport {
             rayweft_view::materials::rebind_document(world, trace)?;
         }
         if let Some(pass) = self.enhancement.as_mut() {
-            pass.prepare(&self.pipelines, dim)?;
+            let work = crate::render_session::pass_size(pass.as_ref(), dim, paging.is_some())?;
+            pass.prepare(&self.pipelines, work)?;
         }
         let waiting = self.enhancement.as_ref().is_some_and(|pass| pass.pending());
         if waiting && let Some(job) = shot.as_mut() {

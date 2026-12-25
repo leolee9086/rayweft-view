@@ -204,10 +204,6 @@ impl Request {
             self.tile.is_some() || crate::render_session::needs_tiles([self.width, self.height]);
         if !self.sample_stats {
             ensure!(
-                !enhanced || !paged,
-                "当前增强插件没有可交换的跨块历史，不能静默改用原生重建"
-            );
-            ensure!(
                 self.cache_pilot == 0 && self.halo == 0,
                 "自定先导帧数与保护带仅适用于 --sample-stats"
             );
@@ -709,7 +705,13 @@ impl Host {
             )?);
         } else {
             if let Some(provider) = provider {
-                pass = Some(prepare_pass(provider, &core.g, size, stop)?);
+                pass = Some(prepare_pass(
+                    provider,
+                    &core.g,
+                    size,
+                    paging.is_some(),
+                    stop,
+                )?);
             }
             let plan = session.plan(core, view, size, provider.map(|p| p.label))?;
             if !r.display_only {
@@ -877,10 +879,12 @@ fn prepare_pass(
     provider: &DeviceProvider,
     gpu: &Gpu,
     size: [u32; 2],
+    paged: bool,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Box<dyn rayweft_render_device_api::FramePass>> {
     let mut pass = (provider.create)();
     ensure!(!pass.input_only(), "增强输入探针不会输出成片");
+    let size = crate::render_session::pass_size(pass.as_ref(), size, paged)?;
     let wake = std::thread::current();
     pass.set_waker(Arc::new(move || wake.unpark()));
     let pipelines = rayweft_view::device::pipelines(gpu);

@@ -27,25 +27,38 @@ fn reprojected_coverage() {
         usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut pack = |motion: [[f32; 4]; 4], reset| {
+    use rayweft_render_device_api::Guide;
+    let mut check = |motion: [[f32; 4]; 4], reset, still: bool| {
         let guides = motion;
-        let motion = buf(&motion);
+        let motion = if still {
+            buf(&[motion.map(|m| m[2])])
+        } else {
+            buf(&motion)
+        };
+        let guide = if still {
+            Guide::FirstDistance(motion.as_entire_binding())
+        } else {
+            Guide::Motion(motion.as_entire_binding())
+        };
         let mut e = d.create_command_encoder(&Default::default());
-        images.encode(
-            &d,
-            &q,
-            &mut e,
-            rayweft_render_device_api::Sources {
-                radiance: rgb.as_entire_binding(),
-                motion: motion.as_entire_binding(),
-                auto_exposure: rgb.as_entire_binding(),
-                trace_size: [4, 1],
-                film_origin: [0; 2],
-                exposure: 1.,
-                automatic: false,
-            },
-            reset,
-        );
+        images
+            .encode(
+                &d,
+                &q,
+                &mut e,
+                rayweft_render_device_api::Sources {
+                    radiance: rgb.as_entire_binding(),
+                    guide,
+                    tile: None,
+                    auto_exposure: rgb.as_entire_binding(),
+                    trace_size: [4, 1],
+                    film_origin: [0; 2],
+                    exposure: 1.,
+                    automatic: false,
+                },
+                reset,
+            )
+            .unwrap();
         e.copy_texture_to_buffer(
             images.motion.as_image_copy(),
             w::TexelCopyBufferInfo {
@@ -94,6 +107,11 @@ fn reprojected_coverage() {
     let sky = [0., 0., 0., 0.];
     let wall = [0., 0., 2., 0.];
     let reactive = [0., 0., 2., 1.];
+    // 连续的独立窗，即使同位置、同表面，仍须拒绝前一窗的屏幕历史。
+    for _ in 0..2 {
+        assert_eq!(check([sky, wall, wall, sky], true, true), [4.; 8]);
+    }
+    let mut pack = |motion, reset| check(motion, reset, false);
     assert_eq!(pack([sky, wall, wall, reactive], true), [4.; 8]);
     // 2 输出像素的运动指向上一帧墙面；同屏坐标的天空不能借用墙面历史。
     assert_eq!(

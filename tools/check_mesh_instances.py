@@ -12,10 +12,7 @@ import tempfile
 import time
 
 import numpy as np
-import OpenEXR
 from PIL import Image
-
-from viewer_client import Viewer
 
 
 def texture(dds):
@@ -104,6 +101,8 @@ def compare(stage, original, moved, repeated):
 
 
 def interactive(model):
+    from viewer_client import Viewer
+
     with Viewer(model) as v:
         s = v.wait(lambda s: s["document"] is not None)
         d = s["document"]
@@ -147,6 +146,8 @@ def interactive(model):
 
 
 def headless(model):
+    import OpenEXR
+
     name = model.stem + "-black"
     subprocess.run([sys.executable, "tools/render-frame.py", model, model.parent, name,
                     "--width", "320", "--height", "160", "--frames", "8", "--signals",

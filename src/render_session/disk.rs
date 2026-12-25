@@ -1,4 +1,4 @@
-//! 一个版本只有一份全幅线性底片和一份全幅显示结果。GPU 只保留同版缩略。
+//! 每版只保存一份显示结果；原生版另有线性底片。GPU 只保留同版缩略。
 //! 文件匿名创建，随最后一个持有者释放。并发保存不能共享可变文件偏移。
 use super::*;
 use std::{
@@ -10,7 +10,7 @@ use std::{
 pub(super) struct Disk {
     pub(super) size: [u32; 2],
     pub(super) preview: [u32; 2],
-    linear: Mutex<File>,
+    linear: Option<Mutex<File>>,
     display: Mutex<File>,
 }
 
@@ -38,8 +38,14 @@ pub(super) fn read_rows(
 }
 
 impl Disk {
+    pub(super) fn has_linear(&self) -> bool {
+        self.linear.is_some()
+    }
+
     pub(super) fn linear(&self) -> Result<MutexGuard<'_, File>> {
         self.linear
+            .as_ref()
+            .context("增强显示版没有线性底片")?
             .lock()
             .map_err(|_| anyhow::anyhow!("线性成片读取中断"))
     }
@@ -72,55 +78,87 @@ impl Disk {
         exposure: DisplayExposure,
         scratch: &std::path::Path,
     ) -> Result<Arc<Pixels>> {
-        let [w, h] = plan.size;
-        let preview = scaled(plan.size, 2048);
-        let [pw, ph] = preview;
-        let mut display = tempfile::tempfile_in(scratch).context("无法创建显示成片临时文件")?;
-        let mut preview_bytes = vec![0; (pw * ph * 4) as usize];
-        let mut next = 0;
-        let mut py = 0;
-        // 只在显影后的 BGRA 上做像素中心取样；原尺寸预览逐字节直接复制。
-        let source = |p: u32, small: u32, full: u32| (2 * p + 1) * full / (2 * small);
+        let mut display = DisplayWriter::new(plan.size, scratch)?;
         plan.profile.optics.develop(
             &core.g,
             plan.size,
             frame,
             exposure,
-            |first, strip| Ok(read_rows(&mut linear, w, first, strip)?),
-            |first, bytes| {
-                let pitch = (4 * w) as usize;
-                ensure!(first == next && bytes.len() % pitch == 0, "显影条带不连续");
-                next += (bytes.len() / pitch) as u32;
-                ensure!(next <= h, "显影条带超出画幅");
-                display.write_all(bytes)?;
-                while py < ph && source(py, ph, h) < next {
-                    let offset = (source(py, ph, h) - first) as usize * pitch;
-                    let src = &bytes[offset..offset + pitch];
-                    let i = (py * pw * 4) as usize;
-                    let dst = &mut preview_bytes[i..i + (pw * 4) as usize];
-                    if pw == w {
-                        dst.copy_from_slice(src);
-                    } else {
-                        for (x, out) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                            let j = source(x as u32, pw, w) as usize * 4;
-                            out.copy_from_slice(&src[j..j + 4]);
-                        }
-                    }
-                    py += 1;
-                }
-                Ok(())
-            },
+            |first, strip| Ok(read_rows(&mut linear, plan.size[0], first, strip)?),
+            |first, bytes| display.write(first, bytes),
         )?;
-        ensure!(next == h && py == ph, "显影没有覆盖整幅画面");
-        let mut pixels = Pixels::allocate(&core.g.device, preview, false);
+        display.finish(core, Some(linear))
+    }
+}
+
+/// 原生显影与后期拼接共用顺序写出、等比例预览和完整性检查。
+pub(super) struct DisplayWriter {
+    size: [u32; 2],
+    preview: [u32; 2],
+    display: File,
+    preview_bytes: Vec<u8>,
+    next: u32,
+    py: u32,
+}
+
+impl DisplayWriter {
+    pub(super) fn new(size: [u32; 2], scratch: &std::path::Path) -> Result<Self> {
+        let preview = scaled(size, 2048);
+        Ok(Self {
+            size,
+            preview,
+            display: tempfile::tempfile_in(scratch).context("无法创建显示成片临时文件")?,
+            preview_bytes: vec![0; (preview[0] * preview[1] * 4) as usize],
+            next: 0,
+            py: 0,
+        })
+    }
+
+    pub(super) fn write(&mut self, first: u32, bytes: &[u8]) -> Result<()> {
+        let [w, h] = self.size;
+        let [pw, ph] = self.preview;
+        // 全局像素中心不受条带切分影响。
+        let source = |p: u32, small: u32, full: u32| (2 * p + 1) * full / (2 * small);
+        let pitch = (4 * w) as usize;
+        ensure!(
+            first == self.next && bytes.len().is_multiple_of(pitch),
+            "显影条带不连续"
+        );
+        self.next += (bytes.len() / pitch) as u32;
+        ensure!(self.next <= h, "显影条带超出画幅");
+        self.display.write_all(bytes)?;
+        while self.py < ph && source(self.py, ph, h) < self.next {
+            let offset = (source(self.py, ph, h) - first) as usize * pitch;
+            let src = &bytes[offset..offset + pitch];
+            let i = (self.py * pw * 4) as usize;
+            let dst = &mut self.preview_bytes[i..i + (pw * 4) as usize];
+            if pw == w {
+                dst.copy_from_slice(src);
+            } else {
+                for (x, out) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let j = source(x as u32, pw, w) as usize * 4;
+                    out.copy_from_slice(&src[j..j + 4]);
+                }
+            }
+            self.py += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self, core: &LiveCore, linear: Option<File>) -> Result<Arc<Pixels>> {
+        ensure!(
+            self.next == self.size[1] && self.py == self.preview[1],
+            "显影没有覆盖整幅画面"
+        );
+        let mut pixels = Pixels::allocate(&core.g.device, self.preview, false);
         core.g
             .queue
-            .write_buffer(&pixels.display, 0, &preview_bytes);
-        pixels.disk = Some(Self {
-            size: plan.size,
-            preview,
-            linear: Mutex::new(linear),
-            display: Mutex::new(display),
+            .write_buffer(&pixels.display, 0, &self.preview_bytes);
+        pixels.disk = Some(Disk {
+            size: self.size,
+            preview: self.preview,
+            linear: linear.map(Mutex::new),
+            display: Mutex::new(self.display),
         });
         Ok(Arc::new(pixels))
     }

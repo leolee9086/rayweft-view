@@ -399,6 +399,7 @@ impl ShotProbe {
         let ready = match stage {
             Some(PageProgress::Training(done)) => done >= 11,
             Some(PageProgress::Rendering { done, .. }) => done > 0,
+            Some(PageProgress::Enhancing { .. }) => true,
             None => job.done >= 11,
         };
         if ready && std::mem::take(&mut self.navigate) {
