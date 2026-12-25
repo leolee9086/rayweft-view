@@ -59,6 +59,25 @@ impl Meshes {
     }
 }
 
+/// 拖动和动画会直接改写当前世界；归档只能冻结已提交的节点和裁剪边界。
+/// 只在取模型快照时检查，不干涉单材质或已交给后台的快照。
+fn ensure_model_ready(world: &World) -> Result<()> {
+    ensure!(
+        crate::transforms::Transforms.editing_idle(world),
+        "请先结束拖动或停止动画预览，再另存模型"
+    );
+    Ok(())
+}
+
+impl Document {
+    /// `only` 是材质面板行号；整个模型按稳定的文档编号保存，允许追加和重建尚未结束。
+    pub fn export_snapshot(&mut self, only: Option<usize>) -> Result<Export> {
+        Export::capture_with(&mut self.world, only.is_none(), |world| {
+            Contents::from_world(world, only, None)
+        })
+    }
+}
+
 impl Export {
     fn new(contents: Contents) -> Self {
         Self {
@@ -73,11 +92,22 @@ impl Export {
 
     /// 仅复制节点和共享引用。即使保存期间切换模型，后台仍持有完整快照。
     pub fn capture(world: &mut World, contents: Contents, model: bool) -> Result<Self> {
-        let mut out = Self::new(contents);
+        Self::capture_with(world, model, |_| Ok(contents))
+    }
+
+    // 在合并材质和收集节点前检查。直接传入配方的调用者也要走同一条路径。
+    fn capture_with(
+        world: &mut World,
+        model: bool,
+        contents: impl FnOnce(&World) -> Result<Contents>,
+    ) -> Result<Self> {
         if !model {
-            ensure!(out.contents.items.len() == 1, "需要一个材质");
-            return Ok(out);
+            let material = contents(world)?;
+            ensure!(material.items.len() == 1, "需要一个材质");
+            return Ok(Self::new(material));
         }
+        ensure_model_ready(world)?;
+        let mut out = Self::new(contents(world)?);
         out.views = crate::camera::Views::read(world).clone();
         // 活动镜头是视口的叶实体，下方按标准 Camera 单独记录。不得每次重开都多出空节点。
         let camera = crate::transforms::active_camera(world);

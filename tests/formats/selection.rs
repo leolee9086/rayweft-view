@@ -4,7 +4,7 @@ use bevy_ecs::prelude::{Entity, World};
 use glam::{Mat4, Quat, Vec3};
 use rayweft_material_api::Recipe;
 use rayweft_view::{
-    archive::{Contents, Usd, load_material},
+    archive::{Contents, Export, Usd, load_material},
     camera::Orbit,
     clipping::ClipVolume,
     hierarchy::Trees,
@@ -281,8 +281,171 @@ fn selection_rejects_stale_empty_and_transient_targets() -> Result<()> {
     Ok(())
 }
 
+fn saved_limit(path: &std::path::Path) -> Result<f32> {
+    let mut doc = Usd.open(path)?;
+    let w = &mut doc.world;
+    let limits: Vec<_> = w
+        .query::<Entity>()
+        .iter(w)
+        .filter_map(|id| rayweft_view::transforms::clips::clip(w, id))
+        .filter_map(|c| c.shape.bounds().1[0])
+        .collect();
+    assert_eq!(limits.len(), 1);
+    Ok(limits[0])
+}
+
 #[tokio::test]
-async fn selection_refuses_animation_until_stop() -> Result<(), cordis::BoxError> {
+async fn cancelled_box_drag_never_enters_model_archive() -> Result<(), cordis::BoxError> {
+    use cordis::{Context, PreparedPlugin};
+    use rayweft_view::{
+        gizmos::{BoundaryStart, GizmoPlugin, Gizmos, markers::BoxMarker},
+        transforms::{
+            TransformPlugin,
+            clips::{Grip, clip},
+        },
+    };
+    let Fixture {
+        mut doc,
+        first,
+        facility,
+        ..
+    } = fixture()?;
+    let ctx = Context::new();
+    let _transforms = ctx
+        .spawn(PreparedPlugin::from_input(TransformPlugin, ()))
+        .await?;
+    let _gizmos = ctx
+        .spawn(PreparedPlugin::from_input(GizmoPlugin, ()))
+        .await?;
+    let gizmos = ctx.try_service::<Gizmos>()?;
+    let dir = super::dir();
+    let path = dir.path().join("裁剪框.usdz");
+    let frozen = doc.export_snapshot(None)?;
+    frozen.save(&path)?;
+    let original = fs::read(&path)?;
+    let shape = clip(&doc.world, facility).unwrap().shape;
+    let transform = pose(&doc, facility);
+    let start = BoundaryStart {
+        world: doc.world.id(),
+        marker: BoxMarker {
+            entity: facility,
+            transform,
+            shape,
+            selected: true,
+            rgb: [255; 3],
+        },
+        grip: Grip::new(shape, [1, 0, 0]).unwrap(),
+        anchor: transform.transform_point3(Vec3::X * 2.).to_array(),
+    };
+    let sample = |doc: &mut Document, finish| {
+        gizmos.sample(
+            &mut doc.world,
+            None,
+            Some([-0.5, 0., 0.]),
+            finish,
+            |_, _| Ok(()),
+        )
+    };
+    let limit = |doc: &Document| clip(&doc.world, facility).unwrap().shape.bounds().1[0].unwrap();
+    gizmos.begin_boundary(&mut doc.world, start)?;
+    sample(&mut doc, None)?;
+    assert_eq!(limit(&doc), 1.5);
+    assert!(doc.export_selection(&[first]).is_err());
+    // 即使目的地明确同意覆盖，也不能把可取消的边界预览交给归档。
+    let target = approved(&path)?;
+    let attempt = doc.export_snapshot(None).and_then(|s| s.publish(&target));
+    sample(&mut doc, Some(false))?;
+    assert_eq!(limit(&doc), 2.);
+    assert_eq!(
+        saved_limit(&path)?,
+        limit(&doc),
+        "已取消的临时边界进入了归档"
+    );
+    assert!(attempt.is_err());
+    assert_eq!(fs::read(&path)?, original);
+    gizmos.begin_boundary(&mut doc.world, start)?;
+    sample(&mut doc, Some(true))?;
+    doc.export_snapshot(None)?.publish(&approved(&path)?)?;
+    assert_eq!(saved_limit(&path)?, 1.5);
+    for (redo, expected) in [(false, 2.), (true, 1.5)] {
+        Transforms.replay_with(&mut doc.world, redo, |_, _| Ok(()))?;
+        assert_eq!(limit(&doc), expected);
+        doc.export_snapshot(None)?.publish(&approved(&path)?)?;
+        assert_eq!(saved_limit(&path)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn whole_and_selected_model_agree_during_parent_preview() -> Result<()> {
+    let Fixture {
+        mut doc,
+        assembly,
+        first,
+        ..
+    } = fixture()?;
+    let before = pose(&doc, first);
+    Transforms.begin(&mut doc.world, assembly)?;
+    Transforms.translate_to(&mut doc.world, Vec3::X)?;
+    assert_ne!(pose(&doc, first), before);
+    assert!(doc.export_selection(&[first]).is_err());
+    assert!(
+        doc.export_snapshot(None).is_err(),
+        "整场接收了尚未提交的父节点变换"
+    );
+    Transforms.cancel(&mut doc.world)?;
+    assert_eq!(pose(&doc, first), before);
+    assert!(doc.export_snapshot(None).is_ok());
+    Ok(())
+}
+
+#[test]
+fn model_capture_rejects_group_drag_but_allows_independent_saves() -> Result<()> {
+    let Fixture {
+        mut doc,
+        assembly,
+        first,
+        second,
+        ..
+    } = fixture()?;
+    let dir = super::dir();
+    let original = dir.path().join("拖动前.usdz");
+    let material = dir.path().join("拖动中.mtlx");
+    let frozen = doc.export_snapshot(None)?;
+    let before = pose(&doc, assembly);
+    let ids = [assembly, first, second];
+    Transforms.begin_world(&mut doc.world, &ids)?;
+    Transforms.preview_world(&mut doc.world, Mat4::from_translation(Vec3::Z), |_, _| {
+        Ok(())
+    })?;
+    assert_ne!(pose(&doc, assembly), before);
+    let contents = doc.world.resource::<Contents>().clone();
+    assert!(Export::capture(&mut doc.world, contents.clone(), true).is_err());
+    assert!(doc.export_snapshot(None).is_err());
+    assert!(doc.export_selection(&ids).is_err());
+
+    // 后台拿到的是拖动前的独立快照。单材质只需要配方，两者都不依赖预览姿态。
+    frozen.save(&original)?;
+    let mut copy = Usd.open(&original)?;
+    let groups = Trees.get(&mut copy.world).search(None, "组合");
+    assert_eq!(groups.len(), 1);
+    assert!(pose(&copy, groups[0]).abs_diff_eq(before, 1e-5));
+    doc.export_snapshot(Some(1))?.save(&material)?;
+    let loaded = load_material(&material)?;
+    assert_eq!(loaded.settings, recipe(204).settings);
+    assert_eq!(loaded.maps, recipe(204).maps);
+
+    Transforms.finish_world(&mut doc.world, true)?;
+    assert_eq!(
+        Export::capture(&mut doc.world, contents, true)?.summary(),
+        doc.export_snapshot(None)?.summary()
+    );
+    assert_eq!(doc.export_selection(&ids)?.summary()["instances"], 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_exports_refuse_animation_until_stop() -> Result<(), cordis::BoxError> {
     use cordis::{Context, PreparedPlugin};
     use rayweft_view::{
         animation::Oscillation,
@@ -310,7 +473,9 @@ async fn selection_refuses_animation_until_stop() -> Result<(), cordis::BoxError
         Ok(())
     })?;
     assert!(doc.export_selection(&[first]).is_err());
+    assert!(doc.export_snapshot(None).is_err(), "整场接收了动画预览");
     api.transport(&mut doc.world, Transport::Stop, |_, _| Ok(()))?;
     assert!(doc.export_selection(&[first]).is_ok());
+    assert!(doc.export_snapshot(None).is_ok());
     Ok(())
 }

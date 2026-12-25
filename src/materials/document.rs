@@ -1,9 +1,6 @@
 //! 文档的材质来源和保存快照。图像沿用导入器的 Arc，不为保存复制像素。
 use super::{Book, Layer, Names, recipe};
-use crate::{
-    archive::{Contents, Export},
-    scene::Document,
-};
+use crate::{archive::Contents, scene::Document};
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::prelude::{Resource, World};
 use rayweft_material_api::Recipe;
@@ -170,16 +167,11 @@ impl Document {
                 .map(super::Entry::index)
                 .context("场景材质行号越界");
         }
-        self.export_contents(None, None)?
+        Contents::from_world(&self.world, None, None)?
             .items
             .get(row)
             .map(|(id, _, _)| *id)
             .context("场景材质行号越界")
-    }
-    /// `only` 是材质面板行号；整个模型按稳定的文档编号保存，允许追加和重建尚未结束。
-    pub fn export_snapshot(&mut self, only: Option<usize>) -> Result<Export> {
-        let contents = self.export_contents(only, None)?;
-        Export::capture(&mut self.world, contents, only.is_none())
     }
 
     /// 与单材质另存共用同一行序。编辑器绑定后按面板而非磁盘槽号查询。
@@ -191,22 +183,22 @@ impl Document {
                 .map(|entry| entry.name.clone())
                 .collect());
         }
-        Ok(self
-            .export_contents(None, None)?
+        Ok(Contents::from_world(&self.world, None, None)?
             .items
             .into_iter()
             .map(|(_, name, _)| name)
             .collect())
     }
+}
 
+impl Contents {
     /// 选区按稳定槽位过滤，不能对过滤后的行号套用材质面板索引。
-    pub(crate) fn export_contents(
-        &self,
+    pub(crate) fn from_world(
+        world: &World,
         only: Option<usize>,
         used: Option<&std::collections::HashSet<usize>>,
-    ) -> Result<Contents> {
+    ) -> Result<Self> {
         let needed = |id| used.is_none_or(|set| set.contains(&id));
-        let world = &self.world;
         if only.is_some() && world.contains_resource::<Book>() {
             return edited_contents(world, only);
         }

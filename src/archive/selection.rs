@@ -1,8 +1,10 @@
 //! 模型另存只持有选中分支的创作数据。节点和共用网格的身份是两回事。
-use super::{Document, Entity, Export, Geometry, Label, Meshes, Node, Object};
+use super::{
+    Contents, Document, Entity, Export, Geometry, Label, Meshes, Node, Object, ensure_model_ready,
+};
 use crate::{
     hierarchy::{Forest, Trees},
-    transforms::{Transforms, for_each_root},
+    transforms::for_each_root,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
@@ -70,10 +72,7 @@ impl Document {
     /// 冻结完整网格，不把当前镜头、裁剪名单或动画预览带进独立资产。
     pub fn export_selection(&mut self, ids: &[Entity]) -> Result<Export> {
         let world = &mut self.world;
-        ensure!(
-            Transforms.editing_idle(world),
-            "请先结束拖动或停止播放，再另存选区"
-        );
+        ensure_model_ready(world)?;
         let mut roots = Vec::new();
         for_each_root(world, ids, |id, _| {
             roots.push(id);
@@ -106,7 +105,7 @@ impl Document {
             .flat_map(|g| g.0.iter())
             .map(|p| p.material.unwrap_or(usize::MAX))
             .collect::<HashSet<_>>();
-        let contents = self.export_contents(None, Some(&used))?;
+        let contents = Contents::from_world(world, None, Some(&used))?;
         ensure!(contents.items.len() == used.len(), "选中模型缺少绑定的材质");
         let mut out = Export::new(contents);
         out.nodes = nodes;
