@@ -5,6 +5,8 @@ mod gizmo;
 pub(crate) mod lamp_markers;
 mod lights;
 mod modifiers;
+mod pinned;
+pub(crate) use pinned::Pinned;
 mod scrub;
 mod selection;
 use crate::input::{Binding, Gesture, Scope, Trigger, key, mouse};
@@ -82,6 +84,8 @@ pub struct Editor {
     drag: Option<scrub::Scrub>,
     last_offset: Option<[f32; 3]>,
     marked: Marked,
+    marks_revision: u64,
+    pin_request: Option<pinned::Source>,
     shift: [f32; 3],
     pivot: [f32; 3],
     pivot_mode: PivotMode,
@@ -164,8 +168,7 @@ impl Editor {
         self.marker_view.focus(id);
         let lamp_changed = lights::Controls::sync(&mut self.lamp, w, id);
         let clip_changed = clips::Controls::sync(&mut self.clip, w, id);
-        self.modifiers.sync(api, w, id);
-        lamp_changed || clip_changed
+        self.modifiers.sync(api, w, id) || lamp_changed || clip_changed
     }
     /// 撤销创建时清除引用该实体的草稿，保留其余多选。
     pub fn forget(&mut self, id: bevy_ecs::entity::Entity) {
@@ -335,6 +338,7 @@ impl Editor {
         &mut self,
         ui: &mut egui::Ui,
         selection_center: impl FnOnce(&Marked) -> anyhow::Result<[f32; 3]>,
+        fixed_group: bool,
     ) {
         if self.grabbing() || self.drag.is_some() {
             ui.disable();
@@ -345,7 +349,8 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             if let Some(row) = &self.row {
                 let marked = self.marked.contains(&row.entity);
-                if ui.selectable_label(marked, "加入 / 移出当前项").clicked() {
+                if !fixed_group && ui.selectable_label(marked, "加入 / 移出当前项").clicked()
+                {
                     if marked {
                         self.marked.remove(&row.entity);
                     } else {
@@ -383,7 +388,7 @@ impl Editor {
                 follow = false;
                 take_center = true;
             }
-            if ui.button("清空选择").clicked() {
+            if !fixed_group && ui.button("清空选择").clicked() {
                 self.marked.clear();
             }
         });
@@ -457,6 +462,20 @@ impl Editor {
         ui: &mut egui::Ui,
         selection_center: impl FnOnce(&Marked) -> anyhow::Result<[f32; 3]>,
     ) -> bool {
+        self.show_properties(ui, None, selection_center)
+    }
+
+    fn show_properties(
+        &mut self,
+        ui: &mut egui::Ui,
+        tree_editor: Option<&Editor>,
+        selection_center: impl FnOnce(&Marked) -> anyhow::Result<[f32; 3]>,
+    ) -> bool {
+        // 固定副本只向主面板借用裁剪候选，绝不借用主选、手柄或待提交操作。
+        let pinned = tree_editor.is_some();
+        if !pinned {
+            self.pin_buttons(ui);
+        }
         let previous_selection = (self.marked.len(), self.pivot, self.pivot_mode);
         let mut mode_changed = false;
         let mut details_changed = false;
@@ -483,28 +502,47 @@ impl Editor {
                     if let Some(clip) = &mut self.clip
                         && row.kind == "clip"
                     {
-                        ui.small("拖圆点移面，拖方点调棱，拖菱形等比调角。Esc 或右键取消。");
-                        if !self.marked.is_empty() && !self.marked.contains(&row.entity) {
-                            ui.small("手柄只操作当前框，多选保留给过滤。将框加入多选可一起变换。");
+                        if !pinned {
+                            ui.small("拖圆点移面，拖方点调棱，拖菱形等比调角。Esc 或右键取消。");
+                            if !self.marked.is_empty() && !self.marked.contains(&row.entity) {
+                                ui.small(
+                                    "手柄只操作当前框，多选保留给过滤。将框加入多选可一起变换。",
+                                );
+                            }
                         }
+                        let candidates = tree_editor.map_or(&self.marked, |editor| &editor.marked);
                         details_changed |=
-                            clip.show(ui, &row.entity, &self.marked, &mut self.pending);
+                            clip.show(ui, &row.entity, candidates, &mut self.pending, !pinned);
                     }
                     if let Some(lamp) = &mut self.lamp
                         && row.kind == "light"
                     {
-                        details_changed =
-                            lamp.show(ui, &row.entity, &mut self.pending, &mut self.marker_view);
+                        details_changed = lamp.show(
+                            ui,
+                            &row.entity,
+                            &mut self.pending,
+                            (!pinned).then_some(&mut self.marker_view),
+                        );
                     }
                 } else {
                     ui.weak("请从实体树或视口选取可编辑的对象。");
                 }
                 ui.heading("变换修改器");
-                mode_changed = self.gizmo.controls(ui, self.drag.is_some());
-                self.scrub_controls(ui);
-                egui::CollapsingHeader::new(format!("世界多选 · {} 项", self.marked.len()))
-                    .id_salt("world_selection")
-                    .show(ui, |ui| self.world_controls(ui, selection_center));
+                if !pinned {
+                    mode_changed = self.gizmo.controls(ui, self.drag.is_some());
+                    self.scrub_controls(ui);
+                }
+                if !pinned || self.marked.len() > 1 {
+                    let title = if pinned {
+                        "绑定组世界变换"
+                    } else {
+                        "世界多选"
+                    };
+                    egui::CollapsingHeader::new(format!("{title} · {} 项", self.marked.len()))
+                        .id_salt("world_selection")
+                        .default_open(pinned)
+                        .show(ui, |ui| self.world_controls(ui, selection_center, pinned));
+                }
                 ui.separator();
                 if let Some(row) = &self.row {
                     egui::Grid::new("pose_fields").show(ui, |ui| {
@@ -530,7 +568,8 @@ impl Editor {
                         row.world_position[0], row.world_position[1], row.world_position[2]
                     ));
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("设为待用父级").clicked() {
+                        if (!pinned || self.marked.len() > 1) && ui.button("设为待用父级").clicked()
+                        {
                             self.target = Some((
                                 row.entity.clone(),
                                 row.name.clone().unwrap_or_else(|| row.entity.clone()),

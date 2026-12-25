@@ -41,6 +41,7 @@ impl Editor {
     }
 
     pub(super) fn marks_changed(&mut self) {
+        self.marks_revision = self.marks_revision.wrapping_add(1);
         self.gizmo.invalidate_frame();
         self.invalidate_center();
         if let Some(clip) = &mut self.clip {

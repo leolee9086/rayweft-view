@@ -1095,6 +1095,9 @@ pub(super) fn execute_transform(
         app.windows.refresh("photo");
     }
     // 光度节点的纯缩放可能只改变 ECS，仍需重置倍率草稿。
+    if !preview && refresh_pose {
+        app.windows.invalidate_bound_centers();
+    }
     if !preview && let Some(panel) = &mut view.panel {
         if refresh_pose {
             panel.transform.invalidate_center();
@@ -1117,6 +1120,8 @@ pub(super) fn execute_transform(
     if app.trees.revision(w) != old_revision || created.is_some() {
         view.window.request_redraw();
         app.sync_tree();
+        // 删除与立即撤销可能落在同一轮消息中，必须在删除事务返回前解除绑定。
+        app.sync_copies();
     }
     if let Some(msg) = warning {
         result["warning"] = json!(msg);

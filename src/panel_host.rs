@@ -1,4 +1,5 @@
 //! Cordis 仅保存绘制和可见性协议；原生窗口和交换链只属于事件线程。
+mod pinned;
 use crate::{App, tool_window::ToolWindow};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service};
@@ -275,6 +276,13 @@ fn specs() -> Vec<Spec> {
                         a.transforms
                             .selection_center_handles(&model._document.world, marked)
                     });
+                    if let Some(model) = &mut a.active {
+                        match p.transform.take_pin(&mut model._document.world) {
+                            Ok(Some(pin)) => a.windows.copies.pending = Some(pin),
+                            Ok(None) => {}
+                            Err(e) => p.transform.error = Some(e.to_string()),
+                        }
+                    }
                     if before != p.transform.checked_count() {
                         a.windows.refresh("tree");
                     }
@@ -408,6 +416,7 @@ struct PhotoStamp {
 pub struct Host {
     api: Arc<Panels>,
     live: BTreeMap<Key, Live>,
+    copies: pinned::Copies,
     ready: Option<(bool, bool)>,
     picking: bool,
     photo: Option<PhotoStamp>,
@@ -417,6 +426,7 @@ impl Host {
         Self {
             api,
             live: Default::default(),
+            copies: Default::default(),
             ready: None,
             picking: false,
             photo: None,
@@ -427,6 +437,7 @@ impl Host {
     }
     pub fn clear(&mut self) {
         self.live.clear();
+        self.copies = Default::default();
     }
     pub fn registered(&self, key: &str) -> bool {
         self.api.contains(key)
@@ -466,6 +477,8 @@ impl App {
     pub fn sync_windows(&mut self, el: &ActiveEventLoop) {
         let specs = self.windows.api.snapshot();
         self.sync_material_window(specs.contains_key("material"));
+        self.open_copy(el);
+        self.sync_copies();
         // 仅比较可见窗口实际依赖的轻量数据，避免将主视口累积帧率传递给工具窗。
         if let Some(v) = &self.view
             && let Some(p) = &v.panel
@@ -537,7 +550,7 @@ impl App {
             .iter()
             .find_map(|(&k, l)| (l.win.window.id() == id).then_some(k))
         else {
-            return Ok(());
+            return self.copy_event(id, event);
         };
         let Some(&spec) = self.windows.api.snapshot().get(key) else {
             return Ok(());

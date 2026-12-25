@@ -59,7 +59,7 @@ impl Controls {
         ui: &mut egui::Ui,
         handle: &str,
         pending: &mut Option<Action>,
-        view: &mut rayweft_view::gizmos::markers::MarkerView,
+        view: Option<&mut rayweft_view::gizmos::markers::MarkerView>,
     ) -> bool {
         let mut details_changed = false;
         if handle.parse::<u64>().ok() != Some(self.id.1.to_bits()) {
@@ -91,7 +91,9 @@ impl Controls {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut d.enabled, "开灯");
                 ui.checkbox(&mut d.cast_shadow, "投射阴影");
-                if self.kind == Kind::Photometric {
+                if self.kind == Kind::Photometric
+                    && let Some(view) = view
+                {
                     let key = super::lamp_markers::KEY;
                     let mut show_web = view.details(key);
                     details_changed = ui

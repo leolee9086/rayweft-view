@@ -137,6 +137,7 @@ impl Controls {
         handle: &str,
         marked: &Marked,
         pending: &mut Option<Action>,
+        viewport: bool,
     ) -> bool {
         if handle.parse::<u64>().ok() != Some(self.id.to_bits()) {
             return false;
@@ -150,7 +151,7 @@ impl Controls {
                 }));
             }
             self.bounds(ui, pending);
-            let changed = self.targets(ui, marked, pending);
+            let changed = self.targets(ui, marked, pending, viewport);
             ui.separator();
             changed
         })

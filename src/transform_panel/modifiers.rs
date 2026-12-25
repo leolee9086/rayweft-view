@@ -24,21 +24,28 @@ pub(super) struct Controls {
     seek: f64,
 }
 impl Controls {
-    pub(super) fn sync(&mut self, api: &Modifiers, w: &World, id: Option<Entity>) {
-        self.state = Some(Modifiers::state(w));
+    pub(super) fn sync(&mut self, api: &Modifiers, w: &World, id: Option<Entity>) -> bool {
+        let state = Modifiers::state(w);
+        let changed = self.state.is_none_or(|s| {
+            s.playing != state.playing || s.active != state.active || s.seconds != state.seconds
+        });
+        self.state = Some(state);
         let target = id.map(|e| (w.id(), e, api.revision()));
         let stack = id
             .and_then(|e| w.get::<Stack>(e))
             .cloned()
             .unwrap_or_default();
-        self.manual = id.is_some_and(|e| w.get::<TransformModifier>(e).is_some());
+        let manual = id.is_some_and(|e| w.get::<TransformModifier>(e).is_some());
+        let changed = changed || self.manual != manual;
+        self.manual = manual;
         if target == self.target && self.stack == stack {
-            return;
+            return changed;
         }
         self.target = target;
         self.specs = api.specs();
         self.stack = stack;
         self.drafts = self.stack.layers().to_vec();
+        true
     }
     pub(super) fn show(
         &mut self,

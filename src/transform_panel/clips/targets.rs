@@ -154,6 +154,7 @@ impl Controls {
         ui: &mut egui::Ui,
         marked: &Marked,
         pending: &mut Option<Action>,
+        viewport: bool,
     ) -> bool {
         use Change::*;
         let filter = &self.saved.filter;
@@ -167,7 +168,11 @@ impl Controls {
             Some(ids) => format!("包含 {} · 有效 {}", ids.len(), lists.included.len()),
         };
         ui.label(format!("{scope} · 排除 {}", lists.excluded.len()));
-        ui.small("在实体树右侧打勾，组合会展开到网格。点名称切换属性。");
+        ui.small(if viewport {
+            "在实体树右侧打勾，组合会展开到网格。点名称切换属性。"
+        } else {
+            "在实体树勾选裁剪对象。切换主选不会改变此框。"
+        });
         let ids = &lists.candidates;
         let any = !ids.is_empty();
         ui.label(format!(
@@ -244,32 +249,34 @@ impl Controls {
                 "同时撤销包含限制与所有排除。",
             );
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("描边");
-            for (ink, name, color, enabled) in [
-                (Ink::Candidate, "勾选", egui::Color32::LIGHT_BLUE, any),
-                (
-                    Ink::Include,
-                    "包含",
-                    egui::Color32::from_rgb(82, 226, 154),
-                    !lists.included.is_empty(),
-                ),
-                (
-                    Ink::Exclude,
-                    "排除",
-                    egui::Color32::from_rgb(255, 124, 201),
-                    !lists.excluded.is_empty(),
-                ),
-            ] {
-                ui.add_enabled_ui(enabled, |ui| {
-                    ui.selectable_value(
-                        &mut lists.ink,
-                        ink,
-                        egui::RichText::new(name).color(color),
-                    );
-                });
-            }
-        });
+        if viewport {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("描边");
+                for (ink, name, color, enabled) in [
+                    (Ink::Candidate, "勾选", egui::Color32::LIGHT_BLUE, any),
+                    (
+                        Ink::Include,
+                        "包含",
+                        egui::Color32::from_rgb(82, 226, 154),
+                        !lists.included.is_empty(),
+                    ),
+                    (
+                        Ink::Exclude,
+                        "排除",
+                        egui::Color32::from_rgb(255, 124, 201),
+                        !lists.excluded.is_empty(),
+                    ),
+                ] {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.selectable_value(
+                            &mut lists.ink,
+                            ink,
+                            egui::RichText::new(name).color(color),
+                        );
+                    });
+                }
+            });
+        }
         if let Some(change) = change {
             let mut next = filter.as_ref().clone();
             lists.ink = change.apply(&mut next, ids);

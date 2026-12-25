@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "transform_panel/clip_lists.rs"]
 mod clip_lists;
+#[path = "transform_panel/pinned.rs"]
+mod pinned_windows;
 
 // 从实际绘制的文本定位操作点。没有渲染出按钮时测试应失败，不能从编辑器内取测试矩形。
 pub(super) fn label_center(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
@@ -104,7 +106,11 @@ fn selection_center_only_tracks_navigation_for_a_marked_camera() -> anyhow::Resu
                 ..Default::default()
             },
             |ui| {
-                editor.world_controls(ui, |marked| Transforms.selection_center_handles(&w, marked));
+                editor.world_controls(
+                    ui,
+                    |marked| Transforms.selection_center_handles(&w, marked),
+                    false,
+                );
             },
         )
     };
