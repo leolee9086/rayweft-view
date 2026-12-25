@@ -1,17 +1,15 @@
 //! 静帧分块后期。只有积分器持有时间历史；插件每窗读取同一份已封存的全幅数据。
 mod grid;
 mod guide;
+mod sheet;
 mod stitch;
 
 use super::{paged::Schedule, *};
 use grid::Grid;
 pub(super) use guide::Capture;
 use rayweft_render_device_api::{Guide, Tile, TileGuide, TileSpec};
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+use sheet::Sheet;
+use std::{fs::File, path::Path};
 use stitch::Stitch;
 
 pub(crate) fn pass_size(pass: &dyn FramePass, full: [u32; 2], paged: bool) -> Result<[u32; 2]> {
@@ -33,9 +31,6 @@ pub(super) fn needs_capture(pass: &dyn FramePass, full: [u32; 2]) -> Result<bool
 fn byte_count([w, h]: [u32; 2], stride: u64) -> u64 {
     u64::from(w) * u64::from(h) * stride
 }
-fn offset(width: u32, x: u32, y: u32, stride: u64) -> u64 {
-    (u64::from(width) * u64::from(y) + u64::from(x)) * stride
-}
 
 fn buffer(d: &w::Device, label: &str, size: u64, usage: w::BufferUsages) -> w::Buffer {
     d.create_buffer(&w::BufferDescriptor {
@@ -46,24 +41,15 @@ fn buffer(d: &w::Device, label: &str, size: u64, usage: w::BufferUsages) -> w::B
     })
 }
 
-/// 两个通道顺序复用一份 CPU 窗。磁盘是紧排全幅，GPU 是紧排工作窗。
+/// 线性与首击各自按来源定位，同一 CPU 窗依次供两次上传。
 struct Plane {
-    file: File,
+    sheet: Sheet,
     target: w::Buffer,
-    stride: u64,
 }
 impl Plane {
-    fn new(d: &w::Device, file: File, work: [u32; 2], stride: u64) -> Self {
-        Self {
-            file,
-            target: buffer(
-                d,
-                "静帧工作窗",
-                byte_count(work, stride),
-                w::BufferUsages::STORAGE,
-            ),
-            stride,
-        }
+    fn new(d: &w::Device, sheet: Sheet, work: [u32; 2]) -> Self {
+        let target = buffer(d, "静帧工作窗", sheet.bytes(work), w::BufferUsages::STORAGE);
+        Self { sheet, target }
     }
     fn upload(
         &mut self,
@@ -72,25 +58,8 @@ impl Plane {
         origin: [u32; 2],
         temp: &mut [u8],
     ) -> Result<()> {
-        let [w, h] = grid.work();
-        let [x, y] = origin;
-        let width = grid.full()[0];
-        let data = &mut temp[..byte_count([w, h], self.stride) as usize];
-        if w == width {
-            self.file
-                .seek(SeekFrom::Start(offset(width, x, y, self.stride)))?;
-            self.file.read_exact(data)?;
-        } else {
-            for (j, row) in data
-                .chunks_exact_mut(w as usize * self.stride as usize)
-                .enumerate()
-            {
-                self.file
-                    .seek(SeekFrom::Start(offset(width, x, y + j as u32, self.stride)))?;
-                self.file.read_exact(row)?;
-            }
-        }
-        q.write_buffer(&self.target, 0, data);
+        self.sheet.read(origin, grid.work(), temp)?;
+        q.write_buffer(&self.target, 0, &temp[..self.target.size() as usize]);
         Ok(())
     }
 }
@@ -130,13 +99,13 @@ impl Pending {
             halo: grid.spec.halo,
             blend: grid.spec.blend,
         });
-        let distance = capture.map(Capture::finish);
+        let distance = capture.map(Capture::finish).transpose()?;
         let d = &core.g.device;
         Ok(Self {
             grid,
             index: 0,
-            radiance: Plane::new(d, linear, work, 16),
-            distance: distance.map(|file| Plane::new(d, file, work, 4)),
+            radiance: Plane::new(d, Sheet::linear(linear, full), work),
+            distance: distance.map(|sheet| Plane::new(d, sheet, work)),
             temp: vec![0; byte_count(work, 16) as usize],
             staging: pixels::staging(d, byte_count(work, 4)),
             stitch: Stitch::new(grid),

@@ -1,15 +1,13 @@
 //! 在下一次积分覆盖工作缓冲之前提取中心首击；静态插件不借用动态帧的速度。
+use super::sheet::{Sheet, Writer};
 use super::*;
-use crate::render_session::windows::{Span, spans};
-use std::io::Write;
 
 pub(crate) struct Capture {
-    axes: [Vec<Span>; 2],
+    writer: Writer,
     pipeline: w::ComputePipeline,
     params: w::Buffer,
     distance: w::Buffer,
     staging: w::Buffer,
-    rows: File,
 }
 
 impl Capture {
@@ -19,11 +17,9 @@ impl Capture {
         schedule: &Schedule,
         scratch: &Path,
     ) -> Result<Self> {
-        let axes = [spans(full[0], 0, schedule)?, spans(full[1], 1, schedule)?];
-        let max = axes
-            .each_ref()
-            .map(|axis| axis.iter().map(|s| s.end - s.start).max().unwrap());
-        let bytes = byte_count(max, 4);
+        let file = tempfile::tempfile_in(scratch).context("无法建立静态引导文件")?;
+        let writer = Writer::new(file, full, schedule)?;
+        let bytes = writer.max_bytes();
         let d = &core.g.device;
         let pipeline = rayweft_view::device::pipelines(&core.g).build(|device, cache| {
             let module = device.create_shader_module(w::ShaderModuleDescriptor {
@@ -47,25 +43,17 @@ impl Capture {
             w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
         );
         Ok(Self {
-            axes,
+            writer,
             pipeline,
             params,
             distance,
             staging: pixels::staging(d, bytes),
-            rows: tempfile::tempfile_in(scratch).context("无法建立静态引导文件")?,
         })
     }
 
     pub fn save(&mut self, core: &LiveCore, schedule: &Schedule, completed: u64) -> Result<()> {
-        let [xs, ys] = &self.axes;
-        // completed 从 1 起；与 ThreeRT 行优先、整体逆序的提交次序一致。
-        let i = if schedule.reverse {
-            xs.len() * ys.len() - completed as usize
-        } else {
-            completed as usize - 1
-        };
-        let x = xs[i % xs.len()];
-        let y = ys[i / xs.len()];
+        let slot = self.writer.next(completed)?;
+        let [x, y] = slot.spans;
         let [width, height] = [x.end - x.start, y.end - y.start];
         let [pitch, rows] = schedule.work;
         let first = &core.targets.kernel.first;
@@ -107,7 +95,6 @@ impl Capture {
             p.set_bind_group(0, &group, &[]);
             p.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
-        let full_width = xs.last().unwrap().end;
         pixels::transfer(
             d,
             q,
@@ -115,22 +102,11 @@ impl Capture {
             &self.distance,
             &self.staging,
             byte_count([width, height], 4),
-            |bytes| {
-                for (row, data) in bytes.chunks_exact(width as usize * 4).enumerate() {
-                    self.rows.seek(SeekFrom::Start(offset(
-                        full_width,
-                        x.start,
-                        y.start + row as u32,
-                        4,
-                    )))?;
-                    self.rows.write_all(data)?;
-                }
-                Ok(())
-            },
+            |bytes| slot.append(bytes),
         )
     }
 
-    pub fn finish(self) -> File {
-        self.rows
+    pub(super) fn finish(self) -> Result<Sheet> {
+        self.writer.finish()
     }
 }
