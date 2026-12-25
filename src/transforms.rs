@@ -18,6 +18,11 @@ pub mod lights;
 pub mod modifiers;
 pub mod operation;
 pub use camera::{CameraEdit, active_camera};
+
+/// 活动相机与已记机位都只能作为叶节点。
+pub fn is_camera(w: &World, id: Entity) -> bool {
+    active_camera(w) == Some(id) || w.get::<crate::camera::Bookmark>(id).is_some()
+}
 pub(crate) use camera::{camera_frame, camera_snapshot};
 mod tree;
 pub(crate) use history::Parked;
@@ -310,6 +315,9 @@ impl Drag {
             ensure!(global.is_finite(), "世界变换溢出");
             globals.push(global);
             if (edit.is_some() && node.local != m) || node.global != global {
+                if is_camera(w, id) {
+                    camera_frame(global)?;
+                }
                 writes.push(index);
             }
         }
@@ -665,6 +673,7 @@ impl Transforms {
         w.init_resource::<History>();
         ensure!(w.resource::<History>().idle(), "请先结束拖动");
         let n = w.get::<Node>(id).context("节点已删除")?;
+        ensure!(!parent.is_some_and(|p| is_camera(w, p)), "相机是叶节点");
         if n.parent == parent {
             return Ok(());
         }

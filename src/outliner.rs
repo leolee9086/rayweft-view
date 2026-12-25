@@ -68,11 +68,14 @@ fn handle(id: Entity) -> String {
 // 机位挑选的是框，下面显示的是框的模型名单。未点名模型时仍须区分两种相反的范围。
 fn badge(w: &World, id: Entity, filter: Option<&Filter>) -> Option<(&'static str, egui::Color32)> {
     use egui::Color32;
+    if w.get::<rayweft_view::camera::Bookmark>(id).is_some() {
+        return Some(("已记相机", Color32::LIGHT_BLUE));
+    }
     if let Some(c) = clip(w, id) {
         let f = &c.filter;
         let unbound = f.exclude.is_empty() && f.include.as_ref().is_none_or(HashSet::is_empty);
         let in_view = w
-            .get_resource::<rayweft_view::camera::Views>()
+            .get_resource::<rayweft_view::camera::ViewState>()
             .is_none_or(|views| views.current_clips().includes(id));
         let label = match (unbound, c.enabled, in_view) {
             (true, false, _) => "未绑定·停用",
@@ -535,7 +538,7 @@ impl Outline {
             for i in range {
                 let (id, depth) = self.visible[i];
                 let n = &t.nodes[&id];
-                ui.push_id(id.to_bits(), |ui| {
+                ui.push_id((w.id(), id.to_bits()), |ui| {
                     ui.horizontal(|ui| {
                         ui.set_height(row);
                         let indent =

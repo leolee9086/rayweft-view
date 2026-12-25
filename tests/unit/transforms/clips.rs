@@ -145,8 +145,8 @@ fn bookmark_clips_follow_live_nodes_and_share_camera_history() -> Result<()> {
     assert!(select(&mut w, vec![a, a])?);
     assert!(!select(&mut w, vec![a])?);
     assert_eq!(hit(&mut w), Some(far));
-    w.resource_mut::<Views>().remember(camera, 1.)?;
-    let frame = Views::read(&w).shot(1)?;
+    crate::camera::ViewEdit::new(&mut w).remember(camera, 1.)?;
+    let frame = crate::camera::Views::read(&w).shot(1)?;
     assert_eq!(frame.clips().ids(), Some([a].as_slice()));
     assert!(select(&mut w, vec![b])?);
     assert_eq!(hit(&mut w), Some(near));

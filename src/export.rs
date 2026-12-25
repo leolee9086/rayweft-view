@@ -68,7 +68,7 @@ pub fn export(
             let raster = doc.extract()?;
             let camera = options
                 .view
-                .resolve(doc.views(), raster.min, raster.max, aspect)?;
+                .resolve(&doc.views(), raster.min, raster.max, aspect)?;
             let visibility = doc.shot_visibility(options.view.shot)?;
             let caps = visibility
                 .as_ref()

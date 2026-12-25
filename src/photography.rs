@@ -83,6 +83,7 @@ pub struct Controls {
     pub open_cuts: usize,
     pub sequence: (usize, usize),
     pub recall: Option<CameraEdit>,
+    pub remove: Option<bevy_ecs::entity::Entity>,
     pub lens_dragging: Option<egui::Id>,
     pub progress: Option<(u64, u64)>,
     pub page_progress: Option<crate::render_session::PageProgress>,
@@ -174,10 +175,7 @@ impl Controls {
     fn clip_controls(&mut self, ui: &mut egui::Ui, world: &mut bevy_ecs::world::World) {
         use rayweft_view::{camera::ClipSet, transforms::clips::choices};
         let rows = choices(world);
-        let scope = world
-            .get_resource::<Views>()
-            .map(|v| v.current_clips().clone())
-            .unwrap_or_default();
+        let scope = Views::read(world).current_clips().clone();
         if rows.is_empty() && scope.ids().is_none() {
             return;
         }
@@ -288,46 +286,29 @@ impl Controls {
                 }
                 self.lens_controls(ui, camera);
                 self.clip_controls(ui, world);
-                let mut resource = world.get_resource_or_init::<Views>();
-                let views = &mut *resource;
+                let views = Views::read(world);
+                let shots = views.shots();
                 ui.separator();
-                if ui.button("＋ 记住当前机位").clicked()
-                    && let Err(e) = views.remember(camera, w as f32 / h as f32)
-                {
-                    self.status = e.to_string();
+                if ui.push_id(world.id(), |ui| ui.button("＋ 记住当前机位")).inner.clicked() {
+                    self.recall = Some(CameraEdit::Remember { camera, aspect: w as f32 / h as f32 });
                 }
-                let mut remove = None;
-                egui::ScrollArea::vertical()
-                    .max_height(115.)
-                    .show(ui, |ui| {
-                        for (i, frame) in views.shots().iter().enumerate() {
-                            let pose = match frame.restore(camera) {
-                                Ok(pose) => pose,
-                                Err(e) => {
-                                    ui.label(format!("机位 {}：{e}", i + 1));
-                                    continue;
+                egui::ScrollArea::vertical().max_height(115.).show(ui, |ui| {
+                    for (i, shot) in shots.iter().enumerate() {
+                        ui.push_id((world.id(), shot.id), |ui| ui.horizontal(|ui| {
+                            match shot.frame().and_then(|f| Ok((f.restore(camera)?, f))) {
+                                Ok((pose, frame)) => {
+                                    let text = format!("{} · {:.1} mm · {:.2}:1", shot.name, pose.focal_mm(), frame.aspect_ratio);
+                                    if ui.selectable_label(frame.matches(camera) && frame.clips() == views.current_clips(), text)
+                                        .on_hover_text(format!("第 {} 个机位 · 垂直视角 {:.3}° · 近裁 {} m", i+1, frame.vertical_fov, frame.near_clip())).clicked() {
+                                        self.recall = Some(CameraEdit::FromEntity(shot.id));
+                                    }
                                 }
-                            };
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        frame.matches(camera) && frame.clips() == views.current_clips(),
-                                        format!("机位 {} · {:.1} mm · {:.2}:1", i + 1, pose.focal_mm(), frame.aspect_ratio),
-                                    )
-                                    .on_hover_text(format!("垂直视角 {:.3}° · 近裁 {} m", frame.vertical_fov, frame.near_clip()))
-                                    .clicked()
-                                {
-                                    self.recall = Some(CameraEdit::Bookmark(frame.clone()));
-                                }
-                                if ui.button("移除").clicked() {
-                                    remove = Some(i + 1);
-                                }
-                            });
-                        }
-                    });
-                if let Some(i) = remove && let Err(e) = views.remove(i) {
-                    self.status = e.to_string();
-                }
+                                Err(e) => { ui.label(format!("{}：{e}", shot.name)); }
+                            }
+                            if ui.button("移除").clicked() { self.remove = Some(shot.id); }
+                        }));
+                    }
+                });
                 ui.small("机位随 USD 模型保存。切换时保持垂直视角，批量使用下方统一画幅。");
                 ui.separator();
                 ui.strong("输出画幅");
@@ -429,8 +410,8 @@ impl Controls {
                 }
                 if ui
                     .add_enabled(
-                        ready && valid && !views.shots().is_empty() && self.recall.is_none(),
-                        egui::Button::new(format!("批量渲染已记住的 {} 个机位…", views.shots().len())),
+                        ready && valid && !shots.is_empty() && self.recall.is_none(),
+                        egui::Button::new(format!("批量渲染已记住的 {} 个机位…", shots.len())),
                     )
                     .clicked()
                 {

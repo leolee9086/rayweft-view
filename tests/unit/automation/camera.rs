@@ -24,14 +24,13 @@ fn bookmark_commands_freeze_handles_and_distinguish_an_empty_list() -> Result<()
     assert!(matches!(request.action, Operation::SetClips));
     let edit = Bookmarks::change_clips(&Transforms, &w, request.clips.unwrap())?;
     Transforms.edit_camera(&mut w, edit)?;
-    w.resource_mut::<Views>().remember(camera, 1.)?;
+    rayweft_view::camera::ViewEdit::new(&mut w).remember(camera, 1.)?;
     let bad = active_camera(&w).unwrap().to_bits().to_string();
     assert!(Bookmarks::change_clips(&Transforms, &w, vec![handle.clone(), bad]).is_err());
     let empty = Bookmarks::change_clips(&Transforms, &w, vec![])?;
     Transforms.edit_camera(&mut w, empty)?;
     let report = |world: &bevy_ecs::world::World| -> Result<_> {
-        let Output::Json(row) = Bookmarks::report(request.document, world.resource::<Views>())?
-        else {
+        let Output::Json(row) = Bookmarks::report(request.document, Views::read(world))? else {
             anyhow::bail!("需要机位回执")
         };
         Ok(row)
@@ -42,6 +41,8 @@ fn bookmark_commands_freeze_handles_and_distinguish_an_empty_list() -> Result<()
     assert_eq!(row["shots"][0]["clips"], json!([handle]));
     Transforms.undo(&mut w)?;
     assert_eq!(report(&w)?["clips"], json!([handle]));
+    Transforms.replay_with(&mut w, false, |_, _| Ok(()))?;
+    assert_eq!(report(&w)?["shots"], json!([]));
     Transforms.undo(&mut w)?;
     assert!(report(&w)?["clips"].is_null());
     Ok(())

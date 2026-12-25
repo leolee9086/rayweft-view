@@ -454,7 +454,7 @@ impl Host {
         let (min, max) = (raster.min, raster.max);
         drop(raster);
         clock.mark("extract");
-        let camera = r.camera(document.views(), min, max)?;
+        let camera = r.camera(&document.views(), min, max)?;
         let mut view = FrozenView::selected(&mut document, camera, r.view.shot)?;
         let clip_count = view.clip_count();
         let mut native = document.active_snapshot();

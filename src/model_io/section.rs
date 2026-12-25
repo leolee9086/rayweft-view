@@ -90,7 +90,7 @@ pub(super) fn catalog(doc: &mut Document) -> Value {
     let shots = views
         .shots()
         .iter()
-        .map(|f| list(f.clips()))
+        .map(|shot| list(shot.lens.clips()))
         .collect::<Vec<_>>();
     json!({"boxes":boxes,"current":list(views.current_clips()),"shots":shots})
 }

@@ -41,7 +41,8 @@ fn frame(
     focused: bool,
 ) -> (egui::FullOutput, bool) {
     let mut redraw = false;
-    let out = ctx.run_ui(
+    let out = crate::ui_frame::run(
+        ctx,
         egui::RawInput {
             events,
             focused,

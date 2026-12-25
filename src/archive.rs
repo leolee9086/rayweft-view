@@ -29,7 +29,7 @@ struct Object {
 }
 pub struct Export {
     contents: Contents,
-    views: crate::camera::Views,
+    views: crate::camera::ViewSnapshot,
     nodes: Vec<Object>,
     meshes: Vec<Geometry>,
     clips: Vec<crate::transforms::clips::Record>,
@@ -108,13 +108,8 @@ impl Export {
         }
         ensure_model_ready(world)?;
         let mut out = Self::new(contents(world)?);
-        out.views = crate::camera::Views::read(world).clone();
         // 活动镜头是视口的叶实体，下方按标准 Camera 单独记录。不得每次重开都多出空节点。
         let camera = crate::transforms::active_camera(world);
-        if let Some(cam) = crate::transforms::camera_snapshot(world)? {
-            let aspect = out.views.active().map_or(1.5, |v| v.aspect_ratio);
-            out.views.set_active(cam, aspect)?;
-        }
         let mut q = world.query::<(Entity, &Node, Option<&Label>, Option<&Geometry>)>();
         let ids: HashMap<_, _> = q
             .iter(world)
@@ -122,6 +117,11 @@ impl Export {
             .enumerate()
             .map(|(i, (id, ..))| (id, i))
             .collect();
+        out.views = crate::camera::ViewSnapshot::capture(world, &ids)?;
+        if let Some(cam) = crate::transforms::camera_snapshot(world)? {
+            let aspect = out.views.active().map_or(1.5, |v| v.aspect_ratio);
+            out.views.set_active(cam, aspect)?;
+        }
         let mut meshes = Meshes::default();
         for (id, n, label, g) in q.iter(world) {
             if Some(id) == camera {

@@ -67,7 +67,7 @@ fn frame(
         .get_mut(&egui::ViewportId::ROOT)
         .unwrap()
         .native_pixels_per_point = Some(dpi);
-    ctx.run_ui(raw, |root| tool_panel(root, &mut draw))
+    crate::ui_frame::run(ctx, raw, |root| tool_panel(root, &mut draw))
 }
 
 fn label(output: &FullOutput, text: &str) -> Rect {
@@ -165,22 +165,22 @@ fn photography_clip_checkboxes_freeze_and_recall_the_same_named_frame() -> Resul
     press("独立裁剪框", &mut world)?;
     press(&format!("同名框 · #{}", a.index()), &mut world)?;
     assert_eq!(
-        world.resource::<Views>().current_clips().ids(),
+        Views::read(&world).current_clips().ids(),
         Some([b].as_slice())
     );
     press("＋ 记住当前机位", &mut world)?;
     press("不使用", &mut world)?;
     assert_eq!(
-        world.resource::<Views>().current_clips().ids(),
+        Views::read(&world).current_clips().ids(),
         Some([].as_slice())
     );
     press("机位 1 ·", &mut world)?;
     assert_eq!(
-        world.resource::<Views>().current_clips().ids(),
+        Views::read(&world).current_clips().ids(),
         Some([b].as_slice())
     );
     press("跟随场景", &mut world)?;
-    assert!(world.resource::<Views>().current_clips().ids().is_none());
+    assert!(Views::read(&world).current_clips().ids().is_none());
     Ok(())
 }
 
@@ -269,8 +269,9 @@ fn photography_lens_fields_commit_exact_values_and_independent_gestures() -> Res
             continuing: false
         })
     ));
-    draw(cam, click(label(&out, "＋ 记住当前机位").center()));
-    assert!(world.resource::<Views>().shot(1)?.matches(cam));
+    let (_, remember) = draw(cam, click(label(&out, "＋ 记住当前机位").center()));
+    rayweft_view::transforms::Transforms.edit_camera(&mut world, remember.unwrap())?;
+    assert!(Views::read(&world).shot(1)?.matches(cam));
     Ok(())
 }
 
@@ -412,6 +413,77 @@ fn scene() -> Result<(bevy_ecs::world::World, crate::outliner::Outline)> {
     tree.invalidate();
     tree.reveal(Trees.get(&mut world), lamp);
     Ok((world, tree))
+}
+
+#[test]
+fn tree_lists_document_bookmarks_and_recalls_their_camera_and_clips() -> Result<()> {
+    use rayweft_view::camera::ViewEdit;
+    use rayweft_view::{
+        camera::{ClipSet, Orbit, Views},
+        hierarchy::Trees,
+        transforms::{CameraEdit, Transforms, active_camera},
+    };
+    let ctx = ui_context();
+    let (mut w, mut tree) = scene()?;
+    let camera = active_camera(&w).unwrap();
+    let original = Orbit::fit(glam::Vec3::ZERO, glam::Vec3::ONE, 1.);
+    let second = original.with_lens(None, Some(50.), Some(0.25))?;
+    let count = Trees.get(&mut w).nodes.len();
+    ViewEdit::new(&mut w).remember(original, 1.9)?;
+    let empty = ClipSet::empty(&w);
+    Transforms.edit_camera(&mut w, CameraEdit::Clips(empty.clone()))?;
+    ViewEdit::new(&mut w).remember(second, 1.5)?;
+    Transforms.edit_camera(&mut w, CameraEdit::Clips(ClipSet::default()))?;
+    let id = Views::read(&w).numbered(2)?.id;
+    let revision = Trees.revision(&w);
+    assert_eq!(Trees.get(&mut w).nodes.len(), count + 2);
+    assert_eq!(Transforms.transform_row(&w, id).unwrap().kind, "camera");
+    tree.invalidate();
+    let draw = |tree: &mut crate::outliner::Outline, w: &mut bevy_ecs::world::World, events| {
+        let mut hit = None;
+        let out = frame(&ctx, [360., 740., 1.], events, |ui| {
+            let id = active_camera(w);
+            hit = tree.show(ui, w, id, None);
+        });
+        (out, hit)
+    };
+    draw(&mut tree, &mut w, vec![]);
+    let (layout, _) = draw(&mut tree, &mut w, vec![]);
+    label(&layout, "当前相机");
+    label(&layout, "已记相机");
+    label(&layout, "机位 1");
+    let pos = label(&layout, "机位 2").center();
+    let (_, hit) = draw(&mut tree, &mut w, click(pos));
+    assert_eq!(hit, Some(id));
+    Trees.select(&mut w, id)?;
+    Transforms.edit_camera(&mut w, CameraEdit::FromEntity(id))?;
+    let mut live = original;
+    assert!(Transforms.pull_camera(&mut w, &mut live)?);
+    assert!(Views::read(&w).shot(2)?.matches(live));
+    assert_eq!(Views::read(&w).current_clips(), &empty);
+    assert_eq!(active_camera(&w), Some(camera));
+    assert_eq!(Trees.revision(&w), revision);
+    Transforms.replay_with(&mut w, false, |_, _| Ok(()))?;
+    Transforms.pull_camera(&mut w, &mut live)?;
+    assert!(Views::read(&w).shot(1)?.matches(live));
+    assert_eq!(Views::read(&w).current_clips(), &ClipSet::default());
+    ViewEdit::new(&mut w).remove(1)?;
+    assert_eq!(Views::read(&w).numbered(1)?.id, id);
+    assert_eq!(Trees.get(&mut w).nodes.len(), count + 1);
+    tree.invalidate();
+    let (next, _) = draw(&mut tree, &mut w, vec![]);
+    let (mut other, mut other_tree) = scene()?;
+    ViewEdit::new(&mut other).remember(original, 1.9)?;
+    ViewEdit::new(&mut other).remember(second, 1.5)?;
+    ViewEdit::new(&mut other).remove(1)?;
+    other_tree.invalidate();
+    let mut press = click(label(&next, "机位 2").center());
+    let release = press.pop().unwrap();
+    draw(&mut tree, &mut w, press);
+    let (changed, hit) = draw(&mut other_tree, &mut other, vec![release]);
+    label(&changed, "机位 2");
+    assert!(hit.is_none());
+    Ok(())
 }
 
 #[test]

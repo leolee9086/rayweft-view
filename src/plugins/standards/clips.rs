@@ -176,9 +176,6 @@ pub(super) fn read(
             exclude: read_targets("exclude", counts[1] as usize)?,
         });
     }
-    if records.is_empty() {
-        return Ok(Vec::new());
-    }
     // 原生解码器按输入表顺序分配 source_index。虚拟 Model 根也占一个槽位。
     let mut nodes: Vec<_> = world
         .query::<(Entity, &Node)>()

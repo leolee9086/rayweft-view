@@ -5,12 +5,16 @@ use super::{
     output::tuple,
     *,
 };
-use crate::camera::{ClipSet, Frame, Orbit, Views};
+use crate::camera::{ClipSet, Frame, Orbit, ViewSnapshot};
 use glam::{Mat4, Vec3};
 use sdf::AbstractData;
 
 const GATE: f32 = 0.24;
 const ROOT: &str = "/Model/Cameras";
+
+pub(super) fn present(d: &dyn AbstractData) -> Result<bool> {
+    Ok(d.has_spec(&sdf::Path::new(ROOT)?))
+}
 
 pub(super) fn write(out: &mut String, export: &Export) -> Result<()> {
     let views = &export.views;
@@ -53,6 +57,9 @@ fn write_one(out: &mut String, name: &str, frame: &Frame, export: &Export) -> Re
         Orbit::USD_FAR,
         frame.orbit_distance
     )?;
+    if let Some(index) = frame.node {
+        clips::relation(out, "node", &[index], &export.nodes)?;
+    }
     if let Some(ids) = frame.clips().ids() {
         // 已删除的框在当前文档可撤销；落盘只保存活目标，即使最后一个消失也写 0。
         let mut indices: Vec<_> = ids
@@ -76,7 +83,7 @@ pub(super) fn read(
     paths: &HashMap<String, usize>,
     nodes: &[Entity],
     world: &World,
-) -> Result<Views> {
+) -> Result<ViewSnapshot> {
     let camera = |path: &str| -> Result<Frame> {
         let mut frame = read_one(d, path)?;
         match attr(d, path, "rayweft:clipCount")? {
@@ -101,7 +108,7 @@ pub(super) fn read(
         }
         Ok(frame)
     };
-    let mut views = Views::default();
+    let mut views = ViewSnapshot::default();
     let mut n = 0;
     for name in children(d, ROOT)? {
         if name == "Active" {
@@ -112,7 +119,12 @@ pub(super) fn read(
     }
     // 二进制和文本层不保证相同的遍历序；按书签号读，不让 Shot10 排在 Shot2 之前。
     for i in 1..=n {
-        views.shots.push(camera(&format!("{ROOT}/Shot{i}"))?);
+        let path = format!("{ROOT}/Shot{i}");
+        let mut shot = camera(&path)?;
+        if d.has_spec(&sdf::Path::new(&format!("{path}.rayweft:node"))?) {
+            shot.node = Some(clips::read_targets(d, paths, &path, "node", 1)?[0]);
+        }
+        views.shots.push(shot);
     }
     Ok(views)
 }

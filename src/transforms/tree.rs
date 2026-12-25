@@ -120,8 +120,8 @@ impl Transforms {
         idle(w)?;
         let label = Label(name(value)?);
         ensure!(
-            parent.is_none() || parent != super::active_camera(w),
-            "活动相机是导航叶节点"
+            !parent.is_some_and(|p| super::is_camera(w, p)),
+            "相机是叶节点"
         );
         let global = match parent {
             Some(id) => w.get::<Node>(id).context("父节点已删除")?.global,

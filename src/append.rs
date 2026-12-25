@@ -116,14 +116,15 @@ impl Document {
                 b.pattern = Arc::new(crate::clipping::section::Pattern::material(material(slot)?));
             }
         }
-        let mut shots = src
-            .world
-            .remove_resource::<crate::camera::Views>()
-            .unwrap_or_default()
-            .shots;
-        for frame in &shots {
-            frame.clips().check_world(&src.world)?;
-        }
+        let shots = src
+            .views()
+            .shots()
+            .into_iter()
+            .map(|shot| {
+                shot.lens.clips().check_world(&src.world)?;
+                Ok((shot.id, shot.lens.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
         // 先收回源世界持有的所有 Arc，再按唯一网格改写一次。正常导入无需复制顶点数组。
         let mut unique = HashMap::new();
         let mut parts = HashMap::new();
@@ -168,13 +169,10 @@ impl Document {
         }
         // 只把来源的书签追加到末尾。当前镜头、开场机位及原有编号均保留。
         if !shots.is_empty() {
-            for frame in &mut shots {
-                frame.clips = frame.clips().remap(world.id(), &ids);
+            let base = crate::camera::Bookmark::last_order(world);
+            for (i, (id, lens)) in shots.into_iter().enumerate() {
+                lens.append(world, base + i as u64 + 1, id, &ids);
             }
-            world
-                .get_resource_or_init::<crate::camera::Views>()
-                .shots
-                .extend(shots);
         }
         world.insert_resource(MaterialCount(end));
         world

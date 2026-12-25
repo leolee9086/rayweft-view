@@ -103,7 +103,7 @@ fn decode_with(
     let mut input = Input(bytes);
     ensure!(
         input.take(8)? == b"RWAS0001",
-        "读取器协议不匹配，请使用同版本 SKP 插件"
+        "原生资产协议不匹配，请使用同版本读取器"
     );
     let h: Header = serde_json::from_slice(input.blob()?)?;
     ensure!(
@@ -223,10 +223,8 @@ fn decode_with(
 /// 映射只属于构建时的文档和快照。共享几何的两个实体仍各有对象 ID。
 #[derive(Clone)]
 pub(crate) struct InstanceBindings {
-    pub(crate) revision: u64,
     pub(crate) world: bevy_ecs::world::WorldId,
     pub(crate) objects: Arc<HashMap<bevy_ecs::entity::Entity, usize>>,
-    pub(crate) ancestors: Arc<std::collections::HashSet<bevy_ecs::entity::Entity>>,
 }
 // 几何、世界变换、名称和可选的网格库引用共同描述快照中的一个实例。
 type SnapshotInstance = (
@@ -261,24 +259,6 @@ impl Snapshot {
         self.surfaces.insert(id, s);
         Ok(())
     }
-}
-pub(crate) fn ancestors(
-    world: &bevy_ecs::world::World,
-    leaves: impl Iterator<Item = bevy_ecs::entity::Entity>,
-) -> std::collections::HashSet<bevy_ecs::entity::Entity> {
-    // 快照期间只沿有渲染实例的祖先链回溯。遇到已处理分支即停止，
-    // 分页与提交共用同一索引；空组不占 UI 页，仅在拓扑变化时更新。
-    let mut ancestors = std::collections::HashSet::new();
-    for leaf in leaves {
-        let mut cursor = leaf;
-        while let Some(parent) = world.get::<Node>(cursor).and_then(|n| n.parent) {
-            if !ancestors.insert(parent) {
-                break;
-            }
-            cursor = parent;
-        }
-    }
-    ancestors
 }
 impl Document {
     /// 只冻结活动节点。摄影不接收撤销命令，不能把历史保留槽重新当作可见实例。
@@ -337,11 +317,8 @@ impl Document {
                 instances.push((g.clone(), n.0.global, l.0.clone(), mesh.copied()));
             }
         }
-        let ancestors = ancestors(&self.world, objects.keys().copied());
         Some(Snapshot {
             bindings: InstanceBindings {
-                revision: 0,
-                ancestors: Arc::new(ancestors),
                 world: self.world.id(),
                 objects: Arc::new(objects),
             },

@@ -1,8 +1,8 @@
 //! Native ThreeRT scene with a studio sky and the same orbit as the preview.
 use crate::camera::Orbit;
 use crate::light_rig::Distribution;
+use crate::transforms::camera_frame;
 use crate::transforms::lights::Lamp;
-use crate::transforms::{active_camera, camera_frame};
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3};
 use serde_json::{from_value, json};
@@ -98,7 +98,7 @@ impl crate::transforms::Transforms {
     ) -> Option<TransformRow> {
         let n = w.get::<crate::scene::Node>(e)?;
         let label = w.get::<crate::native::Label>(e);
-        let kind = if active_camera(w) == Some(e) {
+        let kind = if crate::transforms::is_camera(w, e) {
             "camera"
         } else if w.get::<RigLight>(e).is_some()
             || w.get::<crate::light_rig::Photometry>(e).is_some()
@@ -146,10 +146,6 @@ impl crate::transforms::Transforms {
     ) -> Result<()> {
         let id = self.resolve(w, handle)?;
         let parent = parent.map(|p| self.resolve(w, p)).transpose()?;
-        ensure!(
-            parent.is_none() || parent != active_camera(w),
-            "活动相机是导航叶节点"
-        );
         self.reparent(w, id, parent)?;
         Ok(())
     }
@@ -251,24 +247,6 @@ pub(crate) struct StagedTransforms {
 }
 
 impl crate::native::InstanceBindings {
-    fn transform_kind(
-        &self,
-        id: bevy_ecs::entity::Entity,
-        light: bool,
-        cam: Option<bevy_ecs::entity::Entity>,
-    ) -> Option<&'static str> {
-        if cam == Some(id) {
-            Some("camera")
-        } else if light {
-            Some("light")
-        } else if self.objects.contains_key(&id) {
-            Some("mesh")
-        } else if self.ancestors.contains(&id) {
-            Some("group")
-        } else {
-            None
-        }
-    }
     pub(crate) fn object_id(index: usize) -> anyhow::Result<u32> {
         u32::try_from(index)?
             .checked_add(4)
@@ -287,7 +265,7 @@ impl crate::native::InstanceBindings {
             let node = source
                 .get::<crate::scene::Node>(*entity)
                 .context("失效的变换实体")?;
-            if active_camera(source) == Some(*entity) {
+            if crate::transforms::is_camera(source, *entity) {
                 camera_frame(node.global)?;
                 continue;
             }
@@ -677,14 +655,11 @@ impl Trace {
         let b = self
             .bindings
             .get_or_insert_with(|| crate::native::InstanceBindings {
-                revision: 0,
                 world: w.id(),
-                ancestors: Default::default(),
                 objects: Default::default(),
             });
         ensure!(b.world == w.id(), "相机文档不匹配");
         crate::transforms::Transforms.attach_camera(w, cam);
-        self.refresh_tree(w);
         Ok(())
     }
     pub fn navigation(
@@ -822,7 +797,6 @@ impl Trace {
             ecs.entity_mut(entity)
                 .insert(RigLight { object, slot: None });
         }
-        self.refresh_tree(ecs);
         Ok(rebuilt)
     }
     /// 仅移除运行时创建的光度灯。新场景和绑定在提交成功后一起发布，
@@ -857,7 +831,6 @@ impl Trace {
         self.world = next;
         self.core.reset_history();
         ecs.entity_mut(id).remove::<RigLight>();
-        self.refresh_tree(ecs);
         Ok(rebuilt)
     }
     pub fn attach_lights(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
@@ -879,14 +852,11 @@ impl Trace {
         let bindings = self
             .bindings
             .get_or_insert_with(|| crate::native::InstanceBindings {
-                revision: 0,
                 world: ecs.id(),
-                ancestors: Default::default(),
                 objects: Default::default(),
             });
         ensure!(bindings.world == ecs.id(), "灯组与文档不匹配");
         let restore = bind_lights(ecs, &self.world, &self.lights)?;
-        self.refresh_tree(ecs);
         if !restore.is_empty() {
             self.sync_transforms(ecs, &restore)?;
         }
@@ -917,61 +887,27 @@ impl Trace {
         }
         Ok(())
     }
-    /// 单选、属性刷新直接读组件；分页仅用于外部枚举。
+    /// 渲染映射只校验文档身份；有无可见图元不能决定实体是否存在。
     pub fn transform_row(
         &self,
         w: &bevy_ecs::world::World,
         e: bevy_ecs::entity::Entity,
     ) -> Option<TransformRow> {
-        let b = self.bindings.as_ref()?;
-        if b.world != w.id() {
+        if self.bindings.as_ref()?.world != w.id() {
             return None;
         }
-        let n = w.get::<crate::scene::Node>(e)?;
-        let label = w.get::<crate::native::Label>(e);
-        let kind = b.transform_kind(e, w.get::<RigLight>(e).is_some(), active_camera(w))?;
-        Some(TransformRow {
-            parent: n.parent.map(|p| p.to_bits().to_string()),
-            entity: e.to_bits().to_string(),
-            name: label.map(|l| l.0.to_string()),
-            kind,
-            position: n.local.w_axis.truncate().to_array(),
-            world_position: n.global.w_axis.truncate().to_array(),
-            local_matrix: n.local.to_cols_array(),
-        })
+        crate::transforms::Transforms.transform_row(w, e)
     }
-    /// 字符串句柄保留实体代次，不经过 JSON 浮点数。仅列出本次渲染实际绑定的节点。
     pub fn transform_page(
         &self,
         w: &mut bevy_ecs::world::World,
         offset: usize,
     ) -> Result<Vec<TransformRow>> {
-        use crate::{native::Label, scene::Node};
-        use bevy_ecs::entity::Entity;
         let Some(b) = &self.bindings else {
             return Ok(Vec::new());
         };
         ensure!(w.id() == b.world, "文档已切换");
-        let cam = active_camera(w);
-        Ok(
-            w.query::<(Entity, &Node, Option<&Label>, Option<&RigLight>)>()
-                .iter(w)
-                .filter_map(|(e, n, label, light)| {
-                    Some((e, n, label, b.transform_kind(e, light.is_some(), cam)?))
-                })
-                .skip(offset)
-                .take(129)
-                .map(|(e, n, label, kind)| TransformRow {
-                    parent: n.parent.map(|p| p.to_bits().to_string()),
-                    entity: e.to_bits().to_string(),
-                    name: label.map(|l| l.0.to_string()),
-                    kind,
-                    position: n.local.w_axis.truncate().to_array(),
-                    world_position: n.global.w_axis.truncate().to_array(),
-                    local_matrix: n.local.to_cols_array(),
-                })
-                .collect(),
-        )
+        Ok(crate::transforms::Transforms.transform_page(w, offset))
     }
     pub fn translate_entity(
         &mut self,
@@ -998,19 +934,7 @@ impl Trace {
     ) -> Result<Vec<bevy_ecs::entity::Entity>> {
         let b = self.bindings.as_ref().context("场景缺少实体绑定")?;
         ensure!(b.world == w.id(), "文档已切换");
-        handles
-            .iter()
-            .map(|s| {
-                let id =
-                    bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄")?;
-                ensure!(
-                    b.transform_kind(id, w.get::<RigLight>(id).is_some(), active_camera(w))
-                        .is_some(),
-                    "实体未绑定"
-                );
-                Ok(id)
-            })
-            .collect()
+        crate::transforms::Transforms.resolve_selection(w, handles)
     }
     pub fn start_world_drag(
         &self,
@@ -1062,43 +986,7 @@ impl Trace {
     ) -> Result<()> {
         let b = self.bindings.as_ref().context("场景缺少实体绑定")?;
         ensure!(w.id() == b.world, "文档已切换");
-        let resolve = |s: &str| -> Result<_> {
-            let id = bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体句柄")?;
-            ensure!(
-                b.transform_kind(id, w.get::<RigLight>(id).is_some(), active_camera(w))
-                    .is_some(),
-                "实体未绑定"
-            );
-            Ok(id)
-        };
-        let id = resolve(handle)?;
-        let parent = parent.map(resolve).transpose()?;
-        ensure!(
-            parent.is_none() || parent != active_camera(w),
-            "活动相机是导航叶节点"
-        );
-        api.reparent(w, id, parent)?;
-        self.refresh_tree(w);
-        Ok(())
-    }
-    fn refresh_tree(&mut self, w: &bevy_ecs::world::World) {
-        let Some(b) = self.bindings.as_mut() else {
-            return;
-        };
-        let rev = w
-            .get_resource::<crate::transforms::HierarchyRevision>()
-            .map_or(0, |r| r.0);
-        if w.id() != b.world || rev == b.revision {
-            return;
-        }
-        let lights = w.try_query::<(bevy_ecs::entity::Entity, &RigLight)>();
-        let mut lights = lights;
-        let ids = lights.iter_mut().flat_map(|q| q.iter(w).map(|(id, _)| id));
-        b.ancestors = std::sync::Arc::new(crate::native::ancestors(
-            w,
-            b.objects.keys().copied().chain(ids).chain(active_camera(w)),
-        ));
-        b.revision = rev;
+        api.reparent_handles(w, handle, parent)
     }
     pub fn edit_entity(
         &mut self,
@@ -1108,13 +996,7 @@ impl Trace {
         edit: crate::transforms::PoseEdit,
     ) -> Result<(usize, bool)> {
         let b = self.bindings.as_ref().context("场景缺少实体绑定")?;
-        let e = bevy_ecs::entity::Entity::try_from_bits(handle.parse()?).context("无效实体句柄")?;
-        ensure!(
-            w.id() == b.world
-                && b.transform_kind(e, w.get::<RigLight>(e).is_some(), active_camera(w))
-                    .is_some(),
-            "实体未绑定"
-        );
+        ensure!(w.id() == b.world, "文档已切换");
         api.edit_pose(w, handle, edit, |source, ids| {
             self.sync_transforms(source, ids)
         })
@@ -1125,7 +1007,6 @@ impl Trace {
         source: &bevy_ecs::world::World,
         changed: &[bevy_ecs::entity::Entity],
     ) -> Result<(usize, bool)> {
-        self.refresh_tree(source);
         let bindings = self.bindings.as_ref().context("当前资产缺少原生实体映射")?;
         let staged = bindings.stage(source, changed, &mut self.world)?;
         if staged.updated == 0 {

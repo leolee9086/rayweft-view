@@ -1687,17 +1687,6 @@ impl App {
                             println!("captured={}", path.display());
                         }
                         if let Some(panel) = &mut view.panel {
-                            if let Some(edit) = panel.photo.recall.take() {
-                                let document = model.id;
-                                if let Err(err) = automation::camera::submit(self, document, edit)
-                                    && let Some(p) =
-                                        self.view.as_mut().and_then(|v| v.panel.as_mut())
-                                {
-                                    p.photo.status = format!("切换镜头失败：{err}");
-                                    self.windows.refresh("photo");
-                                }
-                                return;
-                            }
                             if let Some(viewpoint) = panel.tools.direction.take() {
                                 self.tools.orient(&mut model.camera, viewpoint);
                                 view.window.request_redraw();

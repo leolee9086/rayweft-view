@@ -1,7 +1,7 @@
 //! 场景框只记录局部几何和文档内的实例引用。位姿、父子传播和历史都归变换服务。
 use super::{History, Node, SceneChange, Transforms, history::Entry};
 use crate::{
-    camera::{ClipSet, Views},
+    camera::{ClipSet, ViewState},
     clipping::{ClipVolume, Filter, Placed, Visibility},
     native::Label,
     scene::Geometry,
@@ -35,7 +35,7 @@ pub fn visit(w: &World, mut visit: impl FnMut(Entity, Mat4, &Clip, bool)) {
     let Some(mut query) = w.try_query::<(Entity, &Node, &Mounted)>() else {
         return;
     };
-    let views = Views::read(w);
+    let views = ViewState::read(w);
     for (id, node, Mounted(config)) in query.iter(w) {
         visit(id, node.global, config, views.current_clips().includes(id));
     }
@@ -67,7 +67,7 @@ impl Clip {
 
 /// 只查询装有框的节点。结构编辑重新校验引用；位姿采样复用已校验的不可变过滤。
 fn evaluate(w: &mut World, poses: &HashMap<Entity, Mat4>) -> Result<Option<Visibility>> {
-    evaluate_for(w, poses, &Views::read(w).current_clips().clone())
+    evaluate_for(w, poses, &ViewState::read(w).current_clips().clone())
 }
 
 fn evaluate_for(
@@ -107,7 +107,7 @@ pub(super) fn moving(
     for &i in writes {
         let id = order[i].id;
         if let Some(Mounted(config)) = w.get::<Mounted>(id) {
-            if config.enabled && Views::read(w).current_clips().includes(id) {
+            if config.enabled && ViewState::read(w).current_clips().includes(id) {
                 poses.insert(id, globals[i]);
             } else {
                 // 停用或不在当前机位内也应验证可逆性，但不使画面失效。
@@ -140,7 +140,7 @@ pub fn choices(w: &mut World) -> Vec<(Entity, Arc<str>, bool)> {
 
 pub(crate) fn snapshot(w: &mut World, scope: &ClipSet) -> Result<Option<Visibility>> {
     scope.check_world(w)?;
-    if Views::read(w).current_clips() == scope {
+    if ViewState::read(w).current_clips() == scope {
         return Ok(w.get_resource::<Visibility>().cloned());
     }
     evaluate_for(w, &HashMap::new(), scope)
@@ -149,9 +149,9 @@ pub(crate) fn snapshot(w: &mut World, scope: &ClipSet) -> Result<Option<Visibili
 /// 书签切换只更新引用和可见性。先求值，再同时发布；无关的镜头编辑不走这里。
 pub(crate) fn select(w: &mut World, next: ClipSet) -> Result<()> {
     next.check_world(w)?;
-    if Views::read(w).current_clips() != &next {
+    if ViewState::read(w).current_clips() != &next {
         let snapshot = evaluate_for(w, &HashMap::new(), &next)?;
-        w.get_resource_or_init::<Views>().current = next;
+        w.get_resource_or_init::<ViewState>().current = next;
         install(w, snapshot);
     }
     Ok(())

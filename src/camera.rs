@@ -4,7 +4,7 @@ mod views;
 use crate::clipping::{ClipVolume, Interval};
 pub use clip_set::ClipSet;
 use glam::{Mat4, Quat, Vec3};
-pub use views::{Frame, Views};
+pub use views::{Bookmark, Frame, Shot, ViewEdit, ViewSnapshot, ViewState, Views};
 #[derive(Clone, Copy, PartialEq)]
 pub struct Orbit {
     // 传统无滚转导航仍沿用 yaw/pitch；实体机位直接保存四元数，避免极点分解。

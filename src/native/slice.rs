@@ -45,14 +45,7 @@ impl Snapshot {
             "真实裁剪和网格来自不同文档"
         );
         let recipes = crate::materials::freeze(world, Some(self))?;
-        let (mut next, stats) = self.slice_frozen(clips, &recipes, stop)?;
-        if stats.removed_instances != 0 {
-            next.bindings.ancestors = Arc::new(super::ancestors(
-                world,
-                next.bindings.objects.keys().copied(),
-            ));
-        }
-        Ok((next, stats))
+        self.slice_frozen(clips, &recipes, stop)
     }
 
     /// 排队后只依赖冻结输入，不在工作线程读取 ECS。
@@ -154,10 +147,6 @@ impl Snapshot {
         if stats.removed_instances != 0 || stats.changed_instances != 0 {
             next.instances = instances.into();
             next.bindings.objects = Arc::new(objects);
-            // 只读摄影不暴露空组；同步调用方另按当前树恢复精确祖先表。
-            if stats.removed_instances != 0 {
-                next.bindings.ancestors = Default::default();
-            }
         }
         Ok((next, stats))
     }

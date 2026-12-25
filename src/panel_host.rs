@@ -203,7 +203,17 @@ fn specs() -> Vec<Spec> {
                     }
                     status
                 } else if let Some(id) = click {
-                    a.select_node(id).map(drop)
+                    let bookmark = w.get::<rayweft_view::camera::Bookmark>(id).is_some();
+                    a.select_node(id).and_then(|_| {
+                        if bookmark {
+                            crate::automation::camera::submit(
+                                a,
+                                document,
+                                rayweft_view::transforms::CameraEdit::FromEntity(id),
+                            )?;
+                        }
+                        Ok(())
+                    })
                 } else if let Some(action) = a.outliner.model.action.take() {
                     let operation = matches!(&action, crate::transform_panel::Action::Operation(_));
                     let api = a.transforms.clone();
@@ -286,8 +296,34 @@ fn specs() -> Vec<Spec> {
                 let current = photo_view(v.shot.as_ref(), model.camera, v.window.inner_size());
                 p.photo
                     .show(ui, current, &mut model._document.world, preparing_views);
-                if prev != p.photo.paused || p.photo.cancel || p.photo.recall.is_some() {
+                if prev != p.photo.paused || p.photo.cancel {
                     v.window.request_redraw();
+                }
+                // 仍在本次面板事件内绑定文档号，不把实体号留到下一帧的另一份文档。
+                let document = model.id;
+                let action = p
+                    .photo
+                    .remove
+                    .take()
+                    .map(|id| crate::transform_panel::Action::Delete(id.to_bits().to_string()))
+                    .or_else(|| {
+                        p.photo
+                            .recall
+                            .take()
+                            .map(crate::transform_panel::Action::Camera)
+                    });
+                if let Some(action) = action {
+                    let api = a.transforms.clone();
+                    let result = crate::automation::execute_transform(a, document, &api, action);
+                    if let Some(v) = &mut a.view {
+                        if let Err(e) = result
+                            && let Some(p) = &mut v.panel
+                        {
+                            p.photo.status = format!("编辑相机失败：{e}");
+                        }
+                        v.window.request_redraw();
+                    }
+                    a.windows.refresh("photo");
                 }
             }
         }),

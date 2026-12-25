@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result, ensure};
 use cordis::Context;
 use cordis_commands::{Commands, Output, Source};
 use rayweft_view::{
-    camera::{Orbit, Views},
+    camera::{Orbit, ViewSnapshot},
     import::Importers,
 };
 use schemars::JsonSchema;
@@ -63,8 +63,8 @@ struct ViewSet {
 }
 
 impl ViewSet {
-    fn build(self, base: Orbit) -> Result<Views> {
-        let mut views = Views::default();
+    fn build(self, base: Orbit) -> Result<ViewSnapshot> {
+        let mut views = ViewSnapshot::default();
         for (i, pose) in self.shots.iter().enumerate() {
             pose.camera(base)
                 .and_then(|cam| views.remember(cam, pose.aspect_ratio))
@@ -152,7 +152,7 @@ fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value
     let target = if let Some((target, views)) = save {
         if let Some(v) = views {
             // 显式世界机位只继承导航尺度，画幅由每个机位独立指定。
-            *doc.views_mut() = v.build(Orbit::fit(min, max, 1.))?;
+            doc.replace_views_for_export(v.build(Orbit::fit(min, max, 1.))?)?;
         }
         Some(target)
     } else {

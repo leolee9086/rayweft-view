@@ -32,7 +32,13 @@ impl PhotoViews {
     }
 
     pub fn batch(document: &mut Document, base: Orbit) -> Result<Self> {
-        let count = document.views().shots().len();
+        let frames = document
+            .views()
+            .shots()
+            .into_iter()
+            .map(|shot| shot.frame())
+            .collect::<Result<Vec<_>>>()?;
+        let count = frames.len();
         let mut result = Self {
             world: document.world.id(),
             scopes: Vec::new(),
@@ -40,13 +46,12 @@ impl PhotoViews {
         };
         // 以这一批的名单而非裁剪几何分组；同形框也可能有不同的图案或材质。
         let mut groups = HashMap::new();
-        for i in 1..=count {
-            let frame = document.views().shot(i)?;
+        for frame in frames {
             let camera = frame.restore(base)?;
             let index = match groups.entry(frame.clips().clone()) {
                 Entry::Occupied(slot) => *slot.get(),
                 Entry::Vacant(slot) => {
-                    let scope = document.shot_visibility(Some(i))?;
+                    let scope = document.frame_visibility(&frame)?;
                     let index = result.scopes.len();
                     result.scopes.push(freeze(&document.world, scope));
                     *slot.insert(index)

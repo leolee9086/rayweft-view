@@ -100,7 +100,8 @@ impl Panels {
     fn frame(&mut self, tree: bool, modifiers: Keys, events: Vec<Event>) -> egui::FullOutput {
         let ctx = if tree { &self.list } else { &self.props };
         let mut clicked = None;
-        let output = ctx.run_ui(
+        let output = crate::ui_frame::run(
+            ctx,
             egui::RawInput {
                 events: std::iter::once(Event::ModifiersChanged(modifiers))
                     .chain(events)

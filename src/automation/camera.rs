@@ -118,15 +118,25 @@ impl Bookmarks {
             (Operation::List, None, None) => {}
             (Operation::Remember, None, None) => {
                 let view = app.view.as_ref().context("等待视口")?;
-                model
-                    ._document
-                    .views_mut()
-                    .remember(model.camera, crate::viewport_aspect(&view.window))?;
+                let edit = CameraEdit::Remember {
+                    camera: model.camera,
+                    aspect: crate::viewport_aspect(&view.window),
+                };
+                submit(app, document, edit)?;
             }
-            (Operation::Remove, Some(n), None) => model._document.views_mut().remove(n)?,
-            (Operation::Recall, Some(n), None) => {
-                let frame = model._document.views().shot(n)?;
-                submit(app, document, CameraEdit::Bookmark(frame))?;
+            (operation @ (Operation::Remove | Operation::Recall), Some(n), None) => {
+                let id = model._document.views().numbered(n)?.id;
+                if matches!(operation, Operation::Remove) {
+                    let api = app.transforms.clone();
+                    execute_transform(
+                        app,
+                        document,
+                        &api,
+                        Action::Delete(id.to_bits().to_string()),
+                    )?;
+                } else {
+                    submit(app, document, CameraEdit::FromEntity(id))?;
+                }
             }
             (Operation::SetClips, None, Some(handles)) => {
                 let edit = Self::change_clips(&app.transforms, &model._document.world, handles)?;
@@ -153,7 +163,7 @@ impl Bookmarks {
         Ok(CameraEdit::Clips(ClipSet::only(world, ids)?))
     }
 
-    fn report(document: u64, views: &rayweft_view::camera::Views) -> Result<Output> {
+    fn report(document: u64, views: rayweft_view::camera::Views<'_>) -> Result<Output> {
         let handles = |set: &ClipSet| {
             set.ids().map(|ids| {
                 ids.iter()
@@ -164,8 +174,11 @@ impl Bookmarks {
         let shots = views
             .shots()
             .iter()
-            .map(|frame| {
-                let mut row = serde_json::to_value(frame)?;
+            .map(|shot| {
+                let frame = shot.frame()?;
+                let mut row = serde_json::to_value(&frame)?;
+                row["entity"] = json!(shot.id.to_bits().to_string());
+                row["name"] = json!(shot.name);
                 row["clips"] = json!(handles(frame.clips()));
                 Ok(row)
             })

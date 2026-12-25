@@ -4,7 +4,7 @@ use bevy_ecs::world::World;
 use glam::{Mat4, Vec3};
 use rayweft_view::{
     archive::{Contents, Export},
-    camera::{ClipSet, Orbit, Views},
+    camera::{ClipSet, Orbit, ViewEdit},
     clipping::{ClipVolume, Filter},
     scene::{Geometry, Node, Primitive},
     transforms::{CameraEdit, Transforms, clips::Clip},
@@ -64,7 +64,7 @@ pub(super) fn fixture(path: &Path) -> Result<()> {
             Transforms.create_clip(&mut w, "同名", Mat4::IDENTITY, config, |_, _| Ok(()))?;
         let set = ClipSet::only(&w, vec![id])?;
         Transforms.edit_camera(&mut w, CameraEdit::Clips(set))?;
-        w.resource_mut::<Views>().remember(camera, 1.)?;
+        ViewEdit::new(&mut w).remember(camera, 1.)?;
     }
     Export::capture(
         &mut w,

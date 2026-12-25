@@ -72,7 +72,10 @@ fn photometric_receiver_motion() -> Result<()> {
         .single(w)?;
     // 与视口命令共用保持世界位姿的挂接事务。
     let rows = trace.transform_page(w, 0)?;
-    assert!(!rows.iter().any(|n| n.name.as_deref() == Some("empty")));
+    assert!(
+        rows.iter()
+            .any(|n| n.name.as_deref() == Some("empty") && n.kind == "group")
+    );
     let group = rows
         .iter()
         .find(|n| n.name.as_deref() == Some("fixture"))
@@ -780,7 +783,10 @@ fn bookmark_clip_paths_roundtrip_and_remap_per_append() -> Result<()> {
             for index in [8, 12] {
                 let src = Usd.open(&path)?;
                 let local = src.views().shot(4)?.clips().ids().unwrap()[0];
+                let entity = src.views().numbered(4)?.id;
                 let mapping = opened.append(src)?;
+                assert_eq!(opened.views().shots().len(), index);
+                assert_eq!(opened.views().numbered(index)?.id, mapping[&entity]);
                 let shot = opened.views().shot(index)?;
                 assert_eq!(shot.clips().ids(), Some([mapping[&local]].as_slice()));
                 assert_ne!(mapping[&local], id);
@@ -788,6 +794,109 @@ fn bookmark_clip_paths_roundtrip_and_remap_per_append() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bookmark_is_one_editable_leaf_through_history_and_exchange() -> Result<()> {
+    use crate::{
+        archive::{Contents, Export, Usd},
+        camera::Orbit,
+        hierarchy::Trees,
+        import::ModelFormat,
+        transforms::{CameraEdit, Transforms},
+    };
+    use glam::{Mat4, Quat, Vec3};
+    let mut doc = decode(&fixture())?;
+    let original = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.5).with_pose(
+        Vec3::Y,
+        Quat::from_rotation_z(0.6),
+        2.,
+    )?;
+    let group = Transforms.group(&mut doc.world, None, "轨道")?;
+    doc.views_mut().remember(original, 1.5)?;
+    let id = doc.views().numbered(1)?.id;
+    Transforms.replay_with(&mut doc.world, false, |_, _| Ok(()))?;
+    assert!(doc.views().shots().is_empty());
+    assert!(!Trees.get(&mut doc.world).nodes.contains_key(&id));
+    Transforms.replay_with(&mut doc.world, true, |_, _| Ok(()))?;
+    assert_eq!(doc.views().numbered(1)?.id, id);
+    Transforms.rename(&mut doc.world, id, "入口特写")?;
+    Transforms.reparent(&mut doc.world, id, Some(group))?;
+    assert!(
+        Transforms
+            .group(&mut doc.world, Some(id), "不能挂在机位下")
+            .is_err()
+    );
+    assert!(
+        Transforms
+            .reparent(&mut doc.world, group, Some(id))
+            .is_err()
+    );
+    let mirrored = Mat4::from_scale(Vec3::new(-1., 1., 1.));
+    assert!(
+        Transforms
+            .edit_local(&mut doc.world, group, mirrored, |_, _| Ok(()))
+            .is_err()
+    );
+    assert!(doc.views().shot(1)?.matches(original));
+    let movement = Mat4::from_translation(Vec3::Z * 4.);
+    Transforms.edit_local(&mut doc.world, group, movement, |_, _| Ok(()))?;
+    let expected = movement * original.world_matrix();
+    assert!(doc.views().shot(1)?.matrix().abs_diff_eq(expected, 1e-5));
+    Transforms.delete_branch(&mut doc.world, group, |_, _| Ok(()))?;
+    assert!(doc.views().shots().is_empty());
+    assert!(
+        Transforms
+            .edit_camera(&mut doc.world, CameraEdit::FromEntity(id))
+            .is_err()
+    );
+    Transforms.replay_with(&mut doc.world, false, |_, _| Ok(()))?;
+    assert_eq!(doc.views().numbered(1)?.id, id);
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+    let path = dir.path().join("父组.usda");
+    let contents = Contents {
+        enabled: true,
+        items: vec![(0, "墙面".into(), Default::default())],
+    };
+    Export::capture(&mut doc.world, contents, true)?.save(&path)?;
+    let mut copy = Usd.open(&path)?;
+    let shot = copy.views().numbered(1)?;
+    assert_eq!(shot.name, "入口特写");
+    assert!(shot.frame()?.matrix().abs_diff_eq(expected, 1e-5));
+    let id = shot.id;
+    let tree = Trees.get(&mut copy.world);
+    assert_eq!(&*tree.nodes[&tree.nodes[&id].parent.unwrap()].name, "轨道");
+    assert_eq!(
+        tree.nodes
+            .values()
+            .filter(|n| &*n.name == "入口特写")
+            .count(),
+        1
+    );
+    // 旧版没有关联关系，标准 Camera 本身仍可还原为一个可编辑的根。
+    let text = std::fs::read_to_string(&path)?;
+    let old = text
+        .lines()
+        .filter(|l| !l.contains("rayweft:node ="))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    assert_ne!(old, text.trim_end());
+    let legacy = dir.path().join("旧版.usda");
+    std::fs::write(&legacy, old)?;
+    let mut migrated = Usd.open(&legacy)?;
+    let id = migrated.views().numbered(1)?.id;
+    assert!(Trees.get(&mut migrated.world).nodes[&id].parent.is_none());
+    assert!(
+        migrated
+            .views()
+            .shot(1)?
+            .matrix()
+            .abs_diff_eq(expected, 1e-5)
+    );
     Ok(())
 }
 

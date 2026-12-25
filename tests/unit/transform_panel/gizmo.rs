@@ -122,7 +122,7 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     let viewport = egui::Context::default();
     let f = frame();
     let paint = |e: &mut Editor| {
-        let _ = viewport.run_ui(Default::default(), |ui| {
+        let _ = crate::ui_frame::run(&viewport, Default::default(), |ui| {
             e.overlay(ui.ctx(), Some((f.cam, [1000, 1000])));
         });
     };
@@ -133,7 +133,8 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
         // 让展开动画在下一帧完成，不依赖机器速度。
         time.set(time.get() + 0.3);
         let mut redraw = false;
-        let out = panel.run_ui(
+        let out = crate::ui_frame::run(
+            &panel,
             egui::RawInput {
                 events,
                 time: Some(time.get()),
@@ -277,7 +278,8 @@ fn viewport_gesture() {
     }));
     let ctx = egui::Context::default();
     let paint = |e: &mut Editor| {
-        let _ = ctx.run_ui(
+        let _ = crate::ui_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::splat(1000.))),
                 ..Default::default()

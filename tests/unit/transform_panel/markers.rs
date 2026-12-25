@@ -34,7 +34,9 @@ fn markers_share_projection_and_pick_order_but_not_other_documents_or_handles() 
     let ctx = egui::Context::default();
     ctx.set_pixels_per_point(2.);
     let paint = |editor: &mut Editor, view| {
-        let _ = ctx.run_ui(Default::default(), |ui| editor.overlay(ui.ctx(), view));
+        let _ = crate::ui_frame::run(&ctx, Default::default(), |ui| {
+            editor.overlay(ui.ctx(), view)
+        });
     };
     let layer = &mut editor.gizmo.markers;
     layer.world = Some(w.id());

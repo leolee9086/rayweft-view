@@ -196,7 +196,7 @@ fn decode(
     let roots = children(d, "/Model/Nodes")?;
     let groups = children(d, "/Model/Geometry")?.len();
     ensure!(!roots.is_empty() && groups > 0, "需要光纬静态 USD 场景");
-    let mut paths = clips::present(d)?.then(HashMap::new);
+    let mut paths = (clips::present(d)? || cameras::present(d)?).then(HashMap::new);
     let mut nodes: Vec<Json> = vec![];
     let parent = if roots.len() > 1 {
         nodes.push(
@@ -321,11 +321,7 @@ fn decode(
     };
     // 框装入本次打开的 World 后再解析相机关系；只选开场镜头，不能逐张切换书签。
     let views = cameras::read(d, &paths, &nodes, &doc.world)?;
-    let opening = views.active.as_ref().map(|v| v.clips().clone());
-    doc.world.insert_resource(views);
-    if let Some(set) = opening {
-        crate::transforms::clips::select(&mut doc.world, set)?;
-    }
+    views.install(&mut doc.world, &nodes)?;
     doc.world.insert_resource(Contents {
         enabled: true,
         items,

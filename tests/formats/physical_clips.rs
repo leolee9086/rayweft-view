@@ -62,9 +62,7 @@ fn fixture(path: &Path) -> Result<()> {
             })?;
         let scope = ClipSet::only(&world, vec![id])?;
         Transforms.edit_camera(&mut world, CameraEdit::Clips(scope))?;
-        world
-            .resource_mut::<rayweft_view::camera::Views>()
-            .remember(camera, 1.)?;
+        rayweft_view::camera::ViewEdit::new(&mut world).remember(camera, 1.)?;
     }
     let recipe = |base: f32, intensity| Recipe {
         settings: Settings {

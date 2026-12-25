@@ -24,9 +24,7 @@ fn photometric_node_motion() -> Result<()> {
         .query_filtered::<bevy_ecs::entity::Entity, bevy_ecs::prelude::With<RigLight>>()
         .single(&w)?;
     let bindings = crate::native::InstanceBindings {
-        revision: 0,
         world: w.id(),
-        ancestors: Default::default(),
         objects: Default::default(),
     };
     // 初始灯具还没有显式矩阵，原样重放不能打断采样。

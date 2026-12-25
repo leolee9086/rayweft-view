@@ -1,8 +1,12 @@
 //! 随场景保存的世界机位。Orbit 还含导航半径，不能把它当成跨模型的数据格式。
 use super::{ClipSet, Orbit};
-use crate::scene::Document;
+use crate::{
+    native::Label,
+    scene::{Document, Node},
+    transforms::{Transforms, camera_frame},
+};
 use anyhow::{Context, Result, ensure};
-use bevy_ecs::prelude::{Resource, World};
+use bevy_ecs::prelude::{Component, Entity, Resource, World};
 use glam::{Mat4, Quat};
 use serde::Serialize;
 
@@ -18,6 +22,9 @@ pub struct Frame {
     // 文档内的实体号只在运行时生效，交换层负责映射到稳定路径。
     #[serde(skip)]
     pub(crate) clips: ClipSet,
+    // 仅交换时使用：本次归档中对应的变换节点，不是跨文档的实体号。
+    #[serde(skip)]
+    pub(crate) node: Option<usize>,
 }
 
 fn serialize_near<S: serde::Serializer>(
@@ -49,6 +56,7 @@ impl Frame {
             clip: camera.clip(),
             aspect_ratio: aspect,
             clips: ClipSet::default(),
+            node: None,
         };
         // 也拦截导航计算溢出；不把不可重开的机位写进文件。
         frame.restore(camera)?;
@@ -79,17 +87,225 @@ impl Frame {
     }
 }
 
-/// 文档内的原始开场机位与有序书签。窗口导航由活动相机负责，保存时才拍下它的最新姿态。
-#[derive(Default, Resource, Clone, Serialize)]
-pub struct Views {
-    pub(crate) active: Option<Frame>,
-    pub(crate) shots: Vec<Frame>,
-    /// 与活动相机一起切换；不是开场快照，也不能从某个书签编号反推。
-    #[serde(skip)]
+/// 只保留开场快照和活动相机当前使用的裁剪范围。已记机位没有文档级副本。
+#[derive(Default, Resource)]
+pub struct ViewState {
+    active: Option<Frame>,
     pub(crate) current: ClipSet,
 }
 
-impl Views {
+impl ViewState {
+    pub fn read(w: &World) -> &Self {
+        static EMPTY: ViewState = ViewState {
+            active: None,
+            current: ClipSet::SCENE,
+        };
+        w.get_resource::<Self>().unwrap_or(&EMPTY)
+    }
+    pub fn current_clips(&self) -> &ClipSet {
+        &self.current
+    }
+}
+
+/// 位姿只属于 Node，名称只属于 Label。顺序与实体号、树的排序和可编辑的名称无关。
+#[derive(Component, Clone)]
+pub struct Bookmark {
+    order: u64,
+    orbit_distance: f32,
+    vertical_fov: f32,
+    clip: crate::clipping::ClipVolume,
+    aspect_ratio: f32,
+    clips: ClipSet,
+}
+
+impl Bookmark {
+    fn new(frame: &Frame, order: u64) -> Self {
+        Self {
+            order,
+            orbit_distance: frame.orbit_distance,
+            vertical_fov: frame.vertical_fov,
+            clip: frame.clip,
+            aspect_ratio: frame.aspect_ratio,
+            clips: frame.clips.clone(),
+        }
+    }
+
+    fn bundle(frame: &Frame, order: u64) -> (Node, Label, Self) {
+        let global = frame.matrix();
+        (
+            Node {
+                source_index: usize::MAX,
+                parent: None,
+                local: global,
+                global,
+            },
+            Label(format!("机位 {order}").into()),
+            Self::new(frame, order),
+        )
+    }
+
+    pub(crate) fn last_order(w: &mut World) -> u64 {
+        // 删除和撤销会把实体暂存到历史中，不能给随后创建的相机分配相同的排序键。
+        w.query_filtered::<&Self, bevy_ecs::query::Allow<bevy_ecs::entity_disabling::Disabled>>()
+            .iter(w)
+            .map(|b| b.order)
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn append(
+        mut self,
+        w: &mut World,
+        order: u64,
+        id: Entity,
+        ids: &std::collections::HashMap<Entity, Entity>,
+    ) {
+        self.order = order;
+        self.clips = self.clips.remap(w.id(), ids);
+        w.entity_mut(ids[&id]).insert(self);
+    }
+
+    /// 直接按树上被点击的实体取景。历史里暂存的机位没有 Node，不可回放。
+    pub fn frame(w: &World, id: Entity) -> Result<Frame> {
+        let node = w.get::<Node>(id).context("机位已删除")?;
+        let lens = w.get::<Self>(id).context("该节点不是已记机位")?;
+        let (eye, rotation) = camera_frame(node.global)?;
+        Ok(Frame {
+            eye: eye.to_array(),
+            orientation: rotation.to_array(),
+            orbit_distance: lens.orbit_distance,
+            vertical_fov: lens.vertical_fov,
+            clip: lens.clip,
+            aspect_ratio: lens.aspect_ratio,
+            clips: lens.clips.clone(),
+            node: None,
+        })
+    }
+
+    pub fn clips(&self) -> &ClipSet {
+        &self.clips
+    }
+}
+
+/// 一次只读查询的结果，不能脱离对应的世界或跨结构编辑持有。
+pub struct Shot<'w> {
+    pub id: Entity,
+    pub name: &'w str,
+    pub lens: &'w Bookmark,
+    world: &'w World,
+}
+impl Shot<'_> {
+    pub fn frame(&self) -> Result<Frame> {
+        Bookmark::frame(self.world, self.id)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Views<'w>(&'w World);
+impl<'w> Views<'w> {
+    pub fn read(w: &'w World) -> Self {
+        Self(w)
+    }
+    pub fn current_clips(self) -> &'w ClipSet {
+        ViewState::read(self.0).current_clips()
+    }
+    pub fn active(self) -> Option<Frame> {
+        ViewState::read(self.0).active.clone()
+    }
+    pub fn shots(self) -> Vec<Shot<'w>> {
+        let w = self.0;
+        let Some(mut q) = w.try_query::<(Entity, &Node, &Bookmark, Option<&Label>)>() else {
+            return vec![];
+        };
+        let mut shots: Vec<_> = q
+            .iter(w)
+            .map(|(id, _, lens, label)| Shot {
+                id,
+                lens,
+                name: label.map_or("机位", |v| v.0.as_ref()),
+                world: w,
+            })
+            .collect();
+        shots.sort_unstable_by_key(|s| s.lens.order);
+        shots
+    }
+    pub fn numbered(self, number: usize) -> Result<Shot<'w>> {
+        self.shots()
+            .into_iter()
+            .nth(number.checked_sub(1).context("机位编号不存在")?)
+            .context("机位编号不存在")
+    }
+    pub fn shot(self, number: usize) -> Result<Frame> {
+        self.numbered(number)?.frame()
+    }
+    pub fn initial(self, fit: Orbit, shot: Option<usize>) -> Result<Orbit> {
+        let frame = match shot {
+            Some(n) => Some(self.shot(n)?),
+            None => self.active(),
+        };
+        frame.map_or(Ok(fit), |v| v.restore(fit))
+    }
+}
+
+pub struct ViewEdit<'w>(&'w mut World);
+impl<'w> ViewEdit<'w> {
+    pub fn new(w: &'w mut World) -> Self {
+        Self(w)
+    }
+    pub fn remember(&mut self, camera: Orbit, aspect: f32) -> Result<()> {
+        let mut frame = Frame::capture(camera, aspect)?;
+        frame.clips = ViewState::read(self.0).current.clone();
+        let order = Bookmark::last_order(self.0) + 1;
+        Transforms.create_root(self.0, Bookmark::bundle(&frame, order), |_, _| Ok(()))?;
+        Ok(())
+    }
+    pub fn remove(&mut self, number: usize) -> Result<()> {
+        let id = Views::read(self.0).numbered(number)?.id;
+        self.remove_entity(id)
+    }
+    pub fn remove_entity(&mut self, id: Entity) -> Result<()> {
+        ensure!(self.0.get::<Bookmark>(id).is_some(), "该节点不是已记机位");
+        Transforms.delete_branch(self.0, id, |_, _| Ok(()))
+    }
+    pub fn set_active(&mut self, camera: Orbit, aspect: f32) -> Result<()> {
+        let mut frame = Frame::capture(camera, aspect)?;
+        let mut state = self.0.get_resource_or_init::<ViewState>();
+        frame.clips = state.current.clone();
+        state.active = Some(frame);
+        Ok(())
+    }
+}
+
+/// 仅供文件交换及离线批处理。不是 ECS 资源，不参与实体查询或编辑。
+#[derive(Default, Clone, Serialize)]
+pub struct ViewSnapshot {
+    pub(crate) active: Option<Frame>,
+    pub(crate) shots: Vec<Frame>,
+    #[serde(skip)]
+    current: ClipSet,
+}
+
+impl ViewSnapshot {
+    pub(crate) fn capture(
+        w: &World,
+        indices: &std::collections::HashMap<Entity, usize>,
+    ) -> Result<Self> {
+        let views = Views::read(w);
+        let shots = views
+            .shots()
+            .into_iter()
+            .map(|shot| {
+                let mut frame = shot.frame()?;
+                frame.node = Some(*indices.get(&shot.id).context("机位未归档")?);
+                Ok(frame)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            active: views.active(),
+            shots,
+            current: views.current_clips().clone(),
+        })
+    }
     pub fn active(&self) -> Option<Frame> {
         self.active.clone()
     }
@@ -112,24 +328,6 @@ impl Views {
             .cloned()
             .context("机位编号不存在")
     }
-
-    pub fn remove(&mut self, number: usize) -> Result<()> {
-        self.shot(number)?;
-        self.shots.remove(number - 1);
-        Ok(())
-    }
-
-    pub fn initial(&self, fit: Orbit, shot: Option<usize>) -> Result<Orbit> {
-        self.selected(shot)?.map_or(Ok(fit), |v| v.restore(fit))
-    }
-
-    pub fn selected(&self, shot: Option<usize>) -> Result<Option<Frame>> {
-        match shot {
-            Some(i) => Ok(Some(self.shot(i)?)),
-            None => Ok(self.active()),
-        }
-    }
-
     pub fn set_active(&mut self, camera: Orbit, aspect: f32) -> Result<()> {
         let mut frame = Frame::capture(camera, aspect)?;
         frame.clips = self.current.clone();
@@ -137,21 +335,62 @@ impl Views {
         Ok(())
     }
 
-    pub fn current_clips(&self) -> &ClipSet {
-        &self.current
-    }
-
-    pub(crate) fn read(w: &World) -> &Self {
-        static EMPTY: Views = Views {
-            active: None,
-            shots: Vec::new(),
-            current: ClipSet::SCENE,
+    /// 只用于新解码的场景。关联已有节点；旧文件仅含标准 Camera 时才补建根节点。
+    pub(crate) fn install(self, w: &mut World, nodes: &[Entity]) -> Result<()> {
+        let parents: std::collections::HashSet<_> = if self.shots.iter().any(|s| s.node.is_some()) {
+            w.query::<&Node>()
+                .iter(w)
+                .filter_map(|n| n.parent)
+                .collect()
+        } else {
+            Default::default()
         };
-        w.get_resource::<Self>().unwrap_or(&EMPTY)
+        for (i, frame) in self.shots.into_iter().enumerate() {
+            let order = i as u64 + 1;
+            if let Some(index) = frame.node {
+                let id = *nodes.get(index).context("机位关联节点越界")?;
+                let node = w.get::<Node>(id).context("机位关联节点不存在")?;
+                ensure!(
+                    !parents.contains(&id)
+                        && w.get::<Bookmark>(id).is_none()
+                        && w.get::<crate::scene::Geometry>(id).is_none()
+                        && crate::transforms::clips::clip(w, id).is_none(),
+                    "机位需要独立的叶节点"
+                );
+                camera_frame(node.global)?;
+                w.entity_mut(id).insert(Bookmark::new(&frame, order));
+            } else {
+                w.spawn(Bookmark::bundle(&frame, order));
+            }
+        }
+        let opening = self
+            .active
+            .as_ref()
+            .map(|v| v.clips.clone())
+            .unwrap_or_default();
+        w.insert_resource(ViewState {
+            active: self.active,
+            current: ClipSet::default(),
+        });
+        crate::transforms::clips::select(w, opening)
     }
 }
 
 impl Document {
+    /// 仅用于命令行显式覆盖待导出的机位，不在编辑中的文档上重置历史。
+    pub fn replace_views_for_export(&mut self, views: ViewSnapshot) -> Result<()> {
+        let ids: Vec<_> = self.views().shots().into_iter().map(|s| s.id).collect();
+        for id in ids {
+            self.world.despawn(id);
+        }
+        views.install(&mut self.world, &[])
+    }
+    pub fn frame_visibility(
+        &mut self,
+        frame: &Frame,
+    ) -> Result<Option<crate::clipping::Visibility>> {
+        crate::transforms::clips::snapshot(&mut self.world, frame.clips())
+    }
     /// 单独求值指定书签，供离线预览使用。无需创建活动相机或污染当前视口历史。
     pub fn shot_visibility(
         &mut self,
@@ -163,12 +402,10 @@ impl Document {
         };
         crate::transforms::clips::snapshot(&mut self.world, &scope)
     }
-
-    pub fn views(&self) -> &Views {
+    pub fn views(&self) -> Views<'_> {
         Views::read(&self.world)
     }
-    pub fn views_mut(&mut self) -> &mut Views {
-        self.world.init_resource::<Views>();
-        self.world.resource_mut::<Views>().into_inner()
+    pub fn views_mut(&mut self) -> ViewEdit<'_> {
+        ViewEdit::new(&mut self.world)
     }
 }

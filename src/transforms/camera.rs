@@ -1,6 +1,6 @@
 //! 活动相机是同一棵树上的叶节点。导航、改焦距和取回机位共用文档的变换历史。
 use super::{Entry, History, Node, Transforms, modifiers};
-use crate::camera::{ClipSet, Frame, Orbit, Views};
+use crate::camera::{ClipSet, Frame, Orbit, ViewState};
 use anyhow::{Context, Result, ensure};
 use bevy_ecs::prelude::{Entity, Resource, World};
 use glam::{Affine3A, Mat4, Quat, Vec3};
@@ -49,6 +49,12 @@ pub enum CameraEdit {
     Recall(Orbit),
     /// 取回完整书签，姿态和框名单占同一条历史。
     Bookmark(Frame),
+    /// 文档事务开始后再求值，不能把上一帧的预览矩阵当成已提交的姿态。
+    FromEntity(Entity),
+    Remember {
+        camera: Orbit,
+        aspect: f32,
+    },
     Clips(ClipSet),
     /// 只提交被编辑的字段。不能把旧成片的其他参数或动画预览姿态烘焙进创作基。
     Lens {
@@ -119,7 +125,7 @@ impl Change {
                 (after, before)
             };
             ensure!(
-                Views::read(w).current_clips() == was,
+                ViewState::read(w).current_clips() == was,
                 "机位引用已被其他操作修改"
             );
             super::clips::select(w, next.clone())?;
@@ -167,6 +173,14 @@ impl Transforms {
     pub fn edit_camera(&self, w: &mut World, edit: CameraEdit) -> Result<bool> {
         match edit {
             CameraEdit::Recall(cam) => self.commit_camera(w, cam, None, true, None),
+            CameraEdit::Remember { camera, aspect } => {
+                crate::camera::ViewEdit::new(w).remember(camera, aspect)?;
+                Ok(true)
+            }
+            CameraEdit::FromEntity(id) => {
+                let frame = crate::camera::Bookmark::frame(w, id)?;
+                self.edit_camera(w, CameraEdit::Bookmark(frame))
+            }
             CameraEdit::Bookmark(frame) => {
                 let live = w
                     .get_resource::<ViewCamera>()
@@ -214,7 +228,7 @@ impl Transforms {
         ensure!(w.resource::<History>().idle(), "请先结束拖动");
         let c = w.get_resource::<ViewCamera>().context("尚未绑定活动相机")?;
         let clips = next.and_then(|next| {
-            let current = Views::read(w).current_clips();
+            let current = ViewState::read(w).current_clips();
             (&next != current).then(|| (current.clone(), next))
         });
         if c.last == cam && clips.is_none() {

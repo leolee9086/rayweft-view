@@ -27,7 +27,8 @@ fn label_position(frame: &egui::FullOutput, matches: impl Fn(&str) -> bool) -> O
 fn frames() -> impl Fn(&mut Editor, Vec<egui::Event>) -> egui::FullOutput {
     let ctx = egui::Context::default();
     move |editor, events| {
-        ctx.run_ui(
+        crate::ui_frame::run(
+            &ctx,
             egui::RawInput {
                 events,
                 ..Default::default()
@@ -96,7 +97,8 @@ fn selection_center_only_tracks_navigation_for_a_marked_camera() -> anyhow::Resu
     editor.focus_entity(Some(camera));
     let ctx = egui::Context::default();
     let mut draw = |events| {
-        ctx.run_ui(
+        crate::ui_frame::run(
+            &ctx,
             egui::RawInput {
                 events,
                 ..Default::default()

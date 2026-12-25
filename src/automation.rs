@@ -921,7 +921,7 @@ pub(super) fn execute_transform(
     let old_revision = app.trees.revision(w);
     // 同一位姿的不同机位可以使用不同的独立框。比较共享名单，不扫描场景。
     let old_clips = w
-        .get_resource::<rayweft_view::camera::Views>()
+        .get_resource::<rayweft_view::camera::ViewState>()
         .map(|v| v.current_clips().clone())
         .unwrap_or_default();
     let mut warning = None;
@@ -1079,13 +1079,19 @@ pub(super) fn execute_transform(
             .set_instance_title(&format!("{} · {mode}", model.title));
     }
     let clips_changed = w
-        .get_resource::<rayweft_view::camera::Views>()
+        .get_resource::<rayweft_view::camera::ViewState>()
         .is_some_and(|v| &old_clips != v.current_clips());
     let updated = updated + usize::from(camera_changed || clips_changed);
     if clips_changed {
         app.windows.refresh("tree");
     }
-    if clips_changed || camera_changed || app.trees.revision(w) != old_revision {
+    // 仅移动已记机位或其父组时，树结构与活动相机都可能没变。
+    // 摄影面板在动作提交时重读实体位姿，不跟随每帧拖动预览。
+    if (!preview && refresh_pose)
+        || clips_changed
+        || camera_changed
+        || app.trees.revision(w) != old_revision
+    {
         app.windows.refresh("photo");
     }
     // 光度节点的纯缩放可能只改变 ECS，仍需重置倍率草稿。

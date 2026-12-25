@@ -75,7 +75,9 @@ fn copied_camera() -> Result<()> {
 fn document_camera_and_overrides() -> Result<()> {
     let (min, max) = (-glam::Vec3::ONE, glam::Vec3::ONE);
     let fit = Orbit::fit(min, max, 16. / 9.);
-    let mut views = rayweft_view::camera::Views::default();
+    use rayweft_view::camera::{ViewEdit, Views};
+    let mut world = bevy_ecs::world::World::new();
+    let views = Views::read(&world);
     let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
     let legacy = job("old --vertical-fov 30")?.camera(&views, min, max)?;
     assert!(legacy == fit.with_vertical_fov(30.)?.refit(min, max, 16. / 9.));
@@ -83,8 +85,9 @@ fn document_camera_and_overrides() -> Result<()> {
     let shot = fit
         .with_pose(glam::Vec3::Y, glam::Quat::from_rotation_z(0.7), 2.)?
         .with_near_clip(1.85)?;
-    views.remember(shot, 1.5)?;
-    views.set_active(legacy, 1.5)?;
+    ViewEdit::new(&mut world).remember(shot, 1.5)?;
+    ViewEdit::new(&mut world).set_active(legacy, 1.5)?;
+    let views = Views::read(&world);
     let resolve = |s: &str| job(s)?.camera(&views, min, max);
     assert!(views.active().unwrap().matches(resolve("open")?));
     assert!(views.shot(1)?.matches(resolve("by-number --shot 1")?));
