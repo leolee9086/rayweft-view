@@ -23,6 +23,11 @@ impl Editor {
         self.marked.len()
     }
 
+    /// 只在发起操作时复制句柄；陈旧项交给文档统一拒绝，不能悄悄换成主选。
+    pub(crate) fn checked_handles(&self) -> impl Iterator<Item = &String> {
+        self.marked.iter()
+    }
+
     /// 导出只看实际勾选；没有勾选时才使用文档主选。裁剪提示和手柄目标不参与。
     #[cfg(windows)]
     pub(crate) fn export_roots(&self, w: &World) -> anyhow::Result<Vec<Entity>> {

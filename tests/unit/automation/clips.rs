@@ -269,6 +269,38 @@ async fn clip_provider_unload_keeps_history_and_fit_scene_creation() -> Result<(
         || PreparedPlugin::from_input(Provider(register::<Document>), (bus.clone(), doc.clone()));
     let provider = ctx.spawn(mount()).await?;
 
+    for invalid in [
+        json!({"document":1,"name":"空","fit_and_bind":[]}),
+        json!({"document":1,"name":"混用","fit_and_bind":[near],"config":{}}),
+    ] {
+        assert!(bus.call(Automation, "clip_create", invalid).await.is_err());
+    }
+    let bound = json_result(
+        bus.call(
+            Automation,
+            "clip_create",
+            json!({
+                "document":1, "name":"绑定两板", "fit_and_bind":[near, far, near]
+            }),
+        )
+        .await?,
+    );
+    {
+        let w = doc.0.lock().unwrap();
+        let id = Transforms.resolve(&w, bound["entity"].as_str().unwrap())?;
+        assert_eq!(w.get::<Node>(id).unwrap().global.w_axis.z, -3.);
+        assert_eq!(
+            clip(&w, id).unwrap().filter.include,
+            Some(
+                [
+                    Transforms.resolve(&w, &near)?,
+                    Transforms.resolve(&w, &far)?
+                ]
+                .into()
+            )
+        );
+    }
+
     let by_target = json_result(
         bus.call(
             Automation,

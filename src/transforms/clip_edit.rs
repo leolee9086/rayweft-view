@@ -94,7 +94,7 @@ impl Edit {
 pub fn fit_scene(name: String) -> Operation {
     Operation::document(FitScene {
         name,
-        source: None,
+        source: FitSource::Scene,
         edit: Edit::default(),
         position: None,
     })
@@ -110,15 +110,44 @@ pub fn fit_branch(
 ) -> Operation {
     Operation::document(FitScene {
         name,
-        source: Some(source),
+        source: FitSource::Branch(source),
         edit,
         position,
     })
 }
 
+/// 从同一批几何实例同时确定世界边界和过滤名单，只产生一次创建历史。
+pub fn fit_bound(name: String, targets: Vec<Target>) -> Operation {
+    Operation::document(FitScene {
+        name,
+        source: FitSource::Bound(targets),
+        edit: Edit::default(),
+        position: None,
+    })
+}
+
+enum FitSource {
+    Scene,
+    Branch(Target),
+    Bound(Vec<Target>),
+}
+
+impl FitSource {
+    fn targets(&self) -> Result<Option<&[Target]>> {
+        Ok(match self {
+            Self::Scene => None,
+            Self::Branch(one) => Some(std::slice::from_ref(one)),
+            Self::Bound(many) => {
+                anyhow::ensure!(!many.is_empty(), "请选择要绑定的模型或组合");
+                Some(many)
+            }
+        })
+    }
+}
+
 struct FitScene {
     name: String,
-    source: Option<Target>,
+    source: FitSource,
     edit: Edit,
     position: Option<[f32; 3]>,
 }
@@ -126,7 +155,7 @@ struct FitScene {
 impl Request for FitScene {
     fn validate(&self, api: &Transforms, w: &World) -> Result<()> {
         super::tree::name(&self.name)?;
-        if let Some(target) = &self.source {
+        for target in self.source.targets()?.into_iter().flatten() {
             target.resolve(api, w)?;
         }
         Ok(())
@@ -140,36 +169,49 @@ impl Request for FitScene {
     ) -> Result<Outcome> {
         use crate::scene::{Geometry, Node, bounds::Bounds};
         use bevy_ecs::prelude::Mut;
-        let branch = self
-            .source
-            .as_ref()
-            .map(|source| {
-                let id = source.resolve(api, w)?;
-                super::tree::branch_ids(w, id)
-            })
-            .transpose()?;
+        let mut branch = Vec::new();
+        if let Some(targets) = self.source.targets()? {
+            let ids = targets
+                .iter()
+                .map(|t| t.resolve(api, w))
+                .collect::<Result<Vec<_>>>()?;
+            let mut roots = Vec::new();
+            super::for_each_root(w, &ids, |id, _| {
+                roots.push(id);
+                Ok(())
+            })?;
+            for id in roots {
+                branch.extend(super::tree::branch_ids(w, id)?);
+            }
+        }
+        let mut bound = matches!(self.source, FitSource::Bound(_)).then(HashSet::new);
         w.init_resource::<Bounds>();
         let (min, max) = w.resource_scope(|w, mut cache: Mut<Bounds>| {
             cache.prune();
             let mut min = Vec3::splat(f32::INFINITY);
             let mut max = -min;
-            let mut include = |(node, geometry): (&Node, &Geometry)| {
+            let mut include = |(id, node, geometry): (Entity, &Node, &Geometry)| {
                 let Some(b) = cache.get(geometry) else {
                     return;
                 };
+                if let Some(ids) = &mut bound {
+                    ids.insert(id);
+                }
                 let world = b.transformed(node.global);
                 min = min.min(world.min);
                 max = max.max(world.max);
             };
-            if let Some(ids) = &branch {
+            if !matches!(self.source, FitSource::Scene) {
                 // 同一份活动拓扑快照里，组合节点只有姿态、没有几何。
-                for &id in ids {
+                for &id in &branch {
                     if let Some(mesh) = w.get::<Geometry>(id) {
-                        include((w.get::<Node>(id).context("取尺寸时节点已移除")?, mesh));
+                        include((id, w.get::<Node>(id).context("取尺寸时节点已移除")?, mesh));
                     }
                 }
             } else {
-                w.query::<(&Node, &Geometry)>().iter(w).for_each(include);
+                w.query::<(Entity, &Node, &Geometry)>()
+                    .iter(w)
+                    .for_each(include);
             }
             Ok::<_, anyhow::Error>((min, max))
         })?;
@@ -177,7 +219,7 @@ impl Request for FitScene {
         anyhow::ensure!(
             size.is_finite(),
             "{}没有可取尺寸的网格，请指定裁剪面和位置",
-            if branch.is_some() {
+            if !matches!(self.source, FitSource::Scene) {
                 "选中的分支"
             } else {
                 "场景"
@@ -191,12 +233,38 @@ impl Request for FitScene {
             .get_or_insert_with(|| (-radius).to_array().map(Some));
         edit.upper
             .get_or_insert_with(|| radius.to_array().map(Some));
-        edit.create(
-            self.name,
-            self.position.unwrap_or_else(|| center.to_array()),
+        let mut config = edit.resolve(api, w, None)?;
+        if let Some(ids) = bound {
+            config.filter = Arc::new(Filter {
+                include: Some(ids),
+                ..Default::default()
+            });
+        }
+        let origin = self.position.map(Vec3::from_array).unwrap_or(center);
+        create(
+            api,
+            w,
+            publish,
+            &self.name,
+            Mat4::from_translation(origin),
+            config,
         )
-        .execute(api, w, publish)
     }
+}
+
+fn create(
+    api: &Transforms,
+    w: &mut World,
+    publish: &mut Publish<'_>,
+    name: &str,
+    global: Mat4,
+    config: Clip,
+) -> Result<Outcome> {
+    let (id, update) = api.create_clip(w, name, global, config, publish)?;
+    Ok(Outcome {
+        created: Some(id),
+        update,
+    })
 }
 
 enum Command {
@@ -258,13 +326,7 @@ impl Request for Command {
         publish: &mut Publish<'_>,
     ) -> Result<Outcome> {
         match self.resolve(api, w)? {
-            Resolved::Create(name, global, config) => {
-                let (id, update) = api.create_clip(w, name, global, config, publish)?;
-                Ok(Outcome {
-                    created: Some(id),
-                    update,
-                })
-            }
+            Resolved::Create(name, global, config) => create(api, w, publish, name, global, config),
             Resolved::Configure(id, config) => {
                 let update = api
                     .configure_clip(w, id, config, publish)?

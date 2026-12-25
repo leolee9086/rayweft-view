@@ -281,6 +281,63 @@ fn selection_rejects_stale_empty_and_transient_targets() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn bound_box_is_one_history_entry_and_keeps_only_fitted_instances_on_reopen() -> Result<()> {
+    use rayweft_view::transforms::{clip_edit::fit_bound, clips::clip, operation::Target};
+    let Fixture {
+        mut doc,
+        assembly,
+        first,
+        second,
+        empty,
+        ..
+    } = fixture()?;
+    let w = &mut doc.world;
+    let target = |id| Target::Local(w.id(), id);
+    let op = fit_bound("空组".into(), vec![target(empty)]);
+    let request = fit_bound(
+        "选区框".into(),
+        vec![target(assembly), target(first), target(second)],
+    );
+    assert!(
+        op.execute(&Transforms, w, &mut |_, _| panic!("空组不能建框"))
+            .is_err()
+    );
+    let id = request
+        .execute(&Transforms, w, &mut |_, _| Ok((1, false)))?
+        .created
+        .unwrap();
+    let expected = [first, second].map(|e| w.get::<Node>(e).unwrap().global);
+    let included = [first, second].into();
+    assert_eq!(
+        clip(w, id).unwrap().filter.include.as_ref(),
+        Some(&included)
+    );
+    Transforms.replay_with(w, false, |_, _| Ok((1, false)))?;
+    assert!(w.get::<Node>(id).is_none());
+    Transforms.replay_with(w, true, |_, _| Ok((1, false)))?;
+    assert_eq!(
+        clip(w, id).unwrap().filter.include.as_ref(),
+        Some(&included)
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("绑定重开.usdz");
+    doc.export_snapshot(None)?.publish(&approved(&path)?)?;
+    let mut reopened = Usd.open(&path)?;
+    let w = &mut reopened.world;
+    let id = Trees.get(w).search(None, "选区框")[0];
+    let members = clip(w, id).unwrap().filter.include.as_ref().unwrap();
+    assert_eq!(members.len(), 2);
+    for m in expected {
+        assert!(
+            members
+                .iter()
+                .any(|&e| w.get::<Node>(e).unwrap().global.abs_diff_eq(m, 1e-5))
+        );
+    }
+    Ok(())
+}
+
 fn saved_limit(path: &std::path::Path) -> Result<f32> {
     let mut doc = Usd.open(path)?;
     let w = &mut doc.world;

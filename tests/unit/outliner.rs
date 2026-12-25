@@ -19,7 +19,10 @@ fn chinese_input_and_rename_history() -> anyhow::Result<()> {
                 events,
                 ..Default::default()
             },
-            |ui| o.toolbar(ui, Trees.get(w)),
+            |ui| {
+                Trees.get(w);
+                o.toolbar(ui, w, None);
+            },
         );
     };
     frame(&mut o, &mut w, vec![]);
@@ -150,7 +153,12 @@ fn toolbar_creates_a_fitted_clip_operation() -> anyhow::Result<()> {
         transforms::{SceneChange, Transforms, clips::clip},
     };
 
-    for label in ["新建裁剪框", "按选中建框"] {
+    for (label, marked) in [
+        ("新建裁剪框", false),
+        ("按选中建框", false),
+        ("按选中建框并绑定", false),
+        ("按选中建框并绑定", true),
+    ] {
         let mut w = World::new();
         let mesh = w
             .spawn((
@@ -175,8 +183,23 @@ fn toolbar_creates_a_fitted_clip_operation() -> anyhow::Result<()> {
             ))
             .id();
         let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        let mut active = mesh;
+        if marked {
+            let global = Mat4::from_translation(glam::Vec3::X * 100.);
+            let node = Node {
+                source_index: 1,
+                parent: None,
+                local: global,
+                global,
+            };
+            active = w
+                .spawn((node, w.get::<Geometry>(mesh).unwrap().clone()))
+                .id();
+            editor.change_marks(&w, Marks::Toggle(mesh))?;
+        }
         let mut outline = Outline {
-            selected: Some(mesh),
+            selected: Some(active),
             ..Default::default()
         };
         let mut draw = |events: Vec<Event>| {
@@ -186,8 +209,8 @@ fn toolbar_creates_a_fitted_clip_operation() -> anyhow::Result<()> {
                     ..Default::default()
                 },
                 |ui| {
-                    let forest = Trees.get(&mut w);
-                    outline.toolbar(ui, forest);
+                    Trees.get(&mut w);
+                    outline.toolbar(ui, &w, Some(&editor));
                 },
             )
         };
@@ -218,7 +241,12 @@ fn toolbar_creates_a_fitted_clip_operation() -> anyhow::Result<()> {
         assert!(lower.iter().all(Option::is_some));
         assert!(upper.iter().all(Option::is_some));
         assert!(lower.iter().zip(upper.iter()).all(|(lo, hi)| lo < hi));
-        assert!(config.filter.include.is_none());
+        if label == "按选中建框并绑定" {
+            assert_eq!(config.filter.include, Some([mesh].into()));
+            assert_eq!(w.get::<Node>(id).unwrap().global.w_axis.x, 0.);
+        } else {
+            assert!(config.filter.include.is_none());
+        }
     }
     Ok(())
 }

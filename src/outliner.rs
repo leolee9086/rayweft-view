@@ -205,7 +205,12 @@ fn node_row(
 }
 
 impl Outline {
-    fn toolbar(&mut self, ui: &mut egui::Ui, t: &Forest) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, w: &World, editor: Option<&Editor>) {
+        use rayweft_view::transforms::{
+            clip_edit::{fit_bound, fit_branch},
+            operation::Target,
+        };
+        let t = w.resource::<Forest>();
         let selected = self.selected.filter(|e| t.nodes.contains_key(e));
         // 保存上一次从文档读到的名称。名称框还用作新建组合的草稿，
         // 选择未变时，只替换已提交的值，避免覆盖输入法正在合成的文字。
@@ -299,21 +304,25 @@ impl Outline {
                 let op = rayweft_view::transforms::clip_edit::fit_scene(draft("裁剪框"));
                 self.action = Some(Action::Operation(op));
             }
+            let branch = selected.filter(|id| t.nodes[id].mesh || !t.nodes[id].children.is_empty());
+            if let Some(id) = branch
+                && ui.button("按选中建框").on_hover_text("取当前节点和子模型的世界范围，过滤对象另选").clicked()
+            {
+                self.action = Some(Action::Operation(fit_branch(
+                    draft("裁剪框"), Target::Local(w.id(), id), Default::default(), None,
+                )));
+            }
+            let checked = editor.filter(|e| e.checked_count() != 0);
+            if (branch.is_some() || checked.is_some())
+                && ui.button("按选中建框并绑定").on_hover_text("有勾选时按勾选项，否则按当前节点。用这些分支的网格取范围，并只裁这些实例。").clicked()
+            {
+                let targets = match checked {
+                    Some(e) => e.checked_handles().cloned().map(Target::Handle).collect(),
+                    None => branch.into_iter().map(|id| Target::Local(w.id(), id)).collect(),
+                };
+                self.action = Some(Action::Operation(fit_bound(draft("裁剪框"), targets)));
+            }
             if let Some(id) = selected {
-                if (t.nodes[&id].mesh || !t.nodes[&id].children.is_empty())
-                    && ui
-                        .button("按选中建框")
-                        .on_hover_text("取当前节点和子模型的世界范围，过滤对象另选")
-                        .clicked()
-                {
-                    use rayweft_view::transforms::{clip_edit::fit_branch, operation::Target};
-                    self.action = Some(Action::Operation(fit_branch(
-                        draft("裁剪框"),
-                        Target::Handle(handle(id)),
-                        Default::default(),
-                        None,
-                    )));
-                }
                 if ui.button("添加子组").clicked() {
                     self.action = Some(Action::Group(name, Some(handle(id))));
                 }
@@ -449,7 +458,7 @@ impl Outline {
                 self.action = Some(Action::History(true));
             }
         });
-        rayweft_ui::card(ui, |ui| self.toolbar(ui, t));
+        rayweft_ui::card(ui, |ui| self.toolbar(ui, w, editor));
         ui.horizontal_wrapped(|ui| {
             if let Some(id) = camera.filter(|id| t.nodes.contains_key(id))
                 && ui
