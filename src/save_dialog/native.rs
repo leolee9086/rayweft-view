@@ -40,7 +40,7 @@ fn apartment() -> Result<Apartment> {
     Ok(Apartment)
 }
 
-pub(super) fn open(input: Input) -> Result<Option<PathBuf>> {
+pub(super) fn open(input: Input, live: &dyn Fn() -> bool) -> Result<Option<PathBuf>> {
     let _apartment = apartment()?;
     let dialog: IFileDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
@@ -50,6 +50,9 @@ pub(super) fn open(input: Input) -> Result<Option<PathBuf>> {
         )?
     };
     filter(&dialog, input.label, &input.extensions)?;
+    if !live() {
+        return Ok(None);
+    }
     Native(dialog).pick()
 }
 
@@ -72,10 +75,10 @@ fn filter(dialog: &IFileDialog, label: &str, extensions: &[&str]) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn show(request: Request) -> Reply {
+pub(super) fn show(request: Request, live: &dyn Fn() -> bool) -> Reply {
     let _apartment = apartment()?;
     let mut native = Native::new(&request)?;
-    choose(&request, &mut native)
+    choose(&request, &mut native, live)
 }
 
 impl Native {

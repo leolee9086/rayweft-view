@@ -89,12 +89,16 @@ impl App {
 
     #[cfg(windows)]
     pub(crate) fn save_svg_dialog(&mut self, document: u64) {
+        let output = match self.reserve_output() {
+            Ok(output) => output,
+            Err(e) => return self.svg_message(e.to_string(), false),
+        };
         let snapshot = match self.svg_selection(document) {
             Ok(s) => s,
             Err(e) => return self.svg_message(e.to_string(), false),
         };
         let request = crate::save_dialog::Request::file("七视图矢量稿", "svg", "选区七视图.svg");
-        let dialog = self.choose_file(request, move |app, choice| {
+        let dialog = output.choose_file(self, request, move |app, choice| {
             let job = choice.and_then(|target| {
                 let Some(target) = target else { return Ok(()) };
                 let task = app.status.begin("导出选区七视图");

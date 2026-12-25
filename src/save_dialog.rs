@@ -3,11 +3,11 @@
 use crate::{App, Message, photography::Settings};
 use anyhow::{Context, Result, ensure};
 use rayweft_output::{Decision, Selection, Target};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
 
+mod lease;
+pub(crate) use lease::Dialogs;
+use lease::Reservation;
 mod native;
 mod photo;
 #[cfg(test)]
@@ -63,64 +63,95 @@ trait Picker {
     fn confirm(&mut self, files: &[&Path]) -> Result<Decision>;
 }
 
-fn choose(request: &Request, picker: &mut impl Picker) -> Result<Option<Vec<Target>>> {
-    while let Some(path) = picker.pick()? {
+type Reply = Result<Option<Vec<Target>>>;
+type Handler<T> = Box<dyn FnOnce(&mut App, Result<T>) + Send>;
+pub(crate) type Output = Reservation<Handler<Option<Vec<Target>>>>;
+
+fn choose(request: &Request, picker: &mut impl Picker, live: &dyn Fn() -> bool) -> Reply {
+    while live() {
+        let Some(path) = picker.pick()? else { break };
+        if !live() {
+            break;
+        }
         let paths = request.paths(path)?;
-        match Target::select(paths, |files| picker.confirm(files))? {
-            Selection::Ready(targets) => return Ok(Some(targets)),
-            Selection::Cancel => break,
+        // 逐个检查冲突也可能等待慢盘。确认前重查；拒绝后回到循环入口再查。
+        let selection = Target::select(paths, |files| {
+            if live() {
+                picker.confirm(files)
+            } else {
+                Ok(Decision::Cancel)
+            }
+        })?;
+        match selection {
+            Selection::Ready(targets) if live() => return Ok(Some(targets)),
+            Selection::Ready(_) | Selection::Cancel => break,
             Selection::Reselect => continue,
         }
     }
     Ok(None)
 }
 
-/// 在同一程序实例内只允许一个选择流程。事件队列关闭、线程启动失败或
-/// 回调因文档切换被丢弃时，许可随闭包释放；绝不在主线程 join 选择器。
-pub(crate) struct Dialogs(Arc<tokio::sync::Semaphore>);
-
-impl Default for Dialogs {
-    fn default() -> Self {
-        Self(Arc::new(tokio::sync::Semaphore::new(1)))
+impl<T: Send + 'static> Reservation<Handler<T>> {
+    fn dialog(
+        self,
+        app: &App,
+        pick: impl FnOnce(&dyn Fn() -> bool) -> Result<T> + Send + 'static,
+        receive: Handler<T>,
+    ) -> Result<()> {
+        let origin = app.file_origin();
+        let proxy = app.proxy.clone();
+        self.start(pick, receive, move |reply, session| {
+            let _ = proxy.send_event(Message::Execute(Box::new(move |app| {
+                if let Some(receive) = session.take()
+                    && origin.current(app.file_origin(), app.loading)
+                {
+                    receive(app, reply);
+                }
+            })));
+        })
     }
 }
 
-type Reply = Result<Option<Vec<Target>>>;
-
-impl Dialogs {
-    pub(crate) fn close(&self) {
-        self.0.close();
-    }
-    fn start<T: Send + 'static>(
-        &self,
-        pick: impl FnOnce() -> Result<T> + Send + 'static,
-        respond: impl FnOnce(Result<T>, tokio::sync::OwnedSemaphorePermit) + Send + 'static,
+impl Output {
+    fn choose_output(
+        self,
+        app: &App,
+        request: Request,
+        receive: impl FnOnce(&mut App, Reply) + Send + 'static,
     ) -> Result<()> {
-        let permit = self
-            .0
-            .clone()
-            .try_acquire_owned()
-            .context("请先完成已打开的文件选择")?;
-        std::thread::Builder::new()
-            .name("file-dialog-sta".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(pick))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("文件对话框异常退出")));
-                respond(result, permit);
-            })
-            .context("无法启动文件对话框")?;
-        Ok(())
+        self.dialog(
+            app,
+            move |live| native::show(request, live),
+            Box::new(receive),
+        )
+    }
+
+    pub(crate) fn choose_file(
+        self,
+        app: &App,
+        request: Request,
+        receive: impl FnOnce(&mut App, Result<Option<Target>>) + Send + 'static,
+    ) -> Result<()> {
+        self.choose_output(app, request, move |app, reply| {
+            let result = reply.and_then(|targets| {
+                targets
+                    .map(|mut targets| {
+                        ensure!(targets.len() == 1, "单文件请求的目标数量不符");
+                        Ok(targets.remove(0))
+                    })
+                    .transpose()
+            });
+            receive(app, result);
+        })
     }
 }
 
 impl App {
-    pub(crate) fn choose_output(
-        &self,
-        request: Request,
-        receive: impl FnOnce(&mut App, Reply) + Send + 'static,
-    ) -> Result<()> {
+    /// 先取得唯一入口再冻结选区、七视图或机位；快照失败时预留自动归还。
+    pub(crate) fn reserve_output(&self) -> Result<Output> {
+        ensure!(!self.loading, "请等待场景就绪");
         self.active.as_ref().context("请先打开模型")?;
-        self.dialog(move || native::show(request), receive)
+        self.files.dialogs.reserve()
     }
 
     pub(crate) fn choose_input(
@@ -128,7 +159,12 @@ impl App {
         input: Input,
         receive: impl FnOnce(&mut App, Result<Option<PathBuf>>) + Send + 'static,
     ) -> Result<()> {
-        self.dialog(move || native::open(input), receive)
+        ensure!(!self.loading, "请等待场景就绪");
+        self.files.dialogs.reserve()?.dialog(
+            self,
+            move |live| native::open(input, live),
+            Box::new(receive),
+        )
     }
 
     pub(crate) fn open_dialog(&self, sky_only: bool) -> Result<()> {
@@ -145,42 +181,6 @@ impl App {
             Ok(Some(path)) => app.open(path),
             Ok(None) => {}
             Err(e) => app.file_error(format!("打开失败：{e:#}")),
-        })
-    }
-
-    fn dialog<T: Send + 'static>(
-        &self,
-        pick: impl FnOnce() -> Result<T> + Send + 'static,
-        receive: impl FnOnce(&mut App, Result<T>) + Send + 'static,
-    ) -> Result<()> {
-        ensure!(!self.loading, "请等待场景就绪");
-        let origin = self.file_origin();
-        let proxy = self.proxy.clone();
-        self.files.dialogs.start(pick, move |reply, permit| {
-            let _ = proxy.send_event(Message::Execute(Box::new(move |app| {
-                drop(permit);
-                if origin.current(app.file_origin(), app.loading) {
-                    receive(app, reply);
-                }
-            })));
-        })
-    }
-
-    pub(crate) fn choose_file(
-        &self,
-        request: Request,
-        receive: impl FnOnce(&mut App, Result<Option<Target>>) + Send + 'static,
-    ) -> Result<()> {
-        self.choose_output(request, move |app, reply| {
-            let result = reply.and_then(|targets| {
-                targets
-                    .map(|mut targets| {
-                        ensure!(targets.len() == 1, "单文件请求的目标数量不符");
-                        Ok(targets.remove(0))
-                    })
-                    .transpose()
-            });
-            receive(app, result);
         })
     }
 }

@@ -292,6 +292,8 @@ struct App {
 impl App {
     fn start_import(&mut self, path: PathBuf) {
         self.generation += 1;
+        #[cfg(windows)]
+        self.files.dialogs.revoke();
         self.section.reset_document();
         if let Some(view) = &mut self.view {
             view.writer.reset_document();

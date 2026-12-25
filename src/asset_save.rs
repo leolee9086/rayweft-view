@@ -1,6 +1,11 @@
 //! 在事件线程冻结导出快照；选择目的地与落盘分别由文件服务调度。
-use super::{App, MaterialEdit, files::Lane, save_dialog::Request, window_group::InstanceTitle};
-use anyhow::{Context as _, Result, ensure};
+use super::{
+    App, MaterialEdit,
+    files::Lane,
+    save_dialog::{Output, Request},
+    window_group::InstanceTitle,
+};
+use anyhow::{Context as _, Result};
 use rayweft_view::archive::Export;
 use std::path::Path;
 
@@ -46,7 +51,7 @@ impl Format {
 impl App {
     /// 冻结当前选区；对话框打开期间的改选不会改变导出对象。
     pub(super) fn queue_selection_save(&mut self, format: Format) -> Result<()> {
-        ensure!(!self.loading, "等待场景就绪");
+        let output = self.reserve_output()?;
         let model = self.active.as_mut().context("等待文档")?;
         let panel = self
             .view
@@ -56,11 +61,11 @@ impl App {
         let roots = panel.transform.export_roots(&model._document.world)?;
         let export = model._document.export_selection(&roots)?;
         let request = format.request(&model.path, "选区");
-        self.choose_asset(request, export, true)
+        self.choose_asset(output, request, export, true)
     }
 
     pub(super) fn save_asset(&mut self, cmd: MaterialEdit) -> Result<()> {
-        ensure!(!self.loading, "等待场景就绪");
+        let output = self.reserve_output()?;
         let (format, only) = match cmd {
             MaterialEdit::SaveModel => (Format::Usdc, None),
             MaterialEdit::ExportText => (Format::Usda, None),
@@ -73,7 +78,7 @@ impl App {
         let window = &self.view.as_ref().context("等待视口")?.window;
         let request = format.request(&model.path, &suffix);
         let export = model.export_snapshot(only, window)?;
-        self.choose_asset(request, export, false)
+        self.choose_asset(output, request, export, false)
     }
 
     fn save_feedback(&self, selection: bool) -> &crate::files::Slot {
@@ -84,8 +89,14 @@ impl App {
         }
     }
 
-    fn choose_asset(&self, request: Request, export: Export, selection: bool) -> Result<()> {
-        self.choose_file(request, move |app, choice| {
+    fn choose_asset(
+        &self,
+        output: Output,
+        request: Request,
+        export: Export,
+        selection: bool,
+    ) -> Result<()> {
+        output.choose_file(self, request, move |app, choice| {
             let dispatch = choice.and_then(|choice| {
                 let Some(target) = choice else { return Ok(()) };
                 app.save_feedback(selection).submit(|ticket| {

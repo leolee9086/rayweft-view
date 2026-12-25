@@ -77,12 +77,12 @@ impl App {
     }
 
     fn photo_dialog(&mut self, size: [u32; 2]) -> Result<()> {
+        let output = self.reserve_output()?;
         let model = self.active.as_mut().context("请先打开文档")?;
         let view = self.view.as_ref().context("等待视口")?;
         let panel = view.panel.as_ref().context("等待摄影面板")?;
         ensure!(
-            !self.loading
-                && view.enabled
+            view.enabled
                 && view.trace.is_some()
                 && view.shot.is_none()
                 && panel.photo.ready
@@ -114,7 +114,7 @@ impl App {
             scene: view.session.scene_version(),
             physical: panel.photo.physical_clips,
         };
-        self.choose_output(request, move |app, reply| {
+        output.choose_output(self, request, move |app, reply| {
             if let Err(e) = reply.and_then(|choice| match choice {
                 Some(targets) => plan.start(app, targets),
                 None => Ok(()),
@@ -135,11 +135,11 @@ impl App {
 
     fn export_hdr_dialog(&self) -> Result<()> {
         // 持有点击时的不可变封版，选择过程里的新帧不会偷偷换掉要导出的画面。
+        let output = self.reserve_output()?;
         let id = self.active.as_ref().context("等待模型")?.id;
         let view = self.view.as_ref().context("等待视口")?;
         ensure!(
-            !self.loading
-                && view.enabled
+            view.enabled
                 && view.trace.is_some()
                 && view.panel.as_ref().is_some_and(|p| p.tools.hdr_ready),
             "线性成片尚未就绪"
@@ -147,7 +147,8 @@ impl App {
         let frame = view.session.latest()?.clone();
         frame.ensure_ready()?;
         ensure!(frame.has_hdr(), "此帧没有线性成片");
-        self.choose_file(
+        output.choose_file(
+            self,
             Request::file("线性 OpenEXR", "exr", "view.exr"),
             move |app, reply| {
                 let result = reply.and_then(|choice| {
