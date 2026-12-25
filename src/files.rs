@@ -165,6 +165,40 @@ impl Origin {
     }
 }
 
+pub(crate) fn save_png(path: &std::path::Path, img: image::RgbaImage) -> Result<()> {
+    publish_png(&rayweft_output::Target::new_file(path)?, img)
+}
+
+pub(crate) fn publish_png(target: &rayweft_output::Target, img: image::RgbaImage) -> Result<()> {
+    target.publish(|file| encode_png(file, &img))
+}
+
+fn encode_png(file: &mut std::fs::File, image: &image::RgbaImage) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(file);
+    image.write_to(&mut out, image::ImageFormat::Png)?;
+    Ok(out.flush()?)
+}
+
+fn save_capture(
+    source: &std::path::Path,
+    image: image::RgbaImage,
+    now: std::time::SystemTime,
+) -> Result<std::path::PathBuf> {
+    // 毫秒只用于方便辨认文件，唯一性由输出插件在真正落盘时保证。
+    let tick = now.duration_since(std::time::UNIX_EPOCH)?.as_millis();
+    let alternatives = (0u32..).map(|n| {
+        if n == 0 {
+            source.with_extension(format!("rayweft-{tick}.png"))
+        } else {
+            source.with_extension(format!("rayweft-{tick}-{n}.png"))
+        }
+    });
+    rayweft_output::publish_available(source.with_extension("rayweft.png"), alternatives, |file| {
+        encode_png(file, &image)
+    })
+}
+
 impl App {
     pub(crate) fn queue_capture(
         &self,
@@ -175,17 +209,7 @@ impl App {
         self.receipts.capture.submit(|ticket| {
             self.file_work(
                 Lane::Write,
-                move || {
-                    let mut path = source.with_extension("rayweft.png");
-                    if path.try_exists()? {
-                        let t = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)?
-                            .as_millis();
-                        path = source.with_extension(format!("rayweft-{t}.png"));
-                    }
-                    crate::save_png(&path, image)?;
-                    Ok(path)
-                },
+                move || save_capture(&source, image, std::time::SystemTime::now()),
                 move |app, reply| {
                     drop(task);
                     if !app.receipts.capture.accepts(ticket, &reply) {

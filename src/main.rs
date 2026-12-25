@@ -62,27 +62,16 @@ use rayweft_view::environment::{Lighting, Panorama};
 use rayweft_view::materials::{Bridge, MaterialPlugin};
 mod present;
 mod viewport;
-use render_session::FrozenView;
-fn save_png(path: &std::path::Path, img: image::RgbaImage) -> Result<()> {
-    publish_png(&rayweft_output::Target::new_file(path)?, img)
-}
-
-fn publish_png(target: &rayweft_output::Target, img: image::RgbaImage) -> Result<()> {
-    use std::io::Write;
-    target.publish(|file| {
-        let mut out = std::io::BufWriter::new(file);
-        img.write_to(&mut out, image::ImageFormat::Png)?;
-        Ok(out.flush()?)
-    })
-}
 use anyhow::{Context as _, Result};
 use cordis::{BoxError, Context, PreparedPlugin};
+use files::{publish_png, save_png};
 use rayweft_view::trace::Trace;
 use rayweft_view::{
     camera::Orbit,
     import::{ImportPlugin, Importers},
     scene::{Document, RasterData},
 };
+use render_session::FrozenView;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use threert_render::gpu::Gpu;
 use viewport::Viewport;

@@ -1,6 +1,59 @@
 use super::*;
 
 #[test]
+fn auto_names_survive_a_collision_during_encoding_without_encoding_twice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("首选.png");
+    let second = dir.path().join("次选.png");
+    let last = dir.path().join("可用.png");
+    fs::write(&second, b"older")?;
+    let actual = publish_available(first.clone(), [second.clone(), last.clone()], |out| {
+        out.write_all(b"ours")?;
+        // 在编码结束、尚未发布的间隙，另一个任务占用了本来空闲的首选名。
+        assert!(!first.try_exists()?);
+        fs::write(&first, b"theirs")?;
+        Ok(())
+    })?;
+    assert_eq!(actual, last);
+    assert_eq!(fs::read(actual)?, b"ours");
+    assert_eq!(fs::read(&first)?, b"theirs");
+    assert_eq!(fs::read(&second)?, b"older");
+    assert_eq!(dir.path().read_dir()?.count(), 3);
+    Ok(())
+}
+
+#[test]
+fn auto_names_never_retry_encoder_errors_or_escape_the_output_directory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("首选.png");
+    let unused = std::iter::from_fn(|| panic!("不应尝试备用名称"));
+    let err = publish_available(first.clone(), unused, |out| {
+        out.write_all(b"partial")?;
+        // 编码器也可能返回同名错误；只有实际发布阶段的同名才允许换名。
+        Err(std::io::Error::from(ErrorKind::AlreadyExists).into())
+    })
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(dir.path().read_dir()?.count(), 0);
+
+    fs::write(&first, b"original")?;
+    let other = tempfile::tempdir()?;
+    let outside = other.path().join("不应出现.png");
+    assert!(publish_available(first.clone(), [outside.clone()], |_| Ok(())).is_err());
+    assert!(!outside.try_exists()?);
+    // 以有限的哨兵防止错误实现让整个测试永久等待。
+    let mut names = std::iter::repeat_n(first.clone(), 64);
+    assert!(publish_available(first.clone(), &mut names, |_| Ok(())).is_err());
+    assert!(names.next().is_some());
+    assert_eq!(fs::read(first)?, b"original");
+    assert_eq!(dir.path().read_dir()?.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn same_original_cannot_commit_twice_while_other_targets_are_independent() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("相同.exr");

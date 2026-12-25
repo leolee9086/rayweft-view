@@ -111,6 +111,55 @@ pub fn save_settings(path: &Path, encode: impl FnOnce(&mut File) -> Result<()>) 
     .publish(encode)
 }
 
+fn directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+// 所有发布路径共用一次编码和刷盘。只有成功完成这两步的临时文件才能参与更名。
+fn stage<T>(
+    dir: &Path,
+    encode: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<(tempfile::NamedTempFile, T)> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("无法在 {} 建立临时文件", dir.display()))?;
+    let value = encode(tmp.as_file_mut())?;
+    tmp.flush()?;
+    tmp.as_file().sync_all().context("临时文件写盘失败")?;
+    Ok((tmp, value))
+}
+
+fn publish_error(path: &Path, error: std::io::Error) -> anyhow::Error {
+    anyhow::Error::new(error).context(format!(
+        "发布 {} 失败，请检查文件占用、权限或同名冲突",
+        path.display()
+    ))
+}
+
+/// 只用于自动命名。候选名称由调用方提供，显式选定的文件仍走 Target。
+/// 以实际发布为准：撞名只换目的地，不重编码、不预占空文件，也不覆盖已有内容。
+pub fn publish_available(
+    preferred: PathBuf,
+    alternatives: impl IntoIterator<Item = PathBuf>,
+    encode: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<PathBuf> {
+    // 即使时钟停住或调用方一直给出同一个名字，也不能无限占用写槽。
+    const MAX_ATTEMPTS: usize = 32;
+    let dir = directory(&preferred).to_owned();
+    let (mut tmp, ()) = stage(&dir, encode)?;
+    let names = std::iter::once(preferred).chain(alternatives);
+    for path in names.take(MAX_ATTEMPTS) {
+        ensure!(directory(&path) == dir, "自动命名不能改变保存目录");
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => tmp = e.file,
+            Err(e) => return Err(publish_error(&path, e.error)),
+        }
+    }
+    anyhow::bail!("{} 内的候选文件名已被占用，请重试", dir.display())
+}
+
 impl Target {
     /// 脚本和协议只拥有新建权。预检用于尽早拒绝；提交本身也必须禁止覆盖。
     pub fn new_file(path: impl Into<PathBuf>) -> Result<Self> {
@@ -158,19 +207,12 @@ impl Target {
     }
 
     pub fn directory(&self) -> &Path {
-        self.path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
+        directory(&self.path)
     }
 
     /// 成功返回意味着编码、刷盘、同目录发布全部完成。失败由临时文件自行回收。
     pub fn publish<T>(&self, encode: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
-        let mut tmp = tempfile::NamedTempFile::new_in(self.directory())
-            .with_context(|| format!("无法在 {} 建立临时文件", self.directory().display()))?;
-        let value = encode(tmp.as_file_mut())?;
-        tmp.flush()?;
-        tmp.as_file().sync_all().context("临时文件写盘失败")?;
+        let (tmp, value) = stage(self.directory(), encode)?;
         let saved = if let Some(original) = &self.original {
             // 只在复查和更名之间持有声明。编码和刷盘可并行；不承诺跨进程比较并交换。
             let _claim = Commit::begin(original.identity)?;
@@ -183,12 +225,7 @@ impl Target {
         } else {
             tmp.persist_noclobber(&self.path)
         };
-        saved.map_err(|e| e.error).with_context(|| {
-            format!(
-                "发布 {} 失败，请检查文件占用、权限或同名冲突",
-                self.path.display()
-            )
-        })?;
+        saved.map_err(|e| publish_error(&self.path, e.error))?;
         Ok(value)
     }
 }

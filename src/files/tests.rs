@@ -159,6 +159,54 @@ async fn refused_submission_keeps_real_receipt_and_retry_gets_next_ticket() -> R
 }
 
 #[test]
+fn first_capture_keeps_the_short_name_and_explicit_paths_stay_exact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("客厅.usdz");
+    let pixel = image::Rgba([10, 20, 30, 255]);
+    let path = save_capture(
+        &source,
+        image::RgbaImage::from_pixel(1, 1, pixel),
+        std::time::UNIX_EPOCH,
+    )?;
+    assert_eq!(path, source.with_extension("rayweft.png"));
+    assert!(save_png(&path, image::RgbaImage::new(1, 1)).is_err());
+    assert_eq!(*image::open(&path)?.into_rgba8().get_pixel(0, 0), pixel);
+    assert_eq!(dir.path().read_dir()?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_tick_captures_keep_both_images_and_report_their_own_paths() -> Result<()> {
+    let files = Files::new(Handle::current());
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("客厅.北侧.usdz");
+    let first = source.with_extension("rayweft.png");
+    std::fs::write(&first, b"original")?;
+    let instant = std::time::UNIX_EPOCH + Duration::from_millis(123);
+    let colours = [[255, 0, 0, 255], [0, 0, 255, 255]];
+    // 两个写槽共用同一毫秒，即使调度完全串行，第二份也一定遇到同名。
+    let shoot = |colour| {
+        let path = source.clone();
+        files.run(Lane::Write, move || {
+            let image = image::RgbaImage::from_pixel(2, 1, image::Rgba(colour));
+            save_capture(&path, image, instant)
+        })
+    };
+    let (red, blue) = tokio::join!(shoot(colours[0]), shoot(colours[1]));
+    assert_eq!(std::fs::read(&first)?, b"original");
+    let paths = [red?, blue?];
+    assert_ne!(paths[0], paths[1]);
+    assert!(paths.contains(&source.with_extension("rayweft-123.png")));
+    for (path, colour) in paths.iter().zip(colours) {
+        let saved = image::open(path)?.into_rgba8();
+        assert_eq!(saved.dimensions(), (2, 1));
+        assert!(saved.pixels().all(|p| p.0 == colour));
+    }
+    assert_eq!(dir.path().read_dir()?.count(), 3);
+    Ok(())
+}
+
+#[test]
 fn receipt_requires_ready_document_and_generation() {
     let origin = Origin {
         document: Some(3),
