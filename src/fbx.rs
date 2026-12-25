@@ -1,4 +1,5 @@
-//! 静态 FBX 适配。将网格按材质分组，生成一份供 ECS 和 ThreeRT 共用的 GLB。
+//! 静态 FBX 适配。节点保留局部坐标与层级，材质只划分网格内部的图元。
+//! ECS 与 ThreeRT 从同一份内存 GLB 读取节点和实例，不另建一份扁平场景。
 //! ufbx 不主动读取外部文件，贴图按模型目录解析，绝不依赖导出机器的盘符。
 use crate::scene::Document;
 use anyhow::{Context, Result, ensure};
@@ -19,7 +20,9 @@ struct Asset {
     materials: Vec<Value>,
     image_ids: HashMap<u32, Option<usize>>,
     material_ids: HashMap<u32, usize>,
-    primitives: Vec<Value>,
+    roots: Vec<usize>,
+    nodes: Vec<Value>,
+    meshes: Vec<Value>,
 }
 fn pad(data: &mut Vec<u8>, byte: u8) {
     data.resize(data.len().next_multiple_of(4), byte);
@@ -133,14 +136,22 @@ impl Asset {
         if let Some(id) = self.texture(dir, &m.pbr.normal_map)? {
             mat["normalTexture"] = json!({"index":id});
         }
+        if !m.element.name.is_empty() {
+            mat["name"] = json!(m.element.name.as_ref());
+        }
         let id = self.materials.len();
         self.materials.push(mat);
         self.material_ids.insert(key, id);
         Ok(id)
     }
     fn finish(self) -> Result<Vec<u8>> {
-        ensure!(!self.primitives.is_empty(), "模型中没有可显示的静态网格");
-        let mut doc = json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":self.primitives}],"accessors":self.accessors,"buffers":[{"byteLength":self.bin.len()}],"bufferViews":self.views});
+        ensure!(!self.meshes.is_empty(), "模型中没有可显示的静态网格");
+        let mut doc = json!({
+            "asset": {"version": "2.0"}, "scene": 0,
+            "scenes": [{"nodes": self.roots}], "nodes": self.nodes, "meshes": self.meshes,
+            "accessors": self.accessors, "buffers": [{"byteLength": self.bin.len()}],
+            "bufferViews": self.views,
+        });
         if !self.images.is_empty() {
             doc["images"] = Value::Array(self.images);
             doc["textures"] = Value::Array(self.textures);
@@ -186,6 +197,10 @@ pub(crate) fn convert_mesh(bytes: &[u8], dir: &Path, obj_mtl: Option<Vec<u8>>) -
         load_external_files: false,
         target_axes: ufbx::axes_right_handed_y_up(),
         target_unit_meters: 1.,
+        // 把单位换算放在几何与平移中，避免把厘米比例带进可编辑节点的缩放。
+        // 特殊父级缩放由 ufbx 补偿，普通父子链可直接沿用场景的矩阵乘法。
+        space_conversion: ufbx::SpaceConversion::ModifyGeometry,
+        inherit_mode_handling: ufbx::InheritModeHandling::Compensate,
         node_depth_limit: 512,
         ..Default::default()
     };
@@ -196,9 +211,91 @@ pub(crate) fn convert_mesh(bytes: &[u8], dir: &Path, obj_mtl: Option<Vec<u8>>) -
     let mut out = Asset::default();
     let mut total = 0usize;
     let mut scratch = Vec::new();
+    let mut shared = HashMap::new();
+    // ufbx 的隐式根不是文件中的模型。先为所有真节点分配行号，父子顺序、
+    // 同名和空组都不用猜；顶层节点接收隐式根上残留的坐标系转换。
+    let rows: HashMap<_, _> = scene
+        .nodes
+        .iter()
+        .filter(|n| !n.is_root)
+        .enumerate()
+        .map(|(row, n)| (n.element.typed_id, row))
+        .collect();
+    ensure!(rows.len() <= 500_000, "模型节点超过预算");
     for node in &scene.nodes {
-        let Some(mesh) = &node.mesh else { continue };
-        let matrix = &node.geometry_to_world;
+        if node.is_root {
+            out.roots = node
+                .children
+                .iter()
+                .map(|n| rows[&n.element.typed_id])
+                .collect();
+            continue;
+        }
+        let local = if node.parent.as_ref().is_some_and(|p| p.is_root) {
+            &node.node_to_world
+        } else {
+            &node.node_to_parent
+        };
+        let matrix = columns(local).map(|x| x as f32);
+        ensure!(matrix.iter().all(|v| v.is_finite()), "模型节点变换超出范围");
+        let mut entry = json!({"name": node.element.name.as_ref(), "matrix": matrix});
+        if !node.children.is_empty() {
+            let ids: Vec<_> = node
+                .children
+                .iter()
+                .map(|n| rows[&n.element.typed_id])
+                .collect();
+            entry["children"] = json!(ids);
+        }
+        if let Some(mesh) = &node.mesh
+            && mesh.num_triangles > 0
+        {
+            // 同一份几何可以挂在多个节点下。只共享相同局部偏移与材质绑定，
+            // 绝不把第一份实例的材质或世界坐标写进另一份。
+            let key = (
+                mesh.element.typed_id,
+                columns(&node.geometry_to_node).map(f64::to_bits),
+                node.materials
+                    .iter()
+                    .map(|m| m.element.typed_id)
+                    .collect::<Vec<_>>(),
+            );
+            let id = match shared.entry(key) {
+                std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let id = out.mesh(node, mesh, dir, &mut total, &mut scratch)?;
+                    *slot.insert(id)
+                }
+            };
+            if let Some(id) = id {
+                entry["mesh"] = json!(id);
+            }
+        }
+        out.nodes.push(entry);
+    }
+    out.finish()
+}
+
+// ufbx 的 3×4 仿射矩阵和 glTF 都按列排列。保留剪切、旋转和镜像。
+fn columns(m: &ufbx::Matrix) -> [f64; 16] {
+    [
+        m.m00, m.m10, m.m20, 0., m.m01, m.m11, m.m21, 0., m.m02, m.m12, m.m22, 0., m.m03, m.m13,
+        m.m23, 1.,
+    ]
+}
+
+impl Asset {
+    fn mesh(
+        &mut self,
+        node: &ufbx::Node,
+        mesh: &ufbx::Mesh,
+        dir: &Path,
+        total: &mut usize,
+        scratch: &mut Vec<u32>,
+    ) -> Result<Option<usize>> {
+        let mut primitives = Vec::new();
+        // GeometricTranslation 等偏移只属于网格，不作用于节点下面的子模型。
+        let matrix = &node.geometry_to_node;
         let normal = ufbx::matrix_for_normals(matrix);
         let flip = ufbx::matrix_determinant(matrix) < 0.;
         let mut groups = BTreeMap::<u32, Vec<u32>>::new();
@@ -206,10 +303,10 @@ pub(crate) fn convert_mesh(bytes: &[u8], dir: &Path, obj_mtl: Option<Vec<u8>>) -
             if face.num_indices < 3 {
                 continue;
             }
-            total += (face.num_indices as usize - 2) * 3;
-            ensure!(total <= 48_000_000, "FBX 三角形超出预算");
+            *total += (face.num_indices as usize - 2) * 3;
+            ensure!(*total <= 48_000_000, "FBX 三角形超出预算");
             scratch.resize((face.num_indices as usize - 2) * 3, 0);
-            let count = ufbx::triangulate_face(&mut scratch, mesh, *face) as usize;
+            let count = ufbx::triangulate_face(scratch, mesh, *face) as usize;
             let group = groups
                 .entry(mesh.face_material.get(i).copied().unwrap_or(0))
                 .or_default();
@@ -253,26 +350,31 @@ pub(crate) fn convert_mesh(bytes: &[u8], dir: &Path, obj_mtl: Option<Vec<u8>>) -
                     (pos.len() - 1) as u32
                 });
             }
-            let p = out.attribute(&pos, "VEC3", 5126)?;
-            out.accessors[p]["min"] = json!(lo.to_array());
-            out.accessors[p]["max"] = json!(hi.to_array());
-            let n = out.attribute(&normals, "VEC3", 5126)?;
-            let ix = out.attribute(&indices, "SCALAR", 5125)?;
+            let p = self.attribute(&pos, "VEC3", 5126)?;
+            self.accessors[p]["min"] = json!(lo.to_array());
+            self.accessors[p]["max"] = json!(hi.to_array());
+            let n = self.attribute(&normals, "VEC3", 5126)?;
+            let ix = self.attribute(&indices, "SCALAR", 5125)?;
             let mut primitive = json!({"attributes":{"POSITION":p,"NORMAL":n},"indices":ix});
             if !uv.is_empty() {
-                primitive["attributes"]["TEXCOORD_0"] = json!(out.attribute(&uv, "VEC2", 5126)?);
+                primitive["attributes"]["TEXCOORD_0"] = json!(self.attribute(&uv, "VEC2", 5126)?);
             }
             if let Some(mat) = node
                 .materials
                 .get(slot as usize)
                 .or_else(|| mesh.materials.get(slot as usize))
             {
-                primitive["material"] = json!(out.material(dir, mat)?);
+                primitive["material"] = json!(self.material(dir, mat)?);
             }
-            out.primitives.push(primitive);
+            primitives.push(primitive);
         }
+        if primitives.is_empty() {
+            return Ok(None);
+        }
+        let id = self.meshes.len();
+        self.meshes.push(json!({"primitives":primitives}));
+        Ok(Some(id))
     }
-    out.finish()
 }
 pub fn open(path: &Path, textures: &crate::texture_plugins::Snapshot<'_>) -> Result<Document> {
     let mut bytes = Vec::new();
