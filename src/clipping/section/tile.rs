@@ -1,4 +1,5 @@
-//! 只在导入边界解码。文档、历史与 SVG 共用去掉路径和元数据的透明 PNG。
+//! 导入边界统一方向和格式。文档、历史与 SVG 只需保留规范 PNG；
+//! 封口快照按需解码并共享活跃的像素。
 use super::Pattern;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -7,13 +8,40 @@ use std::{
     fs::File,
     io::{Cursor, Read},
     path::Path,
+    sync::{Arc, Mutex, Weak},
 };
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub(super) struct Tile {
     pub png: Vec<u8>,
     pub pixels: [u32; 2],
     pub size_m: [f64; 2],
+    decoded: Mutex<Weak<image::RgbaImage>>,
+}
+
+// 缓存随来源共享，命中、释放都不能改变文档相等性和撤销语义。
+impl PartialEq for Tile {
+    fn eq(&self, other: &Self) -> bool {
+        self.pixels == other.pixels && self.size_m == other.size_m && self.png == other.png
+    }
+}
+
+impl Tile {
+    pub(super) fn decoded(&self) -> Result<Arc<image::RgbaImage>> {
+        // 预览和摄影可能同时首次求值。每个来源各有一把锁，冷启动只解一次。
+        // 最后一份封口释放后，撤销栈里的 Weak 不保留 RGBA 大缓冲区。
+        let mut cached = self
+            .decoded
+            .lock()
+            .map_err(|_| anyhow::anyhow!("截面图片缓存不可用"))?;
+        if let Some(image) = cached.upgrade() {
+            return Ok(image);
+        }
+        let rgba = image::load_from_memory_with_format(&self.png, ImageFormat::Png)?.into_rgba8();
+        let image = Arc::new(rgba);
+        *cached = Arc::downgrade(&image);
+        Ok(image)
+    }
 }
 
 impl Pattern {
@@ -91,6 +119,7 @@ impl Pattern {
             png,
             pixels: [w, h],
             size_m: [width_m, height_m],
+            decoded: Mutex::default(),
         };
         Ok(Self::from_tile(tile, width_m))
     }

@@ -1,6 +1,9 @@
 use super::*;
 use crate::clipping::section::Caps;
 
+#[path = "section_reuse.rs"]
+mod reuse;
+
 fn fixture() -> Result<(Document, Entity, Entity)> {
     let mut doc = document();
     let host = spawn(
@@ -77,6 +80,13 @@ fn caps_gpu_visibility_and_commit() -> Result<()> {
         usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
+    reuse::bindings(
+        &current(&doc)?,
+        &preview,
+        &Preview::new(&device::pipelines(&gpu), q, format),
+        d,
+        q,
+    )?;
     let raster = doc.extract()?;
     let mut mesh = Mesh::from_snapshot(d, &raster)?;
     let mut layer = CapLayer::default();
@@ -109,6 +119,17 @@ fn caps_gpu_visibility_and_commit() -> Result<()> {
     assert_eq!(bare[(50, 128)], image[(50, 128)]);
     replay(&mut doc, true)?;
     assert_eq!(image, render(&doc)?);
+    draw(&mut doc, [0.75, 0.], reuse::blue(8)?)?;
+    let swapped = render(&doc)?;
+    for x in [176, 224] {
+        assert!(swapped[(x, 128)][2] > 185 && swapped[(x, 128)][0] == 0);
+    }
+    assert_eq!(swapped[(112, 128)], bg);
+    assert_eq!(swapped[(50, 128)], image[(50, 128)]);
+    for (redo, expected) in [(false, &image), (true, &swapped)] {
+        replay(&mut doc, redo)?;
+        assert_eq!(&render(&doc)?, expected);
+    }
     draw(&mut doc, [0.75, 0.], pattern("换成线")?)?;
     let pat = render(&doc)?;
     assert_eq!(pat[(112, 128)], bg);

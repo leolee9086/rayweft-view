@@ -221,7 +221,6 @@ impl Caps {
 impl Source {
     fn evaluate(&self, scope: &Visibility, check: &impl Fn() -> Result<()>) -> Result<Caps> {
         let mut output = Vec::new();
-        let mut paint = paint::Painter::new(self);
         for (volume, (layer, placed)) in self.layers.iter().zip(scope.boxes()).enumerate() {
             let Some(bindings) = layer.as_deref().filter(|b| !b.is_empty()) else {
                 continue;
@@ -264,7 +263,7 @@ impl Source {
                             continue;
                         };
                         check()?;
-                        output.push(Cap::build(frame, id, region, &mut paint, fill)?);
+                        output.push(Cap::build(frame, id, region, self, fill)?);
                     }
                 }
             }
@@ -278,7 +277,7 @@ impl Cap {
         frame: Frame,
         region: RegionId,
         rings: &Region,
-        paint: &mut paint::Painter,
+        source: &Source,
         fill: &super::binding::Resolved,
     ) -> Result<Self> {
         let (points, indices) = triangulate(rings)?;
@@ -297,7 +296,7 @@ impl Cap {
             transform.is_finite() && positions.iter().flatten().all(|v| v.is_finite()),
             "截面超出三维坐标范围"
         );
-        let surface = paint.surface(rings, fill, &points)?;
+        let surface = source.surface(rings, fill, &points)?;
         let mesh = Primitive {
             normals: vec![[0., 0., 1.]; points.len()],
             uv: surface.uv,

@@ -296,6 +296,10 @@ fn moved_intersection_survives_history_and_reopen_without_mutating_old_batch() -
     let original = FrozenView::batch(&mut doc, base)?;
     shift(&mut doc, side)?;
     let moved = FrozenView::batch(&mut doc, base)?;
+    // 框的交集变了，不能复用旧几何；图片仍是同一份。
+    let image = |view: &FrozenView| view.caps.0[0].generated.recipe.maps[0].clone().unwrap();
+    let source = image(&original[0]);
+    assert!(Arc::ptr_eq(&source, &image(&moved[0])));
     for (redo, expected) in [(false, 10.), (true, 6.)] {
         Transforms.replay_with(&mut doc.world, redo, |_, _| Ok(()))?;
         check(&FrozenView::batch(&mut doc, base)?, expected);
@@ -304,7 +308,11 @@ fn moved_intersection_survives_history_and_reopen_without_mutating_old_batch() -
     let path = dir.path().join("交叉框.usdz");
     doc.export_snapshot(None)?.save(&path)?;
     let mut restored = Usd.open(&path)?;
-    check(&FrozenView::batch(&mut restored, base)?, 6.);
+    let reopened = FrozenView::batch(&mut restored, base)?;
+    check(&reopened, 6.);
+    let decoded = image(&reopened[0]);
+    assert!(!Arc::ptr_eq(&source, &decoded));
+    assert_eq!(source, decoded);
     check(&original, 10.);
     check(&moved, 6.);
     Ok(())

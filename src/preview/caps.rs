@@ -8,8 +8,16 @@ use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub struct CapLayer {
+    frame: Option<Frame>,
+}
+
+// 保留上一帧来源：网格贴图表中的像素地址只在来源活着时才是安全的身份。
+// 绑定同时依赖创建它的设备和预览管线的布局；换管线连静帧也要重建。
+struct Frame {
     source: Caps,
-    mesh: Option<Mesh>,
+    device: w::Device,
+    pipeline: w::RenderPipeline,
+    mesh: Mesh,
 }
 
 impl CapLayer {
@@ -22,9 +30,7 @@ impl CapLayer {
         queue: &w::Queue,
     ) -> Result<()> {
         let Some(scope) = scope else {
-            if self.mesh.is_some() {
-                *self = Self::default();
-            }
+            self.frame = None;
             return Ok(());
         };
         self.upload(scope.caps(world)?, preview, device, queue)
@@ -37,12 +43,15 @@ impl CapLayer {
         device: &w::Device,
         queue: &w::Queue,
     ) -> Result<()> {
-        if Arc::ptr_eq(&self.source.0, &caps.0) {
+        if caps.0.is_empty() {
+            self.frame = None;
             return Ok(());
         }
-        if caps.0.is_empty() {
-            self.mesh = None;
-            self.source = caps;
+        let previous = self
+            .frame
+            .as_ref()
+            .filter(|f| f.device == *device && f.pipeline == preview.pipeline);
+        if previous.is_some_and(|f| Arc::ptr_eq(&f.source.0, &caps.0)) {
             return Ok(());
         }
         let mut positions = Vec::new();
@@ -56,12 +65,16 @@ impl CapLayer {
             let image = if let Some(texture) = cap.albedo.as_ref() {
                 let key = Arc::as_ptr(texture.pixels()) as usize;
                 if let std::collections::hash_map::Entry::Vacant(e) = textures.entry(key) {
-                    let (w, h) = texture.dimensions();
-                    ensure!(
-                        w.max(h) <= device.limits().max_texture_dimension_2d,
-                        "截面图片超过设备纹理上限"
-                    );
-                    e.insert(preview.albedo(device, queue, texture)?);
+                    if let Some(binding) = previous.and_then(|f| f.mesh.textures.get(&key)) {
+                        e.insert(binding.clone());
+                    } else {
+                        let (w, h) = texture.dimensions();
+                        ensure!(
+                            w.max(h) <= device.limits().max_texture_dimension_2d,
+                            "截面图片超过设备纹理上限"
+                        );
+                        e.insert(preview.albedo(device, queue, texture)?);
+                    }
                 }
                 Some(key)
             } else {
@@ -92,12 +105,17 @@ impl CapLayer {
         }
         let mut mesh = Mesh::upload_parts(device, &positions, &indices, &transforms, batches)?;
         mesh.textures = textures;
-        self.mesh = Some(mesh);
-        self.source = caps;
+        // 所有资源创建成功再替换。新网格只携带本帧实际引用的绑定。
+        self.frame = Some(Frame {
+            source: caps,
+            device: device.clone(),
+            pipeline: preview.pipeline.clone(),
+            mesh,
+        });
         Ok(())
     }
 
     pub fn mesh(&self) -> Option<&Mesh> {
-        self.mesh.as_ref()
+        self.frame.as_ref().map(|f| &f.mesh)
     }
 }

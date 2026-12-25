@@ -3,6 +3,7 @@ use super::super::{
     binding::Resolved,
     pattern::{Content, Family, PADDING, PERIOD_PX, TEXTURE_EDGE},
     plot::Plot,
+    tile::Tile,
 };
 use super::{DVec2, Point, Region, Texture};
 use anyhow::{Context, Result, ensure};
@@ -10,13 +11,8 @@ use rayweft_material_api::{
     Recipe,
     generation::{Domain, Generated, Generator, Mapping, Response},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 use tiny_skia::{Color, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
-
-pub(super) struct Painter<'a> {
-    source: &'a super::Source,
-    images: HashMap<usize, Arc<image::RgbaImage>>,
-}
 
 pub(super) struct Surface {
     pub uv: Vec<[f32; 2]>,
@@ -24,15 +20,9 @@ pub(super) struct Surface {
     pub generated: Generated,
 }
 
-impl<'a> Painter<'a> {
-    pub fn new(source: &'a super::Source) -> Self {
-        Self {
-            source,
-            images: HashMap::new(),
-        }
-    }
-    pub fn surface(
-        &mut self,
+impl super::Source {
+    pub(super) fn surface(
+        &self,
         region: &Region,
         fill: &Resolved,
         points: &[Point],
@@ -44,26 +34,9 @@ impl<'a> Painter<'a> {
         };
         // 注册在绑定层的来源只负责构造生成器，后端永远无需解析 PAT 或识别资源格式。
         let generator: &dyn Generator = match &fill.pattern.content {
-            Content::Image(tile) => {
-                // 只在本次冻结内共享；源绑定在求值期间始终存活。
-                let pixels = match self.images.entry(tile.png.as_ptr() as usize) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let pixels = image::load_from_memory_with_format(
-                            &tile.png,
-                            image::ImageFormat::Png,
-                        )?
-                        .into_rgba8();
-                        e.insert(Texture::new(pixels)?.pixels).clone()
-                    }
-                };
-                &Tile {
-                    pixels,
-                    size: tile.size_m.into(),
-                }
-            }
+            Content::Image(tile) => tile,
             Content::Pat { families, .. } => &Hatch(families),
-            Content::Material(id) => &SceneMaterial(self.source.material(*id)?),
+            Content::Material(id) => &SceneMaterial(self.material(*id)?),
         };
         let generated = generator.generate(domain)?;
         let uv: Vec<_> = points.iter().map(|&p| generated.mapping.uv(p)).collect();
@@ -126,19 +99,16 @@ pub(super) fn scene_material(input: &Recipe, phase_m: [f64; 2]) -> Generated {
     }
 }
 
-struct Tile {
-    pixels: Arc<image::RgbaImage>,
-    size: DVec2,
-}
 impl Generator for Tile {
     fn generate(&self, domain: Domain<'_>) -> Result<Generated> {
         // 仅减去整周期，避免远离框原点时 f32 把小数部分丢掉。
         let p = DVec2::from(domain.rings[0][0]);
-        let start = p - (p - DVec2::from(domain.phase_m)).rem_euclid(self.size);
+        let size = DVec2::from(self.size_m);
+        let start = p - (p - DVec2::from(domain.phase_m)).rem_euclid(size);
         Ok(graphic(
             start,
-            DVec2::new(1., -1.) / self.size,
-            self.pixels.clone(),
+            DVec2::new(1., -1.) / size,
+            self.decoded()?,
             0.5,
         ))
     }
