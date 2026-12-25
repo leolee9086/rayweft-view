@@ -43,20 +43,21 @@ impl Paging {
     }
 
     // 时间模式以完整的一帧为最小预算单位，绝不在一幅图内提前截断。
-    // 固定预算没有预览消费者时直接用容量允许的最长段；显式边长保留原分段用于对照。
+    // 边长只管空间。无窗直接填满安全段；窗口在原本一段即可完成时先发一次早期预览。
+    // 已经需要分段时沿用容量边界，避免人为多一次双代历史交换。
     fn segment(self, done: u32, maximum: u32) -> u32 {
         if self.timed {
             return 1;
         }
-        if self.final_only && self.edge.is_none() {
-            return (self.limit - done).min(maximum);
+        let remaining = self.limit - done;
+        if self.final_only {
+            return remaining.min(maximum);
         }
-        let early = (self.limit / 4).clamp(1, NATIVE_EPOCH_FRAMES);
-        let middle = self.limit.div_ceil(2);
-        [early, middle, self.limit]
-            .into_iter()
-            .find(|&n| n > done)
-            .map_or(0, |n| (n - done).min(maximum).min(NATIVE_EPOCH_FRAMES))
+        let capacity = maximum.min(NATIVE_EPOCH_FRAMES);
+        if done == 0 && remaining <= capacity {
+            return (remaining / 4).max(1);
+        }
+        remaining.min(capacity)
     }
 
     // 只有至少三个段时，才会在一个段结束后同时持有上一代和下一代。
@@ -458,17 +459,21 @@ mod tests {
                 versions += 1;
             }
             assert_eq!(done, n);
-            assert!(versions >= n.min(3));
+            assert_eq!(versions, n.div_ceil(NATIVE_EPOCH_FRAMES).max(n.min(2)));
         }
     }
 
     #[test]
-    fn explicit_edge_keeps_the_reference_clock_and_scarce_memory_respects_the_cap() {
+    fn explicit_edge_changes_space_only_and_respects_capacity() {
         let size = [2049, 2048];
         let p = Paging::select(size, Some(959), true, 16, false)
             .unwrap()
             .headless();
-        assert_eq!([0, 4, 8].map(|done| p.segment(done, 16)), [4, 4, 8]);
+        assert_eq!([0, 4, 8].map(|done| p.segment(done, 16)), [16, 12, 8]);
+        assert_eq!([0, 6, 12].map(|done| p.segment(done, 6)), [6, 6, 4]);
+        let preview = Paging::select(size, Some(959), false, 4, false).unwrap();
+        assert_eq!([0, 1].map(|done| preview.segment(done, 4)), [1, 3]);
+        assert_eq!(preview.headless().segment(0, 4), 4);
         let a = Paging::select(size, None, true, 17, false)
             .unwrap()
             .headless();
@@ -489,7 +494,7 @@ mod tests {
         assert_eq!(final_only(48), 2);
 
         let desktop = Paging::select([3840, 2160], None, false, 32, false).unwrap();
-        assert_eq!(desktop.history_banks(16), 2);
+        assert_eq!(desktop.history_banks(16), 1);
         assert_eq!(
             Paging::select([3840, 2160], None, false, 2, true)
                 .unwrap()
