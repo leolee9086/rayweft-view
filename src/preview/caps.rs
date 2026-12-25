@@ -15,8 +15,7 @@ pub struct CapLayer {
 // 绑定同时依赖创建它的设备和预览管线的布局；换管线连静帧也要重建。
 struct Frame {
     source: Caps,
-    device: w::Device,
-    pipeline: w::RenderPipeline,
+    pipeline: Arc<w::RenderPipeline>,
     mesh: Mesh,
 }
 
@@ -50,7 +49,7 @@ impl CapLayer {
         let previous = self
             .frame
             .as_ref()
-            .filter(|f| f.device == *device && f.pipeline == preview.pipeline);
+            .filter(|f| Arc::ptr_eq(&f.pipeline, &preview.pipeline));
         if previous.is_some_and(|f| Arc::ptr_eq(&f.source.0, &caps.0)) {
             return Ok(());
         }
@@ -108,7 +107,6 @@ impl CapLayer {
         // 所有资源创建成功再替换。新网格只携带本帧实际引用的绑定。
         self.frame = Some(Frame {
             source: caps,
-            device: device.clone(),
             pipeline: preview.pipeline.clone(),
             mesh,
         });

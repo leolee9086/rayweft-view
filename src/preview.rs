@@ -201,7 +201,9 @@ pub use crate::texture::Texture as Albedo;
 use rayweft_render_device_api::geometry::{geometry_layout, geometry_pipeline, shader};
 
 pub struct Preview {
-    pipeline: w::RenderPipeline,
+    // 同一管线固定属于创建设备。共享对象本身作为封口绑定的作用域，
+    // 不依赖仅在一个 wgpu 实例内唯一的原生资源编号。
+    pipeline: std::sync::Arc<w::RenderPipeline>,
     camera: w::Buffer,
     group: w::BindGroup,
     sampler: w::Sampler,
@@ -262,7 +264,7 @@ impl Preview {
             sampler,
             white,
             unrestricted: visibility::Binding::empty(device, &pipeline),
-            pipeline,
+            pipeline: std::sync::Arc::new(pipeline),
             camera,
             group,
         }

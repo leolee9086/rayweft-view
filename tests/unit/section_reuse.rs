@@ -104,3 +104,55 @@ pub(super) fn bindings(
     println!("1024×1024 RGBA，32 次宿主移动复用同一像素和光栅绑定");
     Ok(())
 }
+
+#[test]
+#[ignore = "需要两个独立的离屏设备；无桌面窗口"]
+fn caps_gpu_reopen_on_independent_device() -> Result<()> {
+    use crate::{
+        device::{self, Workload},
+        preview::readback,
+    };
+    use wgpu as w;
+    let (doc, _, _) = fixture()?;
+    let caps = current(&doc)?;
+    let mut layer = CapLayer::default();
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let first = device::open(Workload::Raster, None, |_| {})?;
+    let original = Preview::new(&device::pipelines(&first), &first.queue, format);
+    layer.upload(caps.clone(), &original, &first.device, &first.queue)?;
+
+    // 两个图形实例可以分配相同的局部编号。直接在第二台逻辑设备画同一份封口，
+    // 由设备验证资源归属，再检查实区和孔洞；只比较句柄编号不能证明跨设备隔离。
+    let next = device::open(Workload::Raster, None, |_| {})?;
+    let (d, q) = (&next.device, &next.queue);
+    let preview = Preview::new(&device::pipelines(&next), q, format);
+    layer.upload(caps, &preview, d, q)?;
+    let size = w::Extent3d {
+        width: 64,
+        height: 64,
+        depth_or_array_layers: 1,
+    };
+    let target = d.create_texture(&w::TextureDescriptor {
+        label: Some("第二设备截面"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    preview.update_camera(q, Mat4::from_translation(Vec3::Z * 0.5));
+    let mut encoder = d.create_command_encoder(&Default::default());
+    preview.draw_scene(
+        &mut encoder,
+        &target.create_view(&Default::default()),
+        &Preview::depth(d, size),
+        &[],
+        layer.mesh(),
+    );
+    let view = readback(d, q, encoder, &target)?;
+    assert!(view[(56, 32)][0] > 185 && view[(56, 32)][1] == 0);
+    assert!(view[(28, 32)][0] < 100);
+    Ok(())
+}
