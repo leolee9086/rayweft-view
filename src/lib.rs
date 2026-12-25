@@ -29,6 +29,7 @@ mod mesh_library;
 pub mod native;
 pub mod picking;
 pub mod preview;
+mod rhino;
 pub mod scene;
 mod sketchup;
 pub mod texture;

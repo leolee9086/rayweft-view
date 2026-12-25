@@ -176,6 +176,9 @@ impl Plugin for ImportPlugin {
         formats.register(Stl).expect("STL 插件冲突");
         formats.register(Ply).expect("PLY 插件冲突");
         // 便携目录中安装或移除插件后，重启即更新文件过滤器和所有导入入口。
+        if let Some(reader) = crate::rhino::Rhino::discover() {
+            formats.register(reader).expect("3DM 插件冲突");
+        }
         if let Some(reader) = crate::sketchup::SketchUp::discover(ctx.clone()) {
             formats.register(reader).expect("SKP 插件冲突");
         }

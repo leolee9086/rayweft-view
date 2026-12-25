@@ -6,6 +6,7 @@ param(
     [ValidateRange(0, 2147483647)][int]$Checkpoint=0,
     # 允许独立构建目录复用已下载的 OIDN、已编译的 NR 与许可原文。
     [string]$RuntimeDir="target",
+    [string]$RhinoCache="target/rhino3dm",
     [string]$LicenseDir
 )
 $ErrorActionPreference='Stop'
@@ -37,6 +38,7 @@ Copy-Item -LiteralPath 'LICENSE' -Destination "$($skpDir.FullName)/LICENSE"
 if ($StandaloneSkp) {
     Compress-Archive -LiteralPath "$dest/plugins" -DestinationPath "$OutputDir/rayweft-skp-$tag-windows-x64.zip"
 }
+& "$PSScriptRoot/stage-rhino.ps1" -Destination "$dest/plugins/rhino" -CacheDir $RhinoCache
 & "$PSScriptRoot/stage-oidn.ps1" -Destination "$dest/plugins/oidn" -CacheDir $RuntimeDir
 # 只打包运行库和开源内核产物；模型由首次主动开启的实例下载。
 $nr=(New-Item -ItemType Directory -Path "$dest/plugins/open-dlss-nr").FullName
@@ -93,7 +95,7 @@ Compress-Archive -LiteralPath $dest -DestinationPath "$dest.zip"
 # 只读 ZIP 目录，不解压或重算文件摘要。防止测试资产或演示目录重新进入主包。
 $archive=[IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "$dest.zip").Path)
 try {
-    $examples=@($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -match '(^|/)(examples?|samples?|demos?|fixtures?|示例|样例)(/|$)|(^|/)section-demo[.]|[.](pat|usda?|usdc|usdz|skp|glb|gltf|fbx|obj|ply|stl)$' })
+    $examples=@($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -match '(^|/)(examples?|samples?|demos?|fixtures?|示例|样例)(/|$)|(^|/)section-demo[.]|[.](pat|usda?|usdc|usdz|skp|3dm|glb|gltf|fbx|obj|ply|stl|png|jpeg|jpg|webp|bmp|exr|hdr|tiff?)$' })
     if ($examples.Count) { throw "发行包不应包含示例或场景文件：$($examples.FullName -join '，')" }
 } finally { $archive.Dispose() }
 Get-FileHash -LiteralPath "$dest.zip" | Format-List

@@ -4,6 +4,10 @@ use anyhow::{Result, ensure};
 use serde_json::json;
 use std::{collections::VecDeque, path::PathBuf};
 
+#[cfg(all(test, windows))]
+#[path = "../tests/unit/rhino.rs"]
+mod rhino;
+
 #[derive(Clone, Copy, Debug, serde::Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Choice {

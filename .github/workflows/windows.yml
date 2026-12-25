@@ -32,6 +32,8 @@ jobs:
       # 托管机器没有专用光追显卡。窗口和 GPU 质量回归在实体机器运行。
       - name: 运行主库、桌面单元测试和离线集成测试
         run: cargo +stable test --locked --release --lib --bin rayweft-view --test glb --test formats --test commands --test material_api --test materials --test messages
+      - name: 生成临时 3DM，验证拖放队列、块实例、保存重开与错误回执
+        run: cargo +stable test --locked --release --bin rayweft-view rhino_drop_open_append_and_reopen -- --ignored --nocapture
       - name: 从主工程锁验证增强插件的设备契约
         run: cargo +stable test --locked --release -p rayweft-open-dlss-nr --lib --test device
       - name: 独立验证 Calibur 集合代数
