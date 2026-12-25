@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 /// None 跟随场景（旧文件语义）；Some([]) 明确不用任何独立框。
 /// WorldId 限制机位的作用域，避免另一文档恰好重用相同实体号。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ClipSet(Option<(WorldId, Arc<[Entity]>)>);
 
 impl ClipSet {

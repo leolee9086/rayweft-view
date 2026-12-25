@@ -18,6 +18,9 @@ use rayweft_view::{
 };
 use std::{path::Path, sync::mpsc, time::Duration};
 
+#[path = "photography_sections.rs"]
+mod sections;
+
 const FIXTURE: &str = "tests/fixtures/clip-twins.usda";
 
 fn setup() -> Result<(Document, Orbit, Entity)> {
@@ -468,6 +471,44 @@ fn physical_clips_reverse_pages_match_film_and_return_to_editor() -> Result<()> 
     Ok(())
 }
 
+/// 先导与成片走摄影路径，分别重读普通和实体裁剪保存的线性文件。
+fn verify_photographs(
+    doc: &mut Document,
+    path: &Path,
+    trace: &mut Trace,
+    frozen: FrozenView,
+    size: [u32; 2],
+    verify: impl Fn(bool, &image::Rgb32FImage),
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut session = RenderSession::default();
+    let preview = Request::interactive(session.plan(&trace.core, frozen.clone(), size, None)?);
+    session.advance(&mut trace.core, &preview, 0, DisplayState::Ready, None)?;
+    for physical in [false, true] {
+        let output = dir.path().join(format!("成片{physical}.exr"));
+        let job = Photography.start(&session, frozen.clone(), size, settings(), output.clone())?;
+        let mut active = ActiveShot::new(job, physical, Some(trace), doc, path)?;
+        if physical {
+            prepare(&mut SceneBuilder::default(), &mut active, trace)?;
+        }
+        let (job, editor) = active.split(trace)?;
+        while !job.finished() {
+            let view = &job.request.plan.view;
+            editor.update(view.camera, size)?;
+            view.sync(editor)?;
+            job.submit(&mut session, editor, DisplayState::Ready, None)?;
+        }
+        let result = session.finish(&mut editor.core, job.request.id)?;
+        assert_eq!(
+            result.metadata()["plan"]["section_caps"],
+            frozen.caps.0.len()
+        );
+        result.save_linear(&output)?;
+        verify(physical, &image::open(output)?.to_rgb32f());
+    }
+    Ok(())
+}
+
 /// 使用生产版材质命令和光追核心，判定封口自身发光的线性通道，避开后墙和孔缘。
 #[test]
 #[ignore = "需要硬件光追；无桌面窗口"]
@@ -580,34 +621,20 @@ fn section_material_live_edit_and_history_reach_camera_rays() -> Result<()> {
         red.caps.0[0].generated.recipe.settings.emission,
         [1., 0., 0.]
     );
-    // 一次排队两种模式，先导和成片都从摄影路径取数，实际读取 EXR。
-    let dir = tempfile::tempdir()?;
-    let mut session = RenderSession::default();
     let green = FrozenView::current(&doc.world, camera)?;
-    let preview = Request::interactive(session.plan(&trace.core, green.clone(), size, None)?);
-    session.advance(&mut trace.core, &preview, 0, DisplayState::Ready, None)?;
-    for physical in [false, true] {
-        let output = dir.path().join(format!("成片{physical}.exr"));
-        let job = Photography.start(&session, green.clone(), size, settings(), output.clone())?;
-        let mut active = ActiveShot::new(job, physical, Some(&trace), &mut doc, path)?;
-        if physical {
-            prepare(&mut SceneBuilder::default(), &mut active, &mut trace)?;
-        }
-        let (job, editor) = active.split(&mut trace)?;
-        while !job.finished() {
-            let view = &job.request.plan.view;
-            editor.update(view.camera, size)?;
-            view.sync(editor)?;
-            job.submit(&mut session, editor, DisplayState::Ready, None)?;
-        }
-        let result = session.finish(&mut editor.core, job.request.id)?;
-        assert_eq!(result.metadata()["plan"]["section_caps"], 3);
-        result.save_linear(&output)?;
-        let image = image::open(output)?.to_rgb32f();
-        let color = image.get_pixel(60, 100).0;
-        println!("摄影实体={physical} 壁厚中心 {color:?}");
-        assert!(color[1] > 3.5 && color[0] < 0.3);
-    }
+    assert_eq!(green.caps.0.len(), 3);
+    verify_photographs(
+        &mut doc,
+        path,
+        &mut trace,
+        green,
+        size,
+        |physical, image| {
+            let color = image.get_pixel(60, 100).0;
+            println!("摄影实体={physical} 壁厚中心 {color:?}");
+            assert!(color[1] > 3.5 && color[0] < 0.3);
+        },
+    )?;
     // 逐项改变物理通道，在壁厚正中测线性出射辐亮度，对照同一几何与灯光。
     let mut material = Recipe::default();
     material.settings.base = [0.85, 0.22, 0.07, 1.];

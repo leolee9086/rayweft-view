@@ -112,12 +112,30 @@ impl FrozenView {
     }
 
     pub fn batch(document: &mut Document, base: Orbit) -> Result<Vec<Self>> {
-        (1..=document.views().shots().len())
-            .map(|i| {
-                let camera = document.views().shot(i)?.restore(base)?;
-                Self::selected(document, camera, Some(i))
-            })
-            .collect()
+        use std::collections::{HashMap, hash_map::Entry};
+
+        // 只在本次冻结内索引首个使用该名单的机位。框形状相同也可能绑定不同图案；
+        // 不能按可见几何合并，更不能把框移动前的快照带到下一批。
+        let count = document.views().shots().len();
+        let mut views = Vec::<Self>::with_capacity(count);
+        let mut first = HashMap::<_, usize>::new();
+        for i in 1..=count {
+            let frame = document.views().shot(i)?;
+            let camera = frame.restore(base)?;
+            let view = match first.entry(frame.clips().clone()) {
+                Entry::Occupied(slot) => Self {
+                    camera,
+                    ..views[*slot.get()].clone()
+                },
+                Entry::Vacant(slot) => {
+                    let view = Self::selected(document, camera, Some(i))?;
+                    slot.insert(views.len());
+                    view
+                }
+            };
+            views.push(view);
+        }
+        Ok(views)
     }
 
     pub fn clip_count(&self) -> usize {
