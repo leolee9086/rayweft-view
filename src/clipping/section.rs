@@ -15,7 +15,7 @@ pub use pattern::Pattern;
 pub(crate) use pattern::Payload;
 pub use plot::RegionId;
 pub use svg::{HatchReport, Report};
-pub use target::{DropScene, Target};
+pub use target::{CheckedPat, DropScene, PatEdit, PatReview, Target};
 
 use super::{
     Visibility,
@@ -51,7 +51,7 @@ pub struct Instance {
     pub label: Option<Arc<str>>,
     pub regions: Vec<Region>,
     pub lines: Vec<Segment>,
-    /// 二维窗口裁短前，度数超过 2 的节点数。相关连通分量只出线。
+    /// 二维窗口裁短前，度数超过 2 的节点数。支线可与闭环共存。
     pub branches: usize,
 }
 

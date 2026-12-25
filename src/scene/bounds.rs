@@ -13,6 +13,19 @@ pub(crate) struct Box3 {
     pub max: Vec3,
 }
 
+impl Box3 {
+    // 对仿射基逐分量取绝对值，旋转、镜像、非等比父级都能包住八个角。
+    pub(crate) fn transformed(self, matrix: glam::Mat4) -> Self {
+        let half = (self.max - self.min) * 0.5;
+        let center = matrix.transform_point3(self.min + half);
+        let extent = glam::Mat3::from_mat4(matrix).abs() * half;
+        Self {
+            min: center - extent,
+            max: center + extent,
+        }
+    }
+}
+
 // 保留弱引用，避免地址被另一份几何重用，不延长顶点数组的生命周期。
 #[derive(Default, Resource)]
 pub(crate) struct Bounds(HashMap<usize, (Weak<[Primitive]>, Option<Box3>)>);

@@ -24,6 +24,9 @@ mod section_drop;
 mod status;
 mod surface_pick;
 mod tiled_exr;
+#[cfg(test)]
+#[path = "../tests/unit/ui_frame.rs"]
+mod ui_frame;
 mod window_input;
 use rayweft_view::view_tools::{ViewTools, ViewToolsPlugin};
 fn fullscreen(window: &Window) {

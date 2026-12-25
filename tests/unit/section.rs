@@ -245,13 +245,14 @@ fn grazing_faces_original_edges_and_open_branches() -> Result<()> {
     assert_eq!(out.instances.len(), 1);
     let part = &out.instances[0];
     assert_eq!(part.entity, id);
-    assert_eq!((part.lines.len(), part.branches), (4, 1));
-    assert!(part.regions.is_empty());
+    // 附着支线不应使三角形失去可填性，线本身仍然独立导出。
+    assert_eq!((part.lines.len(), part.branches), (1, 1));
+    assert!((area(part) - 0.5).abs() < 1e-10);
     Ok(())
 }
 
 #[test]
-fn does_not_weld_a_real_gap_or_bridge_instances() -> Result<()> {
+fn closes_a_subpixel_seam_without_joining_instances() -> Result<()> {
     let mut doc = document();
     let mut parts = walls(1.);
     let mut last = parts.pop().unwrap();
@@ -270,11 +271,95 @@ fn does_not_weld_a_real_gap_or_bridge_instances() -> Result<()> {
     spawn(&mut doc, Geometry(vec![last].into()), pose);
     let out = doc.section_in(&scope()?, FACE)?;
     assert_eq!(out.instances.len(), 3);
-    assert!(
+    assert_eq!(
         out.instances
             .iter()
-            .all(|p| p.regions.is_empty() && !p.lines.is_empty())
+            .filter(|p| p.regions.len() == 1)
+            .count(),
+        1
     );
+    assert_eq!(
+        out.instances.iter().filter(|p| !p.lines.is_empty()).count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn visual_closure_keeps_a_hole_but_refuses_a_real_opening() -> Result<()> {
+    for (gap, expected) in [(0.00015, true), (0.002, false)] {
+        let mut doc = document();
+        let mut parts = walls(1.);
+        for p in &mut parts.last_mut().unwrap().positions {
+            if p[1] < 0. {
+                p[1] += gap;
+            }
+        }
+        if expected {
+            parts.extend(walls(0.5));
+        }
+        spawn(&mut doc, Geometry(parts.into()), Mat4::IDENTITY);
+        let cut = doc.section_in(&scope()?, FACE)?;
+        assert_eq!(cut.region_at([0.75, 0.]).is_ok(), expected);
+        assert!(cut.region_at([0., 0.]).is_err());
+        if expected {
+            assert!((area(&cut.instances[0]) - 3.).abs() < 1e-9);
+        } else {
+            assert!(cut.instances[0].regions.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn two_ends_in_one_grid_cell_are_not_ambiguous_but_three_are() {
+    for third in [false, true] {
+        let mut g = Graph::default();
+        let gap = 0.0001;
+        let corners = [[0., 0.], [2., 0.], [2., 2.], [0., 2.], [0., gap]];
+        let p = |[x, y]: [f64; 2]| DVec3::new(x, y, 0.);
+        for &[a, b] in corners.array_windows::<2>() {
+            g.add([p(a), p(b)], None);
+        }
+        if third {
+            g.add([p([gap, 0.]), p([gap, 0.5])], None);
+        }
+        let out = g.paths(|v| v.truncate().to_array(), &[]);
+        assert_eq!(out.loops.len(), usize::from(!third));
+    }
+}
+
+#[test]
+fn inner_ring_with_a_bridge_stays_a_hole_and_keeps_the_bridge() {
+    let mut graph = Graph::default();
+    let p = |x, y| DVec3::new(x, y, 0.);
+    for r in [1., 2.] {
+        let points = [p(-r, -r), p(r, -r), p(r, r), p(-r, r), p(-r, -r)];
+        for &edge in points.array_windows::<2>() {
+            graph.add(edge, None);
+        }
+    }
+    graph.add([p(1., 0.), p(2., 0.)], None);
+    let out = graph.paths(|p| p.truncate().to_array(), &[]);
+    let filled = regions(&out.loops, &[]);
+    assert_eq!(out.lines.len(), 1);
+    assert_eq!(filled.len(), 1);
+    assert_eq!(filled[0].len(), 2);
+}
+
+#[test]
+fn visually_enclosed_by_crossing_lines_and_duplicate_seams() -> Result<()> {
+    let mut graph = Graph::default();
+    for r in [-1., 1.] {
+        graph.add([DVec3::new(r, -2., 0.), DVec3::new(r, 2., 0.)], None);
+        graph.add([DVec3::new(-2., r, 0.), DVec3::new(2., r, 0.)], None);
+    }
+    graph.add([DVec3::new(1., 0., 0.), DVec3::new(1., 1., 0.)], None);
+    let out = graph.paths(|p| p.truncate().to_array(), &[]);
+    assert_eq!(out.lines.len(), 8);
+    let filled = regions(&out.loops, &[]);
+    assert_eq!(filled.len(), 1);
+    assert_eq!(filled[0][0].len(), 4);
     Ok(())
 }
 

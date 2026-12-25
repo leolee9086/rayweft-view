@@ -1,6 +1,7 @@
 //! 悬停仅查询几何；松手后才允许文件服务读取和解码图案。
 use super::*;
 use crate::{App, Message, drop_position, window_group::InstanceTitle};
+use rayweft_view::clipping::section::{CheckedPat, PatReview};
 use winit::event::WindowEvent;
 
 fn escape(event: &WindowEvent) -> bool {
@@ -223,6 +224,22 @@ impl App {
         if over_panel(&p.egui_context(), pixel) {
             return Ok(false);
         }
+        if p.section.adjust {
+            let sample = Sample {
+                view: self.section_view()?,
+                pixel,
+            };
+            let m = self.active.as_mut().unwrap();
+            let mut drag = Drag::from_input(m.id, None, &mut m._document)?;
+            drag.release(sample);
+            let v = self.view.as_mut().unwrap();
+            let overlay = &mut v.panel.as_mut().unwrap().section;
+            self.section.begin(drag, overlay);
+            overlay.processing("正在定位 PAT");
+            v.window.request_redraw();
+            self.query_section(sample);
+            return Ok(true);
+        }
         let row = p.material.selected;
         let brush = p.section.brush.context("请先选择截面材质工具")?;
         let view = self.section_view()?;
@@ -349,6 +366,7 @@ impl App {
             }
             Update::Hint(text) => self.section_hint(text),
             Update::Apply(pattern) => self.apply_section(pattern)?,
+            Update::Adjust => self.prepare_pat(None)?,
             Update::Show | Update::Choose => {
                 let v = self.view.as_mut().unwrap();
                 let p = v.panel.as_mut().context("交互面板已关闭")?;
@@ -388,7 +406,98 @@ impl App {
         Ok(())
     }
 
+    fn prepare_pat(&mut self, input: Option<Arc<Pattern>>) -> Result<()> {
+        let view = self.section_view()?;
+        let drag = self.section.drag.as_mut().context("已取消图案放置")?;
+        let adjust = input.is_none();
+        let v = self.view.as_mut().unwrap();
+        let panel = v.panel.as_mut().unwrap();
+        panel.section.show(
+            &panel.egui_context(),
+            drag.preview.as_ref().context("没有选中截面")?,
+        );
+        let edit = drag.prepare_pat(&mut self.active.as_mut().unwrap()._document, view, input)?;
+        if adjust {
+            return self.pat_dialog(ScaleDialog::adjust(edit));
+        }
+        panel.section.processing("正在检查图案密度");
+        v.window.request_redraw();
+        self.section_read(
+            move || edit.review(),
+            |app, review| match review {
+                PatReview::Ready(done) => app.commit_pat(done),
+                PatReview::Manual(edit) => app.pat_dialog(ScaleDialog::adjustment(edit, true)),
+                PatReview::Ask {
+                    suggested,
+                    original,
+                } => app.pat_dialog(ScaleDialog::dense(suggested, original)),
+            },
+        )
+    }
+
+    fn pat_view(&self) -> Result<()> {
+        let view = self.section_view()?;
+        ensure!(
+            self.section
+                .drag
+                .as_ref()
+                .and_then(|d| d.last)
+                .is_some_and(|s| s.view == view),
+            "机位或画幅已改变，请重新选取"
+        );
+        Ok(())
+    }
+
+    fn pat_dialog(&mut self, dialog: ScaleDialog) -> Result<()> {
+        self.pat_view()?;
+        self.section.drag.as_mut().unwrap().stage = Stage::Scale;
+        let v = self.view.as_mut().unwrap();
+        v.panel.as_mut().unwrap().section.scale = Some(dialog);
+        self.input.interrupt();
+        self.clock.tick(false);
+        self.pointer = Default::default();
+        v.window.request_redraw();
+        Ok(())
+    }
+
+    fn scale_action(&mut self, action: ScaleAction) -> Result<()> {
+        match action {
+            ScaleAction::Cancel => self.finish_section(String::new()),
+            ScaleAction::Apply(done) => self.commit_pat(done)?,
+            ScaleAction::Check(edit, unit) => {
+                self.section.drag.as_mut().unwrap().stage = Stage::Compiling;
+                let v = self.view.as_mut().unwrap();
+                v.panel
+                    .as_mut()
+                    .unwrap()
+                    .section
+                    .processing("正在检查新比例");
+                v.window.request_redraw();
+                self.section_read(move || edit.check(unit), Self::commit_pat)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_pat(&mut self, done: CheckedPat) -> Result<()> {
+        self.pat_view()?;
+        let label = format!(
+            "「{}」· {:.5} 毫米／单位",
+            done.pattern().name(),
+            done.pattern().unit_m() * 1000.
+        );
+        let changed = done.apply(&mut self.active.as_mut().unwrap()._document)?;
+        if changed {
+            self.view.as_mut().unwrap().invalidate();
+        }
+        self.finish_section(format!("{label} · 可用“PAT 比例”继续调整"));
+        Ok(())
+    }
+
     fn apply_section(&mut self, pattern: Arc<Pattern>) -> Result<()> {
+        if pattern.image_size().is_none() {
+            return self.prepare_pat(Some(pattern));
+        }
         let view = self.section_view()?;
         let drag = self.section.drag.take().context("已取消图案放置")?;
         let message = drag.apply(&mut self.active.as_mut().unwrap()._document, view, pattern)?;
@@ -423,6 +532,12 @@ impl App {
             }
             // section_view 已验证面板仍属于本次投放。
             let overlay = &mut self.view.as_mut().unwrap().panel.as_mut().unwrap().section;
+            if let Some(action) = overlay.scale.as_mut().and_then(|s| s.action.take()) {
+                if let Err(e) = self.scale_action(action) {
+                    self.finish_section(format!("剖面图案：{e:#}"));
+                }
+                return self.section.notice_until;
+            }
             match overlay.selected.take() {
                 Some(Some(index)) => {
                     if let Err(e) = self.choose_section(index) {

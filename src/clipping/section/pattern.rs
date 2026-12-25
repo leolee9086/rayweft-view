@@ -38,6 +38,11 @@ pub(crate) enum Payload<'a> {
     Material(usize),
 }
 
+// 纹理生成与放置建议用相同的可画范围、边缘留白和目标周期。
+pub(super) const TEXTURE_EDGE: u32 = 2048;
+pub(super) const PADDING: u32 = 4;
+pub(super) const PERIOD_PX: f64 = 16.;
+
 impl Pattern {
     pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 

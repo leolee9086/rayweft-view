@@ -14,16 +14,25 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(super) struct Resolved {
-    index: usize,
+    pub(super) index: usize,
     pub pattern: Arc<Pattern>,
     pub at: Point,
     pub offset: DVec2,
     pub conflict: bool,
 }
 
+#[derive(Debug)]
+pub(super) struct NoInk;
+impl std::fmt::Display for NoInk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("图案未落入实区，请调整间距或原点")
+    }
+}
+impl std::error::Error for NoInk {}
+
 impl Section {
     /// 同一实例的实区才共享锚点。整面涂刷直接针对已切好的各实例，允许投影重合。
-    fn place(
+    pub(super) fn place(
         &self,
         world: &World,
         part: &super::Instance,
@@ -69,6 +78,18 @@ impl Section {
             pattern: pattern.clone(),
         });
         Ok(DVec2::from(projected) - DVec2::from(at))
+    }
+
+    pub(super) fn check_fill(&self, id: RegionId, pattern: &Pattern, offset: DVec2) -> Result<()> {
+        let mut plot = Plot::default();
+        plot.offset = offset;
+        let part = &self.instances[self
+            .instances
+            .binary_search_by_key(&id.entity, |p| p.entity)
+            .unwrap()];
+        plot.draw(&part.regions[id.index], pattern, |_| Ok(()))?;
+        ensure!(plot.strokes + plot.dots + plot.surfaces > 0, NoInk);
+        self.check_remaining(id, &mut plot)
     }
 
     fn check_remaining(&self, changed: RegionId, plot: &mut Plot) -> Result<()> {
@@ -228,14 +249,8 @@ impl Document {
                 .binary_search_by_key(&id.entity, |p| p.entity)
                 .unwrap()];
             // 当前区域先单独确认有落笔，再加上同面其余图案，防止组合后无法出图。
-            let mut plot = Plot::default();
-            plot.offset = section.place(w, part, id.index, Some(at), &pattern, &mut next)?;
-            plot.draw(&part.regions[id.index], &pattern, |_| Ok(()))?;
-            ensure!(
-                plot.strokes + plot.dots + plot.surfaces > 0,
-                "图案未落入实区，请调整间距或原点"
-            );
-            section.check_remaining(id, &mut plot)?;
+            let offset = section.place(w, part, id.index, Some(at), &pattern, &mut next)?;
+            section.check_fill(id, &pattern, offset)?;
         } else {
             next.remove(current.context("选中区域没有已放置的图案")?.index);
         }

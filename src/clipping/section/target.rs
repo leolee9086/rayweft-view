@@ -9,6 +9,10 @@ use bevy_ecs::{entity::Entity, world::WorldId};
 use glam::Mat4;
 use std::{collections::HashMap, sync::Arc};
 
+#[path = "pat_scale.rs"]
+mod scale;
+pub use scale::{CheckedPat, PatEdit, PatReview};
+
 struct Row {
     entity: Entity,
     global: Mat4,
@@ -208,6 +212,10 @@ impl Target {
     }
 
     fn into_cut(self, mut scene: DropScene, doc: &mut Document) -> Result<Section> {
+        self.take_cut(&mut scene, doc)
+    }
+
+    fn take_cut(self, scene: &mut DropScene, doc: &mut Document) -> Result<Section> {
         ensure!(Transforms.editing_idle(&doc.world), "请先结束拖动");
         ensure!(
             scene.current(doc)

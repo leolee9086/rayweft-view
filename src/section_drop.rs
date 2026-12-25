@@ -17,7 +17,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+mod scale;
 mod window;
+use scale::{ScaleAction, ScaleDialog};
 
 #[derive(Clone, Copy, PartialEq)]
 struct View {
@@ -123,12 +125,13 @@ enum Stage {
     Released(Sample),
     Choose(Library),
     Compiling,
+    Scale,
 }
 
 struct Drag {
     document: u64,
-    path: PathBuf,
-    source: Source,
+    // 已存图案只用文档中的条目，不构造虚拟文件，也不重新打开外部库。
+    file: Option<(PathBuf, Source)>,
     stage: Stage,
     // 后台独占缓存期间为空；同手势不会并行排队多次切分。
     scene: Option<DropScene>,
@@ -146,10 +149,17 @@ struct Reply {
 
 impl Drag {
     fn new(document: u64, path: PathBuf, source: Source, doc: &mut Document) -> Result<Self> {
+        Self::from_input(document, Some((path, source)), doc)
+    }
+
+    fn from_input(
+        document: u64,
+        file: Option<(PathBuf, Source)>,
+        doc: &mut Document,
+    ) -> Result<Self> {
         Ok(Self {
             document,
-            path,
-            source,
+            file,
             stage: Stage::Hover,
             scene: Some(doc.drop_scene()?),
             preview: None,
@@ -160,7 +170,7 @@ impl Drag {
 
     fn start(&mut self, sample: Sample) -> Option<impl FnOnce() -> Reply + Send + 'static + use<>> {
         let released = matches!(self.stage, Stage::Released(_));
-        if matches!(self.stage, Stage::Choose(_) | Stage::Compiling)
+        if !matches!(self.stage, Stage::Hover | Stage::Released(_))
             || (!released && self.last == Some(sample))
         {
             return None;
@@ -168,11 +178,10 @@ impl Drag {
         let mut scene = self.scene.take()?;
         self.last = Some(sample);
         let old = self.preview.take();
-        let source = self.source;
-        let path = released.then(|| self.path.clone());
+        let file = if released { self.file.clone() } else { None };
         Some(move || {
             let outcome = Preview::at(&mut scene, sample, old).and_then(|preview| {
-                let library = path.as_deref().map(|p| source.load(p)).transpose()?;
+                let library = file.map(|(p, source)| source.load(&p)).transpose()?;
                 Ok((preview, library))
             });
             Reply {
@@ -261,6 +270,8 @@ pub(crate) struct Overlay {
     hint: String,
     names: Arc<[String]>,
     selected: Option<Option<usize>>,
+    adjust: bool,
+    scale: Option<ScaleDialog>,
 }
 
 impl Overlay {
@@ -279,6 +290,24 @@ impl Overlay {
         if self.picture.armed || row.is_none() {
             self.brush = None;
         }
+        if self.picture.armed {
+            self.adjust = false;
+        }
+        if ui
+            .selectable_label(self.adjust, "PAT 比例")
+            .on_hover_text("点已填充的截面，调整现有图案的大小")
+            .clicked()
+        {
+            self.adjust = !self.adjust;
+            self.picture.armed = false;
+            self.brush = None;
+        }
+        if self.adjust {
+            ui.colored_label(
+                Color32::LIGHT_YELLOW,
+                "单击已有 PAT 的截面 · 右键或 Esc 取消",
+            );
+        }
         let Some(row) = row else { return };
         if ui
             .selectable_label(self.brush.is_some(), "截面材质")
@@ -286,6 +315,7 @@ impl Overlay {
             .clicked()
         {
             self.picture.armed = false;
+            self.adjust = false;
             self.brush = self.brush.is_none().then_some(Brush::Region);
         }
         if let Some(brush) = &mut self.brush {
@@ -300,16 +330,17 @@ impl Overlay {
     }
 
     pub(crate) fn painting(&self) -> bool {
-        self.brush.is_some() || self.pending.is_some()
+        self.adjust || self.brush.is_some() || self.pending.is_some()
     }
 
     pub(crate) fn cancel_brush(&mut self) {
+        self.adjust = false;
         self.brush = None;
         self.pending = None;
     }
 
     pub fn modal(&self) -> bool {
-        !self.names.is_empty()
+        self.scale.is_some() || !self.names.is_empty()
     }
 
     fn show(&mut self, ctx: &egui::Context, preview: &Preview) -> bool {
@@ -343,7 +374,9 @@ impl Overlay {
                 Color32::WHITE,
             );
         }
-        if self.modal() {
+        if let Some(dialog) = &mut self.scale {
+            dialog.show(ctx);
+        } else if self.modal() {
             let response = egui::Modal::new("section-pat-library".into()).show(ctx, |ui| {
                 ui.set_width(320.);
                 ui.heading("选择剖面图案");
@@ -504,7 +537,11 @@ impl State {
             let Some(drag) = &self.drag else {
                 return FileAction::Consume;
             };
-            if drag.path != path || source != Some(drag.source) {
+            if !drag
+                .file
+                .as_ref()
+                .is_some_and(|(p, s)| p == path && source == Some(*s))
+            {
                 return FileAction::Changed;
             }
         }
@@ -554,6 +591,7 @@ enum Update {
     Show,
     Choose,
     Apply(Arc<Pattern>),
+    Adjust,
 }
 
 impl Drag {
@@ -591,6 +629,9 @@ impl Drag {
             );
             let (preview, library) = outcome?;
             self.preview = Some(preview);
+            if self.file.is_none() {
+                return Ok(Update::Adjust);
+            }
             return Ok(match library.context("未读取截面填充")? {
                 Loaded::Ready(pattern) => Update::Apply(pattern),
                 Loaded::Choose(lib) => {
@@ -662,6 +703,7 @@ fn over_panel(ctx: &egui::Context, [x, y]: [f32; 2]) -> bool {
 impl Overlay {
     /// 确认后收起列表，但保留已核准的截面高亮直到完成或取消。
     fn processing(&mut self, message: &str) {
+        self.scale = None;
         self.names = Arc::default();
         self.selected = None;
         self.hint = format!("{message}… · Esc 取消");
@@ -669,6 +711,7 @@ impl Overlay {
 
     fn hint(&mut self, message: String) -> bool {
         let changed = self.texture.take().is_some() || self.modal() || self.hint != message;
+        self.scale = None;
         self.names = Arc::default();
         self.selected = None;
         self.hint = message;

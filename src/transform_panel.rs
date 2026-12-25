@@ -52,6 +52,7 @@ use rayweft_view::trace::TransformRow;
 use rayweft_view::transforms::PivotMode;
 pub enum Action {
     StartBoundary(rayweft_view::gizmos::BoundaryStart),
+    StartCorner(gizmo::CornerStart),
     StartDrag(Vec<String>, String, Option<[f32; 3]>, PivotMode),
     RemoteStart(Vec<String>, String, Option<[f32; 3]>, PivotMode),
     RemoteSample(String, Option<[f32; 3]>, Option<bool>),
@@ -306,7 +307,7 @@ impl Editor {
             self.last_offset = None;
             self.pending = if matches!(
                 self.pending,
-                Some(Action::StartDrag(..) | Action::StartBoundary(_))
+                Some(Action::StartDrag(..) | Action::StartBoundary(_) | Action::StartCorner(_))
             ) {
                 None
             } else {

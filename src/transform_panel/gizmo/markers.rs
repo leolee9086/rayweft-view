@@ -17,6 +17,7 @@ use rayweft_view::{
 #[derive(Default)]
 pub(super) struct Layer {
     pub(super) batch: Markers,
+    pub(super) selection: Option<super::corners::Selection>,
     pub(super) boxes: super::boxes::Boxes,
     pub(super) world: Option<WorldId>,
     painted: Option<(Orbit, [u32; 2], f32)>,
@@ -101,6 +102,7 @@ impl Layer {
         g: &Painter,
         view: Option<(Orbit, [u32; 2])>,
         edit_boxes: bool,
+        specs: &[super::HandleSpec],
         held: Option<Frame>,
     ) {
         self.painted = None;
@@ -125,6 +127,17 @@ impl Layer {
         }
         self.boxes
             .paint(g, frame, &self.batch.boxes, edit_boxes, held);
+        if let Some(model) = &self.selection {
+            self.boxes.model(
+                g,
+                Frame {
+                    origin: model.pivot,
+                    ..frame
+                },
+                model.bounds,
+                specs,
+            );
+        }
         for (index, icon) in self.batch.icons.iter().enumerate() {
             let eye = frame.to_eye(icon.anchor);
             if let Some(center) = frame.screen(eye)

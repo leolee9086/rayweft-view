@@ -1,7 +1,7 @@
 //! 数据源只在这里解析。预览、拾取和光追共享同一份生成结果和米制纹理坐标。
 use super::super::{
     binding::Resolved,
-    pattern::{Content, Family},
+    pattern::{Content, Family, PADDING, PERIOD_PX, TEXTURE_EDGE},
     plot::Plot,
 };
 use super::{DVec2, Point, Region, Texture};
@@ -40,7 +40,7 @@ impl<'a> Painter<'a> {
         let domain = Domain {
             rings: region,
             phase_m: fill.offset.to_array(),
-            max_edge_px: 2048,
+            max_edge_px: TEXTURE_EDGE,
         };
         // 注册在绑定层的来源只负责构造生成器，后端永远无需解析 PAT 或识别资源格式。
         let generator: &dyn Generator = match &fill.pattern.content {
@@ -164,15 +164,17 @@ impl Generator for Hatch<'_> {
         let budget = f64::from(
             domain
                 .max_edge_px
-                .checked_sub(4)
+                .checked_sub(PADDING)
                 .filter(|v| *v > 0)
                 .context("图案分辨率过小")?,
         );
-        let density = (16. / spacing).clamp(
+        let density = (PERIOD_PX / spacing).clamp(
             budget.min(256.) / span.max_element(),
             budget / span.max_element(),
         );
-        let [w, h] = span.to_array().map(|s| (s * density).ceil() as u32 + 4);
+        let [w, h] = span
+            .to_array()
+            .map(|s| (s * density).ceil() as u32 + PADDING);
         let mut pixels = Pixmap::new(w, h).context("无法创建剖面图案纹理")?;
         pixels.fill(Color::from_rgba8(217, 231, 237, 255));
         let mut pen = Paint::default();
@@ -185,7 +187,7 @@ impl Generator for Hatch<'_> {
         let mut path = PathBuilder::new();
         let mut count = 0;
         let scale = DVec2::new(density, -density);
-        let origin = DVec2::new(lo.x, hi.y) - DVec2::splat(2.) / scale;
+        let origin = DVec2::new(lo.x, hi.y) - DVec2::splat(f64::from(PADDING) * 0.5) / scale;
         let pixel = |p: Point| ((DVec2::from(p) - origin) * scale).as_vec2().to_array();
         let mut flush = |path: PathBuilder| {
             if let Some(path) = path.finish() {

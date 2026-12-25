@@ -65,6 +65,69 @@ pub struct BoxMarker {
     pub rgb: [u8; 3],
 }
 
+/// 仅用于等比缩放的几何范围。与裁剪框不同，平面可以没有厚度，不能给它虚构对角。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelBox {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub transform: Mat4,
+}
+
+impl ModelBox {
+    /// 叶模型保留局部朝向。组和多选合并各实例的世界盒，与选区描边用同一棵活动树。
+    pub fn selection(
+        trees: &crate::hierarchy::Trees,
+        w: &mut World,
+        roots: &[Entity],
+    ) -> Option<Self> {
+        use crate::scene::{Geometry, Node, bounds::Bounds};
+        use bevy_ecs::prelude::Mut;
+        let tree = trees.get(w);
+        let ids = crate::preview::outline::descendants(tree, roots);
+        let local = roots.len() == 1 && ids.len() == 1 && ids.contains(&roots[0]);
+        if ids.is_empty() {
+            return None;
+        }
+        w.init_resource::<Bounds>();
+        w.resource_scope(|w, mut cache: Mut<Bounds>| {
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = -min;
+            let mut transform = Mat4::IDENTITY;
+            for id in ids {
+                let global = w.get::<Node>(id)?.global;
+                let Some(b) = cache.get(w.get::<Geometry>(id)?) else {
+                    continue;
+                };
+                let b = if local {
+                    transform = global;
+                    b
+                } else {
+                    b.transformed(global)
+                };
+                min = min.min(b.min);
+                max = max.max(b.max);
+            }
+            let size = max - min;
+            (size.is_finite() && size.max_element() > 0.).then_some(Self {
+                min,
+                max,
+                transform,
+            })
+        })
+    }
+
+    pub fn point(self, sides: [i8; 3]) -> Vec3 {
+        let xyz = std::array::from_fn(|i| {
+            if sides[i] < 0 {
+                self.min[i]
+            } else {
+                self.max[i]
+            }
+        });
+        self.transform.transform_point3(Vec3::from_array(xyz))
+    }
+}
+
 #[derive(Default)]
 pub struct Markers {
     pub boxes: Vec<BoxMarker>,

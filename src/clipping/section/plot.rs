@@ -16,7 +16,7 @@ pub struct RegionId {
 }
 
 impl Section {
-    /// 面内投点；孔、开放边和分支不创建目标，重合实例不能按遍历顺序猜选。
+    /// 面内投点；孔和未围成实区的开放边不创建目标，重合实例不能按遍历顺序猜选。
     pub fn region_at(&self, point: Point) -> Result<RegionId> {
         self.try_region(point)?
             .context("选点不在封闭实区内，请避开孔洞和开放线")
@@ -75,7 +75,14 @@ fn edges(region: &[Vec<Point>]) -> impl Iterator<Item = (DVec2, DVec2)> {
 // 约束整张图而非单个环。防止极细间距、长空白或海量细碎构件使导出无界。
 const MAX_INK: usize = 1_000_000;
 const MAX_WORK: usize = 16_000_000;
-const TOO_DENSE: &str = "PAT 图案过密，请增大每单位米数或缩小截面范围";
+#[derive(Debug)]
+pub(super) struct Dense;
+impl std::fmt::Display for Dense {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PAT 图案过密，请增大每单位米数或缩小截面范围")
+    }
+}
+impl std::error::Error for Dense {}
 const TOO_FAR: &str = "PAT 原点或周期超出可分辨范围，请调整图案比例或原点";
 
 #[derive(Default)]
@@ -91,7 +98,7 @@ pub(super) struct Plot {
 
 impl Plot {
     fn charge(&mut self, count: usize) -> Result<()> {
-        ensure!(count <= MAX_WORK - self.work, TOO_DENSE);
+        ensure!(count <= MAX_WORK - self.work, Dense);
         self.work += count;
         Ok(())
     }
@@ -178,7 +185,7 @@ impl Plot {
                         continue;
                     }
                     let mut stroke = |start: f64, end: f64| {
-                        ensure!(self.strokes + self.dots < MAX_INK, TOO_DENSE);
+                        ensure!(self.strokes + self.dots < MAX_INK, Dense);
                         let points = [start, end].map(|x| origin + line.direction * x);
                         ensure!(points.iter().all(|p| p.is_finite()), TOO_FAR);
                         if start == end {
@@ -229,7 +236,7 @@ impl Family {
         let start = ordinal(((lo - phase) / self.period).floor())?;
         let end = ordinal(((hi - phase) / self.period).floor())?;
         let cost = ((end - start + 1) as usize).saturating_mul(self.marks.len());
-        ensure!(cost <= MAX_WORK - *work, TOO_DENSE);
+        ensure!(cost <= MAX_WORK - *work, Dense);
         *work += cost;
         for i in start..=end {
             let base = (i as f64).mul_add(self.period, phase);

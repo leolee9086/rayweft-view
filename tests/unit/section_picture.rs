@@ -10,7 +10,7 @@ fn section_picture_button_routes_only_the_requested_drop() {
             events,
             ..Default::default()
         };
-        ctx.run_ui(raw, |root| {
+        crate::ui_frame::run(&ctx, raw, |root| {
             egui::Area::new("toolbar-picture".into())
                 .fixed_pos(egui::pos2(12., 12.))
                 .show(root.ctx(), |ui| {

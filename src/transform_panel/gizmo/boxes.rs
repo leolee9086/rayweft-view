@@ -6,7 +6,10 @@ use glam::Mat3;
 use rayweft_view::{
     camera::Orbit,
     clipping::ClipVolume,
-    gizmos::{BoundaryStart, markers::BoxMarker},
+    gizmos::{
+        BoundaryStart,
+        markers::{BoxMarker, ModelBox},
+    },
     transforms::clips::Grip,
 };
 
@@ -123,9 +126,26 @@ struct Line {
     pixels: [Pos2; 2],
 }
 
+const MODEL_RGB: [u8; 3] = [255, 172, 64];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Spot {
+    Boundary(Grip),
+    Corner([i8; 3]),
+}
+
+impl Spot {
+    fn sides(self) -> [i8; 3] {
+        match self {
+            Self::Boundary(grip) => grip.sides(),
+            Self::Corner(sides) => sides,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Knob {
-    grip: Grip,
+    grip: Spot,
     center: Pos2,
     anchor: Vec3,
     depth: f32,
@@ -138,12 +158,14 @@ pub(super) struct Boxes {
     lines: Vec<Line>,
     grips: Vec<Knob>,
     active: Option<(BoxMarker, Frame)>,
+    model: Option<(ModelBox, Frame)>,
     inset: Option<Rect>,
 }
 
 impl Boxes {
     pub(super) fn invalidate(&mut self) {
         self.active = None;
+        self.model = None;
         self.inset = None;
         self.grips.clear();
         self.lines.clear();
@@ -291,28 +313,78 @@ impl Boxes {
             }
         }
         self.active = Some((marker, local));
-        let center = local.project(pivot);
         for grip in bounds.grips() {
             let anchor = marker
                 .transform
                 .transform_point3(bounds.point(grip.sides()));
-            let eye = local.to_eye(anchor);
-            let Some(p) = local.screen(eye).filter(|&p| clip.shrink(5.).contains(p)) else {
+            self.project_knob(local, clip, Spot::Boundary(grip), anchor);
+        }
+        self.separate(g, clip, local.project(pivot), |_| true);
+    }
+
+    /// 模型只画真实的角和相邻棱，不创建可拾取的裁剪线或虚构的厚度。
+    pub(super) fn model(
+        &mut self,
+        g: &Painter,
+        frame: Frame,
+        bounds: ModelBox,
+        specs: &[super::HandleSpec],
+    ) {
+        let area = Rect::from_min_max(Pos2::ZERO, frame.center + frame.center.to_vec2());
+        self.model = Some((bounds, frame));
+        let flat = bounds.min.cmpeq(bounds.max);
+        for bits in 0..8 {
+            let sides = std::array::from_fn(|i| if bits & (1 << i) == 0 { -1 } else { 1 });
+            if (0..3).any(|i| flat.test(i) && sides[i] > 0) {
                 continue;
-            };
+            }
+            let anchor = bounds.point(sides);
+            self.project_knob(frame, area, Spot::Corner(sides), anchor);
+            for i in 0..3 {
+                if flat.test(i) || sides[i] > 0 {
+                    continue;
+                }
+                let mut next = sides;
+                next[i] = 1;
+                if let Some(line) = segment(frame, area, anchor, bounds.point(next)) {
+                    g.line_segment(
+                        line,
+                        Stroke::new(1.2, C::from_rgba_unmultiplied(255, 172, 64, 186)),
+                    );
+                }
+            }
+        }
+        self.separate(g, area, frame.project(frame.origin), |p| {
+            frame.layout(specs, None, Some(p), None).is_none()
+        });
+    }
+
+    fn project_knob(&mut self, frame: Frame, area: Rect, grip: Spot, anchor: Vec3) {
+        let eye = frame.to_eye(anchor);
+        if let Some(center) = frame.screen(eye).filter(|&p| area.shrink(5.).contains(p)) {
             self.grips.push(Knob {
                 grip,
                 anchor,
-                center: p,
+                center,
                 depth: -eye.z,
             });
         }
+    }
+
+    fn separate(
+        &mut self,
+        g: &Painter,
+        clip: Rect,
+        center: Option<Pos2>,
+        available: impl Fn(Pos2) -> bool,
+    ) {
         self.grips.sort_by(|a, b| a.depth.total_cmp(&b.depth));
         // 正视、薄片或微小框会让多个抓手重合。用引线分开，拖动仍从真实三维点计算。
         for i in 0..self.grips.len() {
             let p = self.grips[i].center;
             let free = |q: Pos2| {
                 clip.shrink(7.).contains(q)
+                    && available(q)
                     && center.is_none_or(|c| c.distance_sq(q) > 19. * 19.)
                     && self.grips[..i]
                         .iter()
@@ -336,11 +408,8 @@ impl Boxes {
     }
 
     pub(super) fn knobs(&self, g: &Painter, p: Option<Pos2>) {
-        let Some((marker, _)) = self.active else {
-            return;
-        };
         let hot = p.and_then(|p| self.hit(p)).map(|k| k.grip);
-        let [r, green, b] = marker.rgb;
+        let [r, green, b] = self.active.map_or(MODEL_RGB, |(marker, _)| marker.rgb);
         for k in &self.grips {
             let p = k.center;
             let count = k.grip.sides().iter().filter(|&&s| s != 0).count();
@@ -386,6 +455,7 @@ impl Boxes {
                 let text = match count {
                     1 => "拖面",
                     2 => "拖棱",
+                    _ if self.model.is_some() => "等比缩放 · 固定对角",
                     _ => "拖角 · 等比",
                 };
                 g.text(
@@ -404,59 +474,93 @@ impl Boxes {
     }
 
     pub(super) fn start(&self, p: Pos2, world: WorldId) -> Option<Resize> {
-        let (marker, mut frame) = self.active?;
         let &knob = self.hit(p)?;
-        frame.origin = knob.anchor;
-        let sides = knob.grip.sides();
-        let basis = Mat3::from_mat4(marker.transform);
-        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-        let mut directions = axes
-            .into_iter()
-            .zip(sides)
-            .filter(|(_, side)| *side != 0)
-            .map(|(axis, side)| basis * axis * side as f32);
-        let a = directions.next()?;
-        let b = directions.next();
-        let handle = match (b, directions.next()) {
-            (Some(_), Some(_)) => {
-                let bounds = Bounds::new(marker.shape);
-                let diagonal = basis * (bounds.point(sides) - bounds.center);
-                Handle::Arrow(diagonal.try_normalize()?.into())
+        let (mut frame, handle, motion) = match knob.grip {
+            Spot::Corner(sides) => {
+                let (bounds, frame) = self.model?;
+                let diagonal = knob.anchor - bounds.point(sides.map(|s| -s));
+                let direction = diagonal.try_normalize()?;
+                (
+                    frame,
+                    Handle::Arrow(direction.into()),
+                    Motion::Scale { sides, diagonal },
+                )
             }
-            (Some(b), None) => Handle::Plane {
-                u: a.normalize().into(),
-                v: b.normalize().into(),
-            },
-            _ => Handle::Arrow(a.normalize().into()),
+            Spot::Boundary(grip) => {
+                let (marker, frame) = self.active?;
+                let sides = grip.sides();
+                let basis = Mat3::from_mat4(marker.transform);
+                let mut directions = Vec3::AXES
+                    .into_iter()
+                    .zip(sides)
+                    .filter(|(_, side)| *side != 0)
+                    .map(|(axis, side)| basis * axis * side as f32);
+                let a = directions.next()?;
+                let handle = match (directions.next(), directions.next()) {
+                    (Some(_), Some(_)) => {
+                        let bounds = Bounds::new(marker.shape);
+                        let diagonal = basis * (bounds.point(sides) - bounds.center);
+                        Handle::Arrow(diagonal.try_normalize()?.into())
+                    }
+                    (Some(b), None) => Handle::Plane {
+                        u: a.normalize().into(),
+                        v: b.normalize().into(),
+                    },
+                    _ => Handle::Arrow(a.normalize().into()),
+                };
+                let initial = BoundaryStart {
+                    world,
+                    marker,
+                    grip,
+                    anchor: knob.anchor.into(),
+                };
+                (
+                    frame,
+                    handle,
+                    Motion::Boundary {
+                        initial,
+                        inverse: basis.inverse(),
+                    },
+                )
+            }
         };
+        frame.origin = knob.anchor;
         let projected = frame.project(knob.anchor)?;
         let start = frame.point(handle, projected);
-        let initial = BoundaryStart {
-            world,
-            marker,
-            grip: knob.grip,
-            anchor: knob.anchor.to_array(),
+        let delta = match motion {
+            Motion::Boundary { .. } => [0.; 3],
+            Motion::Scale { .. } => [1.; 3],
         };
         Some(Resize {
-            initial,
+            motion,
             frame,
             handle,
             start,
-            inverse: basis.inverse(),
             pointer: p,
             projected,
-            delta: [0.; 3],
+            delta,
             released: false,
         })
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Motion {
+    Boundary {
+        initial: BoundaryStart,
+        inverse: Mat3,
+    },
+    Scale {
+        sides: [i8; 3],
+        diagonal: Vec3,
+    },
+}
+
 pub(super) struct Resize {
-    pub(super) initial: BoundaryStart,
+    pub(super) motion: Motion,
     pub(super) frame: Frame,
     handle: Handle,
     start: Option<Vec3>,
-    inverse: Mat3,
     pointer: Pos2,
     projected: Pos2,
     pub(super) delta: [f32; 3],
@@ -481,12 +585,22 @@ impl Resize {
                 _ => unreachable!(),
             }
         };
-        let mut value = self.inverse * world;
-        for (i, side) in self.initial.grip.sides().into_iter().enumerate() {
-            if side == 0 {
-                value[i] = 0.;
+        let value = match self.motion {
+            Motion::Boundary { initial, inverse } => {
+                let mut value = inverse * world;
+                for (i, side) in initial.grip.sides().into_iter().enumerate() {
+                    if side == 0 {
+                        value[i] = 0.;
+                    }
+                }
+                value
             }
-        }
+            Motion::Scale { diagonal, .. } => {
+                // 总位移投到按下时的世界对角线；与中心缩放相同的正倍率范围。
+                let ratio = 1. + world.dot(diagonal) / diagonal.length_squared();
+                Vec3::splat(ratio.clamp(1. / 4096., 4096.))
+            }
+        };
         if value.is_finite() {
             self.delta = value.to_array();
         }

@@ -18,6 +18,9 @@ use rayweft_view::{
 };
 use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent as E};
 
+#[path = "corners.rs"]
+mod corners;
+
 fn shape() -> ClipVolume {
     ClipVolume::new([Some(-1.); 3], [Some(1.); 3]).unwrap()
 }
@@ -96,7 +99,8 @@ fn clip_box_frame_press_drag_release_undo_and_hide() -> Result<()> {
     let paint = |e: &mut Editor, w: &World, cam: Option<Orbit>, selected| {
         e.sync_modifiers(&Modifiers::default(), w, selected);
         e.sync_markers(&service, w, selected);
-        eg.run_ui(
+        crate::ui_frame::run(
+            &eg,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(1000.))),
                 ..Default::default()

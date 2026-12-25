@@ -13,6 +13,9 @@ use std::fs;
 #[path = "../formats/section_fixture.rs"]
 mod model;
 
+#[path = "section_scale.rs"]
+mod scale_tests;
+
 #[path = "section_picture.rs"]
 mod picture;
 
@@ -208,7 +211,7 @@ fn preview_keeps_hole_tracks_the_lens_and_shares_only_the_same_projection() -> R
     assert!(matches!(drag.receive(task(), Ok(hole))?, Update::Hint(_)));
     let task = drag.start(next).unwrap();
     assert!(matches!(drag.receive(task(), Ok(next))?, Update::Show));
-    assert!(release(&mut doc, view, &drag.path).is_err());
+    assert!(release(&mut doc, view, &drag.file.as_ref().unwrap().0).is_err());
     Ok(())
 }
 
@@ -269,7 +272,7 @@ fn frame(
         .get_mut(&egui::ViewportId::ROOT)
         .unwrap()
         .native_pixels_per_point = Some(2.);
-    ctx.run_ui(raw, |root| {
+    crate::ui_frame::run(ctx, raw, |root| {
         egui::Area::new("toolbar".into())
             .fixed_pos(egui::pos2(70., 40.))
             .show(root.ctx(), |ui| {
@@ -646,7 +649,7 @@ fn processing_blocks_brush_until_cancellation_and_drops_the_old_receipt() -> Res
     let end = Sample { view, pixel: RIM };
     let ctx = egui::Context::default();
     let bar = |overlay: &mut Overlay| {
-        ctx.run_ui(egui::RawInput::default(), |root| {
+        crate::ui_frame::run(&ctx, egui::RawInput::default(), |root| {
             overlay.toolbar(root, Some(1))
         })
     };

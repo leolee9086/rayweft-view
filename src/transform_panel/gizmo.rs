@@ -1,5 +1,7 @@
 //! 三维世界轴和双轴平面。按下后固定投影与约束，鼠标采样始终相对按下点。
 mod boxes;
+mod corners;
+pub(crate) use corners::CornerStart;
 mod markers;
 use super::{Action, Editor};
 use crate::input::Gesture;
@@ -283,6 +285,7 @@ impl Gizmo {
     pub(super) fn invalidate_frame(&mut self) {
         self.frame = None;
         self.markers.boxes.invalidate();
+        self.markers.selection = None;
     }
     pub(super) fn box_pivot(&self) -> Option<[f32; 3]> {
         self.markers.boxes.frame().map(|frame| frame.origin.into())
@@ -311,7 +314,7 @@ impl Gizmo {
         ui.small(match self.mode {
             Mode::Move => "沿箭头或色块拖动，白心自由移动",
             Mode::Rotate => "沿彩环绕世界轴旋转",
-            Mode::Scale => "方头沿轴缩放，白心向右上拖动等比放大",
+            Mode::Scale => "拖菱形角固定对角等比缩放，方头沿轴，白心绕枢轴",
         });
         self.mode != old
     }
@@ -345,8 +348,16 @@ impl Editor {
         if let Some(world) = self.gizmo.markers.world
             && let Some(resize) = self.gizmo.markers.boxes.start(p, world)
         {
-            self.last_offset = Some([0.; 3]);
-            self.pending = Some(Action::StartBoundary(resize.initial));
+            self.pending = Some(match resize.motion {
+                boxes::Motion::Boundary { initial, .. } => Action::StartBoundary(initial),
+                boxes::Motion::Scale { sides, .. } => {
+                    let Some(start) = self.corner_start(sides) else {
+                        return false;
+                    };
+                    Action::StartCorner(start)
+                }
+            });
+            self.last_offset = Some(resize.delta);
             self.gizmo.resize = Some(resize);
             return true;
         }
@@ -441,7 +452,7 @@ impl Editor {
             .or_else(|| self.gizmo.grab.as_ref().map(|a| a.frame));
         self.gizmo
             .markers
-            .paint(&g, view, box_edit && !self.refresh, held);
+            .paint(&g, view, box_edit && !self.refresh, &self.gizmo.specs, held);
         let Some((cam, size)) = view.filter(|_| self.viewport_editing()) else {
             if self.grabbing() {
                 self.cancel_drag();
@@ -456,13 +467,19 @@ impl Editor {
                 g.text(
                     p + Vec2::new(12., -15.),
                     egui::Align2::LEFT_BOTTOM,
-                    format!("Δ {x:.3}  {y:.3}  {z:.3} m"),
+                    match a.motion {
+                        boxes::Motion::Boundary { .. } => format!("Δ {x:.3}  {y:.3}  {z:.3} m"),
+                        boxes::Motion::Scale { .. } => format!("× {x:.4} · 固定对角"),
+                    },
                     egui::FontId::monospace(14.),
                     C::WHITE,
                 );
             }
             self.gizmo.markers.boxes.knobs(&g, pointer);
-            if !matches!(self.pending, Some(Action::StartBoundary(_))) {
+            if !matches!(
+                self.pending,
+                Some(Action::StartBoundary(_) | Action::StartCorner(_))
+            ) {
                 let (delta, released) = (a.delta, a.released);
                 if released {
                     self.gizmo.resize = None;

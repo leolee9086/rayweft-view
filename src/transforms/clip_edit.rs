@@ -157,11 +157,9 @@ impl Request for FitScene {
                 let Some(b) = cache.get(geometry) else {
                     return;
                 };
-                let half = (b.max - b.min) * 0.5;
-                let center = node.global.transform_point3(b.min + half);
-                let extent = glam::Mat3::from_mat4(node.global).abs() * half;
-                min = min.min(center - extent);
-                max = max.max(center + extent);
+                let world = b.transformed(node.global);
+                min = min.min(world.min);
+                max = max.max(world.max);
             };
             if let Some(ids) = &branch {
                 // 同一份活动拓扑快照里，组合节点只有姿态、没有几何。

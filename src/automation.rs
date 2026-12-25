@@ -761,6 +761,9 @@ fn sync_markers(app: &mut App) {
         panel
             .transform
             .sync_markers(&app.gizmos, world, app.trees.selected(world));
+        panel
+            .transform
+            .sync_corners(&app.trees, world, view.session.scene_version());
     }
 }
 
@@ -797,7 +800,10 @@ pub(super) fn sync_properties(app: &mut App) {
     if let Some(action) = panel.transform.pending.take() {
         let dragging = matches!(action, Action::Drag(..));
         let cancelling = matches!(action, Action::Drag(_, Some(false)));
-        let starting = matches!(action, Action::StartDrag(..) | Action::StartBoundary(_));
+        let starting = matches!(
+            action,
+            Action::StartDrag(..) | Action::StartBoundary(_) | Action::StartCorner(_)
+        );
         let api = app.transforms.clone();
         let result = execute_transform(app, document, &api, action);
         if let Some(panel) = app.view.as_mut().and_then(|v| v.panel.as_mut()) {
@@ -883,6 +889,10 @@ pub(super) fn execute_transform(
         {
             check_selection(ids, *point, *mode)?;
         }
+        Action::StartCorner(start) => {
+            let editor = &view.panel.as_ref().context("变换面板已关闭")?.transform;
+            start.validate(editor, &app.trees, world, view.session.scene_version())?;
+        }
         Action::Operation(op) if changing_base() => {
             op.validate(api, world)?;
         }
@@ -903,6 +913,7 @@ pub(super) fn execute_transform(
         action,
         Action::StartDrag(..)
             | Action::StartBoundary(_)
+            | Action::StartCorner(_)
             | Action::Drag(_, None)
             | Action::RemoteSample(_, _, None)
     );
@@ -946,6 +957,10 @@ pub(super) fn execute_transform(
             return Ok(Output::Json(
                 json!({"document":document,"session":s.session,"constraint":s.constraint,"mode":s.mode,"pivot":s.pivot}),
             ));
+        }
+        Action::StartCorner(start) => {
+            start.begin(&app.gizmos, &app.trees, w)?;
+            (0, false)
         }
         Action::StartBoundary(start) => {
             app.gizmos.begin_boundary(w, start)?;
