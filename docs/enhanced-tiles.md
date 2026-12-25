@@ -1,4 +1,4 @@
-# 分块成片：通用静帧增强（Alpha 146）
+# 分块成片：通用静帧增强（Alpha 148）
 
 ## 直接出图
 
@@ -12,6 +12,27 @@ $env:RAYWEFT_OPEN_NR='1'
 ```
 
 `--tile 768` 可显式选择积分核心边长，和后期网格相互独立。`result.json` 的 `result.paging` 记录积分网格；`enhancement` 记录后期工作尺寸、网格、邻域和过渡宽度。增强版为显示结果，`linear_hdr=false`。需要场景线性 EXR 时请选原生输出。设备、插件、模型或临时空间出错时明确返回失败。
+
+## 同一先导下对照两遍增强成片（Alpha 148）
+
+想知道改变积分次序或分块边长会不会影响成片，可以在一次无窗任务内各渲染两遍。两条命令是独立任务，**每条命令内部**才共用先导。先在本机准备好模型。
+
+```powershell
+$env:RAYWEFT_OPEN_NR='1'
+& ./rayweft-view.exe --render scene.glb output order --width 1537 --height 1025 --frames 2 --tile 512 --display-only --verify-order
+& ./rayweft-view.exe --render scene.glb output size --width 1537 --height 1025 --frames 2 --tile 512 --display-only --compare-tile 384
+```
+
+- `--verify-order` 只颠倒**积分窗**遍历顺序，复用原布局，增强拼接仍按行进行。`--compare-tile 384` 保持顺序、改积分边长，后期网格仍由插件自己决定。两个选项互斥。
+- 需要固定帧预算、显式或自动分页、已启用的静帧增强和 `--display-only`。不接受计时模式。原生对照请关闭增强、去掉 `--display-only`。
+- 第二遍从零开始，在同一个冻结的世界缓存上重新积分、采集本遍引导和增强，不复用第一遍的屏幕历史。`comparison.shared_pilot` 表明是否共用先导；世界缓存关闭时为 `false`，两遍都没有先导。
+- 成功后目录里有 `display.png` 和 `opposite.png`（换边为 `alternate.png`），以及 `result.json`。`result` 与 `comparison.repeat.result` 分别记录两次完整封版，`comparison.segments` 按遍列出实际分段。增强没有线性输出，`comparison.linear` 和全图 `comparison.display` 为 `null`。
+
+### 复核抽样位置
+
+`comparison.display_samples` 使用 PNG 左上角为零点的像素坐标。`x.coordinates` 与 `y.coordinates` 两两组合，每个点只计一次。`x`、`y` 下的 `integration` 和 `enhancement` 各给出两个数组，依次为首遍、第二遍选中的交界位置。每轴每遍分别从所有段的积分交界、封版时的增强交界中各选至多 8 条（含首尾），取交界 `p` 两侧的 `p-1`、`p`，再加画幅两端和 7 个等距位置。
+
+沿任一轴落在**任一实际交界** `[p-4,p+4)` 内都算接缝，命中该范围的样点坐标列在 `x.seams`、`y.seams`。`sampled`、`seams`、`interior` 分别统计全部样点、接缝样点和其他样点；空组为 `null`。比较显示 RGB 的 0–255 码值，忽略透明度。`changed_pixels` 统计至少一个通道不同的点数，`max_abs` 为最大单通道绝对差。抽样相等只说明这些位置相等，不能据此判断全图逐像素相等或没有可见接缝。
 
 ## 插件如何接入
 

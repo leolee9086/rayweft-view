@@ -16,16 +16,16 @@ pub(crate) fn pass_size(pass: &dyn FramePass, full: [u32; 2], paged: bool) -> Re
     if !paged {
         return Ok(full);
     }
-    Ok(layout(pass, full)?.work())
+    Ok(layout(pass, full)?.0.work())
 }
 
-fn layout(pass: &dyn FramePass, full: [u32; 2]) -> Result<Grid> {
+fn layout(pass: &dyn FramePass, full: [u32; 2]) -> Result<Layout> {
     let spec = pass.tile_spec().context("当前增强插件未声明静帧分块能力")?;
-    Grid::new(full, spec)
+    Layout::new(full, spec)
 }
 
 pub(super) fn needs_capture(pass: &dyn FramePass, full: [u32; 2]) -> Result<bool> {
-    Ok(layout(pass, full)?.spec.guide == TileGuide::FirstDistance)
+    Ok(layout(pass, full)?.0.spec.guide == TileGuide::FirstDistance)
 }
 
 fn byte_count([w, h]: [u32; 2], stride: u64) -> u64 {
@@ -64,6 +64,34 @@ impl Plane {
     }
 }
 
+/// 封版时保留实际使用的网格；对照从同一份对齐、奇数尾部和混合边界取样。
+#[derive(Clone, Copy)]
+pub(super) struct Layout(Grid);
+
+impl Layout {
+    pub(super) fn new(full: [u32; 2], spec: TileSpec) -> Result<Self> {
+        Grid::new(full, spec).map(Self)
+    }
+
+    pub(super) fn cuts(self, axis: usize) -> impl Iterator<Item = u32> {
+        let a = self.0.axes[axis];
+        (1..a.count).map(move |i| a.span(i).start)
+    }
+}
+
+impl serde::Serialize for Layout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let grid = self.0;
+        let mut s = serializer.serialize_struct("Enhancement", 4)?;
+        s.serialize_field("work", &grid.work())?;
+        s.serialize_field("grid", &grid.count())?;
+        s.serialize_field("halo", &grid.spec.halo)?;
+        s.serialize_field("blend", &grid.spec.blend)?;
+        s.end()
+    }
+}
+
 /// 只有最后一窗读回且拼接、缩略全部成功时才交出 Pixels。取消直接释放匿名文件。
 pub(super) struct Pending {
     grid: Grid,
@@ -87,18 +115,14 @@ impl Pending {
         mut schedule: Schedule,
         scratch: &Path,
     ) -> Result<Self> {
-        let grid = layout(pass, full)?;
+        let layout = layout(pass, full)?;
+        let grid = layout.0;
         ensure!(
             capture.is_some() == (grid.spec.guide == TileGuide::FirstDistance),
             "分块引导契约已改变"
         );
         let work = grid.work();
-        schedule.enhancement = Some(super::paged::Enhancement {
-            work,
-            grid: grid.count(),
-            halo: grid.spec.halo,
-            blend: grid.spec.blend,
-        });
+        schedule.enhancement = Some(layout);
         let distance = capture.map(Capture::finish).transpose()?;
         let d = &core.g.device;
         Ok(Self {

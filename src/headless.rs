@@ -84,10 +84,10 @@ struct Request {
     /// 另存最后一个先导样本的延迟队列。需要显式缓存检查。
     #[serde(default)]
     cache_queue: bool,
-    /// 同一份只读世界缓存下倒序重跑。分别比较重建 HDR、显示 RGB 或原始均值。
+    /// 在同一份只读世界缓存下反转积分窗顺序。原生对照 HDR 和显示，增强只抽查显示 RGB。
     #[serde(default)]
     verify_order: bool,
-    /// 同一份世界快照下，改用另一块宽并比较两套网格内缝与其余区域。
+    /// 在同一份世界快照下改用另一积分块宽。增强对照抽查两遍积分与增强交界及内部。
     compare_tile: Option<u32>,
     /// 每侧额外追踪的真实邻域。只写回内部，不混合重复像素。
     #[serde(default)]
@@ -210,8 +210,12 @@ impl Request {
             if self.comparing() {
                 ensure!(paged, "成片对照需要 --tile 或自动分页画幅");
                 ensure!(
-                    !self.display_only && self.budget_ms.is_none(),
-                    "成片对照需要固定帧数及线性成片，不支持 --budget-ms 或 --display-only"
+                    self.budget_ms.is_none(),
+                    "成片对照需要固定帧数，不支持 --budget-ms"
+                );
+                ensure!(
+                    !self.display_only || enhanced,
+                    "仅显示的成片对照需要启用增强插件；原生对照请去掉 --display-only"
                 );
             }
             ensure!(!paged || !self.signals, "分页成片尚不提供诊断分量");
@@ -803,15 +807,13 @@ impl Host {
         } else {
             let task = task.context("缺少成片请求")?;
             let published = if r.comparing() {
-                let (first, report) = visual::repeat(
-                    &mut session,
-                    core,
-                    &task,
-                    r.compare_tile,
+                let (first, report) = visual::Repeat {
+                    edge: r.compare_tile,
                     dir,
-                    &mut clock,
+                    clock: &mut clock,
                     stop,
-                )?;
+                }
+                .run(&mut session, core, &task, pass.as_mut())?;
                 comparison = Some(report);
                 first
             } else {
@@ -822,7 +824,9 @@ impl Host {
             }
             result = Some(published);
         }
-        clock.mark("exr_write");
+        if !r.display_only {
+            clock.mark("exr_write");
+        }
         if r.signals && !r.sample_stats {
             let signals = core.read_signals()?;
             clock.mark("signals_readback");

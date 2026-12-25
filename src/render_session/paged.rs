@@ -112,17 +112,9 @@ impl std::fmt::Display for PageProgress {
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
-pub(super) struct Enhancement {
-    pub work: [u32; 2],
-    pub grid: [u32; 2],
-    pub halo: u32,
-    pub blend: u32,
-}
-
-#[derive(Clone, Copy, serde::Serialize)]
 pub(super) struct Schedule {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) enhancement: Option<Enhancement>,
+    pub(super) enhancement: Option<enhance::Layout>,
     pub(super) pilot_frames: u32,
     pub(super) pilot_size: [u32; 2],
     // 只有显式指定核心边长时才是等距核心。自动网格由工作尺寸和窗数确定真实交界。
@@ -200,7 +192,7 @@ impl RenderSession {
                 && pages.done == mode.limit
                 && pages.history.is_none()
                 && pages.pilot == 0,
-            "对照要求完成固定帧数的原生分页成片"
+            "对照要求完成固定帧数的分页成片"
         );
         let image = self.latest()?;
         ensure!(
@@ -225,8 +217,11 @@ impl RenderSession {
         } else {
             None
         };
+        // 只继承本次插件要求的引导类型；每一遍都会重新采集，绝不借用上一遍的像素。
+        let capture_distance = pages.capture_distance;
         let sealed = self.seal(first.id)?.clone();
         let mut pending = Pages::new(request.id, next, 0);
+        pending.capture_distance = capture_distance;
         pending.layout = layout;
         self.pages = Some(pending);
         Ok((sealed, request))
@@ -441,10 +436,10 @@ impl RenderSession {
             "工作窗改变了渲染配置"
         );
 
-        if let Some(trace) = &mut self.page_trace {
-            trace.push(schedule);
-        }
         if !mode.needs_output(next) {
+            if let Some(trace) = &mut self.page_trace {
+                trace.push(schedule);
+            }
             pages.history = Some(epoch.seal_history()?);
             pages.done = next;
             return Ok(None);
@@ -478,6 +473,10 @@ impl RenderSession {
     ) -> Result<Option<u32>> {
         let plan = &request.plan;
         let pages = self.pages.as_mut().unwrap();
+        // 首击采集结束时还没有增强布局。只有真正发布后才能记录本遍实际用过的两张网格。
+        if let Some(trace) = &mut self.page_trace {
+            trace.push(schedule);
+        }
         let next = pages.done;
         let first = pages.published == 0;
         pages.published = next;

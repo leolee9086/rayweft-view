@@ -225,6 +225,34 @@ fn visual_and_raw_are_distinct_contracts() -> Result<()> {
 }
 
 #[test]
+fn enhanced_comparison_requires_two_fixed_paged_display_passes() -> Result<()> {
+    let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
+    for ok in [
+        "order --tile 511 --frames 3 --verify-order --display-only",
+        "size --width 4097 --frames 2 --compare-tile 768 --display-only",
+    ] {
+        let request = job(ok)?;
+        request.validate_product(true)?;
+        // 不能在增强插件未启用时悄悄改成原生对照。
+        assert!(request.validate_product(false).is_err());
+    }
+    for bad in [
+        "--tile 511 --verify-order",
+        "--verify-order --display-only",
+        "--tile 511 --budget-ms 200 --display-only --verify-order",
+        "--tile 511 --display-only --verify-order --compare-tile 512",
+        "--tile 511 --display-only --verify-order --signals",
+        "--tile 511 --display-only --sample-stats --verify-order",
+    ] {
+        assert!(
+            job(&format!("bad {bad}"))?.validate_product(true).is_err(),
+            "{bad}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn native_comparison_requires_a_fixed_paged_linear_product() -> Result<()> {
     let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
     for ok in [

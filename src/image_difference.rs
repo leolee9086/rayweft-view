@@ -69,8 +69,17 @@ impl Difference {
     }
 
     pub(crate) fn report(&self) -> Value {
+        self.summary("full")
+    }
+
+    // 抽样不能借用全图字段，否则下游会把样本相等解释为整幅相等。
+    pub(crate) fn sample_report(&self) -> Value {
+        self.summary("sampled")
+    }
+
+    fn summary(&self, total: &str) -> Value {
         json!({
-            "seam_radius": RADIUS, "full": self.seams.combined(&self.interior).report(),
+            "seam_radius": RADIUS, (total): self.seams.combined(&self.interior).report(),
             "seams": self.seams.report(), "interior": self.interior.report(),
         })
     }
