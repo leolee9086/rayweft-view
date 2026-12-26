@@ -17,7 +17,7 @@ pub struct Outline {
     anchor: Option<Entity>,
     pub marks: Option<Marks>,
     #[cfg(windows)]
-    pub save_selection: Option<crate::asset_save::Format>,
+    pub save_selection: bool,
     positions: std::collections::HashMap<Entity, usize>,
     visible: Vec<(Entity, usize)>,
     dirty: bool,
@@ -410,9 +410,7 @@ impl Outline {
                 self.dirty |= self.collapsed.remove(&p.id);
             }
         }
-        if self.selected != Some(id) {
-            self.anchor = None;
-        }
+        self.anchor = Some(id);
         self.selected = Some(id);
         self.scroll = true;
     }
@@ -440,12 +438,17 @@ impl Outline {
         rayweft_view::hierarchy::Trees.get(w);
         let w: &World = w;
         let t = w.resource::<Forest>();
+        let trees = rayweft_view::hierarchy::Trees;
+        self.selected = trees.selected(w);
+        let filtering = trees.editing_filter(w);
         let filter = self
             .selected
             .and_then(|id| clip(w, id))
             .map(|c| c.filter.as_ref());
         if editor.is_none_or(|editor| editor.checked_count() == 0) {
             self.anchor = None;
+        } else if self.anchor.is_none() && !filtering {
+            self.anchor = self.selected;
         }
         let mut clicked = None;
         ui.horizontal_wrapped(|ui| {
@@ -489,7 +492,8 @@ impl Outline {
         });
         if let Some(editor) = editor {
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("勾选 {}", editor.checked_count()));
+                let kind = if filtering { "框候选" } else { "已选" };
+                ui.label(format!("{kind} {}", editor.checked_count()));
                 if ui
                     .add_enabled(editor.checked_count() > 0, egui::Button::new("清空勾选"))
                     .clicked()
@@ -499,22 +503,17 @@ impl Outline {
                 }
                 #[cfg(windows)]
                 {
-                    let marked = editor.checked_count() > 0;
-                    let selected = rayweft_view::hierarchy::Trees.selected(w).is_some();
-                    ui.add_enabled_ui(marked || selected, |ui| {
+                    let marked = editor.checked_count() > 1 || filtering;
+                    ui.add_enabled_ui(editor.checked_count() != 0, |ui| {
                         let label = if marked { "另存勾选…" } else { "另存选中…" };
-                        ui.menu_button(label, |ui| {
-                            for format in crate::asset_save::Format::MODELS {
-                                if ui.button(format.label()).clicked() {
-                                    self.save_selection = Some(format);
-                                    ui.close();
-                                }
-                            }
-                        }).response.on_hover_text("保存完整模型分支，保留世界位置，不带机位和裁剪框。勾选时只保存勾选，不额外加入主选。");
+                        // 与“保存模型”共用系统文件类型列表，避免先在树内再选一次格式。
+                        if ui.button(label).on_hover_text("保存所选模型分支，保留世界位置。在文件框中选择格式。").clicked() {
+                            self.save_selection = true;
+                        }
                     });
                 }
                 ui.weak("Ctrl 切换 · Shift 连选").on_hover_text(
-                    "勾选或按 Ctrl 点名称，不切换属性。Shift 从上个勾选行起追加当前列表中的区间。",
+                    "单击只选这一行。勾选或 Ctrl 切换，Shift 从上次点击行追加可见区间。编辑裁剪框时勾选为过滤候选。",
                 );
             });
         }
@@ -585,7 +584,7 @@ impl Outline {
                         let toggle = if let Some(editor) = editor {
                             let mut checked = editor.checked(id);
                             ui.checkbox(&mut checked, "")
-                                .on_hover_text(format!("勾选「{}」，保留当前属性和手柄", n.name))
+                                .on_hover_text(format!("切换「{}」的选择状态", n.name))
                                 .changed()
                         } else {
                             false
@@ -596,7 +595,7 @@ impl Outline {
                                 && editor.is_some()
                                 && (keys.command || keys.ctrl || keys.shift))
                         {
-                            self.marks = Some(self.mark_rows(i, keys.shift, filter.is_some()));
+                            self.marks = Some(self.mark_rows(i, keys.shift, filtering));
                         } else if response.clicked() {
                             clicked = Some(id);
                         }

@@ -85,7 +85,8 @@ fn selection_center_only_tracks_navigation_for_a_marked_camera() -> anyhow::Resu
     let id = Transforms.group(&mut w, None, "不随导航移动")?;
     let mut editor = Editor::default();
     editor.focus_entity(Transforms.transform_row(&w, id));
-    editor.marked.insert(id.to_bits().to_string());
+    rayweft_view::hierarchy::Trees.select(&mut w, id)?;
+    editor.sync_selection(&w);
     editor.set_center(Ok([0.; 3]), PivotMode::SelectionCenter);
     cam.pan(6., 0., 240.);
     assert!(Transforms.navigation(&mut w, cam)?);
@@ -96,6 +97,7 @@ fn selection_center_only_tracks_navigation_for_a_marked_camera() -> anyhow::Resu
         .into_iter()
         .find(|r| r.kind == "camera")
         .unwrap();
+    let camera_id = bevy_ecs::entity::Entity::try_from_bits(camera.entity.parse()?).unwrap();
     editor.focus_entity(Some(camera));
     let ctx = egui::Context::default();
     let mut draw = |events| {
@@ -124,8 +126,11 @@ fn selection_center_only_tracks_navigation_for_a_marked_camera() -> anyhow::Resu
     };
     let _ = draw(vec![egui::Event::PointerMoved(p), button(true)]);
     let _ = draw(vec![button(false)]);
+    let change = editor.mark_request.take().expect("面板没有提交选择操作");
+    assert!(matches!(change, Marks::Toggle(e) if e == camera_id));
+    editor.change_marks(&mut w, change)?;
     assert_eq!(editor.marked.len(), 2);
-    assert!(!editor.refresh_center(&Transforms, &w));
+    assert!(editor.refresh_center(&Transforms, &w));
     cam.pan(12., 0., 240.);
     assert!(Transforms.navigation(&mut w, cam)?);
     assert!(editor.refresh_center(&Transforms, &w));
@@ -414,9 +419,10 @@ fn clip_controls_render_and_freeze_multi_selection_on_submit() -> anyhow::Result
     let mut row = Transforms.transform_row(&w, clip_id).unwrap();
     assert_eq!(row.kind, "clip");
     let mut editor = Editor::default();
+    rayweft_view::hierarchy::Trees.select(&mut w, clip_id)?;
     editor.focus_entity(Some(row));
     assert!(editor.sync_modifiers(&Modifiers::default(), &w, Some(clip_id)));
-    editor.change_marks(&w, Marks::Toggle(left))?;
+    editor.change_marks(&mut w, Marks::Toggle(left))?;
     editor.prepare_targets(&rayweft_view::hierarchy::Trees, &mut w);
     let frame = frames();
     let shown = frame(&mut editor, vec![]);
@@ -456,7 +462,8 @@ fn clip_controls_render_and_freeze_multi_selection_on_submit() -> anyhow::Result
 
     // 提交时复制当前名单；提交前清空世界多选也不能改变已经排队的操作。
     click(&mut editor, "替换包含");
-    editor.marked.clear();
+    rayweft_view::hierarchy::Trees.mark(&mut w, Marks::Clear)?;
+    editor.sync_selection(&w);
     commit(&mut editor, &mut w)?;
     let selected = rayweft_view::transforms::clips::clip(&w, clip_id).unwrap();
     assert_eq!(selected.filter.include, Some([left].into()));
@@ -479,3 +486,34 @@ mod light_input;
 
 #[path = "transform_panel/scrub.rs"]
 mod scrub;
+
+#[test]
+fn plain_reselect_replaces_drag_targets_and_switches_world() -> anyhow::Result<()> {
+    use bevy_ecs::world::World;
+    use rayweft_view::{hierarchy::Trees, transforms::Transforms};
+    let mut w = World::new();
+    let mut next = World::new();
+    let mut e = Editor::default();
+    let a = Transforms.group(&mut w, None, "甲")?;
+    let b = Transforms.group(&mut w, None, "乙")?;
+    Trees.select(&mut w, a)?;
+    e.change_marks(&mut w, Marks::Toggle(b))?;
+    assert!(e.begin_drag("free".into(), [0.; 3]));
+    assert!(e.change_marks(&mut w, Marks::Clear).is_err());
+    assert!(matches!(e.pending.take(), Some(Action::StartDrag(ids, ..)) if ids.len() == 2));
+    Trees.select(&mut w, a)?;
+    e.sync_selection(&w);
+    assert!(e.begin_drag("free".into(), [0.; 3]));
+    assert!(
+        matches!(e.pending.take(), Some(Action::StartDrag(ids, ..)) if ids == [a.to_bits().to_string()])
+    );
+    let other = Transforms.group(&mut next, None, "新世界")?;
+    assert_eq!(other, a);
+    Trees.select(&mut next, other)?;
+    e.sync_selection(&next);
+    assert_eq!(e.row.as_ref().unwrap().name.as_deref(), Some("新世界"));
+    assert_eq!(e.checked_count(), 1);
+    e.change_marks(&mut next, Marks::Clear)?;
+    assert!(!e.begin_drag("free".into(), [0.; 3]));
+    Ok(())
+}

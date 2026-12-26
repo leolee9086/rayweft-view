@@ -20,8 +20,7 @@ pub(crate) struct Input {
 
 pub(crate) enum Request {
     File {
-        label: &'static str,
-        extension: &'static str,
+        types: Vec<(&'static str, &'static str)>,
         name: String,
     },
     Batch {
@@ -33,15 +32,15 @@ pub(crate) enum Request {
 impl Request {
     pub fn file(label: &'static str, extension: &'static str, name: impl Into<String>) -> Self {
         Self::File {
-            label,
-            extension,
+            types: vec![(label, extension)],
             name: name.into(),
         }
     }
 
-    fn paths(&self, mut choice: PathBuf) -> Result<Vec<PathBuf>> {
+    fn paths(&self, mut choice: PathBuf, index: usize) -> Result<Vec<PathBuf>> {
         match self {
-            Self::File { extension, .. } => {
+            Self::File { types, .. } => {
+                let &(_, extension) = types.get(index).context("保存格式序号无效")?;
                 if choice.extension().is_none() {
                     ensure!(choice.set_extension(extension), "缺少文件名");
                 }
@@ -67,6 +66,9 @@ enum Recovery {
 
 trait Picker {
     fn pick(&mut self) -> Result<Option<PathBuf>>;
+    fn type_index(&mut self) -> Result<usize> {
+        Ok(0)
+    }
     fn confirm(&mut self, files: &[&Path]) -> Result<Decision>;
     fn unavailable(&mut self, error: &anyhow::Error) -> Result<Recovery>;
 }
@@ -82,7 +84,12 @@ fn choose(request: &Request, picker: &mut impl Picker, live: &dyn Fn() -> bool) 
             break;
         }
         // 只允许重新选择目的地。系统选择或确认框本身失败时，把真实错误传回面板。
-        let paths = request.paths(path)?;
+        // 重新选择时重新读取最终格式。先确定真实路径，再做同名检查和授权。
+        let index = match request {
+            Request::File { types, .. } if types.len() > 1 => picker.type_index()?,
+            _ => 0,
+        };
+        let paths = request.paths(path, index)?;
         let candidates = match Candidates::inspect_while(paths, live) {
             Ok(Some(batch)) => batch,
             Ok(None) => break,

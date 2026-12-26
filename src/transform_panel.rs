@@ -83,7 +83,10 @@ pub struct Editor {
     pub deferred_cancel: bool,
     drag: Option<scrub::Scrub>,
     last_offset: Option<[f32; 3]>,
+    // 普通编辑器只从 ECS 投影成员；绑定窗口则持有打开时的快照。
     marked: Marked,
+    selection_stamp: Option<(bevy_ecs::world::WorldId, u64, u64)>,
+    pub(crate) mark_request: Option<Marks>,
     marks_revision: u64,
     pin_request: Option<pinned::Source>,
     shift: [f32; 3],
@@ -131,7 +134,7 @@ impl Editor {
     // 框属性里的多选通常是待包含或排除的家具。只有把框本身也加入多选，
     // 才把通用手柄交给整个选集，不能让移动裁剪面误搬走家具。
     fn targets_group(&self) -> bool {
-        !self.marked.is_empty()
+        self.marked.len() > 1
             && self
                 .row
                 .as_ref()
@@ -343,33 +346,21 @@ impl Editor {
         if self.grabbing() || self.drag.is_some() {
             ui.disable();
         }
-        let old_len = self.marked.len();
+
         let mut follow = self.pivot_mode == PivotMode::SelectionCenter;
         let mut take_center = false;
         ui.horizontal_wrapped(|ui| {
             if let Some(row) = &self.row {
                 let marked = self.marked.contains(&row.entity);
-                if !fixed_group && ui.selectable_label(marked, "加入 / 移出当前项").clicked()
+                if !fixed_group
+                    && ui.selectable_label(marked, "加入 / 移出当前项").clicked()
+                    && let Some(id) = row
+                        .entity
+                        .parse()
+                        .ok()
+                        .and_then(bevy_ecs::entity::Entity::try_from_bits)
                 {
-                    if marked {
-                        self.marked.remove(&row.entity);
-                    } else {
-                        self.marked.insert(row.entity.clone());
-                        if self.marked.len() == 1 {
-                            self.pivot = row.world_position;
-                        }
-                    }
-                    if row.kind == "camera" {
-                        self.marked_camera = if marked {
-                            None
-                        } else {
-                            row.entity
-                                .parse()
-                                .ok()
-                                .and_then(bevy_ecs::entity::Entity::try_from_bits)
-                                .map(|id| (id, row.world_position))
-                        };
-                    }
+                    self.mark_request = Some(Marks::Toggle(id));
                 }
                 if ui.button("以当前项为枢轴").clicked() {
                     self.pivot = row.world_position;
@@ -389,7 +380,7 @@ impl Editor {
                 take_center = true;
             }
             if !fixed_group && ui.button("清空选择").clicked() {
-                self.marked.clear();
+                self.mark_request = Some(Marks::Clear);
             }
         });
         let toggle = ui
@@ -398,13 +389,10 @@ impl Editor {
                 egui::Checkbox::new(&mut follow, "跟随选集中心"),
             )
             .on_hover_text("增减选项、松开手柄或撤销后自动居中。拖动期间始终使用按下时的中心。");
-        let changed = old_len != self.marked.len();
-        if changed {
-            self.marks_changed();
-        }
+
         if self.marked.is_empty() {
             self.fix_pivot();
-        } else if take_center || (follow && (changed || toggle.changed())) {
+        } else if take_center || (follow && toggle.changed()) {
             let mode = if follow {
                 PivotMode::SelectionCenter
             } else {
@@ -630,8 +618,8 @@ impl Editor {
                 });
             });
         self.poll_scrub(&ctx);
-        let selection_changed =
-            previous_selection != (self.marked.len(), self.pivot, self.pivot_mode);
+        let selection_changed = self.mark_request.is_some()
+            || previous_selection != (self.marked.len(), self.pivot, self.pivot_mode);
         if selection_changed {
             self.gizmo.invalidate_frame();
             ctx.request_repaint();

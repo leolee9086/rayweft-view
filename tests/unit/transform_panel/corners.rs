@@ -219,7 +219,7 @@ fn model_corner_preview_opposite_history_and_selection_identity() -> Result<()> 
     }
 
     // 包含一对父子和另一块平板。即使启用了跟随中心，对角仍固定，子节点只缩放一次。
-    e.change_marks(&w, Marks::Extend(vec![parent, id, flat]))?;
+    e.change_marks(&mut w, Marks::Extend(vec![parent, id, flat]))?;
     e.pivot_mode = PivotMode::SelectionCenter;
     paint(&mut e, &mut w, 3);
     let fixed = knob(&e, [-1; 3]).anchor;
@@ -255,7 +255,7 @@ fn model_corner_preview_opposite_history_and_selection_identity() -> Result<()> 
     preview(&mut e, &mut w, &service, Some(false))?;
     assert!(w.get::<Node>(id).unwrap().global.abs_diff_eq(start, 1e-5));
     assert_eq!(e.pivot_mode, PivotMode::SelectionCenter);
-    e.change_marks(&w, Marks::Clear)?;
+    e.change_marks(&mut w, Marks::Clear)?;
     Trees.select(&mut w, flat)?;
     e.focus_entity(Transforms.transform_row(&w, flat));
     paint(&mut e, &mut w, 4);

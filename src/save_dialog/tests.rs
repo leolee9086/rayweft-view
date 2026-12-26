@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Default)]
 struct Script {
+    indices: VecDeque<usize>,
     paths: VecDeque<PathBuf>,
     answers: VecDeque<Decision>,
     seen: Vec<Vec<PathBuf>>,
@@ -18,6 +19,9 @@ struct Script {
 }
 
 impl Picker for Script {
+    fn type_index(&mut self) -> Result<usize> {
+        self.indices.pop_front().context("多余的格式选择")
+    }
     fn pick(&mut self) -> Result<Option<PathBuf>> {
         Ok(self.paths.pop_front())
     }
@@ -74,7 +78,7 @@ fn batch_lists_only_conflicts_and_cannot_overwrite_late_arrivals() -> Result<()>
         settings: Settings::default(),
         count: 3,
     };
-    let paths = request.paths(dir.path().into())?;
+    let paths = request.paths(dir.path().into(), 0)?;
     for index in [0, 2] {
         fs::write(&paths[index], b"old")?;
     }
@@ -388,8 +392,8 @@ fn unavailable_batch_can_cancel_or_reselect_without_carrying_over_approval() -> 
         settings: Settings::default(),
         count: 3,
     };
-    let paths = request.paths(first.path().into())?;
-    let next = request.paths(second.path().into())?;
+    let paths = request.paths(first.path().into(), 0)?;
+    let next = request.paths(second.path().into(), 0)?;
     // 第一张可以替换，第三张被锁住：必须整批重选，不能先确认第一张。
     for path in [&paths[0], &paths[2], &next[1]] {
         fs::write(path, b"old")?;
@@ -486,5 +490,59 @@ async fn unavailable_reselection_keeps_frozen_section_until_real_receipt()
     assert_eq!(fs::read(&path)?, b"original");
     files.drain().await;
     handle.dispose().await?;
+    Ok(())
+}
+
+#[test]
+fn model_save_defaults_to_source_and_rechecks_the_chosen_type() -> Result<()> {
+    use crate::asset_save::Format;
+    for (source, ext) in [
+        ("灯.第一版.UsDz", "usdz"),
+        ("灯.第一版.usda", "usda"),
+        ("灯.第一版.USD", "usd"),
+        ("灯.第一版.usdc", "usdc"),
+        ("灯.第一版.glb", "usdc"),
+    ] {
+        for suffix in ["导出", "选区"] {
+            let request = Format::model_request(Path::new(source), suffix);
+            let Request::File { types, name } = &request else {
+                panic!()
+            };
+            assert_eq!(types[0].1, ext);
+            assert_eq!(*name, format!("灯.第一版-{suffix}.{ext}"));
+            assert_eq!(types.len(), 4);
+            for (index, &(_, selected)) in types.iter().enumerate() {
+                let chosen = PathBuf::from("交付").with_extension(selected);
+                assert_eq!(request.paths("交付".into(), index)?, [chosen]);
+            }
+            assert!(request.paths("不要改写.mtlx".into(), 0).is_err());
+            assert!(request.paths("未知".into(), 4).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_model_type_prompts_only_for_the_final_destination() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().join("保留同名");
+    let original = base.with_extension("usdz");
+    let other = base.with_extension("usda");
+    fs::write(&original, b"keep bundle")?;
+    fs::write(&other, b"keep text")?;
+    let request = crate::asset_save::Format::model_request(&original, "导出");
+    let Request::File { types, .. } = &request else {
+        panic!()
+    };
+    let mut picker = Script {
+        paths: [base.clone(), base].into(),
+        answers: [Decision::Reselect, Decision::Cancel].into(),
+        indices: [0, types.iter().position(|t| t.1 == "usda").unwrap()].into(),
+        ..Default::default()
+    };
+    assert!(choose(&request, &mut picker, &|| true)?.is_none());
+    assert_eq!(picker.seen, [vec![original.clone()], vec![other.clone()]]);
+    assert_eq!(fs::read(original)?, b"keep bundle");
+    assert_eq!(fs::read(other)?, b"keep text");
     Ok(())
 }

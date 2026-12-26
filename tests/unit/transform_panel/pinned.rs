@@ -70,8 +70,9 @@ fn pinned_clip_ignores_later_selection_and_follows_document_history() -> anyhow:
             Ok(())
         })?;
     let mut main = Editor::default();
+    Trees.select(&mut w, a)?;
     main.focus_entity(Transforms.transform_row(&w, a));
-    main.change_marks(&w, Marks::Toggle(b))?;
+    main.change_marks(&mut w, Marks::Toggle(b))?;
     let mut pin = open(&mut main, &mut w, "打开绑定副本")?;
     let mut other = open(&mut main, &mut w, "打开绑定副本")?;
     let modifiers = Modifiers::default();
@@ -115,11 +116,12 @@ fn pinned_group_only_loses_deleted_members_and_never_edits_an_outsider() -> anyh
     let b = Transforms.group(&mut w, None, "二")?;
     let c = Transforms.group(&mut w, None, "外")?;
     let mut main = Editor::default();
+    Trees.select(&mut w, a)?;
     main.focus_entity(Transforms.transform_row(&w, a));
-    main.change_marks(&w, Marks::Extend(vec![a, b]))?;
+    main.change_marks(&mut w, Marks::Extend(vec![a, b]))?;
     let mut pin = open(&mut main, &mut w, "绑定勾选的 2 项")?;
-    main.change_marks(&w, Marks::Clear)?;
-    main.change_marks(&w, Marks::Toggle(c))?;
+    main.change_marks(&mut w, Marks::Clear)?;
+    main.change_marks(&mut w, Marks::Toggle(c))?;
     main.focus_entity(None);
     edit(&mut pin, &mut w, &main, "应用世界增量");
     let Some(Action::World(handles, _, _)) = pin.editor.pending.take() else {

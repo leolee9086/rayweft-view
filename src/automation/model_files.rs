@@ -2,12 +2,6 @@ use super::*;
 use crate::input::{CTRL, Gesture, SHIFT};
 pub(crate) const PIN: Scope = Scope::region("placement.pin", "模型放置点");
 pub(crate) const PROMPT: Scope = Scope::region("open.dialog", "打开模型对话框");
-impl App {
-    pub(crate) fn save_model_dialog(&mut self) -> Result<()> {
-        let id = self.active.as_ref().context("等待模型")?.id;
-        self.material_command(id, Edit::SaveModel)
-    }
-}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

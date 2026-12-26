@@ -41,6 +41,27 @@ impl Format {
         }
     }
 
+    /// 只有能实际写回的后缀才能作为默认项。其它导入格式仍另存为 USDC。
+    /// 列表、默认扩展名与文件名来自相同的首选项，不继承上一次选择。
+    pub(crate) fn model_request(source: &Path, suffix: &str) -> Request {
+        let mut formats = Self::MODELS;
+        if let Some(ext) = source.extension()
+            && let Some(index) = formats
+                .iter()
+                .position(|f| ext.eq_ignore_ascii_case(f.extension()))
+        {
+            formats[..=index].rotate_right(1);
+        }
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        Request::File {
+            types: formats
+                .into_iter()
+                .map(|f| (f.label(), f.extension()))
+                .collect(),
+            name: format!("{stem}-{suffix}.{}", formats[0].extension()),
+        }
+    }
+
     fn request(self, source: &Path, suffix: &str) -> Request {
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         let ext = self.extension();
@@ -50,7 +71,7 @@ impl Format {
 
 impl App {
     /// 冻结当前选区；对话框打开期间的改选不会改变导出对象。
-    pub(super) fn queue_selection_save(&mut self, format: Format) -> Result<()> {
+    pub(super) fn queue_selection_save(&mut self) -> Result<()> {
         let output = self.reserve_output()?;
         let model = self.active.as_mut().context("等待文档")?;
         let panel = self
@@ -60,12 +81,16 @@ impl App {
             .context("等待实体树")?;
         let roots = panel.transform.export_roots(&model._document.world)?;
         let export = model._document.export_selection(&roots)?;
-        let request = format.request(&model.path, "选区");
+        let request = Format::model_request(&model.path, "选区");
         self.choose_asset(output, request, export, true)
     }
 
+    /// 工具栏与快捷键未指定格式；材质菜单中明确写着 USDC 的命令仍是 USDC。
+    pub(crate) fn save_model_dialog(&mut self) -> Result<()> {
+        self.save_document(None, None)
+    }
+
     pub(super) fn save_asset(&mut self, cmd: MaterialEdit) -> Result<()> {
-        let output = self.reserve_output()?;
         let (format, only) = match cmd {
             MaterialEdit::SaveModel => (Format::Usdc, None),
             MaterialEdit::ExportText => (Format::Usda, None),
@@ -73,10 +98,18 @@ impl App {
             MaterialEdit::SaveMaterial(i) => (Format::Material, Some(i)),
             _ => anyhow::bail!("未知保存命令"),
         };
+        self.save_document(Some(format), only)
+    }
+
+    fn save_document(&mut self, format: Option<Format>, only: Option<usize>) -> Result<()> {
+        let output = self.reserve_output()?;
         let suffix = only.map_or_else(|| "导出".to_owned(), |i| format!("材质{}", i + 1));
         let model = self.active.as_mut().context("等待文档")?;
         let window = &self.view.as_ref().context("等待视口")?.window;
-        let request = format.request(&model.path, &suffix);
+        let request = match format {
+            Some(format) => format.request(&model.path, &suffix),
+            None => Format::model_request(&model.path, &suffix),
+        };
         let export = model.export_snapshot(only, window)?;
         self.choose_asset(output, request, export, false)
     }

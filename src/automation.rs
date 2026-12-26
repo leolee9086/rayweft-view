@@ -16,7 +16,6 @@ use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, FiberHandle, Plugin, PreparedPlugin};
 use cordis_commands::{CommandPlugin, Commands, Output, Source};
 pub(crate) use modifiers::stop as stop_animation;
-use rayweft_material_api::Edit;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;

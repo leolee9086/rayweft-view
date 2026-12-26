@@ -124,7 +124,7 @@ impl Panels {
         );
         assert!(clicked.is_none(), "勾选不能切走主选");
         if let Some(change) = self.tree.marks.take() {
-            self.editor.change_marks(&self.world, change).unwrap();
+            self.editor.change_marks(&mut self.world, change).unwrap();
             self.sync();
         }
         assert_eq!(Trees.selected(&self.world), Some(self.current));
@@ -344,7 +344,11 @@ fn incremental_lists_and_group_membership_are_independent() -> anyhow::Result<()
     p.editor.forget(a);
     assert_eq!(p.editor.checked_count(), 0);
     p.editor.deferred_cancel = true;
-    assert!(p.editor.change_marks(&p.world, Marks::Toggle(b)).is_err());
+    assert!(
+        p.editor
+            .change_marks(&mut p.world, Marks::Toggle(b))
+            .is_err()
+    );
     assert!(!p.editor.checked(b));
     Ok(())
 }

@@ -114,6 +114,7 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     });
     let mut e = Editor::default();
     e.focus_entity(Transforms.transform_row(&w, a));
+    let world = std::cell::RefCell::new(w);
     e.set_handles(Arc::from([
         HandleSpec::new("free", Handle::Center, [255; 3], 8.),
         HandleSpec::new("rotate_z", Handle::Ring(Vec3::Z.into()), [255; 3], 92.),
@@ -144,10 +145,15 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
                 redraw |= e.show(ui, |marked| {
                     reads.set(reads.get() + 1);
                     anyhow::ensure!(!fail.get(), "等待场景就绪");
-                    Transforms.selection_center_handles(&w, marked)
+                    Transforms.selection_center_handles(&world.borrow(), marked)
                 });
             },
         );
+        // 与属性宿主一样，在绘制结束时提交给文档，不能让按钮留下私有选择。
+        if let Some(request) = e.mark_request.take() {
+            e.change_marks(&mut world.borrow_mut(), request).unwrap();
+            e.refresh_center(&Transforms, &world.borrow());
+        }
         (out, redraw)
     };
     let button = |pos, pressed| Event::PointerButton {
@@ -165,7 +171,7 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     click(&mut e, "世界多选 · 0 项");
     draw(&mut e, vec![]);
     assert!(click(&mut e, "加入 / 移出当前项"));
-    e.focus_entity(Transforms.transform_row(&w, b));
+    e.focus_entity(Transforms.transform_row(&world.borrow(), b));
     // 数量变化不应把刚展开的控件折叠，也不能自动覆盖上次指定的枢轴。
     assert!(click(&mut e, "加入 / 移出当前项"));
     assert_eq!(e.pivot, [-1., 0., 0.]);
@@ -216,11 +222,17 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     assert_eq!(reads.get(), 3);
     assert!(!draw(&mut e, vec![]).1);
     assert_eq!(reads.get(), 3);
+    // 主项移出后，仍被勾选的 B 成为当前项；通过树重新加入 A。
     assert!(click(&mut e, "加入 / 移出当前项"));
-    assert_eq!(e.pivot, [-1., 0., 0.]);
-    assert!(click(&mut e, "加入 / 移出当前项"));
+    assert!(e.showing_entity(Some(b)));
+    assert_eq!(e.pivot, [1., 0., 0.]);
+    e.change_marks(
+        &mut world.borrow_mut(),
+        rayweft_view::hierarchy::Marks::Toggle(a),
+    )?;
+    assert!(e.refresh_center(&Transforms, &world.borrow()));
     assert_eq!(e.pivot, [0.; 3]);
-    assert_eq!(reads.get(), 5);
+    assert_eq!(reads.get(), 3);
     assert!(click(&mut e, "应用世界增量"));
     assert!(
         matches!(e.pending.take(), Some(Action::World(_, edit, super::super::PivotMode::SelectionCenter))
@@ -242,16 +254,24 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     e.abort_input();
     assert!(click(&mut e, "跟随选集中心"));
     assert_eq!(e.pivot, [0.; 3]);
-    assert_eq!(reads.get(), 5);
+    assert_eq!(reads.get(), 3);
     assert!(click(&mut e, "跟随选集中心"));
-    e.forget(a);
-    assert!(e.refresh_center(&Transforms, &w));
+    e.change_marks(
+        &mut world.borrow_mut(),
+        rayweft_view::hierarchy::Marks::Toggle(a),
+    )?;
+    assert!(e.refresh_center(&Transforms, &world.borrow()));
     assert_eq!(e.pivot, [1., 0., 0.]);
     paint(&mut e);
     assert_eq!(e.gizmo.frame.unwrap().origin, Vec3::X);
-    assert!(!e.refresh_center(&Transforms, &w));
+    assert!(!e.refresh_center(&Transforms, &world.borrow()));
     assert!(click(&mut e, "清空选择"));
-    assert_eq!(e.world_pivot(e.row.as_ref().unwrap()), [1., 0., 0.]);
+    assert!(e.row.is_none() && e.marked.is_empty());
+    assert!(
+        rayweft_view::hierarchy::Trees
+            .selected(&world.borrow())
+            .is_none()
+    );
     Ok(())
 }
 

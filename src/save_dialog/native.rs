@@ -94,15 +94,29 @@ impl Native {
             let mut flags =
                 dialog.GetOptions()? | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
             match request {
-                Request::File {
-                    label,
-                    extension,
-                    name,
-                } => {
+                Request::File { types, name } => {
                     flags =
                         (flags & !FOS_OVERWRITEPROMPT) | FOS_NOTESTFILECREATE | FOS_STRICTFILETYPES;
-                    filter(&dialog, label, &[extension])?;
-                    dialog.SetDefaultExtension(&HSTRING::from(*extension))?;
+                    let Some(&(_, extension)) = types.first() else {
+                        anyhow::bail!("未指定保存格式");
+                    };
+                    // COM 顺序从 1 开始。显式指定首项，不能沿用上一次模型的筛选器。
+                    let names: Vec<_> = types
+                        .iter()
+                        .map(|&(label, ext)| {
+                            (HSTRING::from(label), HSTRING::from(format!("*.{ext}")))
+                        })
+                        .collect();
+                    let filters: Vec<_> = names
+                        .iter()
+                        .map(|(label, spec)| COMDLG_FILTERSPEC {
+                            pszName: PCWSTR(label.as_ptr()),
+                            pszSpec: PCWSTR(spec.as_ptr()),
+                        })
+                        .collect();
+                    dialog.SetFileTypes(&filters)?;
+                    dialog.SetFileTypeIndex(1)?;
+                    dialog.SetDefaultExtension(&HSTRING::from(extension))?;
                     dialog.SetFileName(&HSTRING::from(name.as_str()))?;
                 }
                 Request::Batch { .. } => {
@@ -117,6 +131,13 @@ impl Native {
 }
 
 impl Picker for Native {
+    fn type_index(&mut self) -> Result<usize> {
+        let index = unsafe { self.0.GetFileTypeIndex()? };
+        Ok(index
+            .checked_sub(1)
+            .ok_or_else(|| anyhow::anyhow!("未选择保存格式"))? as usize)
+    }
+
     fn pick(&mut self) -> Result<Option<PathBuf>> {
         // 仅把系统明确的取消映射为空；初始化、显示和提取路径的失败均向面板返回。
         unsafe {

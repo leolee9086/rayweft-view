@@ -71,14 +71,16 @@ fn text_center(frame: &egui::FullOutput, expected: &str) -> Pos2 {
     frame
         .shapes
         .iter()
-        .find_map(|shape| find(&shape.shape, expected).filter(|p| shape.clip_rect.contains(*p)))
+        // 改名框在列表上方，也会绘制当前实体名。目标是下面的可见行，
+        // 不能在 Ctrl 移出主项时把键鼠事件送进文本框。
+        .filter_map(|shape| find(&shape.shape, expected).filter(|p| shape.clip_rect.contains(*p)))
+        .max_by(|a, b| a.y.total_cmp(&b.y))
         .unwrap_or_else(|| panic!("未找到按钮：{expected}"))
 }
 
 #[cfg(windows)]
 #[test]
-fn selection_save_uses_marks_then_primary_never_whole_scene() -> anyhow::Result<()> {
-    use crate::asset_save::Format;
+fn selection_save_follows_members_and_never_falls_back_to_whole_scene() -> anyhow::Result<()> {
     use egui::{Event, PointerButton};
     use rayweft_view::transforms::Transforms;
     let mut w = World::new();
@@ -87,17 +89,22 @@ fn selection_save_uses_marks_then_primary_never_whole_scene() -> anyhow::Result<
     let mut editor = Editor::default();
     assert!(editor.export_roots(&w).is_err());
     Trees.select(&mut w, current)?;
+    editor.sync_selection(&w);
     assert_eq!(editor.export_roots(&w)?, [current]);
-    for (i, format) in Format::MODELS.into_iter().enumerate() {
+    for i in 0..2 {
         if i == 1 {
-            editor.change_marks(&w, Marks::Toggle(marked))?;
+            editor.change_marks(&mut w, Marks::Toggle(marked))?;
         }
         let label = if i == 0 {
             "另存选中…"
         } else {
             "另存勾选…"
         };
-        let expected = if i == 0 { current } else { marked };
+        let expected = if i == 0 {
+            vec![current]
+        } else {
+            vec![current, marked]
+        };
         let mut outline = Outline {
             selected: Some(current),
             ..Default::default()
@@ -118,10 +125,10 @@ fn selection_save_uses_marks_then_primary_never_whole_scene() -> anyhow::Result<
                 },
             )
         };
-        for target in [label, format.label()] {
+        {
             let _ = draw(vec![]);
             let frame = draw(vec![]);
-            let pos = text_center(&frame, target);
+            let pos = text_center(&frame, label);
             for pressed in [true, false] {
                 let _ = draw(vec![
                     Event::PointerMoved(pos),
@@ -134,14 +141,18 @@ fn selection_save_uses_marks_then_primary_never_whole_scene() -> anyhow::Result<
                 ]);
             }
         }
-        assert_eq!(outline.save_selection, Some(format));
-        assert_eq!(editor.export_roots(&w)?, [expected]);
+        assert!(outline.save_selection);
+        assert_eq!(
+            editor.export_roots(&w)?.into_iter().collect::<HashSet<_>>(),
+            expected.into_iter().collect()
+        );
         assert_eq!(Trees.selected(&w), Some(current));
     }
     Transforms.delete_branch(&mut w, marked, |_, _| Ok(()))?;
-    assert!(editor.export_roots(&w).is_err());
-    editor.change_marks(&w, Marks::Clear)?;
     assert_eq!(editor.export_roots(&w)?, [current]);
+    editor.change_marks(&mut w, Marks::Clear)?;
+    assert_eq!(Trees.selected(&w), None);
+    assert!(editor.export_roots(&w).is_err());
     Ok(())
 }
 
@@ -196,7 +207,7 @@ fn toolbar_creates_a_fitted_clip_operation() -> anyhow::Result<()> {
             active = w
                 .spawn((node, w.get::<Geometry>(mesh).unwrap().clone()))
                 .id();
-            editor.change_marks(&w, Marks::Toggle(mesh))?;
+            editor.change_marks(&mut w, Marks::Toggle(mesh))?;
         }
         let mut outline = Outline {
             selected: Some(active),
@@ -325,4 +336,101 @@ fn large_selection() {
     assert!(o.dirty);
     o.rebuild(t);
     assert!(o.positions.contains_key(&ids[99999]));
+}
+
+#[cfg(windows)]
+#[test]
+fn single_click_replaces_the_previous_export_and_drag_set() -> anyhow::Result<()> {
+    use rayweft_view::transforms::Transforms;
+    let mut w = World::new();
+    let a = Transforms.group(&mut w, None, "台灯")?;
+    let b = Transforms.group(&mut w, None, "柜子")?;
+    let c = Transforms.group(&mut w, None, "椅子")?;
+    let mut editor = Editor::default();
+    Trees.select(&mut w, a)?;
+    editor.focus_entity(Transforms.transform_row(&w, a));
+    editor.change_marks(&mut w, Marks::Extend(vec![a, b]))?;
+    Trees.select(&mut w, c)?;
+    editor.focus_entity(Transforms.transform_row(&w, c));
+    editor.prepare_targets(&Trees, &mut w);
+    assert!(editor.showing_entity(Some(c)));
+    assert_eq!(editor.export_roots(&w)?, [c]);
+    assert_eq!(
+        editor.outline_roots(Trees.selected(&w)).collect::<Vec<_>>(),
+        [c]
+    );
+    Ok(())
+}
+
+#[test]
+fn tree_click_shift_ctrl_and_plain_reselect_share_one_set() -> anyhow::Result<()> {
+    use egui::{Event, Modifiers as Keys, PointerButton};
+    use rayweft_view::transforms::Transforms;
+    let mut w = World::new();
+    let a = Transforms.group(&mut w, None, "甲柜")?;
+    let b = Transforms.group(&mut w, None, "乙桌")?;
+    let c = Transforms.group(&mut w, None, "丙椅")?;
+    let mut editor = Editor::default();
+    let mut outline = Outline::default();
+    outline.invalidate();
+    let ctx = egui::Context::default();
+    let mut click = |label: &str, keys: Keys| -> anyhow::Result<HashSet<Entity>> {
+        let mut hit = None;
+        let mut draw = |events: Vec<Event>| {
+            crate::ui_frame::run(
+                &ctx,
+                egui::RawInput {
+                    events: std::iter::once(Event::ModifiersChanged(keys))
+                        .chain(events)
+                        .collect(),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(460., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    hit = outline.show(ui, &mut w, None, Some(&editor));
+                },
+            )
+        };
+        let _ = draw(vec![]);
+        let pos = text_center(&draw(vec![]), label);
+        for pressed in [true, false] {
+            let _ = draw(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: keys,
+                },
+            ]);
+        }
+        if let Some(id) = hit {
+            Trees.select(&mut w, id)?;
+            outline.reveal(Trees.get(&mut w), id);
+            editor.focus_entity(Transforms.transform_row(&w, id));
+            editor.sync_selection(&w);
+        } else {
+            let change = outline
+                .marks
+                .take()
+                .unwrap_or_else(|| panic!("行点击没有产生事件：{label} {keys:?} {pos:?}"));
+            editor.change_marks(&mut w, change)?;
+        }
+        let primary = Trees.selected(&w);
+        assert!(editor.showing_entity(primary));
+        let members = Trees.members(&w).collect::<HashSet<_>>();
+        assert_eq!(members, editor.outline_roots(primary).collect());
+        assert_eq!(members.len(), editor.checked_count());
+        Ok(members)
+    };
+    assert_eq!(click("甲柜", Keys::NONE)?, [a].into());
+    assert_eq!(click("丙椅", Keys::SHIFT)?, [a, b, c].into());
+    assert_eq!(click("甲柜", Keys::CTRL)?, [b, c].into());
+    assert_eq!(click("乙桌", Keys::NONE)?, [b].into());
+    assert_eq!(click("丙椅", Keys::CTRL)?, [b, c].into());
+    assert_eq!(click("清空勾选", Keys::NONE)?, HashSet::new());
+    Ok(())
 }

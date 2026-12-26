@@ -192,13 +192,14 @@ fn specs() -> Vec<Spec> {
                         .model
                         .show(ui, w, camera, panel.as_deref().map(|p| &p.transform));
                 #[cfg(windows)]
-                if a.outliner.model.save_selection.is_some() {
+                if a.outliner.model.save_selection {
                     return;
                 }
                 let status = if let Some(marks) = a.outliner.model.marks.take() {
                     let Some(p) = panel else { return };
                     let status = p.transform.change_marks(w, marks);
                     if status.is_ok() {
+                        a.outliner.model.selected = a.trees.selected(w);
                         p.transform.prepare_targets(&a.trees, w);
                         a.windows.refresh("properties");
                     }
@@ -269,7 +270,7 @@ fn specs() -> Vec<Spec> {
                         p.transform
                             .prepare_targets(&a.trees, &mut m._document.world);
                     }
-                    let before = p.transform.checked_count();
+
                     let repaint = p.transform.show(ui, |marked| {
                         ensure!(!a.loading, "等待场景就绪");
                         let model = a.active.as_ref().context("等待文档")?;
@@ -277,15 +278,23 @@ fn specs() -> Vec<Spec> {
                             .selection_center_handles(&model._document.world, marked)
                     });
                     if let Some(model) = &mut a.active {
-                        match p.transform.take_pin(&mut model._document.world) {
+                        let world = &mut model._document.world;
+                        if let Some(change) = p.transform.mark_request.take() {
+                            match p.transform.change_marks(world, change) {
+                                Ok(()) => {
+                                    a.outliner.model.selected = a.trees.selected(world);
+                                    a.windows.refresh("tree");
+                                }
+                                Err(e) => p.transform.error = Some(e.to_string()),
+                            }
+                        }
+                        match p.transform.take_pin(world) {
                             Ok(Some(pin)) => a.windows.copies.pending = Some(pin),
                             Ok(None) => {}
                             Err(e) => p.transform.error = Some(e.to_string()),
                         }
                     }
-                    if before != p.transform.checked_count() {
-                        a.windows.refresh("tree");
-                    }
+
                     if repaint {
                         v.window.request_redraw();
                     }
@@ -601,8 +610,8 @@ impl App {
         if matches!(result, Ok(true)) {
             match key {
                 "tree" => {
-                    if let Some(format) = self.outliner.model.save_selection.take()
-                        && let Err(e) = self.queue_selection_save(format)
+                    if std::mem::take(&mut self.outliner.model.save_selection)
+                        && let Err(e) = self.queue_selection_save()
                     {
                         self.asset_receipt(true, Err(e));
                     }

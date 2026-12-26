@@ -180,6 +180,7 @@ impl App {
                     o.model.selected = None;
                 }
                 if let Some(p) = &mut v.panel {
+                    p.transform.sync_selection(w);
                     p.transform.refresh = p.transform.open;
                 }
             }
@@ -192,6 +193,9 @@ impl App {
         };
         let w = &mut m._document.world;
         anyhow::ensure!(!w.contains_resource::<gizmos::Gesture>(), "请先结束拖动");
+        if let Some(p) = &v.panel {
+            p.transform.ensure_selectable(w)?;
+        }
         self.trees.select(w, id)?;
         let tree = self.trees.get(w);
         let o = &mut self.outliner;
@@ -205,6 +209,7 @@ impl App {
         let editable = row.is_some();
         if let Some(p) = &mut v.panel {
             p.transform.focus_entity(row);
+            p.transform.sync_selection(w);
             self.windows.refresh("properties");
             v.window.request_redraw();
         }
@@ -296,7 +301,7 @@ impl App {
         // 旧任务可以写完自己的快照，但不能锁住新文档的控件。
         #[cfg(windows)]
         {
-            self.outliner.model.save_selection = None;
+            self.outliner.model.save_selection = false;
             self.outliner.model.save_status = Default::default();
         }
         if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {

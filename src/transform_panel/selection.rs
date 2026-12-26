@@ -1,4 +1,4 @@
-//! 两个面板共用一份勾选。更改勾选不改文档主选，也不进入变换历史。
+//! 面板只保留文档选集的显示投影。固定副本另有冻结成员，不跟随主选。
 use super::Editor;
 use bevy_ecs::{entity::Entity, world::World};
 use rayweft_view::{
@@ -8,11 +8,7 @@ use rayweft_view::{
     transforms::{Transforms, active_camera},
 };
 
-pub(crate) enum Marks {
-    Toggle(Entity),
-    Extend(Vec<Entity>),
-    Clear,
-}
+pub(crate) use rayweft_view::hierarchy::Marks;
 
 impl Editor {
     pub(crate) fn checked(&self, id: Entity) -> bool {
@@ -28,16 +24,12 @@ impl Editor {
         self.marked.iter()
     }
 
-    /// 导出只看实际勾选；没有勾选时才使用文档主选。裁剪提示和手柄目标不参与。
+    /// 另存从文档取同一组选项，绝不因显示缓存过期而落到另一组或整个场景。
     #[cfg(windows)]
     pub(crate) fn export_roots(&self, w: &World) -> anyhow::Result<Vec<Entity>> {
-        if !self.marked.is_empty() {
-            return Transforms.resolve_selection(w, &self.marked);
-        }
-        let id = Trees
-            .selected(w)
-            .ok_or_else(|| anyhow::anyhow!("请先选中模型或勾选分支"))?;
-        Ok(vec![id])
+        let roots: Vec<_> = Trees.members(w).collect();
+        anyhow::ensure!(!roots.is_empty(), "请先选中模型或勾选分支");
+        Ok(roots)
     }
 
     pub(super) fn marks_changed(&mut self) {
@@ -49,7 +41,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn change_marks(&mut self, w: &World, change: Marks) -> anyhow::Result<()> {
+    pub(crate) fn ensure_selectable(&self, w: &World) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.grabbing()
                 && self.drag.is_none()
@@ -59,45 +51,48 @@ impl Editor {
                 && Transforms.editing_idle(w),
             "请先结束拖动或播放，再更改多选"
         );
-        let add = |editor: &mut Self, id: Entity| {
-            if editor.marked.is_empty() {
-                editor.pivot = w
-                    .get::<Node>(id)
-                    .unwrap()
-                    .global
-                    .w_axis
-                    .truncate()
-                    .to_array();
-            }
-            editor.marked.insert(id.to_bits().to_string());
-        };
-        // 输入来自本次树绘制；整个区间先验证再修改，不能出现半选状态。
-        match change {
-            Marks::Toggle(id) => {
-                anyhow::ensure!(w.get::<Node>(id).is_some(), "勾选的节点已移除");
-                if !self.marked.remove(&id.to_bits().to_string()) {
-                    add(self, id);
-                }
-            }
-            Marks::Extend(ids) => {
-                anyhow::ensure!(
-                    ids.iter().all(|&id| w.get::<Node>(id).is_some()),
-                    "勾选的节点已移除"
-                );
-                for id in ids {
-                    add(self, id);
-                }
-            }
-            Marks::Clear => self.marked.clear(),
+        Ok(())
+    }
+
+    pub(crate) fn change_marks(&mut self, w: &mut World, change: Marks) -> anyhow::Result<()> {
+        self.ensure_selectable(w)?;
+        Trees.mark(w, change)?;
+        self.sync_selection(w);
+        Ok(())
+    }
+
+    /// 仅选择或结构改变时投影。不同文档即使有相同实体编号，也不能复用旧行。
+    pub(crate) fn sync_selection(&mut self, w: &World) {
+        let stamp = (w.id(), Trees.selection_revision(w), Trees.revision(w));
+        if self.selection_stamp == Some(stamp) {
+            return;
+        }
+        let switched = self.selection_stamp.is_some_and(|old| old.0 != w.id());
+        self.selection_stamp = Some(stamp);
+        let primary = Trees.selected(w);
+        if switched || !self.showing_entity(primary) {
+            self.load(primary.and_then(|id| Transforms.transform_row(w, id)));
+            self.error = None;
+            self.warning = None;
+        }
+        let old_count = self.marked.len();
+        let mut ids = Trees.members(w).peekable();
+        let first = ids.peek().copied();
+        self.marked = ids.map(|id| id.to_bits().to_string()).collect();
+        if switched || self.marked.is_empty() {
+            self.fix_pivot();
+        }
+        // 单选期间对象可能移动过。第一次扩为组时从此刻的主项取世界枢轴。
+        if (switched || old_count <= 1 || self.marked.len() == 1)
+            && let Some(id) = primary.filter(|&id| self.checked(id)).or(first)
+            && let Some(node) = w.get::<Node>(id)
+        {
+            self.pivot = node.global.w_axis.truncate().to_array();
         }
         self.marked_camera = active_camera(w)
             .filter(|&id| self.checked(id))
             .and_then(|id| Some((id, w.get::<Node>(id)?.global.w_axis.truncate().to_array())));
         self.marks_changed();
-        if self.marked.is_empty() {
-            self.fix_pivot();
-        }
-        Ok(())
     }
 
     /// 提示层只改变视口中的颜色和对象，不改变手柄、描边导出或模型另存的目标。
@@ -116,6 +111,7 @@ impl Editor {
     }
 
     pub(crate) fn prepare_targets(&mut self, trees: &Trees, w: &mut World) {
+        self.sync_selection(w);
         if let Some(clip) = &mut self.clip {
             clip.prepare(trees, w, &self.marked);
         }
