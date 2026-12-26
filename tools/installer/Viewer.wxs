@@ -12,7 +12,8 @@
     <Property Id="INSTALLLEVEL" Value="1" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/leolee9086/rayweft-view" />
-    <Condition Message="光纬看模需要 64 位 Windows 10 或更高版本。">Installed OR (VersionNT64 AND WindowsBuild &gt;= 10240)</Condition>
+    <!-- 安装服务可能按兼容模式报告 6.3 / 9600。只要求 x64，不用模拟的构建号拒绝 Windows 10/11。 -->
+    <Condition Message="光纬看模需要 64 位 Windows。">Installed OR VersionNT64</Condition>
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramMenuFolder" />

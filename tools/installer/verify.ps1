@@ -29,7 +29,10 @@ function Invoke-Setup([string]$step, [string]$options) {
     $log = Join-Path $build "$step.log"
     $result = Start-Process msiexec.exe -ArgumentList ('/qn /norestart /l*v "'+$log+'" '+$options) -Wait -PassThru
     if ($result.ExitCode) {
-        Select-String -LiteralPath $log -Pattern 'Return value 3|Error [0-9]{4}' -Context 3,0 | Out-Host
+        # 部分系统服务以本地代码页写日志，失败时保留具体动作、版本和错误上下文。
+        $lines = Get-Content -LiteralPath $log
+        $lines | Select-String -Pattern 'eturn value 3|Error [0-9]{4}|WindowsBuild =|VersionNT64 =|LaunchConditions|Product:|错误|返回值 3|MainEngineThread' -Context 4,0 | Select-Object -Last 16 | Out-Host
+        $lines | Select-Object -Last 10 | Write-Host
         throw "$step 失败：$($result.ExitCode)"
     }
     Write-Host "$step 成功"
