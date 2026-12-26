@@ -1,4 +1,4 @@
-use crate::viewport::Viewport;
+use crate::viewport::{Viewport, configure_surface};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use winit::{event::WindowEvent, event_loop::ActiveEventLoop, window::Window};
@@ -35,7 +35,7 @@ impl ToolWindow {
             .into_iter()
             .find(|f| f.is_srgb())
             .unwrap_or(config.format);
-        surface.configure(&v.device, &config);
+        configure_surface(&surface, &v.device, &config);
         let renderer = egui_wgpu::Renderer::new(&v.device, config.format, Default::default());
         let state = crate::panel::egui_state(&window);
         window.request_redraw();
@@ -70,14 +70,14 @@ impl ToolWindow {
         if (s.width, s.height) != (self.config.width, self.config.height) {
             self.config.width = s.width;
             self.config.height = s.height;
-            self.surface.configure(&gpu.1, &self.config);
+            configure_surface(&self.surface, &gpu.1, &self.config);
         }
         let t = match self.surface.get_current_texture() {
             Frame::Success(t) | Frame::Suboptimal(t) => t,
             Frame::Occluded => return Ok(false),
             Frame::Lost | Frame::Outdated => {
                 self.surface = gpu.0.create_surface(window.clone())?;
-                self.surface.configure(&gpu.1, &self.config);
+                configure_surface(&self.surface, &gpu.1, &self.config);
                 window.request_redraw();
                 return Ok(false);
             }

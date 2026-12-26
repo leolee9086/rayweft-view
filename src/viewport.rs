@@ -14,6 +14,26 @@ use wgpu::{self as w, CurrentSurfaceTexture as Frame};
 use winit::window::Window;
 
 use rayweft_render_device_api::FramePass;
+
+/// configure 会替换交换链，初建、改尺寸和失效重建后都必须重新设置取图预算。
+pub(crate) fn configure_surface(
+    surface: &w::Surface<'_>,
+    device: &w::Device,
+    config: &w::SurfaceConfiguration,
+) {
+    surface.configure(device, config);
+    #[cfg(windows)]
+    {
+        // SAFETY: 仅在当前调用内借用 HAL 的保护对象，调用安全设置接口；
+        // 不保存、销毁或从外部操作 wgpu 持有的 Vulkan 资源。
+        if let Some(native) = unsafe { surface.as_hal::<w::hal::api::Vulkan>() } {
+            // 多个窗口共用事件线程。仅给一次取图分配约四分之一帧（按 60 Hz），
+            // 超时后沿原有重绘路径继续，不影响离屏渲染或相机采样进度。
+            native.set_acquire_budget(Duration::from_millis(4));
+        }
+    }
+}
+
 pub struct Graphics {
     pub provider: Option<Arc<rayweft_render_device_api::DeviceProvider>>,
     pub instance: w::Instance,
@@ -159,7 +179,7 @@ impl Viewport {
             .context("sRGB output unavailable")?;
         let audit = crate::result_audit::Audit::enable(&mut config, &surface, &gpu.adapter)?;
         let acquired = started.elapsed();
-        surface.configure(device, &config);
+        configure_surface(&surface, device, &config);
         let configured = started.elapsed();
         let preview = Preview::new(&gpu.pipelines, &gpu.queue, config.format);
         let presenter = Presenter::new(&gpu.pipelines, config.format);
@@ -544,7 +564,7 @@ impl Viewport {
             }
             self.config.width = size.width;
             self.config.height = size.height;
-            self.surface.configure(&self.device, &self.config);
+            configure_surface(&self.surface, &self.device, &self.config);
             self.depth = Preview::depth(&self.device, extent(&self.config));
         }
         self.window.request_redraw();
@@ -899,7 +919,7 @@ impl Viewport {
             }
             Frame::Outdated | Frame::Lost => {
                 self.surface = self.instance.create_surface(self.window.clone())?;
-                self.surface.configure(&self.device, &self.config);
+                configure_surface(&self.surface, &self.device, &self.config);
                 self.window.request_redraw();
                 Ok(None)
             }

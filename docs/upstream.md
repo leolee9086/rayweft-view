@@ -1,6 +1,6 @@
 # 渲染依赖的增量来源
 
-主程序、轮廓、渲染设备和 OpenDLSS-NR 插件必须共用一个 wgpu 设备契约。主工程锁定 [ThreeRT 分叉](https://github.com/leolee9086/ThreeRT/commit/9335c51a1e9b91b6409d77af68c0f44e140b27d2)，同时从这份源码解析 wgpu、wgpu-core、wgpu-hal、glamx、parry3d，不能只换其中一个。
+主程序、轮廓、渲染设备和 OpenDLSS-NR 插件必须共用一个 wgpu 设备契约。主工程锁定 [ThreeRT 分叉](https://github.com/leolee9086/ThreeRT/commit/125eaffb4ad2fe07650b11fa3ce7ea3ff11f5eb8)，同时从这份源码解析 wgpu、wgpu-core、wgpu-hal、glamx、parry3d，不能只换其中一个。
 
 ## 只看新增的上游更改
 
@@ -19,7 +19,7 @@
 | 来源 | 当前分叉中的处理 |
 | --- | --- |
 | [#384 失效遮罩](https://github.com/meshy-dev/ThreeRT/pull/384) | [按当前材质判断未知格](https://github.com/leolee9086/ThreeRT/commit/9335c51a1e9b91b6409d77af68c0f44e140b27d2)。沿用本地相机裁剪、光路掩码及有序推进；没有引入额外材质函数系统。旋转底图退出不支持旋转的快表。 |
-| [#488 Windows Vulkan 等待](https://github.com/meshy-dev/ThreeRT/pull/488) | 优先检查 30.0.1 上的交换链获取和超时返回；只迁移可独立验证的后端语义。上游 WebGPU 示例的事件循环不是光纬窗口。 |
+| [#488 Windows Vulkan 等待](https://github.com/meshy-dev/ThreeRT/pull/488) | [适配 30.0.1 的原生交换链](https://github.com/leolee9086/ThreeRT/commit/125eaffb4ad2fe07650b11fa3ce7ea3ff11f5eb8)。主视口和工具窗每次配置后重设 4 毫秒共享等待预算。已取未就绪的图留到下次调用，未采用上游示例的锁屏检测与事件循环。 |
 | [#394 wgpu 31](https://github.com/meshy-dev/ThreeRT/pull/394) | 属于跨接口更新。当前光纬固定路径只支持三角形，不能用程序盒问题要求直接替换设备栈。迁移要保留 Vulkan 堆预算、管线计时、实例枚举和定时呈现，连同三个插件和引擎一起验证。 |
 | [#458 混合渲染](https://github.com/meshy-dev/ThreeRT/pull/458) | 独立混合渲染管线，不直接搬进路径追踪器。 |
 
