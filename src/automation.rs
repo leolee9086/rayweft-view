@@ -303,16 +303,16 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             let files = files.clone();
             async move {
                 let SelectionSvg { document, path } = args;
-                ensure!(path.is_absolute(), "请使用绝对路径");
-                let snapshot = h.ask(move |app| app.svg_selection(document)).await?;
-                let target = path.clone();
-                let report = files
-                    .run(crate::files::Lane::Write, move || snapshot.write(&target))
-                    .await?;
-                Ok(Output::Json(json!({
-                    "document":document, "path":path, "views":7,
-                    "triangles":report.triangles, "segments":report.segments
-                })))
+                let snapshot = h.ask(move |app| app.svg_selection(document));
+                files
+                    .export_new(path, snapshot, move |snapshot, target| {
+                        let report = snapshot.publish(target)?;
+                        Ok(Output::Json(json!({
+                            "document":document, "path":target.path(), "views":7,
+                            "triangles":report.triangles, "segments":report.segments
+                        })))
+                    })
+                    .await
             }
         },
     )?;
@@ -1216,6 +1216,10 @@ async fn install_materials(
 #[cfg(test)]
 #[path = "../tests/unit/automation/material.rs"]
 mod material_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/automation/exports.rs"]
+mod export_tests;
 
 pub(super) async fn install(
     ctx: &Context,

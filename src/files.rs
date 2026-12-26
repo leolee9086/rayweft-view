@@ -96,6 +96,22 @@ impl Files {
         }))
     }
 
+    /// 自动化只能新建。先在后台检查同名，再轮询场景快照，等待事件时不持有文件许可。
+    /// 预检不占名；交给编码器的仍是同一个禁止覆盖的目标，抢名由实际发布裁决。
+    pub(crate) async fn export_new<S: Send + 'static, T: Send + 'static>(
+        &self,
+        path: std::path::PathBuf,
+        snapshot: impl Future<Output = Result<S>>,
+        publish: impl FnOnce(S, &rayweft_output::Target) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        anyhow::ensure!(path.is_absolute(), "请使用绝对路径");
+        let target = self
+            .run(Lane::Read, move || rayweft_output::Target::new_file(path))
+            .await?;
+        let data = snapshot.await?;
+        self.run(Lane::Write, move || publish(data, &target)).await
+    }
+
     pub async fn run<T: Send + 'static>(
         &self,
         lane: Lane,

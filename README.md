@@ -10,6 +10,10 @@
 
 将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入静态模型，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG，以及通过扩展声明的 DDS、WebP。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
 
+**Alpha 149：窗口自动化另存遇到同名，先提示换名**
+
+用 MCP 的 `model_save` 另存整场、选区或材质，或用 `viewer_export_selection_svg` 导出七视图时，如果文件已存在，会直接返回冲突路径，不等窗口准备场景。请换一个新文件名再试。保存途中若有其他程序先写入同名文件，光纬会报错并保留对方的文件。桌面手动另存仍可确认覆盖、重选或取消。
+
 **Alpha 148：在同一次任务中比较两遍增强成片**
 
 无窗分块出图开启 OpenDLSS-NR 后，固定帧数并用 `--display-only`，加 `--verify-order` 可反转积分顺序，加 `--compare-tile 384` 可改用另一块宽。两者选一。一次得到两张 PNG 和可复核的 RGB 抽样坐标，覆盖积分与增强两种交界。[命令与报告读法](docs/enhanced-tiles.md#同一先导下对照两遍增强成片alpha-148)

@@ -9,7 +9,7 @@ use rayweft_view::{
     preview::outline::descendants,
     scene::{Geometry, Node},
 };
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 pub(crate) struct Snapshot {
     outlines: Arc<Outlines>,
@@ -20,11 +20,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn write(self, path: &Path) -> Result<Report> {
-        self.publish(&rayweft_output::Target::new_file(path)?)
-    }
-
-    fn publish(self, target: &rayweft_output::Target) -> Result<Report> {
+    pub(crate) fn publish(self, target: &rayweft_output::Target) -> Result<Report> {
         let parts = self.items.iter().flat_map(|(world, g)| {
             g.0.iter().map(move |p| Part {
                 world: *world,

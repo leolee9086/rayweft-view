@@ -31,12 +31,11 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         SHARED,
         move |p: Save| {
             let h = h.clone();
-            let files=files.clone();
+            let files = files.clone();
             async move {
                 let Save { document, path, material_row, entities } = p;
                 ensure!(entities.is_none() || material_row.is_none(), "选区不能同时指定单材质");
                 let selected = entities.is_some();
-                ensure!(path.is_absolute(), "请使用绝对路径");
                 let snapshot = h.ask(move |app| {
                     ensure!(!app.loading, "等待场景就绪");
                     let model = app.active.as_mut().context("等待文档")?;
@@ -47,10 +46,12 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
                     }
                     let view = app.view.as_ref().context("等待视口")?;
                     model.export_snapshot(material_row, &view.window)
-                }).await?;
-                files.run(crate::files::Lane::Write,move || {
-                    snapshot.save(&path)?;
-                    let mut receipt = json!({"document":document, "path":path, "material_row":material_row});
+                });
+                files.export_new(path, snapshot, move |snapshot, target| {
+                    snapshot.publish(target)?;
+                    let mut receipt = json!({
+                        "document": document, "path": target.path(), "material_row": material_row
+                    });
                     if selected {
                         receipt["selection"] = snapshot.summary();
                     }

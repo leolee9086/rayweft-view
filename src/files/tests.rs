@@ -206,6 +206,77 @@ async fn same_tick_captures_keep_both_images_and_report_their_own_paths() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn export_new_respects_late_collisions_and_reports_only_published_files() -> Result<()> {
+    use std::io::Write;
+    let files = Files::new(Handle::current());
+    let dir = tempfile::tempdir()?;
+    let occupied = dir.path().join("原名.usda");
+    let fresh = dir.path().join("换名.usda");
+    let publish = |bytes: &[u8], target: &rayweft_output::Target| {
+        target.publish(|out| Ok(out.write_all(bytes)?))?;
+        Ok(target.path().to_owned())
+    };
+    // 模拟另一个程序在预检通过、场景仍在准备时抢先保存。
+    let late = files
+        .export_new(
+            occupied.clone(),
+            async {
+                assert!(!occupied.try_exists()?);
+                std::fs::write(&occupied, b"theirs")?;
+                Ok(b"ours".as_slice())
+            },
+            publish,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        late.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&occupied)?, b"theirs");
+    assert_eq!(dir.path().read_dir()?.count(), 1);
+
+    let retry = files
+        .export_new(fresh.clone(), async { Ok(b"ours".as_slice()) }, publish)
+        .await?;
+    assert_eq!(retry, fresh);
+    assert_eq!(std::fs::read(retry)?, b"ours");
+    assert_eq!(std::fs::read(occupied)?, b"theirs");
+    assert_eq!(dir.path().read_dir()?.count(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn export_new_can_be_cancelled_before_snapshot_without_holding_file_slots() -> Result<()> {
+    let files = Arc::new(Files::new(Handle::current()));
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("取消.svg");
+    let (started, ready) = oneshot::channel();
+    let owner = files.clone();
+    let reads = files.reads.available_permits();
+    let caller = tokio::spawn(async move {
+        owner
+            .export_new(
+                target,
+                async {
+                    started.send(()).unwrap();
+                    std::future::pending::<Result<()>>().await
+                },
+                |(), _| -> Result<()> { panic!("未拿到场景，不应写入") },
+            )
+            .await
+    });
+    timeout(WAIT, ready).await??;
+    assert_eq!(files.reads.available_permits(), reads);
+    assert_eq!(files.writes.available_permits(), WRITE_LIMIT as usize);
+    timeout(WAIT, files.drain()).await?;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert_eq!(dir.path().read_dir()?.count(), 0);
+    Ok(())
+}
+
 #[test]
 fn receipt_requires_ready_document_and_generation() {
     let origin = Origin {
