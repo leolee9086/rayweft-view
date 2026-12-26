@@ -8,7 +8,14 @@
 
 ## 快速上手
 
-将压缩包完整解压，保留 presets 目录。打开 rayweft-view.exe 后拖入静态模型，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG，以及通过扩展声明的 DDS、WebP。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
+Alpha 154 起，同一版本提供两种 Windows x64 包，任选一种即可。
+
+- **安装版（MSI）**：双击安装到当前用户的本地程序目录，从开始菜单打开“光纬看模”。安装时可逐项勾选希望默认用光纬打开的模型格式，首次安装均不勾选。选择后点“完成”，在 Windows 的“默认应用”中确认；如果只看到总列表，搜索“光纬看模”或扩展名即可。也可右击模型，选择“打开方式”后指定始终使用光纬。
+- **便携版（ZIP）**：完整解压，保留 `plugins` 和 `presets` 子目录，运行 `rayweft-view.exe`。便携版没有安装步骤。
+
+安装版支持 SKP、3DM、FBX、OBJ、GLB、glTF、STL、PLY、USD、USDA、USDC、USDZ 分别选择。升级会读回上次的勾选；取消勾选只撤掉光纬对该格式的注册，Windows 不一定自动恢复以前的默认程序。卸载请用系统的“已安装的应用”。打开 SKP 仍需要 SketchUp 读取环境。
+
+打开后拖入静态模型，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG，以及通过扩展声明的 DDS、WebP。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
 
 **Alpha 154：另存时遇到被占用的文件，可以直接换名**
 
@@ -807,7 +814,7 @@ SKP 缓存位于同一根目录下的 AssetCache/skp-v2，存有含几何和贴�
 
 ## SketchUp 建筑场景插件
 
-Windows x64 主包内含 SKP 读取器。保留 `plugins/sketchup/rayweft-skp.exe` 的相对路径，不需要另下插件。默认只发布这一个 ZIP；自行构建时可用 `./tools/package.ps1 -StandaloneSkp` 额外生成独立插件包。插件使用本机已安装的 SketchUp C API，也可将 SKETCHUP_API_DLL 指向已获授权的 SketchUpAPI.dll 完整路径。发行包不含专有 SDK。支持的 SKP 版本取决于本机读取器。
+Windows x64 主包内含 SKP 读取器。保留 `plugins/sketchup/rayweft-skp.exe` 的相对路径，不需要另下插件。安装版和便携版均内含此插件；自行构建时可用 `./tools/package.ps1 -StandaloneSkp` 额外生成独立插件包。插件使用本机已安装的 SketchUp C API，也可将 SKETCHUP_API_DLL 指向已获授权的 SketchUpAPI.dll 完整路径。发行包不含专有 SDK。支持的 SKP 版本取决于本机读取器。
 
 按可见性读取群组、组件实例和面，保留层级与变换，把英寸与 Z 向上转换为米与 Y 向上。单侧着色面复用一份双面几何，正反面分别上色时保留不同材质。暂不导入线框、标注、场景页、剖切和其他渲染器的程序材质。无需先在 SketchUp 中手工导出。
 
@@ -934,6 +941,14 @@ Alpha 7 起，单帧导出采用独立的无窗口光栅路径，GPU 初始化�
 两端采用各自默认相机和着色方式，光纬测底色预览，只衡量端到端 PNG 导出，不能代表同画质、交互窗口首帧或光追性能。
 
 ## 构建与验证
+
+需要安装版时，用 PowerShell 7.3+ 和 [WiX 3.14.1 独立工具](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm)，从 `tools/package.ps1` 的同一发布目录生成单文件 MSI。`-PackageDir` 指向完整运行目录，不是 ZIP，也不是源码目录。例如：
+
+```powershell
+./tools/installer.ps1 -PackageDir target/rayweft-view-v0.1.0-alpha.154-windows-x64 -WixBin D:/tools/wix314 -OutputDir target
+```
+
+两份包都不包含示例文件。安装、按格式注册、升级保留选择和卸载由 Windows 验证中的 `installer` 任务在一次性托管机上实测；不会在开发机上改默认应用。
 
 安装稳定版 Rust、Windows MSVC 构建工具和显卡驱动。在仓库根目录执行：
 

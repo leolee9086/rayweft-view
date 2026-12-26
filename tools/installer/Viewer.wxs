@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Language="2052" Codepage="936" Manufacturer="Rayweft"
+           Name="光纬看模 · Rayweft View" Version="$(var.Version)"
+           UpgradeCode="34A544BC-2A77-4BC8-B9E5-691A8F0DC309">
+    <Package InstallerVersion="500" InstallScope="perUser" InstallPrivileges="limited"
+             Compressed="yes" SummaryCodepage="936" />
+    <!-- 同一用户只保留一个安装版本。先在事务内移除旧版，失败仍能回滚。 -->
+    <MajorUpgrade Schedule="afterInstallInitialize" MigrateFeatures="no"
+                  DowngradeErrorMessage="这台电脑已安装较新的光纬看模。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Property Id="INSTALLLEVEL" Value="1" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/leolee9086/rayweft-view" />
+    <Condition Message="光纬看模需要 64 位 Windows 10 或更高版本。">Installed OR (VersionNT64 AND WindowsBuild &gt;= 10240)</Condition>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="LocalPrograms" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Rayweft View">
+            <Component Id="Launch" Guid="*" Win64="yes">
+              <Shortcut Id="ViewMenu" Directory="ProgramMenuFolder" Name="光纬看模"
+                        Target="[#ViewerExe]" WorkingDirectory="INSTALLDIR" />
+              <RegistryValue Root="HKCU" Key="Software\Rayweft\View" Name="InstallDir"
+                             Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+              <RemoveFolder Id="RemoveViewer" On="uninstall" />
+            </Component>
+            <!-- 由各个格式功能共享。全部不选时，这个组件也不安装。 -->
+            <Component Id="DefaultApps" Guid="*" Win64="yes">
+              <RegistryValue Root="HKCU" Key="Software\RegisteredApplications" Name="RayweftView"
+                             Type="string" Value="Software\Rayweft\View\Capabilities" KeyPath="yes" />
+              <RegistryKey Root="HKCU" Key="Software\Rayweft\View\Capabilities">
+                <RegistryValue Name="ApplicationName" Type="string" Value="光纬看模" />
+                <RegistryValue Name="ApplicationDescription" Type="string" Value="打开和查看三维模型及场景" />
+                <RegistryValue Name="ApplicationIcon" Type="string" Value="&quot;[#ViewerExe]&quot;,0" />
+              </RegistryKey>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Viewer" Title="光纬看模" Level="1" Absent="disallow" AllowAdvertise="no">
+      <ComponentRef Id="Launch" />
+      <ComponentGroupRef Id="Payload" />
+    </Feature>
+
+    <!-- 向导和注册使用同一份扩展名清单。只管理自己的命名值，不接管扩展名的默认值。 -->
+    <?foreach Ext in $(var.Formats) ?>
+      <Property Id="OPEN_$(var.Ext)" Secure="yes">
+        <RegistrySearch Id="Previous$(var.Ext)" Root="HKCU" Key="Software\Rayweft\View\Formats"
+                        Name="$(var.Ext)" Type="raw" Win64="yes" />
+      </Property>
+      <DirectoryRef Id="INSTALLDIR">
+        <Component Id="Association$(var.Ext)" Guid="*" Win64="yes">
+          <RegistryValue Root="HKCU" Key="Software\Rayweft\View\Formats" Name="$(var.Ext)"
+                         KeyPath="yes" Type="string" Value="1" />
+          <RegistryValue Root="HKCU" Key="Software\Rayweft\View\Capabilities\FileAssociations"
+                         Name=".$(var.Ext)" Type="string" Value="RayweftView.$(var.Ext)" />
+          <RegistryValue Root="HKCU" Key="Software\Classes\.$(var.Ext)\OpenWithProgids"
+                         Name="RayweftView.$(var.Ext)" Type="string" Value="" />
+          <RegistryKey Root="HKCU" Key="Software\Classes\RayweftView.$(var.Ext)">
+            <RegistryValue Type="string" Value="光纬看模 $(var.Ext) 模型" />
+            <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#ViewerExe]&quot;,0" />
+            <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#ViewerExe]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </Component>
+      </DirectoryRef>
+      <Feature Id="Open$(var.Ext)" Title="$(var.Ext)" Level="2" AllowAdvertise="no">
+        <Condition Level="1">OPEN_$(var.Ext) = "1"</Condition>
+        <ComponentRef Id="DefaultApps" />
+        <ComponentRef Id="Association$(var.Ext)" />
+      </Feature>
+    <?endforeach?>
+
+    <!-- 仅交互安装的完成按钮可以进入系统确认；不从安装事务或静默命令启动设置。 -->
+    <Property Id="WixShellExecTarget" Value="ms-settings:defaultapps?registeredAppUser=RayweftView" />
+    <CustomAction Id="OpenDefaults" BinaryKey="WixCA" DllEntry="WixShellExec" Execute="immediate" Return="ignore" Impersonate="yes" />
+    <UI Id="ViewerUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Microsoft YaHei UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Microsoft YaHei UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Microsoft YaHei UI" Size="10" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="InstallDir" />
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="FormatsDlg">NOT Installed</Publish>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg">Installed AND PATCH</Publish>
+      <Dialog Id="FormatsDlg" Title="光纬看模 · 模型打开方式" Width="370" Height="270">
+        <Control Id="Title" Type="Text" X="18" Y="14" Width="334" Height="19" Text="{\WixUI_Font_Title}哪些模型希望默认用光纬打开？" />
+        <Control Id="Hint" Type="Text" X="18" Y="38" Width="334" Height="26" Text="可多选。全部留空只安装程序。升级时会显示上次选中的格式。" />
+        <?include Formats.wxi?>
+        <Control Id="System" Type="Text" X="18" Y="161" Width="334" Height="37" Text="勾选后点“完成”，在 Windows 的“默认应用”中确认。若系统只显示总列表，请搜索光纬看模或相应扩展名。" />
+        <Control Id="Skp" Type="Text" X="18" Y="204" Width="334" Height="22" Text="打开 SKP 仍需本机具备 SketchUp 读取环境。" />
+        <Control Id="Line" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" Text="上一步" X="174" Y="243" Width="56" Height="17">
+          <Publish Event="NewDialog" Value="WelcomeDlg">1</Publish>
+        </Control>
+        <Control Id="Next" Type="PushButton" Text="下一步" Default="yes" X="230" Y="243" Width="56" Height="17">
+          <!-- 页面出现时已完成第一次成本计算，显式更新功能状态；返回重选也必须能撤掉勾选。 -->
+          <?foreach Ext in $(var.Formats) ?>
+            <Publish Event="AddLocal" Value="Open$(var.Ext)">OPEN_$(var.Ext) = "1"</Publish>
+            <Publish Event="Remove" Value="Open$(var.Ext)">NOT OPEN_$(var.Ext)</Publish>
+          <?endforeach?>
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="100">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" Text="取消" Cancel="yes" X="304" Y="243" Width="56" Height="17">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+      </Dialog>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="FormatsDlg" Order="1">NOT Installed</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2">Installed AND NOT PATCH</Publish>
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="3">Installed AND PATCH</Publish>
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg">1</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="OpenDefaults" Order="1">NOT Installed AND ($(var.Selected))</Publish>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Product>
+</Wix>
