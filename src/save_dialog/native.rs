@@ -1,5 +1,5 @@
 //! 独立 STA 持有系统对话框。这里不借用视口 HWND，也不跨线程传递 COM 对象。
-use super::{Decision, Input, Path, PathBuf, Picker, Reply, Request, Result, choose};
+use super::{Decision, Input, Path, PathBuf, Picker, Recovery, Reply, Request, Result, choose};
 use std::{ffi::OsString, os::windows::ffi::OsStringExt};
 use windows::{
     Win32::{
@@ -16,8 +16,8 @@ use windows::{
                 SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::{
-                IDCANCEL, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND,
-                MB_YESNOCANCEL, MessageBoxW,
+                IDCANCEL, IDNO, IDRETRY, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_RETRYCANCEL,
+                MB_SETFOREGROUND, MB_YESNOCANCEL, MessageBoxW,
             },
         },
     },
@@ -130,6 +130,24 @@ impl Picker for Native {
             let path = OsString::from_wide(name.as_wide());
             CoTaskMemFree(Some(name.as_ptr().cast()));
             Ok(Some(path.into()))
+        }
+    }
+
+    fn unavailable(&mut self, error: &anyhow::Error) -> Result<Recovery> {
+        // 此前的选择窗口已经退出；“重试”只回到选路径，不自动使用同名文件。
+        let text = format!("{error:#}\n\n重试：重新选择文件名或目录　取消：放弃本次保存");
+        let choice = unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(text),
+                w!("光纬 · 保存位置不可用"),
+                MB_RETRYCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+            )
+        };
+        match choice {
+            IDRETRY => Ok(Recovery::Reselect),
+            IDCANCEL => Ok(Recovery::Cancel),
+            _ => Err(std::io::Error::last_os_error().into()),
         }
     }
 

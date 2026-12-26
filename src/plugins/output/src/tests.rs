@@ -195,3 +195,59 @@ fn windows_deny_delete_keeps_original_until_lock_is_released() -> Result<()> {
     assert_eq!(fs::read(&path)?, b"replacement");
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn deny_delete_blocks_selection_before_confirmation_but_a_viewer_can_share() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("原件.exr");
+    fs::write(&path, b"original")?;
+    // 能读、能写内容，但查看器禁止更名。不能引导用户确认再白跑一整次摄影。
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&path)?;
+    let mut asked = false;
+    let result = Target::select(vec![path.clone()], |_| {
+        asked = true;
+        Ok(Decision::Replace)
+    });
+    assert!(!asked, "禁止替换时仍发出了覆盖确认：{result:?}");
+    let message = format!("{:#}", result.unwrap_err());
+    assert!(
+        message.contains("原件.exr") && message.contains("占用"),
+        "{message}"
+    );
+    assert_eq!(fs::read(&path)?, b"original");
+    drop(lock);
+
+    // 查看器允许共享删除时可以选择，不必在点保存之前关掉查看器。
+    // 预检不是落盘保证；部分系统仍要求实际替换前关闭读取者。
+    let viewer = File::open(&path)?;
+    let approved = approve(&path)?;
+    drop(viewer);
+    store(&approved)?;
+    assert_eq!(fs::read(&path)?, b"replacement");
+    Ok(())
+}
+
+#[test]
+fn withdrawn_batch_stops_before_the_next_file_and_returns_no_partial_targets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("一号.exr");
+    fs::write(&path, b"original")?;
+    // 第二个目标故意传目录，访问它就会返回非普通文件错误。
+    let paths = vec![path.clone(), dir.path().to_owned()];
+    let mut checks = 0;
+    let selection = Candidates::inspect_while(paths, || {
+        checks += 1;
+        checks == 1
+    })?;
+    assert_eq!(checks, 2);
+    assert!(selection.is_none());
+    assert_eq!(fs::read(path)?, b"original");
+    Ok(())
+}

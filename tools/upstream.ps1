@@ -4,7 +4,7 @@
 param(
     [string]$Engine = (Join-Path $PSScriptRoot "../../ThreeRT"),
     [ValidatePattern('^[0-9a-f]{40}$')]
-    [string]$After = '4274976f85a893ff02bb3e397fc6fd6b6cc7dc0c',
+    [string]$After = '7d5a8ed1ebefab6d7986550204d2d4bed346f0ba',
     [ValidatePattern('^[0-9a-f]{40}$')]
     [string]$Through
 )

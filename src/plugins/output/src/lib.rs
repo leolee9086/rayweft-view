@@ -80,6 +80,23 @@ fn identity(_: &File, meta: &fs::Metadata) -> std::io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+// Windows 上能打开文件读内容，不代表能用同目录临时文件替换它。
+// 同一个短借句柄验证共享删除并读取身份；不设置自动删除，也不持有它等待确认。
+#[cfg(windows)]
+fn open_original(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
+
+    fs::OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_original(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
 fn version(path: &Path) -> Result<Option<Version>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(value) => value,
@@ -91,7 +108,7 @@ fn version(path: &Path) -> Result<Option<Version>> {
         !metadata.permissions().readonly(),
         "文件只读，请换名或解除只读"
     );
-    let file = File::open(path).context("无法读取原件，可能正在被占用")?;
+    let file = open_original(path).context("无法替换原件，请检查文件占用或权限")?;
     let meta = file.metadata()?;
     Ok(Some(Version {
         identity: identity(&file, &meta)?,
@@ -160,6 +177,48 @@ pub fn publish_available(
     anyhow::bail!("{} 内的候选文件名已被占用，请重试", dir.display())
 }
 
+/// 整批目的地的检查结果。只有完成冲突确认后才能取出可发布的目标。
+/// 将文件检查与询问分开，避免把询问本身的系统错误误报成可换名的冲突。
+pub struct Candidates(Vec<Target>);
+
+impl Candidates {
+    /// 每次开始检查一个文件之前都允许调用方撤回。已进入的文件系统调用自然返回；
+    /// 既不继续访问其余文件，也不交出部分候选。
+    pub fn inspect_while(
+        paths: Vec<PathBuf>,
+        mut live: impl FnMut() -> bool,
+    ) -> Result<Option<Self>> {
+        ensure!(!paths.is_empty(), "没有保存目标");
+        let mut targets = Vec::with_capacity(paths.len());
+        for path in paths {
+            if !live() {
+                return Ok(None);
+            }
+            let original =
+                version(&path).with_context(|| format!("无法保存到 {}", path.display()))?;
+            targets.push(Target { path, original });
+        }
+        Ok(Some(Self(targets)))
+    }
+
+    pub fn decide(self, ask: impl FnOnce(&[&Path]) -> Result<Decision>) -> Result<Selection> {
+        let targets = self.0;
+        let conflicts: Vec<_> = targets
+            .iter()
+            .filter(|t| t.original.is_some())
+            .map(Target::path)
+            .collect();
+        if !conflicts.is_empty() {
+            match ask(&conflicts)? {
+                Decision::Reselect => return Ok(Selection::Reselect),
+                Decision::Cancel => return Ok(Selection::Cancel),
+                Decision::Replace => {}
+            }
+        }
+        Ok(Selection::Ready(targets))
+    }
+}
+
 impl Target {
     /// 脚本和协议只拥有新建权。预检用于尽早拒绝；提交本身也必须禁止覆盖。
     pub fn new_file(path: impl Into<PathBuf>) -> Result<Self> {
@@ -180,26 +239,10 @@ impl Target {
         paths: Vec<PathBuf>,
         confirm: impl FnOnce(&[&Path]) -> Result<Decision>,
     ) -> Result<Selection> {
-        ensure!(!paths.is_empty(), "没有保存目标");
-        let mut targets = Vec::with_capacity(paths.len());
-        for path in paths {
-            let original =
-                version(&path).with_context(|| format!("无法保存到 {}", path.display()))?;
-            targets.push(Self { path, original });
+        match Candidates::inspect_while(paths, || true)? {
+            Some(candidates) => candidates.decide(confirm),
+            None => Ok(Selection::Cancel),
         }
-        let conflicts: Vec<_> = targets
-            .iter()
-            .filter(|t| t.original.is_some())
-            .map(Self::path)
-            .collect();
-        if !conflicts.is_empty() {
-            match confirm(&conflicts)? {
-                Decision::Reselect => return Ok(Selection::Reselect),
-                Decision::Cancel => return Ok(Selection::Cancel),
-                Decision::Replace => {}
-            }
-        }
-        Ok(Selection::Ready(targets))
     }
 
     pub fn path(&self) -> &Path {
@@ -217,7 +260,10 @@ impl Target {
             // 只在复查和更名之间持有声明。编码和刷盘可并行；不承诺跨进程比较并交换。
             let _claim = Commit::begin(original.identity)?;
             ensure!(
-                version(&self.path)?.as_ref() == Some(original),
+                version(&self.path)
+                    .with_context(|| format!("发布 {} 前无法复查原件", self.path.display()))?
+                    .as_ref()
+                    == Some(original),
                 "{} 在确认后已改变，请重新选择",
                 self.path.display()
             );

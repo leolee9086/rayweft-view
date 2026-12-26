@@ -2,7 +2,7 @@
 //! 事件线程收到结果后核对文档代次，再把目标交给对应的编码器。
 use crate::{App, Message, photography::Settings};
 use anyhow::{Context, Result, ensure};
-use rayweft_output::{Decision, Selection, Target};
+use rayweft_output::{Candidates, Decision, Selection, Target};
 use std::path::{Path, PathBuf};
 
 mod lease;
@@ -58,9 +58,17 @@ impl Request {
     }
 }
 
+// 目标不可用时没有“覆盖”选项，不向格式插件提供绕过检查的分支。
+#[derive(Clone, Copy)]
+enum Recovery {
+    Reselect,
+    Cancel,
+}
+
 trait Picker {
     fn pick(&mut self) -> Result<Option<PathBuf>>;
     fn confirm(&mut self, files: &[&Path]) -> Result<Decision>;
+    fn unavailable(&mut self, error: &anyhow::Error) -> Result<Recovery>;
 }
 
 type Reply = Result<Option<Vec<Target>>>;
@@ -73,15 +81,26 @@ fn choose(request: &Request, picker: &mut impl Picker, live: &dyn Fn() -> bool) 
         if !live() {
             break;
         }
+        // 只允许重新选择目的地。系统选择或确认框本身失败时，把真实错误传回面板。
         let paths = request.paths(path)?;
-        // 逐个检查冲突也可能等待慢盘。确认前重查；拒绝后回到循环入口再查。
-        let selection = Target::select(paths, |files| {
-            if live() {
-                picker.confirm(files)
-            } else {
-                Ok(Decision::Cancel)
+        let candidates = match Candidates::inspect_while(paths, live) {
+            Ok(Some(batch)) => batch,
+            Ok(None) => break,
+            Err(error) => {
+                if !live() {
+                    break;
+                }
+                match picker.unavailable(&error)? {
+                    Recovery::Reselect => continue,
+                    Recovery::Cancel => break,
+                }
             }
-        })?;
+        };
+        // 查找同名文件可能等慢盘。撤回后不再发起新的系统调用。
+        if !live() {
+            break;
+        }
+        let selection = candidates.decide(|files| picker.confirm(files))?;
         match selection {
             Selection::Ready(targets) if live() => return Ok(Some(targets)),
             Selection::Ready(_) | Selection::Cancel => break,

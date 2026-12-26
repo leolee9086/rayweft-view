@@ -13,6 +13,8 @@ struct Script {
     paths: VecDeque<PathBuf>,
     answers: VecDeque<Decision>,
     seen: Vec<Vec<PathBuf>>,
+    errors: Vec<String>,
+    recoveries: VecDeque<Recovery>,
 }
 
 impl Picker for Script {
@@ -23,6 +25,11 @@ impl Picker for Script {
         self.seen
             .push(paths.iter().map(|p| p.to_path_buf()).collect());
         self.answers.pop_front().context("多余的确认")
+    }
+
+    fn unavailable(&mut self, error: &anyhow::Error) -> Result<Recovery> {
+        self.errors.push(format!("{error:#}"));
+        self.recoveries.pop_front().context("多余的重选提示")
     }
 }
 
@@ -175,6 +182,7 @@ fn abandoned_and_revoked_reservations_do_not_start_a_worker() -> Result<()> {
 enum Stage {
     Pick,
     Confirm,
+    Unavailable,
 }
 
 // 用消息精确停在系统调用内部，不靠睡眠猜测切换文档的时机。
@@ -212,12 +220,23 @@ impl Picker for PausedPicker {
         self.record(Stage::Confirm)?;
         Ok(self.answer)
     }
+
+    fn unavailable(&mut self, _: &anyhow::Error) -> Result<Recovery> {
+        self.record(Stage::Unavailable)?;
+        Ok(Recovery::Reselect)
+    }
 }
 
 fn interrupt_at(pause: Stage, answer: Decision, shutdown: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("原件.usdz");
     fs::write(&path, b"original")?;
+    // 停在无法替换提示里，要求文档撤回后即使选了“重试”也不能再弹框。
+    let _lock = if pause == Stage::Unavailable {
+        Some(deny_replace(&path)?)
+    } else {
+        None
+    };
     let dialogs = Dialogs::default();
     let slots = Arc::new(tokio::sync::Semaphore::new(1));
     let snapshot = slots.clone().try_acquire_owned()?;
@@ -261,6 +280,7 @@ fn interrupt_at(pause: Stage, answer: Decision, shutdown: bool) -> Result<()> {
     let expected: &[Stage] = match pause {
         Stage::Pick => &[Stage::Pick],
         Stage::Confirm => &[Stage::Pick, Stage::Confirm],
+        Stage::Unavailable => &[Stage::Pick, Stage::Unavailable],
     };
     assert_eq!(fs::read(&path)?, b"original");
     assert_eq!(
@@ -344,6 +364,126 @@ async fn revoking_selection_after_dispatch_does_not_interrupt_approved_publish()
     release.send(())?;
     timeout(WAIT, receipt).await???;
     assert_eq!(fs::read(path)?, b"approved");
+    files.drain().await;
+    handle.dispose().await?;
+    Ok(())
+}
+
+fn deny_replace(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    Ok(fs::OpenOptions::new().read(true).share_mode(1).open(path)?)
+}
+
+#[test]
+fn unavailable_revoke_cannot_open_another_picker() -> Result<()> {
+    interrupt_at(Stage::Unavailable, Decision::Reselect, false)?;
+    interrupt_at(Stage::Unavailable, Decision::Reselect, true)
+}
+
+#[test]
+fn unavailable_batch_can_cancel_or_reselect_without_carrying_over_approval() -> Result<()> {
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    let request = Request::Batch {
+        settings: Settings::default(),
+        count: 3,
+    };
+    let paths = request.paths(first.path().into())?;
+    let next = request.paths(second.path().into())?;
+    // 第一张可以替换，第三张被锁住：必须整批重选，不能先确认第一张。
+    for path in [&paths[0], &paths[2], &next[1]] {
+        fs::write(path, b"old")?;
+    }
+    let _lock = deny_replace(&paths[2])?;
+    let mut picker = Script {
+        paths: [
+            first.path().into(),
+            first.path().into(),
+            second.path().into(),
+        ]
+        .into(),
+        recoveries: [Recovery::Cancel, Recovery::Reselect].into(),
+        answers: [Decision::Replace].into(),
+        ..Default::default()
+    };
+    assert!(choose(&request, &mut picker, &|| true)?.is_none());
+    assert!(picker.seen.is_empty());
+    let targets = choose(&request, &mut picker, &|| true)?.unwrap();
+    assert_eq!(picker.errors.len(), 2);
+    assert!(picker.errors[0].contains(&paths[2].display().to_string()));
+    assert_eq!(picker.seen, [vec![next[1].clone()]]);
+    assert_eq!(targets.len(), next.len());
+    for (target, name) in targets.iter().zip(next) {
+        assert_eq!(target.path(), name);
+        target.publish(|tmp| Ok(tmp.write_all(b"new")?))?;
+        assert_eq!(fs::read(name)?, b"new");
+    }
+    assert_eq!(fs::read(&paths[0])?, b"old");
+    assert!(!paths[1].exists());
+    assert_eq!(fs::read(&paths[2])?, b"old");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_reselection_keeps_frozen_section_until_real_receipt()
+-> Result<(), cordis::BoxError> {
+    use crate::files::{FilePlugin, Files, Lane};
+    use cordis::{Context, PreparedPlugin};
+    use rayweft_view::{archive::Usd, clipping::slice::Face, import::ModelFormat};
+
+    let ctx = Context::new();
+    let handle = ctx
+        .spawn(PreparedPlugin::from_input(FilePlugin, ()))
+        .await?;
+    let files = ctx.try_service::<Files>()?;
+    let mut doc = Usd.open(Path::new("examples/section-demo.usda"))?;
+    let face = Face {
+        volume: 0,
+        axis: 2,
+        upper: true,
+    };
+    doc.paint_section_face(None, face, doc.material_slot(0)?, |_, _| Ok(()))?;
+    let frozen = doc.export_snapshot(None)?;
+    drop(doc);
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("原件.usdz");
+    let other = dir.path().join("另存.usdz");
+    fs::write(&path, b"original")?;
+    fs::write(&other, b"other")?;
+    let _lock = deny_replace(&path)?;
+    let mut picker = Script {
+        paths: [path.clone(), other.clone()].into(),
+        recoveries: [Recovery::Reselect].into(),
+        answers: [Decision::Replace].into(),
+        ..Default::default()
+    };
+    let (post, event) = mpsc::channel();
+    files.dialogs.reserve()?.start(
+        move |live| {
+            let request = Request::file("模型", "usdz", "原件.usdz");
+            let reply = choose(&request, &mut picker, live)?;
+            Ok((reply, picker))
+        },
+        frozen,
+        move |result, session| post.send((result, session)).unwrap(),
+    )?;
+    let (result, session) = event.recv_timeout(WAIT)?;
+    let (choice, picker) = result?;
+    assert_eq!(picker.seen, [vec![other.clone()]]);
+    assert_eq!(picker.errors.len(), 1);
+    let target = choice.unwrap().pop().unwrap();
+    let export = session.take().unwrap();
+    drop(files.dialogs.reserve::<()>()?);
+    assert_eq!(fs::read(&other)?, b"other");
+    files
+        .run(Lane::Write, move || export.publish(&target))
+        .await?;
+    let mut restored = Usd.open(&other)?;
+    let scope = restored.shot_visibility(None)?.unwrap();
+    let caps = scope.caps(&restored.world)?;
+    assert_eq!(caps.0.len(), 3);
+    assert_eq!(fs::read(&path)?, b"original");
     files.drain().await;
     handle.dispose().await?;
     Ok(())
