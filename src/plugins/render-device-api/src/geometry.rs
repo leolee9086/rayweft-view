@@ -75,8 +75,13 @@ pub fn geometry_layout(device: &w::Device) -> w::PipelineLayout {
             },
         )
     };
-    // 实例区间只在顶点取一次。三个通道复用同一组表，不在选区分批时复制。
-    let visibility = group(&[storage(0, vs), storage(1, fs), storage(2, fs)]);
+    // 实例区间与透明裁切参数只在顶点读一次，颜色、选区和遮挡深度共用。
+    let visibility = group(&[
+        storage(0, vs),
+        storage(1, fs),
+        storage(2, fs),
+        storage(3, vs),
+    ]);
     device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
         label: Some("geometry"),
         bind_group_layouts: &[Some(&camera), Some(&image), Some(&visibility)],

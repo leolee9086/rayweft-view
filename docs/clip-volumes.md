@@ -106,6 +106,10 @@
 
 这是对文档材质的引用。调色、贴图和材质撤销会影响引用它的截面。用 Ctrl+Shift+S 保存模型，重开或追加时随文档材质表重映射。面内坐标以米计，重复、角度、偏移只算一次。光栅看底色与底图，亮度、粗糙、法线、透射等物理响应看光追或摄影。SVG 对这类区域只输出轮廓，不能用来核对着色。
 
+**镂空与点选**：底色 alpha 乘以底图在落点的 alpha，低于材质的截止值才透空；相等时仍保留。没有底图时只看底色 alpha。例如同一张底图的 alpha 是 192/255，底色 alpha 为 1 时，截止值从 0.5 调到 0.9，原先可见的封口就会透空。点选会穿过这一处，孔洞仍为空。这个判断控制是否保留表面，不是玻璃透射。
+
+普通摄影和真实裁剪摄影都用排队时的材质。想比较一次编辑的前后效果，可以分别在改动前后各发起一次摄影。
+
 ```powershell
 .\rayweft-view.exe --save-section examples/section-demo.usda 单区.usdz --box 1 --face z-max --material-row 0 --at-m -3.5,0
 .\rayweft-view.exe --save-section examples/section-demo.usda 整面.usdz --box 1 --face z-max --material-row 0 --whole-face

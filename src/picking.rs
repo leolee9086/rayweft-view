@@ -114,6 +114,12 @@ impl Picking {
     ) -> Option<Hit> {
         let mut hit = None;
         for cap in caps.0.iter() {
+            let settings = &cap.generated.recipe.settings;
+            let opacity = settings.base[3];
+            // 无贴图时采样值为 1；有贴图时它也是上界。等于截止值仍可命中。
+            if opacity < settings.cutoff {
+                continue;
+            }
             let inv = cap.transform.inverse();
             let o = inv.transform_point3(origin);
             let d = inv.transform_vector3(dir);
@@ -139,9 +145,12 @@ impl Picking {
                 if u < 0. || v < 0. || u + v > 1. {
                     continue;
                 }
-                if let Some(image) = &cap.albedo {
+                if settings.cutoff > 0.
+                    && let Some(image) = &cap.albedo
+                {
                     let [a, b, c] = tri.map(|i| glam::Vec2::from(p.uv[i as usize]));
-                    if !covered(image.pixels(), a + (b - a) * u + (c - a) * v) {
+                    let uv = a + (b - a) * u + (c - a) * v;
+                    if opacity * sample_alpha(image.pixels(), uv) < settings.cutoff {
                         break;
                     }
                 }
@@ -240,7 +249,7 @@ impl Picking {
     }
 }
 
-fn covered(image: &image::RgbaImage, uv: glam::Vec2) -> bool {
+fn sample_alpha(image: &image::RgbaImage, uv: glam::Vec2) -> f32 {
     let (w, h) = image.dimensions();
     let p = uv.rem_euclid(glam::Vec2::ONE) * glam::Vec2::new(w as f32, h as f32)
         - glam::Vec2::splat(0.5);
@@ -251,7 +260,7 @@ fn covered(image: &image::RgbaImage, uv: glam::Vec2) -> bool {
         f32::from(image[(x as u32, y as u32)][3])
     };
     let row = |y| texel(0, y) * (1. - f.x) + texel(1, y) * f.x;
-    row(0) * (1. - f.y) + row(1) * f.y >= 127.5
+    (row(0) * (1. - f.y) + row(1) * f.y) / 255.
 }
 
 #[cfg(test)]

@@ -55,12 +55,16 @@ impl CapLayer {
         }
         let mut positions = Vec::new();
         let mut indices = Vec::new();
-        let mut transforms = Vec::new();
+        let mut transforms = Vec::with_capacity(caps.0.len());
+        let mut cutouts = Vec::with_capacity(caps.0.len());
         let mut batches = Vec::new();
         let mut textures = HashMap::new();
         for cap in caps.0.iter() {
             let instance = u32::try_from(transforms.len())?;
             transforms.push(cap.transform.to_cols_array_2d());
+            let settings = &cap.generated.recipe.settings;
+            let [r, g, b, opacity] = settings.base;
+            cutouts.push([opacity, settings.cutoff]);
             let image = if let Some(texture) = cap.albedo.as_ref() {
                 let key = Arc::as_ptr(texture.pixels()) as usize;
                 if let std::collections::hash_map::Entry::Vacant(e) = textures.entry(key) {
@@ -81,7 +85,6 @@ impl CapLayer {
             };
             for p in cap.geometry.0.iter() {
                 let base = u32::try_from(positions.len())?;
-                let [r, g, b, _] = cap.generated.recipe.settings.base;
                 positions.extend(
                     p.positions
                         .iter()
@@ -103,6 +106,7 @@ impl CapLayer {
             }
         }
         let mut mesh = Mesh::upload_parts(device, &positions, &indices, &transforms, batches)?;
+        mesh.bind_cutouts(device, preview, &cutouts)?;
         mesh.textures = textures;
         // 所有资源创建成功再替换。新网格只携带本帧实际引用的绑定。
         self.frame = Some(Frame {

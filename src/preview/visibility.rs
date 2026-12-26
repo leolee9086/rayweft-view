@@ -1,7 +1,7 @@
-//! 每批实例只维护一份可见性表。选区和材质不参与生成，也不改变实例编号。
+//! 几何裁剪和透明裁切沿用同一实例编号。两张表独立更新，均可只绑定一行。
 use super::{Mesh, Preview};
 use crate::clipping::{Rows, Table, Visibility};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use bevy_ecs::entity::Entity;
 use wgpu::{self as w, util::DeviceExt};
 
@@ -15,33 +15,52 @@ pub enum Affected {
 pub(super) struct Binding {
     group: w::BindGroup,
     buffers: [w::Buffer; 3],
+    cutouts: w::Buffer,
+}
+
+fn storage(device: &w::Device, contents: &[u8]) -> w::Buffer {
+    device.create_buffer_init(&w::util::BufferInitDescriptor {
+        label: Some("instance visibility"),
+        contents,
+        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+    })
 }
 
 impl Binding {
-    fn new(device: &w::Device, pipeline: &w::RenderPipeline, data: [&[u8]; 3]) -> Self {
-        let buffers = data.map(|contents| {
-            device.create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some("instance visibility"),
-                contents,
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
-            })
-        });
+    fn new(
+        device: &w::Device,
+        pipeline: &w::RenderPipeline,
+        buffers: [w::Buffer; 3],
+        cutouts: w::Buffer,
+    ) -> Self {
+        let [spans, references, volumes] = &buffers;
+        let resources = [spans, references, volumes, &cutouts];
         let group = device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("instance visibility"),
             layout: &pipeline.get_bind_group_layout(2),
-            entries: &[0, 1, 2].map(|i| w::BindGroupEntry {
+            entries: &[0, 1, 2, 3].map(|i| w::BindGroupEntry {
                 binding: i as u32,
-                resource: buffers[i].as_entire_binding(),
+                resource: resources[i].as_entire_binding(),
             }),
         });
-        Self { group, buffers }
+        Self {
+            group,
+            buffers,
+            cutouts,
+        }
     }
 
     pub(super) fn empty(device: &w::Device, pipeline: &w::RenderPipeline) -> Self {
+        // 普通网格沿用原有贴图阈值，不为每个实例展开材质数据。
         Self::new(
             device,
             pipeline,
-            [&[0; 8], &[0; 4], &[0; size_of::<Rows>()]],
+            [
+                storage(device, &[0; 8]),
+                storage(device, &[0; 4]),
+                storage(device, &[0; size_of::<Rows>()]),
+            ],
+            storage(device, bytemuck::bytes_of(&[1.0f32, 0.5])),
         )
     }
 }
@@ -54,6 +73,31 @@ pub(super) struct Cache {
 }
 
 impl Mesh {
+    /// 封口已完成几何截交，直接引用空裁剪表；不能把参数绑到可共享的贴图上。
+    pub(super) fn bind_cutouts(
+        &mut self,
+        device: &w::Device,
+        preview: &Preview,
+        cutouts: &[[f32; 2]],
+    ) -> Result<()> {
+        let data = bytemuck::cast_slice(cutouts);
+        let limits = device.limits();
+        ensure!(
+            data.len() as u64
+                <= limits
+                    .max_storage_buffer_binding_size
+                    .min(limits.max_buffer_size),
+            "封口透明裁切表超过设备缓冲区上限"
+        );
+        self.visibility.binding = Some(Binding::new(
+            device,
+            &preview.pipeline,
+            preview.unrestricted.buffers.clone(),
+            storage(device, data),
+        ));
+        Ok(())
+    }
+
     /// 静帧只比较快照身份；移动框时保留槽映射，仅上传有变化的表。
     pub fn sync_visibility(
         &mut self,
@@ -146,7 +190,12 @@ impl Mesh {
                 }
             }
         } else {
-            old.binding = Some(Binding::new(device, &preview.pipeline, data));
+            old.binding = Some(Binding::new(
+                device,
+                &preview.pipeline,
+                data.map(|contents| storage(device, contents)),
+                preview.unrestricted.cutouts.clone(),
+            ));
         }
         old.snapshot = snapshot.cloned();
         old.table = table;

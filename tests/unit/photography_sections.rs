@@ -368,27 +368,27 @@ fn recall(doc: &mut Document, number: usize) -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "需要硬件光追；无桌面窗口"]
-fn section_pixels_follow_moving_clip_and_bookmarks_in_preview_and_exr() -> Result<()> {
-    use rayweft_view::{
-        materials,
-        preview::{CapLayer, Mesh, Preview, readback},
-    };
+#[path = "section_alpha.rs"]
+mod alpha;
+
+// 两个测试都跨编辑复用管线、深度和封口图层。旧缓存没失效时，下一次读回就会出错。
+fn raster_reader(
+    gpu: &threert_render::gpu::Gpu,
+) -> impl FnMut(&Document, &FrozenView, &mut rayweft_view::preview::Mesh) -> Result<image::RgbaImage>
++ use<> {
+    use rayweft_view::preview::{CapLayer, Preview, readback};
     use wgpu as w;
-    let (mut doc, base, side) = fixture()?;
-    let mut camera = base;
-    let gpu = device::open(Workload::Trace, None, |_| {})?;
-    let (d, q) = (&gpu.device.clone(), &gpu.queue.clone());
+    let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
+    let (d, q) = (&device, &queue);
     let format = w::TextureFormat::Rgba8UnormSrgb;
-    let preview = Preview::new(&device::pipelines(&gpu), q, format);
+    let preview = Preview::new(&device::pipelines(gpu), q, format);
     let size = w::Extent3d {
         width: SIZE[0],
         height: SIZE[1],
         depth_or_array_layers: 1,
     };
     let target = d.create_texture(&w::TextureDescriptor {
-        label: Some("交叉框离屏读回"),
+        label: Some("剖面离屏读回"),
         size,
         mip_level_count: 1,
         sample_count: 1,
@@ -398,8 +398,34 @@ fn section_pixels_follow_moving_clip_and_bookmarks_in_preview_and_exr() -> Resul
         view_formats: &[],
     });
     let depth = Preview::depth(d, size);
-    let mut mesh = Mesh::from_snapshot(d, &doc.extract()?)?;
     let mut layer = CapLayer::default();
+    move |doc, view, mesh| {
+        let (d, q) = (&device, &queue);
+        mesh.sync_visibility(d, q, &preview, view.clips.as_ref(), |_| {})?;
+        layer.sync(&doc.world, view.clips.as_ref(), &preview, d, q)?;
+        preview.update_camera(q, view.camera.matrix(ASPECT));
+        let mut encoder = d.create_command_encoder(&Default::default());
+        preview.draw_scene(
+            &mut encoder,
+            &target.create_view(&Default::default()),
+            &depth,
+            std::slice::from_ref(mesh),
+            layer.mesh(),
+        );
+        readback(d, q, encoder, &target)
+    }
+}
+
+#[test]
+#[ignore = "需要硬件光追；无桌面窗口"]
+fn section_pixels_follow_moving_clip_and_bookmarks_in_preview_and_exr() -> Result<()> {
+    use rayweft_view::{materials, preview::Mesh};
+    let (mut doc, base, side) = fixture()?;
+    let mut camera = base;
+    let gpu = device::open(Workload::Trace, None, |_| {})?;
+    let d = &gpu.device.clone();
+    let mut rasterize = raster_reader(&gpu);
+    let mut mesh = Mesh::from_snapshot(d, &doc.extract()?)?;
     let path = Path::new(MODEL);
     let native = doc.native_snapshot().context("缺少方管")?;
     let mut trace = Trace::open_asset(gpu, path, camera, SIZE, Some(&native))?;
@@ -409,18 +435,7 @@ fn section_pixels_follow_moving_clip_and_bookmarks_in_preview_and_exr() -> Resul
         |doc: &mut Document, trace: &mut Trace, mesh: &mut Mesh, expected| -> Result<FrozenView> {
             Transforms.pull_camera(&mut doc.world, &mut camera)?;
             let view = FrozenView::current(&doc.world, camera)?;
-            mesh.sync_visibility(d, q, &preview, view.clips.as_ref(), |_| {})?;
-            layer.sync(&doc.world, view.clips.as_ref(), &preview, d, q)?;
-            preview.update_camera(q, camera.matrix(ASPECT));
-            let mut encoder = d.create_command_encoder(&Default::default());
-            preview.draw_scene(
-                &mut encoder,
-                &target.create_view(&Default::default()),
-                &depth,
-                std::slice::from_ref(mesh),
-                layer.mesh(),
-            );
-            let raster = readback(d, q, encoder, &target)?;
+            let raster = rasterize(doc, &view, mesh)?;
             pixels(camera, "光栅", expected, |u, v| {
                 let [r, g, b, _] = raster[(u, v)].0;
                 [r, g, b].map(|x| f32::from(x) / 255.)
