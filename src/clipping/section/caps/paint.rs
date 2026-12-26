@@ -39,7 +39,13 @@ impl super::Source {
             Content::Material(id) => &SceneMaterial(self.material(*id)?),
         };
         let generated = generator.generate(domain)?;
-        let uv: Vec<_> = points.iter().map(|&p| generated.mapping.uv(p)).collect();
+        // 映射描述保留宿主的米制锚点，供材质编辑复用。顶点另外以整片首点为参考，
+        // 在 f64 中约减整周期。图片已有局部起点，PAT 烘焙图幅不做重复约减。
+        let mapping = match fill.pattern.content {
+            Content::Material(_) => generated.mapping.repeated_near(points[0]),
+            _ => generated.mapping,
+        };
+        let uv: Vec<_> = points.iter().map(|&p| mapping.uv(p)).collect();
         ensure!(
             uv.iter().flatten().all(|v| v.is_finite()),
             "截面纹理比例超出可表示范围"
@@ -86,7 +92,8 @@ pub(super) fn scene_material(input: &Recipe, phase_m: [f64; 2]) -> Generated {
         origin_m: phase_m,
         du: [x * cos, y * sin],
         dv: [x * sin, -y * cos],
-        translation: s.offset.map(f64::from),
+        // 场景材质按周期采样，整周期编辑不改变有效映射，不必重建封口。
+        translation: s.offset.map(|v| f64::from(v).rem_euclid(1.)),
     };
     s.planar = false;
     s.repeat = [1.; 2];

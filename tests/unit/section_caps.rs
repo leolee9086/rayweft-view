@@ -437,3 +437,133 @@ fn material_face_has_one_history_entry_and_tracks_only_referenced_recipes() -> R
     assert_eq!(current(&doc)?.0.len(), 2);
     Ok(())
 }
+
+#[test]
+fn material_cutout_survives_integer_periods_and_keeps_local_phase() -> Result<()> {
+    use crate::{archive::Contents, picking::Picking};
+    use rayweft_material_api::Recipe;
+
+    let mut doc = document();
+    spawn(&mut doc, Geometry(walls(1.).into()), Mat4::IDENTITY);
+    mount(&mut doc)?;
+    // 一个周期跨 64 米，负 U 落在透明的右半张，正 U 落在实心的左半张。
+    // 两个探针离接缝各有三个纹素；不依赖截止值附近的舍入。
+    let mut recipe = Recipe::default();
+    recipe.settings.repeat = [1. / 64., 1.];
+    recipe.settings.cutoff = 0.5;
+    recipe.maps[0] = Some(Arc::new(image::RgbaImage::from_fn(256, 8, |x, _| {
+        image::Rgba([255, 0, 0, if x < 128 { 255 } else { 0 }])
+    })));
+    doc.world.insert_resource(Contents {
+        enabled: true,
+        items: vec![(11, "半幅".into(), recipe)],
+    });
+    doc.paint_section_face(None, FACE, 11, |_, _| Ok(()))?;
+    let mut probe = |offset| -> Result<_> {
+        doc.world.resource_mut::<Contents>().items[0]
+            .2
+            .settings
+            .offset = [offset, 0.];
+        let caps = current(&doc)?;
+        let visible = [-0.75, 0.75].map(|x| {
+            Picking
+                .ray(&mut doc.world, Vec3::new(x, 0., -2.), Vec3::Z)
+                .is_some_and(|hit| hit.position.z.abs() < 1e-5)
+        });
+        Ok((caps, visible))
+    };
+    let (far, hits) = probe(-786432.)?;
+    assert_eq!(hits, [false, true], "整周期不应抹掉镂空相位");
+    let (near, hits) = probe(0.)?;
+    assert_eq!(hits, [false, true]);
+    assert!(Arc::ptr_eq(&far.0[0].geometry.0, &near.0[0].geometry.0));
+    assert_eq!(probe(0.5)?.1, [true, false]);
+    Ok(())
+}
+
+#[test]
+fn repeated_mapping_preserves_gradients_far_from_the_frame_origin() {
+    use rayweft_material_api::generation::Mapping;
+
+    // 旋转后的两轴各自跨过多个周期。整周期平移后，分数相位和跨距都要保留。
+    let map = Mapping {
+        origin_m: [0., 0.],
+        du: [0., -4.],
+        dv: [-8., 0.],
+        translation: [0.125, 0.75],
+    };
+    let start = [8_388_608., -4_194_304.];
+    let local = map.repeated_near(start);
+    assert_eq!(local.uv(start), [0.125, 0.75]);
+    let end = [start[0] + 0.5, start[1] + 1.];
+    assert_eq!(local.uv(end), [-3.875, -3.25]);
+}
+
+#[test]
+fn section_phase_reopens_only_after_confirmed_replacement() -> Result<()> {
+    use crate::{
+        archive::{Contents, Usd},
+        import::ModelFormat,
+        picking::Picking,
+    };
+    use rayweft_material_api::Recipe;
+    use rayweft_output::{Decision, Selection, Target};
+    use std::path::Path;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("方管封口.usdz");
+    let mut doc = Usd.open(Path::new("examples/section-demo.usda"))?;
+    let slot = doc.material_slot(0)?;
+    let face = Face {
+        volume: 0,
+        axis: 2,
+        upper: true,
+    };
+    doc.paint_section_face(None, face, slot, |_, _| Ok(()))?;
+    let mut recipe = Recipe::default();
+    recipe.settings.cutoff = 0.5;
+    recipe.settings.repeat = [1., 1. / 64.];
+    recipe.settings.degrees = 90.;
+    recipe.settings.offset = [-786432., 0.];
+    recipe.maps[0] = Some(Arc::new(image::RgbaImage::from_fn(256, 8, |x, _| {
+        image::Rgba([255, 0, 0, if x < 128 { 255 } else { 0 }])
+    })));
+    doc.world.insert_resource(Contents {
+        enabled: true,
+        items: vec![(slot, "半幅".into(), recipe)],
+    });
+    let original = doc.export_snapshot(None)?;
+    original.save(&path)?;
+    doc.world.resource_mut::<Contents>().items[0]
+        .2
+        .settings
+        .offset[0] += 0.5;
+    let changed = doc.export_snapshot(None)?;
+    let select = |answer| {
+        Target::select(vec![path.clone()], |conflicts| {
+            assert_eq!(conflicts, [path.as_path()]);
+            Ok(answer)
+        })
+    };
+    let reopen = || -> Result<_> {
+        let mut restored = Usd.open(&path)?;
+        let slot = restored.material_slot(0)?;
+        let u = crate::materials::effective(&restored.world, slot)?.settings.offset[0];
+        let hits = [0.75, -0.75].map(|y| {
+            Picking
+                .ray(&mut restored.world, Vec3::new(-3.5, y, 2.), -Vec3::Z)
+                .is_some_and(|hit| hit.position.z.abs() < 1e-5)
+        });
+        Ok((u, hits))
+    };
+    assert!(matches!(select(Decision::Cancel)?, Selection::Cancel));
+    assert_eq!(reopen()?, (-786432., [true, false]));
+    let Selection::Ready(confirmed) = select(Decision::Replace)? else {
+        anyhow::bail!("确认后没有取得写入目标");
+    };
+    changed.publish(&confirmed[0])?;
+    // 同一个旧确认不能被延迟回执复用来写回旧相位。
+    assert!(original.publish(&confirmed[0]).is_err());
+    assert_eq!(reopen()?, (-786431.5, [false, true]));
+    Ok(())
+}

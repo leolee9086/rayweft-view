@@ -22,10 +22,26 @@ pub struct Mapping {
 }
 
 impl Mapping {
-    pub fn uv(self, [x, y]: [f64; 2]) -> [f32; 2] {
+    fn coordinates(self, [x, y]: [f64; 2]) -> [f64; 2] {
         let [u, v] = self.origin_m;
         let [du, dv] = self.translation;
-        [(self.du, du), (self.dv, dv)].map(|([a, b], t)| ((x - u) * a + (y - v) * b + t) as f32)
+        [(self.du, du), (self.dv, dv)].map(|([a, b], t)| (x - u) * a + (y - v) * b + t)
+    }
+
+    pub fn uv(self, point: [f64; 2]) -> [f32; 2] {
+        self.coordinates(point).map(|v| v as f32)
+    }
+
+    /// 为重复采样的整片网格选一个就近参考点，只移除共同的整周期。
+    /// 保留两个梯度，因此反向、旋转和跨越多个周期的三角形仍能连续插值。
+    /// 不能逐顶点取小数部分，也不能用于有边界的烘焙图幅。
+    pub fn repeated_near(self, origin_m: [f64; 2]) -> Self {
+        let translation = self.coordinates(origin_m).map(|v| v.rem_euclid(1.));
+        Self {
+            origin_m,
+            translation,
+            ..self
+        }
     }
 }
 
