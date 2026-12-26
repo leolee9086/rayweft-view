@@ -150,7 +150,14 @@ impl Picking {
                 {
                     let [a, b, c] = tri.map(|i| glam::Vec2::from(p.uv[i as usize]));
                     let uv = a + (b - a) * u + (c - a) * v;
-                    if opacity * sample_alpha(image.pixels(), uv) < settings.cutoff {
+                    // 与引擎建表共用双线性透明度和等号规则。剖面 UV 已经完成米制映射。
+                    let alpha = threert_render::cutout::Alpha {
+                        image: Some(image.pixels()),
+                        wrap: true,
+                        opacity,
+                        cutoff: settings.cutoff,
+                    };
+                    if !alpha.pass(uv) {
                         break;
                     }
                 }
@@ -247,20 +254,6 @@ impl Picking {
         }
         hit
     }
-}
-
-fn sample_alpha(image: &image::RgbaImage, uv: glam::Vec2) -> f32 {
-    let (w, h) = image.dimensions();
-    let p = uv.rem_euclid(glam::Vec2::ONE) * glam::Vec2::new(w as f32, h as f32)
-        - glam::Vec2::splat(0.5);
-    let f = p - p.floor();
-    let texel = |x: i32, y: i32| {
-        let x = (p.x.floor() as i32 + x).rem_euclid(w as i32);
-        let y = (p.y.floor() as i32 + y).rem_euclid(h as i32);
-        f32::from(image[(x as u32, y as u32)][3])
-    };
-    let row = |y| texel(0, y) * (1. - f.x) + texel(1, y) * f.x;
-    (row(0) * (1. - f.y) + row(1) * f.y) / 255.
 }
 
 #[cfg(test)]
