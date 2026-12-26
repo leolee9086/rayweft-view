@@ -548,7 +548,9 @@ fn section_phase_reopens_only_after_confirmed_replacement() -> Result<()> {
     let reopen = || -> Result<_> {
         let mut restored = Usd.open(&path)?;
         let slot = restored.material_slot(0)?;
-        let u = crate::materials::effective(&restored.world, slot)?.settings.offset[0];
+        let u = crate::materials::effective(&restored.world, slot)?
+            .settings
+            .offset[0];
         let hits = [0.75, -0.75].map(|y| {
             Picking
                 .ray(&mut restored.world, Vec3::new(-3.5, y, 2.), -Vec3::Z)
