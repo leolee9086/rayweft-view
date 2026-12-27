@@ -1,5 +1,5 @@
 //! 摄影面板和窗口命令都交给实体变换事务；查询不写历史，也不停止播放。
-use super::{Action, App, Arc, Commands, Context, Main, Output, SHARED, execute_transform};
+use super::{Action, App, Arc, Commands, Context, Main, Output, execute_transform};
 use anyhow::{Context as _, Result, ensure};
 use rayweft_view::{
     camera::{ClipSet, Orbit},
@@ -195,7 +195,6 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ctx,
         "camera_view",
         "查询或设置世界机位、焦距、垂直视角与近裁（米）。仅 document 查询；返回的 view 可直接用于无头出图。",
-        SHARED,
         move |p: View| {
             let h = h.clone();
             async move { h.ask(move |app| p.run(app)).await }
@@ -206,7 +205,6 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ctx,
         "camera_bookmarks",
         "机位：list、remember、recall、remove，编号从 1 开始。set_clips 指定当前镜头的框句柄数组，[] 不使用；follow_scene 跟随场景（返回 clips 为 null）。记住时一起保存，取回可撤销。",
-        SHARED,
         move |p: Bookmarks| {
             let h = h.clone();
             async move { h.ask(move |app| p.run(app)).await }

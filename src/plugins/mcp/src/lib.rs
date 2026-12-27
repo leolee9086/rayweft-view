@@ -68,6 +68,18 @@ impl ServerHandler for Adapter {
         });
     }
 }
+/// 标准输入输出和嵌入式宿主共用同一个协议适配器。传输只负责字节流。
+pub async fn serve(
+    commands: Arc<Commands>,
+    transport: (
+        impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+    ),
+) -> anyhow::Result<()> {
+    Adapter(commands).serve(transport).await?.waiting().await?;
+    Ok(())
+}
+
 pub struct Stdio;
 pub struct Options {
     pub commands: Arc<Commands>,
@@ -82,15 +94,12 @@ impl Plugin for Stdio {
         Ok(c)
     }
     async fn apply(&self, ctx: Context, c: &Options) -> Result<(), Self::ApplyError> {
-        let server = Adapter(c.commands.clone());
+        let commands = c.commands.clone();
         let closed = c.disconnected.clone();
         let task = tokio::spawn(async move {
-            match server.serve(rmcp::transport::stdio()).await {
-                Ok(service) => {
-                    let _ = service.waiting().await;
-                }
-                Err(e) => eprintln!("MCP: {e}"),
-            };
+            if let Err(e) = serve(commands, rmcp::transport::stdio()).await {
+                eprintln!("MCP: {e:#}");
+            }
             closed();
         });
         ctx.effect_sync(move || task.abort())?;

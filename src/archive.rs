@@ -30,6 +30,7 @@ struct Object {
 pub struct Export {
     contents: Contents,
     views: crate::camera::ViewSnapshot,
+    environment: Option<crate::environment::Lighting>,
     nodes: Vec<Object>,
     meshes: Vec<Geometry>,
     clips: Vec<crate::transforms::clips::Record>,
@@ -83,6 +84,7 @@ impl Export {
         Self {
             contents,
             views: Default::default(),
+            environment: None,
             nodes: vec![],
             meshes: vec![],
             clips: vec![],
@@ -108,6 +110,10 @@ impl Export {
         }
         ensure_model_ready(world)?;
         let mut out = Self::new(contents(world)?);
+        // 只随整场冻结；单材质和独立模型分支不继承全局光照。
+        out.environment = world
+            .get_resource::<crate::environment::Lighting>()
+            .cloned();
         // 活动镜头是视口的叶实体，下方按标准 Camera 单独记录。不得每次重开都多出空节点。
         let camera = crate::transforms::active_camera(world);
         let mut q = world.query::<(Entity, &Node, Option<&Label>, Option<&Geometry>)>();
@@ -175,6 +181,7 @@ impl Export {
             "instances": self.nodes.iter().filter(|n| n.mesh.is_some()).count(),
             "materials": self.contents.items.len(), "texture_bindings": bindings,
             "textures": textures.len(), "views": self.views,
+            "environment": self.environment,
         })
     }
 

@@ -1,5 +1,6 @@
 //! 真实命令路由和文件服务，只将主线程替换为能计数的事件接收端。
 use super::*;
+use cordis_commands::Source;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
@@ -38,12 +39,10 @@ async fn duplicate_exports_do_not_request_the_scene() -> Result<(), cordis::BoxE
         std::fs::write(&existing, b"original")?;
         args["document"] = json!(7);
         args["path"] = json!(existing);
-        let error = bus
-            .call(Source::Automation, command, args)
-            .await
-            .err()
-            .unwrap();
-        results.push((ext, error.to_string()));
+        for source in [Source::Local, Source::Automation] {
+            let error = bus.call(source, command, args.clone()).await.err().unwrap();
+            results.push((ext, error.to_string()));
+        }
         assert_eq!(std::fs::read(existing)?, b"original");
     }
     assert_eq!(requests.load(Ordering::Relaxed), 0, "{results:?}");

@@ -1,7 +1,5 @@
 //! 轨道、飞行、行走始终使用同一台 Orbit。只改世界位姿，不改变镜头、轨道距离和近远面策略。
-use super::{
-    App, Arc, Binding, Commands, Context, K, M, Main, Output, SHARED, Scope, Trigger, key, mouse,
-};
+use super::{App, Arc, Binding, Commands, Context, K, M, Main, Output, Scope, Trigger, key, mouse};
 use crate::input::{Pulse, wheel};
 use anyhow::{Context as _, Result, ensure};
 use glam::{Quat, Vec3};
@@ -205,13 +203,28 @@ struct NavigationRequest {
     speed: Option<f32>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Drag {
+    document: u64,
+    /// 水平增量（像素）
+    dx: f32,
+    /// 垂直增量（像素）
+    dy: f32,
+}
+fn delta(dx: f32, dy: f32) -> Result<Pulse> {
+    ensure!(dx.abs() <= 10000. && dy.abs() <= 10000., "相机增量过大");
+    Ok(Pulse::Drag(dx, dy))
+}
+fn drag(p: Drag) -> Result<(Option<u64>, Pulse)> {
+    Ok((Some(p.document), delta(p.dx, p.dy)?))
+}
 pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     bus.register(
         ctx,
         "camera_navigation",
         "查询或设置导航模式和基础速度（米/秒），保持当前机位",
-        SHARED,
         move |p: NavigationRequest| {
             let h = h.clone();
             async move {
@@ -239,74 +252,95 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ("mode_fly", "切换到飞行", Mode::Fly, K::Digit2),
         ("mode_walk", "切换到行走", Mode::Walk, K::Digit3),
     ] {
+        host.bind(
+            ctx,
+            bus,
+            name,
+            Binding::on(
+                title,
+                SCENE,
+                Trigger::Press,
+                [key(k)],
+                move |a: &mut App, _| {
+                    a.set_navigation(Navigation {
+                        mode,
+                        ..a.navigation
+                    });
+                    Ok(())
+                },
+            ),
+            super::press,
+        )?;
+    }
+    host.bind(
+        ctx,
+        bus,
+        "camera_fit",
         Binding::on(
-            title,
+            "完整显示场景",
             SCENE,
             Trigger::Press,
-            [key(k)],
-            move |a: &mut App, _| {
-                a.set_navigation(Navigation {
-                    mode,
-                    ..a.navigation
-                });
+            [key(K::KeyF)],
+            |a: &mut App, _| {
+                {
+                    let m = a.active.as_mut().context("等待模型")?;
+                    let size = a.view.as_ref().context("等待窗口")?.window.inner_size();
+                    m.camera = m.camera.refit(
+                        m.min,
+                        m.max,
+                        size.width.max(1) as f32 / size.height.max(1) as f32,
+                    );
+                }
                 Ok(())
             },
-        )
-        .mount(ctx, bus, name)?;
-    }
-    Binding::on(
-        "完整显示场景",
-        SCENE,
-        Trigger::Press,
-        [key(K::KeyF)],
-        |a: &mut App, _| {
-            if let (Some(m), Some(v)) = (&mut a.active, &a.view) {
-                let size = v.window.inner_size();
-                m.camera = m.camera.refit(
-                    m.min,
-                    m.max,
-                    size.width.max(1) as f32 / size.height.max(1) as f32,
-                );
-            }
-            Ok(())
-        },
-    )
-    .mount(ctx, bus, "camera_fit")?;
+        ),
+        super::press_document,
+    )?;
     for (up, zid, ztitle, sid, stitle) in [
         (true, "camera_near", "拉近", "camera_faster", "调高速度"),
         (false, "camera_far", "拉远", "camera_slower", "调低速度"),
     ] {
         let sign = if up { 1. } else { -1. };
-        Binding::on(
-            ztitle,
-            ORBIT,
-            Trigger::Press,
-            [wheel(up)],
-            move |a: &mut App, p| {
-                if let Pulse::Press(n) = p
-                    && let Some(m) = &mut a.active
-                {
-                    m.camera.zoom(sign * n);
-                }
-                Ok(())
-            },
-        )
-        .mount(ctx, bus, zid)?;
-        Binding::on(
-            stitle,
-            TRAVEL,
-            Trigger::Press,
-            [wheel(up)],
-            move |a: &mut App, p| {
-                if let Pulse::Press(n) = p {
-                    let mut nav = a.navigation;
-                    nav.adjust(sign * n);
-                    a.set_navigation(nav);
-                }
-                Ok(())
-            },
-        )
-        .mount(ctx, bus, sid)?;
+        host.bind(
+            ctx,
+            bus,
+            zid,
+            Binding::on(
+                ztitle,
+                ORBIT,
+                Trigger::Press,
+                [wheel(up)],
+                move |a: &mut App, p| {
+                    if let Pulse::Press(n) = p
+                        && let Some(m) = &mut a.active
+                    {
+                        m.camera.zoom(sign * n);
+                    }
+                    Ok(())
+                },
+            ),
+            super::press_document,
+        )?;
+        host.bind(
+            ctx,
+            bus,
+            sid,
+            Binding::on(
+                stitle,
+                TRAVEL,
+                Trigger::Press,
+                [wheel(up)],
+                move |a: &mut App, p| {
+                    if let Pulse::Press(n) = p {
+                        let mut nav = a.navigation;
+                        nav.adjust(sign * n);
+                        a.set_navigation(nav);
+                    }
+                    Ok(())
+                },
+            ),
+            super::press,
+        )?;
     }
     for (name, title, k, v, scope) in [
         ("camera_forward", "向前", K::KeyW, Vec3::Z, TRAVEL),
@@ -316,7 +350,12 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ("camera_up", "上升", K::KeyE, Vec3::Y, FLY),
         ("camera_down", "下降", K::KeyQ, Vec3::NEG_Y, FLY),
     ] {
-        Binding::state(title, scope, Trigger::Hold, [key(k)], Axis(v)).mount(ctx, bus, name)?;
+        Binding::state(title, scope, Trigger::Hold, [key(k)], Axis(v)).mount_local_only(
+            ctx,
+            bus,
+            name,
+            "需按住、每帧积分与失焦释放；指定位姿请用 camera_view",
+        )?;
     }
     Binding::state(
         "临时四倍速",
@@ -325,77 +364,78 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         [key(K::ShiftLeft)],
         Boost,
     )
-    .mount(ctx, bus, "camera_boost")?;
-    Binding::on(
-        "平移相机",
-        ORBIT,
-        Trigger::Drag,
-        [mouse(M::Right)],
-        |a: &mut App, p| {
-            if let Pulse::Drag(x, y) = p
-                && let (Some(m), Some(v)) = (&mut a.active, &a.view)
-            {
-                m.camera.pan(x, y, v.window.inner_size().height as f32);
-            }
-            Ok(())
-        },
-    )
-    .mount(ctx, bus, "camera_pan")?;
-    Binding::on(
-        "原地转头",
-        TRAVEL,
-        Trigger::Drag,
-        [mouse(M::Right)],
-        |a: &mut App, p| {
-            if let Pulse::Drag(x, y) = p
-                && let Some(m) = &mut a.active
-            {
-                look(&mut m.camera, x, y)?;
-            }
-            Ok(())
-        },
-    )
-    .mount(ctx, bus, "camera_look")?;
-    let h = host.clone();
-    bus.register_local(
+    .mount_local_only(
         ctx,
+        bus,
+        "camera_boost",
+        "只在键按住期间临时加速，基础速度用 camera_navigation",
+    )?;
+    host.bind(
+        ctx,
+        bus,
+        "camera_pan",
+        Binding::on(
+            "平移相机",
+            ORBIT,
+            Trigger::Drag,
+            [mouse(M::Right)],
+            |a: &mut App, p| {
+                if let Pulse::Drag(x, y) = p {
+                    let height = a
+                        .view
+                        .as_ref()
+                        .context("等待窗口")?
+                        .window
+                        .inner_size()
+                        .height;
+                    ensure!(height > 0, "视口已最小化");
+                    a.active
+                        .as_mut()
+                        .context("等待模型")?
+                        .camera
+                        .pan(x, y, height as f32);
+                }
+                Ok(())
+            },
+        ),
+        drag,
+    )?;
+    host.bind(
+        ctx,
+        bus,
+        "camera_look",
+        Binding::on(
+            "原地转头",
+            TRAVEL,
+            Trigger::Drag,
+            [mouse(M::Right)],
+            |a: &mut App, p| {
+                if let Pulse::Drag(x, y) = p {
+                    let m = a.active.as_mut().context("等待模型")?;
+                    look(&mut m.camera, x, y)?;
+                }
+                Ok(())
+            },
+        ),
+        drag,
+    )?;
+    host.bind(
+        ctx,
+        bus,
         "camera_orbit",
-        "相机轨道旋转，增量为像素",
-        SHARED,
         Binding::on(
             "轨道旋转",
             ORBIT,
             Trigger::Drag,
             [mouse(M::Left)],
             |a: &mut App, p| {
-                if let Pulse::Drag(x, y) = p
-                    && let Some(m) = &mut a.active
-                {
-                    m.camera.rotate(x, y);
+                if let Pulse::Drag(x, y) = p {
+                    a.active.as_mut().context("等待模型")?.camera.rotate(x, y);
                 }
                 Ok(())
             },
         ),
-        move |p: super::Orbit| {
-            let h = h.clone();
-            async move {
-                h.ask(move |app| {
-                    ensure!(p.dx.abs() <= 10000. && p.dy.abs() <= 10000., "旋转增量过大");
-                    app.active
-                        .as_mut()
-                        .context("等待模型")?
-                        .camera
-                        .rotate(p.dx, p.dy);
-                    app.view
-                        .as_ref()
-                        .context("等待窗口")?
-                        .window
-                        .request_redraw();
-                    Ok(Output::Json(json!({"updated":true})))
-                })
-                .await
-            }
-        },
+        |p: super::Orbit| Ok((p.document, delta(p.dx, p.dy)?)),
     )
 }
 

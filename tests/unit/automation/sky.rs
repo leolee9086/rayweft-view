@@ -1,4 +1,5 @@
 use super::*;
+use cordis_commands::Source;
 
 #[test]
 fn brightness_shortcuts_keep_their_ids_and_default_keys() -> Result<()> {
@@ -22,6 +23,13 @@ fn brightness_shortcuts_keep_their_ids_and_default_keys() -> Result<()> {
         ),
     ] {
         let route = routes.iter().find(|r| r.name == name).expect(name);
+        let remote = bus
+            .list(Source::Automation)
+            .into_iter()
+            .find(|r| r.name == name)
+            .expect(name);
+        assert!(Arc::ptr_eq(route, &remote) && route.accepts_json());
+        assert_eq!(route.schema["required"], json!(["document"]));
         let binding = route.local::<Binding>().expect(name);
         assert_eq!(route.description, title);
         assert_eq!(binding.title, title);

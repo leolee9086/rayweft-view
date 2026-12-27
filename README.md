@@ -17,6 +17,12 @@ Alpha 154 起，同一版本提供两种 Windows x64 包，任选一种即可。
 
 打开后拖入静态模型，也可以按 Ctrl+O。GLB 支持自包含三角形网格与内嵌 PNG、JPEG，以及通过扩展声明的 DDS、WebP。首次编译光追管线可能需要数十秒，此时可继续操作预览。实测环境为 Windows x64、RTX 4070、Vulkan。
 
+**Alpha 156：命令与快捷键、整场保存环境**
+
+在工具栏点 **命令与快捷键 → 全部命令**。不用启动 MCP，也能按名称或中文说明搜索当前窗口的命令，展开参数结构，填写 JSON 后执行。试试 `viewer_snapshot`，参数填 `{}`。没有快捷键的命令也能用。需要真实按键、指针捕获或手动选址的操作标注了「仅本机」及原因。
+
+把已应用的天球连同当前模型另存为 USDZ，移走原 HDR 或 EXR 后仍能在光纬中重开。选区和单材质另存不带环境。[保存范围](#保存模型与材质)
+
 **Alpha 154：另存时遇到被占用的文件，可以直接换名**
 
 选择同名文件时，如果光纬发现原件只读或被其他程序锁住，点 **重试** 就能换文件名或目录，不用重新选模型、材质或机位。**取消** 会保留原件。改选的文件也已存在时，光纬会单独询问是否覆盖。
@@ -360,7 +366,7 @@ PAT 和图片可直接在光追和摄影里查看。要让剖面用模型里的�
 - **调灯**：在实体树选中灯具，打开「实体属性」。调强度、开关、投影、色温或线性 RGB，再应用。带 IES 的灯具在视口显示三维配光线框：某方向越亮，该方向的线框越长。整体按峰值归一，不能用它判断照射距离。
 - **取材和涂刷**：在「材质调节」点「吸取材质」，左击源物体。按住 **Shift**，左击目标物体即可涂刷，松手回到吸管。可以连续取材或涂刷，按 **Esc** 或右键退出。油漆桶替换整个目标材质槽，所有共用该槽的面都会改变；误刷可在材质面板撤销。
 - **移动相机**：按 **1 / 2 / 3** 切换轨道、飞行、行走。飞行和行走用 **WASD** 移动、右键拖动转头；滚轮每两格将基础速度加倍或减半，也可在工具栏输入速度。按住 **Shift** 临时四倍速。飞行用 **Q / E** 下降、上升；行走保持当前高度，不跟随地形，也不检测碰撞。
-- **改键**：点击工具栏「快捷键」，可按动作、按键、命令名或模式搜索，例如 `飞行 Shift` 或 `鼠标左键 只读`。点击「改键」替换，或「添加」保留原绑定。录入后点「确认绑定」；单独的修饰键要松开才会录入。还可清除、单项恢复或全部恢复默认。
+- **改键**：点击工具栏「命令与快捷键 → 快捷键与鼠标」，可按动作、按键、命令名或模式搜索，例如 `飞行 Shift` 或 `鼠标左键 只读`。点击「改键」替换，或「添加」保留原绑定。录入后点「确认绑定」；单独的修饰键要松开才会录入。还可清除、单项恢复或全部恢复默认。
 - **保存模型**：模型载入后，即可点击「保存模型…」或按 **Ctrl+Shift+S** 另存模型，不必等光追准备完毕。**Ctrl+S** 是 PNG 截图。
 
 更多示例见[窗口命令和验证说明](docs/transform-commands.md)。
@@ -663,13 +669,15 @@ GLB 导入时并行解码纹理。预览使用底色和 UV 变换，光追使用
 
 ### 用 MCP 选择天球
 
-窗口和无窗口 MCP 共用三条命令。以 `rayweft-view.exe --mcp --headless examples/section-demo.usda ./out` 启动无窗口会话后，可按以下顺序调用：
+窗口和无窗口 MCP 共用目录、应用、状态查询以及当前环境的读取与编辑命令。以 `rayweft-view.exe --mcp --headless examples/section-demo.usda ./out` 启动无窗口会话后，可按以下顺序调用：
 
 1. `sky_catalog` 传 `{"query":"studio"}`。首次读取时 `catalog` 为 `loading`，调用 `sky_status` 传 `{}` 查看进度。等到 `ready` 后，从 `items` 读取资源 `id`。`failed` 时看 `catalog_error`；用 `sky_catalog` 传 `{"refresh":true}` 可重新联网。
 2. `page` 从 1 开始，不超过 `pages`；例如有第二页时用 `sky_catalog` 传 `{"page":2}`。换搜索词默认回到第一页，`{"query":""}` 清除过滤。
 3. `can_apply` 为真时调用 `sky_apply`，例如 `{"id":"studio_small_08","resolution":"1k"}`（用目录返回的完整编号替换示例）。只接受目录中的资源，不能传路径和网址。记下 `receipt.request`。
 4. `sky_status` 传 `{"request":7}`（替换成上一步的请求号）。`pending` 还在读取，`superseded` 已被新操作取代，`failed` 的原因在 `receipt.error`。`configured` 表示已配置，`applied` 表示已提交给窗口光追场景，不表示屏幕已经出帧。`current` 是当前选择的请求号；可查最多 16 条回执，包括当前选择。
 5. 无窗口下，等到 `receipt.state` 为 `configured` 且 `current` 等于目标请求号，再调用 `render_frame`，例如 `{"name":"studio1","width":640,"height":360,"frames":16}`。核对结果的 `sky_request` 和 `light_rig.sky`（`panorama`）。接单时确定光照，已开始的渲染不跟随切换。已有灯组的实体灯和配光保留；不能再同时传 `uniform_sky`。
+
+调用 `environment_get`，参数为 `{}`，可读到 `document` 和 `environment`。窗口中使用返回的文档号执行 `environment_edit`，例如 `{"document":7,"edit":{"ev":-1,"background_ev":-1}}`，分别调低一档照明和背景。无窗口时省略 `document`。单独传 `"edit":{"reset":true}` 恢复这张天球的默认设置。改动用于之后的整场保存和出图，不写回原文件。
 
 离线回归（源码目录，需 Python、NumPy、OpenEXR 3、Pillow 和硬件光追）：`python tools/check_sky_catalog.py target/release/rayweft-view.exe examples/section-demo.usda target/sky-check`。输出目录必须不存在。默认模式检查模型受光与背景，关闭辐亮度缓存后另与独立 `--panorama` 进程逐通道比较 EXR 和 PNG。默认模式下重复渲染仍可能有细小差异。
 
@@ -695,10 +703,10 @@ GLB 导入时并行解码纹理。预览使用底色和 UV 变换，光追使用
 |---|---|---|
 | 可编辑二进制场景 | USDC 或 USD（二进制） | 模型及同目录 textures_… 贴图目录 |
 | 文本检查或版本管理 | USDA | 文本场景及相对路径贴图目录 |
-| 单文件传递 | USDZ | USDC 和 PNG 贴图全部装入一个标准包 |
+| 单文件传递 | USDZ | USDC、贴图和整场的环境 EXR 装入一个标准包 |
 | 当前材质复用 | MaterialX | .mtlx 和相对路径贴图目录，在另一材质上点击「载入材质」应用 |
 
-导出的是静态模型，不是源工程备份。保存当前 ECS 的网格、实例、节点变换、顶点法线与一组 UV。整场另存还包括当前机位、书签与裁剪设置。未导入的动画、约束、渲染器私有特效、环境与编辑历史不随模型导出。SKP 不经过 GLB。OpenUSD 带 UsdPreviewSurface 和 MaterialX/OpenPBR 两个着色上下文；不支持 OpenPBR 的应用只能看到近似效果。盒式投影在 MaterialX 中映射为三向投影，USD 预览着色器使用原 UV，不能保证跨软件逐像素一致。
+导出的是静态模型，不是源工程备份。保存当前 ECS 的网格、实例、节点变换、顶点法线与一组 UV。整场另存还包括当前机位、书签、裁剪设置和已提交的天球。USD、USDA、USDC 和 USDZ 用 DomeLight 引用线性 EXR，光纬重开时还原方位、照明、背景和环境主灯参数。独立灯组、IES 配光、未导入的动画、约束、渲染器私有特效和编辑历史不随模型导出。SKP 不经过 GLB。OpenUSD 带 UsdPreviewSurface 和 MaterialX/OpenPBR 两个着色上下文；不支持 OpenPBR 的应用只能看到近似效果。盒式投影在 MaterialX 中映射为三向投影，USD 预览着色器使用原 UV，不能保证跨软件逐像素一致。
 
 支持重开本程序写出的 USD 静态场景和 OpenPBR 材质，不是任意 USD 层、外部引用或任意 MaterialX 图的通用导入器。贴图目录请和主文件一起移动。使用 Rust openusd、roxmltree 和共享节点图直接读写，运行时不启动脚本解释器。验证：cargo test --release --locked --lib standard_roundtrip。
 
@@ -792,6 +800,10 @@ CLI 整帧用 `--budget-ms 60000`，MCP `render_frame` 用 `budget_ms: 60000`，
 - 原始统计分块 passes 按遍记录工作块边长、块数、各阶段累计值及采样明细；render_wait_ms 顶层只报第一遍，stage_ms 汇总含对照遍在内的整项任务。pass_ms 包括该遍回读与写盘，不作积分性能指标。分块阶段间的显式同步会影响流水重叠，比较时保持分块配置一致。 双遍的回读比较单列在 `stage_ms.comparison`，计入 `through_write_ms`，不计入任一遍的 `pass_ms` 和 `render_wait_ms`。
 
 ## 命令系统与 MCP（可选）
+
+**在窗口里执行命令**：打开「命令与快捷键 → 全部命令」，选中命令，点「参数结构」查看字段和必填项。结果可以复制，PNG 回执可复制图像。执行期间不能重复提交；返回请求号或 `queued` 时，仍需根据命令说明查询最终状态。命令页的文件输出与 MCP 一样只创建新文件，需要覆盖时请走手动另存并确认。
+
+**为插件注册命令**：`register`、按嵌套参数分流的 `split` 和带快捷键的 `register_with_binding` 默认向当前宿主的两个入口提供同一契约与处理器。单端 JSON 命令必须用 `register_only` 声明来源和非空理由。只有原生事件端点才用 `register_local_only`；`viewer_shortcuts` 也返回 `local_only_reason`。窗口和无窗口进程装配的插件不同，例如无窗口的 `render_frame` 不会自动装入窗口进程。
 
 在 MCP 客户端中以 stdio 启动独立的查看器进程。示例（按实际位置改写绝对路径）：
 

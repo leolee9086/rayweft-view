@@ -1,5 +1,5 @@
 //! 无窗口入口。框号按当前机位中启用的独立框编号，与 Visibility 的实体序一致。
-use super::{Importers, output_path, read_pat};
+use super::{Input, output_path, read_pat};
 use anyhow::{Context, Result, ensure};
 use rayweft_view::{
     clipping::{
@@ -138,10 +138,9 @@ pub(super) struct Save {
 }
 
 impl Save {
-    pub(super) fn save(self, importer: &Importers, input: &Path, root: &Path) -> Result<Value> {
+    pub(super) fn save(self, input: Input<'_>, root: &Path) -> Result<Value> {
         let path = output_path(root, &self.name)?;
         save(
-            importer,
             input,
             &path,
             self.shot,
@@ -258,10 +257,9 @@ impl Hatch {
 }
 
 impl Request {
-    pub(super) fn export(self, importer: &Importers, input: &Path, root: &Path) -> Result<Value> {
+    pub(super) fn export(self, input: Input<'_>, root: &Path) -> Result<Value> {
         let path = output_path(root, &self.name)?;
         export(
-            importer,
             input,
             &path,
             self.shot,
@@ -276,8 +274,7 @@ impl Request {
 }
 
 pub(super) fn cli(
-    importer: &Importers,
-    input: &Path,
+    input: Input<'_>,
     mut args: impl Iterator<Item = OsString>,
     persist: bool,
 ) -> Result<Value> {
@@ -410,23 +407,14 @@ pub(super) fn cli(
             material_row.and(at_m),
             whole_face,
         )?;
-        save(importer, input, &path, shot, number, face, edit)
+        save(input, &path, shot, number, face, edit)
     } else {
-        export(
-            importer,
-            input,
-            &path,
-            shot,
-            number,
-            face,
-            (hatch, highlight),
-        )
+        export(input, &path, shot, number, face, (hatch, highlight))
     }
 }
 
 fn save(
-    importer: &Importers,
-    input: &Path,
+    input: Input<'_>,
     path: &Path,
     shot: Option<NonZeroUsize>,
     number: NonZeroUsize,
@@ -434,7 +422,7 @@ fn save(
     edit: Edit,
 ) -> Result<Value> {
     let target = rayweft_output::Target::new_file(path)?;
-    let mut doc = importer.open(input)?;
+    let mut doc = input.open()?;
     let changed = edit.apply(&mut doc, shot.map(NonZeroUsize::get), face.face(number))?;
     let snapshot = doc.export_snapshot(None)?;
     drop(doc);
@@ -446,8 +434,7 @@ fn save(
 }
 
 fn export(
-    importer: &Importers,
-    input: &Path,
+    input: Input<'_>,
     path: &Path,
     shot: Option<NonZeroUsize>,
     number: NonZeroUsize,
@@ -464,8 +451,8 @@ fn export(
         "请使用 .svg 文件名"
     );
     let target = rayweft_output::Target::new_file(path)?;
-    let section = importer
-        .open(input)?
+    let section = input
+        .open()?
         .section(shot.map(NonZeroUsize::get), face.face(number))?;
     let stats = target.publish(|file| {
         let out = BufWriter::new(file);

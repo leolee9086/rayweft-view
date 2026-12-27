@@ -118,6 +118,16 @@ impl FrozenScene {
         light: Illumination,
     ) -> Result<Self> {
         let world = doc.world.id();
+        // 只替换默认影棚。显式标定、启动灯组和从视口冻结的实景各自拥有完整照明。
+        let light = match light {
+            Illumination::Studio => doc
+                .world
+                .get_resource::<crate::environment::Lighting>()
+                .cloned()
+                .map(|sky| Illumination::Environment(sky, None))
+                .unwrap_or_default(),
+            explicit => explicit,
+        };
         if let Some(src) = &native {
             ensure!(src.bindings.world == world, "网格和材质来自不同文档");
         }
@@ -133,6 +143,14 @@ impl FrozenScene {
             path: path.to_owned(),
             registered: doc.render_asset.clone(),
         })
+    }
+
+    /// 成片回执从实际冻结的来源生成，不能把已被命令覆盖的文档天球报成已使用。
+    pub fn environment(&self) -> Option<&crate::environment::Lighting> {
+        match &self.light {
+            Illumination::Environment(sky, _) => Some(sky),
+            _ => None,
+        }
     }
 
     pub fn evaluate(

@@ -341,6 +341,9 @@ token visibility = "invisible"
     o.push_str("}\n");
     clips::write(&mut o, e, lookup)?;
     cameras::write(&mut o, e)?;
+    if let Some(sky) = &e.environment {
+        environment::write(&mut o, sky, folder)?;
+    }
     o.push_str("}\n");
     Ok(o)
 }

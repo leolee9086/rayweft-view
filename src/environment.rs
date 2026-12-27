@@ -8,14 +8,23 @@ use threert_render::{
 };
 
 const MAP: u32 = 20;
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
 pub struct Panorama {
     pub name: String,
     width: u32,
     height: u32,
+    #[serde(skip)]
     rgba: Arc<Vec<[f32; 4]>>,
 }
-#[derive(Clone)]
+// 比较一次解码的身份而非逐像素扫描。同名文件重新加载必须触发绑定。
+impl PartialEq for Panorama {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.rgba, &other.rgba) && self.name == other.name
+    }
+}
+
+/// 文档提交的环境。像素不可变，后台存档和建场只克隆共享引用。
+#[derive(Clone, PartialEq, bevy_ecs::prelude::Resource, serde::Serialize)]
 pub struct Lighting {
     pub map: Panorama,
     pub yaw: f32,
@@ -82,7 +91,30 @@ impl Panorama {
             .is_some_and(|s| s.eq_ignore_ascii_case("hdr") || s.eq_ignore_ascii_case("exr"))
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let reader = ImageReader::open(path)?.with_guessed_format()?;
+        let name = path
+            .file_name()
+            .context("missing name")?
+            .to_string_lossy()
+            .into_owned();
+        Self::decode(name, ImageReader::open(path)?)
+    }
+    pub(crate) fn from_asset(name: String, bytes: Vec<u8>) -> Result<Self> {
+        Self::decode(name, ImageReader::new(std::io::Cursor::new(bytes)))
+    }
+    /// 保留线性 32 位辐亮度；不经过材质的 PNG、色调映射或相机曝光。
+    pub(crate) fn write_exr(&self, path: &Path) -> Result<()> {
+        let width = self.width as usize;
+        exr::prelude::write_rgb_file(path, width, self.height as usize, |x, y| {
+            let [r, g, b, _] = self.rgba[y * width + x];
+            (r, g, b)
+        })
+        .context("写入场景环境 EXR")
+    }
+    fn decode<R: std::io::BufRead + std::io::Seek>(
+        name: String,
+        reader: ImageReader<R>,
+    ) -> Result<Self> {
+        let reader = reader.with_guessed_format()?;
         ensure!(
             matches!(
                 reader.format(),
@@ -113,11 +145,7 @@ impl Panorama {
         }
         ensure!(lit, "panorama contains no light");
         Ok(Self {
-            name: path
-                .file_name()
-                .context("missing name")?
-                .to_string_lossy()
-                .into_owned(),
+            name,
             width,
             height,
             rgba: Arc::new(rgba),
@@ -138,6 +166,24 @@ impl Lighting {
             diameter: 1.,
             linked: true,
         }
+    }
+    /// 环境面板、命令和存档共享同一取值域。拒绝错误参数而非悄悄裁成另一种光照。
+    pub fn validate(&self) -> Result<()> {
+        for (label, value, range) in [
+            ("天球旋转", self.yaw, 0.0..=360.),
+            ("照明亮度", self.ev, -12.0..=12.),
+            ("背景补偿", self.background_ev, -8.0..=8.),
+            ("主光倍率", self.key, 0.0..=8.),
+            ("太阳方位", self.azimuth, 0.0..=360.),
+            ("太阳高度", self.elevation, 0.0..=90.),
+            ("太阳角直径", self.diameter, 0.1..=30.),
+        ] {
+            ensure!(
+                range.contains(&value),
+                "{label}超出范围：{value}（{range:?}）"
+            );
+        }
+        Ok(())
     }
     pub(crate) fn apply(&self, world: &mut World) -> Result<()> {
         let map = &self.map;
@@ -185,3 +231,7 @@ impl Lighting {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/environment.rs"]
+mod tests;

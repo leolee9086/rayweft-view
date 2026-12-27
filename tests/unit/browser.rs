@@ -215,11 +215,10 @@ fn switching_sky_commits_to_the_same_active_or_detached_trace() -> Result<()> {
     let mesh = doc.extract()?;
     let camera = Orbit::fit(mesh.min, mesh.max, 1.);
     let native = doc.active_snapshot().expect("原生示例");
-    let mut previous = None;
     let mut browser = Browser::default();
     let first = Lighting::new(sample_map());
     assert_eq!(
-        window::submit_lighting(None, None, &mut doc.world, &first, None)?,
+        window::submit_lighting(None, None, &mut doc.world, &first)?,
         Phase::Configured
     );
     let size = [128, 128];
@@ -255,13 +254,7 @@ fn switching_sky_commits_to_the_same_active_or_detached_trace() -> Result<()> {
         } else {
             (Some(&mut trace), None)
         };
-        let result = window::submit_lighting(
-            slots.0,
-            slots.1,
-            &mut doc.world,
-            &lighting,
-            previous.as_ref(),
-        );
+        let result = window::submit_lighting(slots.0, slots.1, &mut doc.world, &lighting);
         assert_eq!(browser.history.back().unwrap().state, Phase::Pending);
         browser.finish(id, result);
         let receipt = browser.history.back().unwrap();
@@ -280,7 +273,6 @@ fn switching_sky_commits_to_the_same_active_or_detached_trace() -> Result<()> {
         assert!(reset);
         assert_eq!(pixels[0], rgb);
         assert!(pixels.iter().any(|p| *p != rgb));
-        previous = Some(lighting);
     }
     Ok(())
 }
@@ -372,5 +364,64 @@ fn slow_list_preview_page_switch_close_and_apply_share_one_session() -> Result<(
     assert_eq!(map.name, "光照.hdr");
     b.finish(work.id(), Ok(Phase::Applied));
     assert_eq!(b.current, Some(work.id()));
+    Ok(())
+}
+
+#[test]
+fn saved_sky_survives_a_new_document_without_its_source() -> Result<()> {
+    use rayweft_view::{archive::Usd, environment::Lighting, import::ModelFormat};
+    let dir = tempfile::tempdir_in("target")?;
+    let source = dir.path().join("窗边太阳.hdr");
+    image::Rgb32FImage::from_pixel(8, 4, image::Rgb([16_f32, 0.25, 2.])).save(&source)?;
+    let mut sky = Lighting::new(Panorama::load(&source)?);
+    sky.ev = -1.5;
+    sky.yaw = 72.;
+    sky.key = 2.;
+    sky.background_ev = 0.75;
+    let mut doc = Usd.open(std::path::Path::new("examples/section-demo.usda"))?;
+    window::submit_lighting(None, None, &mut doc.world, &sky)?;
+    let archive = dir.path().join("场景.usdz");
+    let snapshot = doc.export_snapshot(None)?;
+    drop(doc);
+    std::fs::remove_file(source)?;
+    snapshot.save(&archive)?;
+    let moved = tempfile::tempdir_in("target")?;
+    let new_path = moved.path().join("独立场景.usdz");
+    std::fs::rename(archive, &new_path)?;
+    let report = Usd.open(&new_path)?.export_snapshot(None)?.summary();
+    assert_eq!(report["environment"]["yaw"], 72., "重开丢失天球：{report}");
+    Ok(())
+}
+
+#[test]
+fn replacing_document_retires_sky_but_releases_decoding_slot() {
+    let mut b = Browser::default();
+    b.local("old.hdr".into());
+    let old = b.take_requests().pop().unwrap().id();
+    b.replace_document();
+    b.local("new.exr".into());
+    assert!(b.take_requests().is_empty());
+    assert!(b.reply(None, old, Ok(Reply::Map(sample_map()))).is_none());
+    assert_eq!(b.history.front().unwrap().state, Phase::Superseded);
+    let next = b.take_requests().pop().unwrap().id();
+    b.reply(None, next, Ok(Reply::Map(sample_map())))
+        .unwrap()
+        .unwrap();
+    b.finish(next, Ok(Phase::Applied));
+    assert_eq!(b.current, Some(next));
+    b.replace_document();
+    assert!(b.current.is_none());
+}
+
+#[test]
+fn invalid_sun_cannot_replace_committed_sky() -> Result<()> {
+    use rayweft_view::environment::Lighting;
+    let mut w = bevy_ecs::world::World::default();
+    let mut sky = Lighting::new(sample_map());
+    sky.key = 2.;
+    window::submit_lighting(None, None, &mut w, &sky)?;
+    sky.key = f32::NAN;
+    assert!(window::submit_lighting(None, None, &mut w, &sky).is_err());
+    assert_eq!(w.resource::<Lighting>().key, 2.);
     Ok(())
 }

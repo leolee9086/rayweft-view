@@ -7,9 +7,9 @@ use crate::render_session::{
 };
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, PreparedPlugin};
-use cordis_commands::{CommandPlugin, Commands, Output, Source};
+use cordis_commands::{CommandPlugin, Commands, Output};
 use rayweft_render_device_api::DeviceProvider;
-use rayweft_view::{camera::Orbit, import::Importers, trace::FrozenScene};
+use rayweft_view::{camera::Orbit, environment::Lighting, import::Importers, trace::FrozenScene};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -263,14 +263,7 @@ fn batch_size(done: u32, elapsed: std::time::Duration, budget: std::time::Durati
 }
 type Rig = Option<Arc<rayweft_view::light_rig::Rig>>;
 
-fn light_record(rig: &rayweft_view::light_rig::Rig, uniform: Option<f32>) -> serde_json::Value {
-    let sky = match rig.sky_kind() {
-        Some(kind) => json!(kind),
-        None => json!(uniform.unwrap_or(0.)),
-    };
-    json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":sky})
-}
-/// 网络和解码线程不持有锁；出图接单时只取一次共享灯组快照。
+/// 网络和解码线程不持有锁；出图和另存在接单时取得同一份不可变照明。
 #[derive(Default)]
 struct SkySession {
     browser: crate::browser::Browser,
@@ -278,13 +271,38 @@ struct SkySession {
 }
 #[derive(Clone, Default)]
 struct SelectedLight {
+    // 只保留灯具，不在灯组内另存一份编辑前的环境。
     rig: Rig,
+    sky: Option<Lighting>,
+    source: Option<&'static str>,
     request: Option<u64>,
 }
 impl SelectedLight {
-    fn record(&self, record: &mut serde_json::Value, uniform: Option<f32>) {
+    fn new(rig: Rig) -> Self {
+        let source = rig.as_ref().and_then(|r| r.sky_kind());
+        let (rig, sky) = rayweft_view::light_rig::Rig::split(rig);
+        Self {
+            rig,
+            sky,
+            source,
+            request: None,
+        }
+    }
+    fn record(&self, record: &mut serde_json::Value, uniform: Option<f32>, scene: &FrozenScene) {
+        let sky = scene.environment();
+        if let Some(sky) = sky {
+            record["environment"] = json!(sky);
+        }
         if let Some(rig) = &self.rig {
-            record["light_rig"] = light_record(rig, uniform);
+            let origin = if sky.is_some() {
+                json!(self.source.unwrap_or("document"))
+            } else {
+                json!(uniform.unwrap_or(0.))
+            };
+            record["light_rig"] =
+                json!({"source":rig.source,"count":rig.count(),"ies":rig.profiled,"sky":origin});
+        } else if let (Some(kind), Some(sky)) = (self.source, sky) {
+            record["light_rig"] = json!({"source":sky.map.name,"count":0,"ies":0,"sky":kind});
         }
         if let Some(id) = self.request {
             record["sky_request"] = json!(id);
@@ -292,15 +310,30 @@ impl SelectedLight {
     }
 }
 impl SkySession {
+    fn parameters(
+        &mut self,
+        edit: Option<crate::browser::environment::Edit>,
+        source: Option<&Lighting>,
+    ) -> Result<Output> {
+        let current = self.lighting.sky.as_ref().or(source);
+        let Some(edit) = edit else {
+            return Ok(crate::browser::environment::reply(None, current, None));
+        };
+        let next = edit.apply(current)?;
+        self.browser.supersede();
+        self.lighting.sky = Some(next);
+        Ok(crate::browser::environment::reply(
+            None,
+            self.lighting.sky.as_ref(),
+            Some(crate::browser::Phase::Configured),
+        ))
+    }
     fn accept(&mut self, id: u64, reply: Result<crate::browser::Reply>) {
         if let Some(map) = self.browser.reply(None, id, reply) {
             let outcome = map.map(|map| {
-                let rig =
-                    rayweft_view::light_rig::Rig::with_panorama(self.lighting.rig.as_deref(), map);
-                self.lighting = SelectedLight {
-                    rig: Some(Arc::new(rig)),
-                    request: Some(id),
-                };
+                self.lighting.sky = Some(Lighting::new(map));
+                self.lighting.source = Some("panorama");
+                self.lighting.request = Some(id);
                 // 这里只完成配置。成片的 sky_request 才是该次渲染实际使用的版本。
                 crate::browser::Phase::Configured
             });
@@ -357,13 +390,52 @@ impl Host {
             root: root.canonicalize()?,
             sky: std::sync::Mutex::new(SkySession {
                 browser: Default::default(),
-                lighting: SelectedLight { rig, request: None },
+                lighting: SelectedLight::new(rig),
             }),
             provider,
             importer,
             gate: Arc::new(tokio::sync::Semaphore::new(1)),
             gpu: Default::default(),
         })
+    }
+    /// 未显式选择时，才在文件线程读授权文档。读取期间不持天球锁，也不能覆盖新下载。
+    async fn environment(
+        &self,
+        files: &crate::files::Files,
+        edit: Option<crate::browser::environment::Edit>,
+    ) -> Result<Output> {
+        let selection = {
+            let mut session = self
+                .sky
+                .lock()
+                .map_err(|_| anyhow::anyhow!("天球会话异常"))?;
+            if session.lighting.sky.is_some() {
+                return session.parameters(edit, None);
+            }
+            session.browser.selection()
+        };
+        let permit = self
+            .gate
+            .clone()
+            .try_acquire_owned()
+            .context("已有文档或渲染任务")?;
+        let importer = self.importer.clone();
+        let input = self.input.clone();
+        let source = files
+            .run(crate::files::Lane::Model, move || {
+                let _permit = permit;
+                Ok(importer.open(&input)?.world.remove_resource::<Lighting>())
+            })
+            .await?;
+        let mut session = self
+            .sky
+            .lock()
+            .map_err(|_| anyhow::anyhow!("天球会话异常"))?;
+        ensure!(
+            selection == session.browser.selection() && session.lighting.sky.is_none(),
+            "环境读取期间天球已切换，请重新查询"
+        );
+        session.parameters(edit, source.as_ref())
     }
     fn lighting(&self) -> Result<SelectedLight> {
         Ok(self
@@ -421,12 +493,7 @@ impl Host {
             "画幅、工作窗或诊断预算无效；成片窗口边长为 64 至 2048，诊断分页仅支持固定帧数"
         );
         ensure!(
-            r.uniform_sky.is_none()
-                || lighting
-                    .rig
-                    .as_ref()
-                    .and_then(|rig| rig.sky_kind())
-                    .is_none(),
+            r.uniform_sky.is_none() || lighting.source.is_none(),
             "不能同时指定均匀天空与程序天空或全景天空"
         );
         ensure!(
@@ -459,12 +526,19 @@ impl Host {
         let clip_count = view.clip_count();
         let mut native = document.active_snapshot();
         apply_surfaces(&mut native, &r.surfaces)?;
-        let light = if let Some(rig) = &lighting.rig {
-            rayweft_view::trace::Illumination::Rig(rig.clone(), r.uniform_sky.unwrap_or(0.))
-        } else {
-            r.uniform_sky
-                .map(rayweft_view::trace::Illumination::UniformSky)
-                .unwrap_or_default()
+        use rayweft_view::trace::Illumination;
+        let light = match r.uniform_sky {
+            Some(level) => match &lighting.rig {
+                Some(rig) => Illumination::Rig(rig.clone(), level),
+                None => Illumination::UniformSky(level),
+            },
+            None => {
+                let sky = lighting
+                    .sky
+                    .clone()
+                    .or_else(|| document.world.get_resource::<Lighting>().cloned());
+                Illumination::from_scene(sky, lighting.rig.clone())
+            }
         };
         let scene = FrozenScene::new(&document, &self.input, native, light)?;
         clock.mark("camera_materials");
@@ -688,7 +762,7 @@ impl Host {
             record["camera_clip_count"] = json!(clip_count);
             record["physical_clips"] = json!(r.physical_clips);
             record["physical_slice"] = json!(physical);
-            lighting.record(&mut record, r.uniform_sky);
+            lighting.record(&mut record, r.uniform_sky, &scene);
             record["transport"] = transport_settings(core, r.cache_pilot > 0);
             record["scene_diagnostics"] = json!(scene_details);
             clock.finish(&mut record, started);
@@ -865,7 +939,7 @@ impl Host {
             "frame_cap"
         });
         record["budget_overrun_ms"] = json!(r.budget_ms.map(|ms| (actual - f64::from(ms)).max(0.)));
-        lighting.record(&mut record, r.uniform_sky);
+        lighting.record(&mut record, r.uniform_sky, &scene);
         record["guides"] = json!(r.guides);
         record["transport"] = transport_settings(core, paging.is_some());
         record["scene_diagnostics"] = json!(scene_details);
@@ -931,6 +1005,7 @@ impl Drop for Cancel {
     }
 }
 fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> {
+    let model_host = host.clone();
     crate::model_io::register(
         ctx,
         bus,
@@ -938,9 +1013,20 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
         &host.input,
         &host.root,
         &host.gate,
+        move || Ok(model_host.lighting()?.sky),
     )?;
     let provider = ctx.try_service::<rayweft_view::catalog::Catalog>()?;
     let files = ctx.try_service::<crate::files::Files>()?;
+    let light_host = host.clone();
+    let light_files = files.clone();
+    crate::browser::environment::register(ctx, bus, move |document, edit| {
+        let host = light_host.clone();
+        let files = light_files.clone();
+        async move {
+            ensure!(document.is_none(), "无窗口已绑定输入模型，请省略 document");
+            host.environment(&files, edit).await
+        }
+    })?;
     let sky_host = host.clone();
     crate::browser::register(ctx, bus, move |action| {
         let host = sky_host.clone();
@@ -972,7 +1058,6 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
         ctx,
         "render_frame",
         "无窗口固定机位：成片为同版本线性 EXR 与显示 PNG，display_only 仅输出显示；sample_stats 仅导出原始统计；physical_clips 让独立框影响真实光路。",
-        &[Source::Automation],
         move |r: Request| {
             let host = host.clone();
             async move {

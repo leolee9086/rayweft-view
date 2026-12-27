@@ -203,11 +203,12 @@ impl Binding {
             f(down)
         }
     }
-    pub fn mount(
+    pub fn mount_local_only(
         self,
         ctx: &cordis::Context,
         bus: &std::sync::Arc<cordis_commands::Commands>,
         name: &'static str,
+        reason: &'static str,
     ) -> Result<()> {
         anyhow::ensure!(
             matches!(
@@ -221,7 +222,7 @@ impl Binding {
             ),
             "触发器和处理器不兼容：{name}"
         );
-        bus.register_endpoint(ctx, name, self.title, self)
+        bus.register_local_only(ctx, name, self.title, reason, self)
     }
 }
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]

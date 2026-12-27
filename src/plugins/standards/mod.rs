@@ -5,6 +5,7 @@ use std::{fmt::Write as _, fs, io::Cursor};
 mod cameras;
 mod clips;
 mod drawings;
+mod environment;
 mod graph;
 mod input;
 mod output;
@@ -25,6 +26,9 @@ pub(super) fn publish(
 ) -> Result<()> {
     let parent = target.directory();
     let packed = ext == "usdz";
+    if let Some(sky) = &export.environment {
+        environment::save_asset(sky, dir)?;
+    }
     let mut images = Vec::new();
     for entry in fs::read_dir(dir)? {
         let p = entry?.path();

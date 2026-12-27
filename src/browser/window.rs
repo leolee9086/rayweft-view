@@ -15,6 +15,12 @@ pub(crate) fn dropped(event: &WindowEvent) -> Option<&std::path::Path> {
 }
 
 impl Browser {
+    /// 替换成功才撤销上一份文档的请求。迟到的 reply 仍会释放解码名额。
+    pub(crate) fn replace_document(&mut self) {
+        self.supersede();
+        self.current = None;
+    }
+
     /// 恢复旧灯光只对那次已配置的请求补记提交结果，不消费正在下载的新请求。
     pub(super) fn restored(&mut self, result: &Result<Phase>) {
         let Some(receipt) = self
@@ -44,11 +50,13 @@ pub(super) fn submit_lighting(
     detached: Option<&mut rayweft_view::trace::Trace>,
     world: &mut bevy_ecs::world::World,
     next: &Lighting,
-    previous: Option<&Lighting>,
 ) -> Result<Phase> {
+    next.validate()?;
     let Some(trace) = active.or(detached) else {
+        world.insert_resource(next.clone());
         return Ok(Phase::Configured);
     };
+    let previous = world.get_resource::<Lighting>().cloned();
     let mut apply = |lighting: &Lighting| -> Result<()> {
         if trace.environment(lighting)? {
             rayweft_view::materials::rebind(world, trace).context("恢复材质")?;
@@ -57,15 +65,24 @@ pub(super) fn submit_lighting(
     };
     if let Err(error) = apply(next) {
         if let Some(previous) = previous {
-            apply(previous)
+            apply(&previous)
                 .with_context(|| format!("应用天球失败：{error:#}；恢复原天球也失败"))?;
         }
         return Err(error);
     }
+    // 后端提交或重绑失败不能把尝试值发布到另存、脚本和下一次建场。
+    world.insert_resource(next.clone());
     Ok(Phase::Applied)
 }
 
 impl App {
+    pub(crate) fn lighting(&self) -> Option<&Lighting> {
+        match &self.active {
+            Some(model) => model._document.world.get_resource::<Lighting>(),
+            None => self.startup_lighting.as_ref(),
+        }
+    }
+
     pub(crate) fn sky_command(&mut self, action: Action) -> Result<cordis_commands::Output> {
         let changed = !matches!(action, Action::Status(_));
         let output = self.browser.command(action)?;
@@ -95,7 +112,7 @@ impl App {
             .browser
             .reply(self.windows.context("browser"), id, result)
         {
-            let result = map.and_then(|map| self.commit_sky(Lighting::new(map)));
+            let result = map.and_then(|map| self.commit_sky(&Lighting::new(map)));
             match &result {
                 Ok(_) => {
                     if let Some(view) = &mut self.view {
@@ -127,31 +144,49 @@ impl App {
         self.dispatch_sky();
         self.windows.refresh("browser");
     }
-    pub(crate) fn set_lighting(&mut self, next: Lighting) {
-        self.browser.supersede();
-        self.restore_lighting(next);
+    /// 同一提交入口服务面板、快捷键和脚本。无效编辑不能取消仍在下载的选择。
+    pub(crate) fn set_lighting(&mut self, next: Lighting) -> Result<Phase> {
+        let result = self.commit_sky(&next);
+        match &result {
+            Ok(_) => self.browser.supersede(),
+            Err(e) => self.sky_error(e),
+        }
+        self.windows.refresh("browser");
+        result
     }
-    pub(crate) fn restore_lighting(&mut self, next: Lighting) {
-        let result = self.commit_sky(next);
+    pub(crate) fn restore_lighting(&mut self, next: Lighting, built: Option<&Lighting>) {
+        let result = if built == Some(&next) {
+            self.show_lighting(&next, Phase::Applied);
+            Ok(Phase::Applied)
+        } else {
+            self.commit_sky(&next)
+        };
         self.browser.restored(&result);
         if let Err(e) = result {
             self.sky_error(&e);
         }
         self.windows.refresh("browser");
     }
-    fn commit_sky(&mut self, next: Lighting) -> Result<Phase> {
+    fn commit_sky(&mut self, next: &Lighting) -> Result<Phase> {
         let mut phase = Phase::Configured;
-        if let (Some(view), Some(model)) = (&mut self.view, &mut self.active) {
-            phase = submit_lighting(
-                view.trace.as_deref_mut(),
-                view.detached.as_deref_mut(),
-                &mut model._document.world,
-                &next,
-                self.lighting.as_ref(),
-            )?;
-            if phase == Phase::Applied {
-                view.invalidate();
-            }
+        if let Some(model) = &mut self.active {
+            let (trace, detached) = match &mut self.view {
+                Some(view) => (view.trace.as_deref_mut(), view.detached.as_deref_mut()),
+                None => (None, None),
+            };
+            phase = submit_lighting(trace, detached, &mut model._document.world, next)?;
+        } else {
+            next.validate()?;
+            self.startup_lighting = Some(next.clone());
+        }
+        self.show_lighting(next, phase);
+        Ok(phase)
+    }
+    fn show_lighting(&mut self, next: &Lighting, phase: Phase) {
+        if phase == Phase::Applied
+            && let Some(view) = &mut self.view
+        {
+            view.invalidate();
         }
         if let Some(w) = &self.window {
             if self.view.as_ref().is_some_and(|v| v.raster_only()) {
@@ -163,8 +198,6 @@ impl App {
                 ));
             }
         }
-        self.lighting = Some(next);
         self.windows.refresh("environment");
-        Ok(phase)
     }
 }

@@ -453,7 +453,10 @@ impl Panel {
                                 self.request_nav = Some(nav);
                                 root.ctx().request_repaint();
                             }
-                            if ui.selectable_label(self.shortcuts, "快捷键").clicked() {
+                            if ui
+                                .selectable_label(self.shortcuts, "命令与快捷键")
+                                .clicked()
+                            {
                                 self.shortcuts = !self.shortcuts;
                             }
                             #[cfg(windows)]

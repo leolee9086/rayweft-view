@@ -37,28 +37,22 @@ impl EntityAccess for Document {
     }
 }
 
-/// 额外贡献一个局部快捷命令，不持有检查器、渲染器或 App。
+/// 额外贡献一个不绑定按键的命令，不持有检查器、渲染器或 App。
 fn halve(ctx: &Context, bus: &Arc<Commands>, selected: &(Document, Entity)) -> Result<()> {
     #[derive(Deserialize, JsonSchema)]
     struct Empty {}
     let (doc, id) = selected.clone();
     let world = doc.0.lock().unwrap().id();
-    bus.register(
-        ctx,
-        "halve",
-        "选中灯减半",
-        &[Local],
-        move |_: Empty| {
-            let doc = doc.clone();
-            async move {
-                doc.submit(
-                    1,
-                    Edit::Exposure { stops: -1. }.on(Target::Local(world, id)),
-                )
-                .await
-            }
-        },
-    )
+    bus.register(ctx, "halve", "选中灯减半", move |_: Empty| {
+        let doc = doc.clone();
+        async move {
+            doc.submit(
+                1,
+                Edit::Exposure { stops: -1. }.on(Target::Local(world, id)),
+            )
+            .await
+        }
+    })
 }
 
 #[tokio::test]
@@ -95,7 +89,9 @@ async fn commands_unload_without_losing_history() -> Result<(), cordis::BoxError
     assert!(
         matches!(get().await?, Output::Json(v) if v["values"]["intensity"] == 50. && v["initial"]["intensity"] == 100.)
     );
+    assert!(bus.list(Automation).iter().any(|r| r.name == "halve"));
     shortcut.dispose().await?;
+    assert!(bus.call(Automation, "halve", json!({})).await.is_err());
     assert!(bus.call(Local, "halve", json!({})).await.is_err());
     bus.call(Automation, "light_edit", edit.clone()).await?;
     assert!(matches!(get().await?, Output::Json(v) if v["values"]["intensity"] == 100.));

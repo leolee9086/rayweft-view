@@ -4,7 +4,7 @@ pub(crate) mod inspector;
 pub(crate) mod model_files;
 pub(crate) mod navigation;
 mod sky;
-use crate::input::{Binding, Scope, Trigger, key, mouse};
+use crate::input::{Binding, Pulse, Scope, Trigger, key, mouse};
 use winit::{event::MouseButton as M, keyboard::KeyCode as K};
 mod clips;
 mod documents;
@@ -14,10 +14,10 @@ mod modifiers;
 use super::{App, Message};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, FiberHandle, Plugin, PreparedPlugin};
-use cordis_commands::{CommandPlugin, Commands, Output, Source};
+use cordis_commands::{CommandPlugin, Commands, Output};
 pub(crate) use modifiers::stop as stop_animation;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -25,8 +25,49 @@ use winit::event_loop::EventLoopProxy;
 pub(super) type Dispatch = Box<dyn FnOnce(&mut App) + Send>;
 // 组合根提供事件线程投递端。命令只接触一次性的工作项，不依赖原生事件循环。
 #[derive(Clone)]
-struct Main(Arc<dyn Fn(Dispatch) -> Result<()> + Send + Sync>);
+pub(crate) struct Main(Arc<dyn Fn(Dispatch) -> Result<()> + Send + Sync>);
 impl Main {
+    /// 事件线程直接执行快捷键；两端的 JSON 调用投回此线程，执行同一个 Binding。
+    /// 不接受模拟键码或任意输入注入，参数转换和文档约束由贡献者选择。
+    pub(crate) fn bind<A: DeserializeOwned + JsonSchema + Send + 'static>(
+        &self,
+        ctx: &Context,
+        bus: &Arc<Commands>,
+        name: &'static str,
+        binding: Binding,
+        decode: impl Fn(A) -> Result<(Option<u64>, Pulse)> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let host = self.clone();
+        let endpoint = Arc::new(binding);
+        bus.register_with_binding(
+            ctx,
+            name,
+            endpoint.title,
+            endpoint.clone(),
+            move |args: A| {
+                let host = host.clone();
+                let binding = endpoint.clone();
+                let decoded = decode(args);
+                async move {
+                    let (document, pulse) = decoded?;
+                    host.ask(move |app| {
+                        if let Some(id) = document {
+                            ensure!(!app.loading, "等待场景就绪");
+                            ensure!(app.active.as_ref().map(|m| m.id) == Some(id), "文档已切换");
+                        }
+                        binding.execute(app, pulse)?;
+                        if let Some(window) = &app.window {
+                            window.request_redraw();
+                        }
+                        Ok(Output::Json(
+                            json!({"updated":true,"document":app.active.as_ref().map(|m|m.id)}),
+                        ))
+                    })
+                    .await
+                }
+            },
+        )
+    }
     async fn ask<T: Send + 'static>(
         &self,
         run: impl FnOnce(&mut App) -> Result<T> + Send + 'static,
@@ -42,10 +83,21 @@ impl Main {
             .context("窗口响应超时")??
     }
 }
-const SHARED: &[Source] = &[Source::Local, Source::Automation];
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
+pub(crate) struct Empty {}
+pub(crate) fn press(_: Empty) -> Result<(Option<u64>, Pulse)> {
+    Ok((None, Pulse::Press(1.)))
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DocumentPress {
+    /// 当前文档号，切换场景后原请求失效。
+    document: u64,
+}
+fn press_document(p: DocumentPress) -> Result<(Option<u64>, Pulse)> {
+    Ok((Some(p.document), Pulse::Press(1.)))
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Capture {
@@ -54,7 +106,11 @@ struct Capture {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Orbit {
+    /// 可传当前文档号防止换场景后误操作；旧调用可省略。
+    document: Option<u64>,
+    /// 水平增量（像素）
     dx: f32,
+    /// 垂直增量（像素）
     dy: f32,
 }
 // 相同装配模板，不同 Fiber。任一贡献者卸载都只影响自己的命令。
@@ -107,9 +163,9 @@ fn pick_node(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             Ok(())
         },
     );
-    bus.register_local(
+    bus.register_with_binding(
         ctx, "transform_pick", "按左上原点物理像素 [x,y] 查询最近几何与材质行，markers=true 优先选择视口图标，select=true 联动实体树",
-        SHARED, pick, move |p: PickNode| {
+        Arc::new(pick), move |p: PickNode| {
             let h = h.clone();
             async move {
                 h.ask(move |app| {
@@ -160,7 +216,7 @@ struct ModelImport {
 fn import_model(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     model_files::register(ctx, bus, host)?;
     let h = host.clone();
-    bus.register(ctx,"model_import","模型队列。drop 可传视口物理像素 pixel 指定落点。open 用原坐标打开。choose 按提示选择。reposition 用 ticket 与 pixel 调整加载中定位框。",SHARED,move |p:ModelImport| {
+    bus.register(ctx,"model_import","模型队列。drop 可传视口物理像素 pixel 指定落点。open 用原坐标打开。choose 按提示选择。reposition 用 ticket 与 pixel 调整加载中定位框。",move |p:ModelImport| {
         let h=h.clone();async move{h.ask(move |app|{
         match (p.action,p.path,p.ticket,p.choice,p.pixel) {
             (ModelAction::Choose,None,Some(ticket),Some(choice),None)=>app.decide(ticket,choice)?,
@@ -179,13 +235,12 @@ fn import_model(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     })
 }
 fn windows(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
-    crate::panel_host::register_inputs(ctx, bus)?;
+    crate::panel_host::register_inputs(ctx, bus, host)?;
     let h = host.clone();
     bus.register(
         ctx,
         "viewer_shortcuts",
         "从本地命令路由查询当前和默认键鼠绑定",
-        SHARED,
         move |_: Empty| {
             let h = h.clone();
             async move {
@@ -202,7 +257,6 @@ fn windows(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "viewer_panels",
         "查询独立面板及绘制次数；key 与 open 设置窗口开关，requested 为请求，open 为实际状态",
-        SHARED,
         move |p: WindowCommand| {
             let h = h.clone();
             async move {
@@ -221,12 +275,12 @@ struct TreeCommand {
 fn hierarchy(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let api = ctx.try_service::<rayweft_view::hierarchy::Trees>()?;
     let h = host.clone();
-    bus.register(ctx,"entity_edit","场景树编辑。create 创建组合，rename 改名，delete 删除整枝，reparent 改挂，省略父节点表示根层",SHARED,move|p:TreeCommand|{
+    bus.register(ctx,"entity_edit","场景树编辑。create 创建组合，rename 改名，delete 删除整枝，reparent 改挂，省略父节点表示根层",move|p:TreeCommand|{
         let h=h.clone();
         async move{h.ask(move|app|{let api=app.transforms.clone(); execute_transform(app,p.document,&api,p.edit.action())}).await}
     })?;
     let h = host.clone();
-    bus.register(ctx,"entity_tree","独立树窗：open 申请开关，parent 查询直接子节点，search 按中文名称或编号递归查询，select 定位实体，offset 分页",SHARED,move|p:TreeQuery|{let h=h.clone();
+    bus.register(ctx,"entity_tree","独立树窗：open 申请开关，parent 查询直接子节点，search 按中文名称或编号递归查询，select 定位实体，offset 分页",move|p:TreeQuery|{let h=h.clone();
 let api=api.clone();async move{h.ask(move|app|{let m=app.active.as_mut().context("等待场景")?;ensure!(m.id==p.document,"文档已切换");
 let t=api.get(&mut m._document.world);
 let parse=|s:String|->Result<bevy_ecs::entity::Entity>{let id=bevy_ecs::entity::Entity::try_from_bits(s.parse()?).context("无效实体")?;ensure!(t.nodes.contains_key(&id),"实体已失效");
@@ -270,7 +324,7 @@ fn ies(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     let api = ctx.try_service::<rayweft_view::light_rig::PhotometricLights>()?;
     let files = ctx.try_service::<crate::files::Files>()?;
-    bus.register(ctx, "ies_add", "在当前文档添加独立 IES 灯，path 为绝对路径，position 为世界坐标米；默认向下，bound 表示渲染绑定", SHARED, move |p: InsertIes| {
+    bus.register(ctx, "ies_add", "在当前文档添加独立 IES 灯，path 为绝对路径，position 为世界坐标米；默认向下，bound 表示渲染绑定", move |p: InsertIes| {
         let h=h.clone();
         let api=api.clone();
         let files=files.clone();
@@ -296,7 +350,6 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "viewer_export_selection_svg",
         "导出当前选中模型及子层级的七视图 SVG（绝对新路径，不覆写；只计算几何遮挡）",
-        SHARED,
         move |args: SelectionSvg| {
             let h = h.clone();
             let files = files.clone();
@@ -320,7 +373,6 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "viewer_status_overlay",
         "显示或隐藏主视口的帧率读数",
-        SHARED,
         move |args: OverlaySwitch| {
             let h = h.clone();
             async move {
@@ -339,12 +391,11 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         },
     )?;
     let h = host.clone();
-    bus.register_local(
+    bus.register_with_binding(
         ctx,
         "viewer_render_mode",
         "切换当前文档的光栅或光追显示，不改变实体编辑权限",
-        SHARED,
-        Binding::on(
+        Arc::new(Binding::on(
             "切换光追与光栅",
             Scope::VIEW,
             Trigger::Press,
@@ -354,7 +405,7 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
                 v.set_display(!v.enabled, &a.active.as_ref().context("等待文档")?.title)?;
                 Ok(())
             },
-        ),
+        )),
         move |p: RenderMode| {
             let h = h.clone();
             async move {
@@ -374,7 +425,6 @@ fn scene(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "viewer_snapshot",
         "当前文档、光追采样和检查器状态",
-        SHARED,
         move |_: Empty| {
             let h = h.clone();
             async move {
@@ -493,7 +543,6 @@ fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "transform_drag_begin",
         "开始拖动，约束名见 transform_drag_status。pivot_mode=selection_center 在按下时取选集中心，不传时按 pivot 或首项",
-        SHARED,
         move |p: BeginDrag| {
             let h = h.clone();
             async move {
@@ -516,13 +565,12 @@ fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         },
     )?;
     let h = host.clone();
-    bus.register(ctx,"transform_drag_status","列出已装载约束、当前拖动、会话与偏移",SHARED,move|p:DragStatus|{let h=h.clone();let api=api.clone();async move{h.ask(move|app|{let m=app.active.as_ref().context("等待文档")?;ensure!(m.id==p.document,"文档已切换");Ok(Output::Json(json!({"document":m.id,"constraints":api.names(),"handles":api.handles().as_ref(),"drag":m._document.world.get_resource::<Gesture>()}))) }).await}})?;
+    bus.register(ctx,"transform_drag_status","列出已装载约束、当前拖动、会话与偏移",move|p:DragStatus|{let h=h.clone();let api=api.clone();async move{h.ask(move|app|{let m=app.active.as_ref().context("等待文档")?;ensure!(m.id==p.document,"文档已切换");Ok(Output::Json(json!({"document":m.id,"constraints":api.names(),"handles":api.handles().as_ref(),"drag":m._document.world.get_resource::<Gesture>()}))) }).await}})?;
     let h = host.clone();
     bus.register(
         ctx,
         "transform_drag_preview",
         "offset 为从按下起算的总量。平移用米，rotate_x/y/z 用对应轴角度，scale_x/y/z 用对应轴倍率，scale 用首项等比倍率",
-        SHARED,
         move |p: SampleDrag| {
             let h = h.clone();
             async move {
@@ -536,7 +584,7 @@ fn gizmos(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ("transform_drag_cancel", "取消预览并恢复原位", false),
     ] {
         let h = host.clone();
-        bus.register(ctx, name, desc, SHARED, move |p: EndDrag| {
+        bus.register(ctx, name, desc, move |p: EndDrag| {
             let h = h.clone();
             async move {
                 h.ask(move |app| remote_sample(app, p.document, p.session, None, Some(commit)))
@@ -568,7 +616,6 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "transform_list",
         "当前文档可编辑实体，每页 128 条，位移为父空间米制坐标",
-        SHARED,
         move |p: Page| {
             let h = h.clone();
             async move {
@@ -599,7 +646,6 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "transform_selection_center",
         "只读：选中根节点的世界原点范围中点（米），返回的 pivot 可用于世界增量或拖动",
-        SHARED,
         move |p: Selection| {
             let h = h.clone();
             async move {
@@ -623,7 +669,6 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "transform_translate",
         "设置实体局部位置 [x,y,z] 米，保留旋转与缩放，一次撤销",
-        SHARED,
         move |p: MoveNode| {
             let h = h.clone();
             let edit = edit.clone();
@@ -653,7 +698,6 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "transform_pose",
         "单次提交：position 局部绝对米，rotate_deg 父轴 XYZ 依次增量度，scale_by 本地正倍率",
-        SHARED,
         move |p: PoseNode| {
             let h = bridge.clone();
             let editor = editor.clone();
@@ -671,7 +715,6 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "transform_world",
         "多选世界增量：edit 内填 translation 米、rotate_deg XYZ 度、scale_by 正倍率。顶层 pivot_mode=selection_center 取本次选集中心，省略时用 edit.pivot 或世界原点",
-        SHARED,
         move |p: WorldNodes| {
             let h = bridge.clone();
             let api = editor.clone();
@@ -694,7 +737,6 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "transform_reparent",
         "保持世界位姿重挂实体，parent 为父句柄或 root（移至根级）",
-        SHARED,
         move |p: ParentNode| {
             let h = bridge.clone();
             let api = editor.clone();
@@ -716,7 +758,6 @@ fn transforms(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         ctx,
         "transform_history",
         "撤销最近一次实体编辑或完整机位变更；redo=true 重做",
-        SHARED,
         move |p: Replay| {
             let h = h.clone();
             let api = api.clone();
@@ -1139,7 +1180,12 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             Ok(())
         },
     )
-    .mount(ctx, bus, "frame_save")?;
+    .mount_local_only(
+        ctx,
+        bus,
+        "frame_save",
+        "本机选址与覆盖确认；获取 PNG 请用 viewer_screenshot",
+    )?;
     use cordis_commands::Space;
     // 两个分支共享同一份工具契约，视口截图分支不会进入 UI 绘制。
     for include_ui in [false, true] {
@@ -1149,7 +1195,7 @@ fn capture(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
             ctx,
             "viewer_screenshot",
             "抓取应用内容 PNG；ui=true 合成界面，不读取桌面",
-            (SHARED, args),
+            args,
             move |p: Capture| {
                 debug_assert_eq!(p.ui, include_ui);
                 let h = h.clone();

@@ -48,7 +48,6 @@ impl App {
     pub(crate) fn refresh_inputs(&mut self) {
         if self.input.sync() {
             self.reset_input();
-            self.windows.refresh("shortcuts");
             if let Some(window) = &self.window {
                 window.request_redraw();
             }

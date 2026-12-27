@@ -1,4 +1,6 @@
 //! 只给 egui 帧注入事件，不依赖桌面焦点、不发送系统键鼠输入。
+#[path = "command_page.rs"]
+mod command_page;
 use super::*;
 use anyhow::Result;
 use egui::{Context, Event, FullOutput, Pos2, RawInput, Rect, Shape, Ui, vec2};

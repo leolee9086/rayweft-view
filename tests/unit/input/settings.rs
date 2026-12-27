@@ -18,19 +18,31 @@ const PAINT: Scope = Scope::modes("吸管 / 油漆桶", &["sample", "paint"]);
 fn input(path: &Path) -> Result<(cordis::Context, Input)> {
     let ctx = cordis::Context::new();
     let bus = Arc::new(Commands::default());
-    Binding::state("加速", WALK, Trigger::Hold, [key(K::ShiftLeft)], 1u8)
-        .mount(&ctx, &bus, "boost")?;
-    Binding::state("前进", WALK, Trigger::Hold, [key(K::KeyW)], 2u8)
-        .mount(&ctx, &bus, "forward")?;
-    Binding::state("油漆桶", PAINT, Trigger::Hold, [key(K::ShiftLeft)], 3u8)
-        .mount(&ctx, &bus, "bucket")?;
+    Binding::state("加速", WALK, Trigger::Hold, [key(K::ShiftLeft)], 1u8).mount_local_only(
+        &ctx,
+        &bus,
+        "boost",
+        "测试本机输入映射与冲突",
+    )?;
+    Binding::state("前进", WALK, Trigger::Hold, [key(K::KeyW)], 2u8).mount_local_only(
+        &ctx,
+        &bus,
+        "forward",
+        "测试本机输入映射与冲突",
+    )?;
+    Binding::state("油漆桶", PAINT, Trigger::Hold, [key(K::ShiftLeft)], 3u8).mount_local_only(
+        &ctx,
+        &bus,
+        "bucket",
+        "测试本机输入映射与冲突",
+    )?;
     Binding::native(
         "文本定位",
         Scope::region("ui", "界面"),
         "单击",
         [mouse(M::Left)],
     )
-    .mount(&ctx, &bus, "text")?;
+    .mount_local_only(&ctx, &bus, "text", "测试本机输入映射与冲突")?;
     Binding::listen(
         "选择实体",
         Scope::VIEW,
@@ -38,7 +50,7 @@ fn input(path: &Path) -> Result<(cordis::Context, Input)> {
         [mouse(M::Left)],
         |_| Ok(()),
     )
-    .mount(&ctx, &bus, "select")?;
+    .mount_local_only(&ctx, &bus, "select", "测试本机输入映射与冲突")?;
     Binding::listen(
         "轨道旋转",
         Scope::VIEW,
@@ -46,7 +58,7 @@ fn input(path: &Path) -> Result<(cordis::Context, Input)> {
         [mouse(M::Left)],
         |_| Ok(()),
     )
-    .mount(&ctx, &bus, "drag")?;
+    .mount_local_only(&ctx, &bus, "drag", "测试本机输入映射与冲突")?;
     Binding::listen(
         "保存",
         Scope::VIEW,
@@ -54,7 +66,7 @@ fn input(path: &Path) -> Result<(cordis::Context, Input)> {
         [key(K::KeyS).with(CTRL | SHIFT)],
         |_| Ok(()),
     )
-    .mount(&ctx, &bus, "save")?;
+    .mount_local_only(&ctx, &bus, "save", "测试本机输入映射与冲突")?;
     Ok((
         ctx,
         Input::with_settings(bus, Settings::open(path.to_owned())),
@@ -199,7 +211,7 @@ fn hotplug_preserves_personal_keys_and_recovers_conflicting_default() -> Result<
         [key(K::F7), key(K::F8)],
         |_| Ok(()),
     )
-    .mount(&plugin, &i.bus, "probe.mark")?;
+    .mount_local_only(&plugin, &i.bus, "probe.mark", "测试本机输入映射与冲突")?;
     assert!(i.sync());
     assert!(i.settings.finish(&mut i.rows, pending.write()));
     assert_eq!(i.settings.conflicts.len(), 1);

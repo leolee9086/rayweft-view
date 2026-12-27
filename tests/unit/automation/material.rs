@@ -2,7 +2,7 @@
 use super::*;
 use crate::panel_host::{Builtins, Host, HostPlugin};
 use crate::{Bridge, MaterialPlugin, MaterialServices, PanelClient, PanelPlugin};
-use cordis_commands::Source::{Automation, Local};
+use cordis_commands::Source::{self, Automation, Local};
 use rayweft_material_api::Materials;
 
 fn names(bus: &Commands, source: Source) -> Vec<&'static str> {
@@ -65,6 +65,7 @@ async fn material_providers_follow_services() -> Result<(), cordis::BoxError> {
         assert_eq!(
             names(&bus, Automation),
             [
+                "material_cancel",
                 "material_emission",
                 "material_history",
                 "material_list",

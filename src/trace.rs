@@ -421,14 +421,31 @@ pub enum Illumination {
     #[default]
     Studio,
     UniformSky(f32),
+    /// 读自文档的已提交线性天球和太阳，不包含动态渲染对象号。
+    Environment(
+        crate::environment::Lighting,
+        Option<std::sync::Arc<crate::light_rig::Rig>>,
+    ),
     Rig(std::sync::Arc<crate::light_rig::Rig>, f32),
     Captured(std::sync::Arc<CapturedLighting>),
 }
 
 impl Illumination {
+    /// 允许灯具与环境共存；无环境时，显式灯组沿用黑天，只有两者都没有才使用默认影棚。
+    pub fn from_scene(
+        sky: Option<crate::environment::Lighting>,
+        rig: Option<std::sync::Arc<crate::light_rig::Rig>>,
+    ) -> Self {
+        match (sky, rig) {
+            (Some(sky), rig) => Self::Environment(sky, rig),
+            (None, Some(rig)) => Self::Rig(rig, 0.),
+            (None, None) => Self::Studio,
+        }
+    }
     fn background_ev(&self) -> f32 {
         match self {
             Self::Captured(s) => s.background_ev,
+            Self::Environment(sky, _) => sky.background_ev,
             _ => 0.,
         }
     }
@@ -497,7 +514,7 @@ fn studio(
             ensure!(l.is_finite() && l >= 0., "天空辐亮度必须有限且非负");
             world.set_environment(from_value(json!({"sky":{"type":"color","color":[1.,1.,1.],"intensity":l,"skyLightIntensity":1.}}))?);
         }
-        Illumination::Studio => {
+        Illumination::Studio | Illumination::Environment(..) => {
             world.set_environment(from_value(json!({
         "sky":{"type":"gradient","zenith":[0.8,0.88,1.0],"horizon":[1.0,0.97,0.94],"ground":[0.25,0.22,0.2],"intensity":0.8,"skyLightIntensity":1.0},
         "background":[0.055,0.066,0.086]
@@ -512,6 +529,12 @@ fn studio(
                 Quat::from_rotation_y(-0.6) * Quat::from_rotation_x(-0.8),
                 Vec3::ONE,
             )?;
+            if let Illumination::Environment(sky, rig) = light {
+                if let Some(rig) = rig {
+                    lights = rig.install_fixtures(&mut world)?;
+                }
+                sky.apply(&mut world)?;
+            }
         }
     }
     world.set_settings(Settings {

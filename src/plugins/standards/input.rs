@@ -322,6 +322,9 @@ fn decode(
     // 框装入本次打开的 World 后再解析相机关系；只选开场镜头，不能逐张切换书签。
     let views = cameras::read(d, &paths, &nodes, &doc.world)?;
     views.install(&mut doc.world, &nodes)?;
+    if let Some(sky) = environment::read(d, read)? {
+        doc.world.insert_resource(sky);
+    }
     doc.world.insert_resource(Contents {
         enabled: true,
         items,

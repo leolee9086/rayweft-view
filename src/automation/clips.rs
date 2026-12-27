@@ -1,5 +1,5 @@
-//! 只定义 MCP 参数与回执；读写由拥有该文档的线程执行。
-use super::{SHARED, documents::EntityAccess};
+//! 只定义共享命令参数与回执；读写由拥有该文档的线程执行。
+use super::documents::EntityAccess;
 use anyhow::{Context as _, Result};
 use cordis::Context;
 use cordis_commands::{Commands, Output};
@@ -50,7 +50,7 @@ pub(super) fn register<D: EntityAccess>(
     bus.register(
         ctx, "clip_create",
         "创建独立裁剪根节点，返回 entity。fit_to 可用模型或组合句柄取范围，不改变过滤；显式位置和边界优先。fit_and_bind 单独传非空句柄数组：按这些分支建框并只裁其中网格。不指定 fit_to 且省略 position 和 config 时包住当前场景。position 世界位置（米），默认原点。config 默认启用、全场、六面关闭。lower/upper 各为局部 XYZ 米数，null 关闭该面。filter.include 缺省或 null 为全部，[] 为空，exclude 优先。",
-        SHARED, move |q: Create| {
+        move |q: Create| {
             let docs = docs.clone();
             async move {
                 let op = match (q.fit_and_bind, q.fit_to, q.config, q.position) {
@@ -69,7 +69,6 @@ pub(super) fn register<D: EntityAccess>(
         ctx,
         "clip_get",
         "读取裁剪框的开关、局部六面与冻结的实例句柄。位姿由 transform_list 提供。",
-        SHARED,
         move |Query { document, entity }| {
             let docs = docs.clone();
             async move {
@@ -90,7 +89,7 @@ pub(super) fn register<D: EntityAccess>(
     bus.register(
         ctx, "clip_edit",
         "一次撤销。edit 只改给出的 enabled、lower、upper、filter；每侧按局部 XYZ 米整体写入，元素 null 关闭该面。filter 整组替换，include 缺省或 null 为全部，[] 为空，exclude 优先。",
-        SHARED, move |q: Configure| {
+        move |q: Configure| {
             let docs = docs.clone();
             async move { docs.submit(q.document, q.edit.on(Target::Handle(q.entity))).await }
         },

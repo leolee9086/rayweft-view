@@ -115,7 +115,11 @@ def check(exe, model, root, online):
             assert t["transport"]["radiance_cache"] == ("online" if online else "off"), t
             print(t["transport"]["radiance_cache"], name, "sky_request", request, "frames", t["frames"], flush=True)
             assert t["sky_request"] == request and t["light_rig"]["sky"] == "panorama", t
-        assert client.call("model_inspect") == before
+        after = client.call("model_inspect")
+        environment = after.pop("environment")
+        assert environment == client.call("environment_get")["environment"]
+        assert environment["map"] == {"name": "sky5-2k.hdr", "width": 4, "height": 2}
+        assert after == {k: v for k, v in before.items() if k != "environment"}
     if not online:
         # 独立进程直接指定同一文件，逐个通道核实，无需从 UI 或回执推断最终成片。
         for name, hdr in [("red", "sky8-1k"), ("blue", "sky5-2k")]:

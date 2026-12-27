@@ -392,6 +392,24 @@ impl Rig {
     pub fn has_sample_sky(&self) -> bool {
         matches!(self.sky, Some(SkySource::Sample(_)))
     }
+    /// 启动参数和在线选择都只解码一次。进入文档后以文档中的编辑值为准。
+    pub fn environment(&self) -> Option<crate::environment::Lighting> {
+        let (SkySource::Sample(map) | SkySource::Panorama(map)) = self.sky.as_ref()?;
+        Some(crate::environment::Lighting::new(map.clone()))
+    }
+    /// 窗口只让首份文档接管启动天空。后续建场可以复用实体灯，但不能把旧天球带进新文档。
+    pub fn split(
+        rig: Option<Arc<Self>>,
+    ) -> (Option<Arc<Self>>, Option<crate::environment::Lighting>) {
+        let Some(rig) = rig else { return (None, None) };
+        if rig.sky.is_none() {
+            return (Some(rig), None);
+        }
+        let mut rig = Arc::unwrap_or_clone(rig);
+        let lighting = rig.environment();
+        rig.sky = None;
+        ((!rig.fixtures.is_empty()).then(|| Arc::new(rig)), lighting)
+    }
     pub fn sky_kind(&self) -> Option<&'static str> {
         self.sky.as_ref().map(|sky| match sky {
             SkySource::Sample(_) => "rtxdi-full-sample",
@@ -405,10 +423,13 @@ impl Rig {
         self.install_with_ids(w).map(drop)
     }
     pub(crate) fn install_with_ids(&self, w: &mut World) -> Result<Vec<(u32, Distribution)>> {
-        let mut ids = Vec::with_capacity(self.count());
-        if let Some(SkySource::Sample(map) | SkySource::Panorama(map)) = &self.sky {
-            crate::environment::Lighting::new(map.clone()).apply(w)?;
+        if let Some(sky) = self.environment() {
+            sky.apply(w)?;
         }
+        self.install_fixtures(w)
+    }
+    pub(crate) fn install_fixtures(&self, w: &mut World) -> Result<Vec<(u32, Distribution)>> {
+        let mut ids = Vec::with_capacity(self.count());
         let mut id = w.objects.keys().next_back().copied().unwrap_or(0).max(3);
         for f in &self.fixtures {
             id = id.checked_add(1).context("灯具 ID 耗尽")?;

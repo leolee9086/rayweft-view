@@ -29,7 +29,6 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ctx,
         "modifier_list",
         "查询插件类型、参数顺序和播放状态。传入实体编号同时返回创作变换和挂载栈",
-        SHARED,
         move |p: Query| {
             let h = h.clone();
             async move {
@@ -64,7 +63,6 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ctx,
         "modifier_edit",
         "set 按插件声明的参数顺序挂载或更新，remove 移除，reset 重置手动变换。每项编辑可撤销",
-        SHARED,
         move |p: EditRequest| {
             let h = h.clone();
             async move {
@@ -81,7 +79,6 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ctx,
         "modifier_playback",
         "控制文档动画。play 播放或继续，pause 暂停，seek 按秒定位并暂停，stop 停止并恢复创作姿态",
-        SHARED,
         move |p: PlaybackRequest| {
             let h = h.clone();
             async move {

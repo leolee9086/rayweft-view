@@ -21,8 +21,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
     bus.register(
         ctx,
         "model_save",
-        "另存整场到新 USD/USDA/USDC/USDZ，含当前相机与书签；指定 entities 则只存模型分支。单材质用 material_row 和 MTLX。不弹框，写入成功后才返回。",
-        SHARED,
+        "另存整场到新 USD/USDA/USDC/USDZ，含环境 HDR、环境主灯、当前相机与书签；指定 entities 则只存模型分支。单材质用 material_row 和 MTLX。不弹框，写入成功后才返回。",
         move |p: Save| {
             let h = h.clone();
             let files = files.clone();
@@ -48,6 +47,8 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
                     });
                     if selected {
                         receipt["selection"] = snapshot.summary();
+                    } else if material_row.is_none() {
+                        receipt["environment"] = snapshot.summary()["environment"].take();
                     }
                     Ok(Output::Json(receipt))
                 }).await
@@ -61,7 +62,12 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         [mouse(M::Left)],
         Gesture::Start,
     )
-    .mount(ctx, bus, "placement_drag")?;
+    .mount_local_only(
+        ctx,
+        bus,
+        "placement_drag",
+        "依赖本机落点捕获；指定坐标可用 model_import 的 reposition",
+    )?;
     Binding::on(
         "取消打开模型",
         PROMPT,
@@ -76,7 +82,12 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
             Ok(())
         },
     )
-    .mount(ctx, bus, "cancel_open")?;
+    .mount_local_only(
+        ctx,
+        bus,
+        "cancel_open",
+        "仅取消当前焦点提示；按票据取消用 model_import 的 choose",
+    )?;
     #[cfg(windows)]
     {
         Binding::on(
@@ -86,7 +97,12 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
             [key(K::KeyS).with(CTRL | SHIFT)],
             |a: &mut App, _| a.save_model_dialog(),
         )
-        .mount(ctx, bus, "model_save_dialog")?;
+        .mount_local_only(
+            ctx,
+            bus,
+            "model_save_dialog",
+            "需本人选择位置并确认覆盖；另存新文件用 model_save",
+        )?;
         Binding::on(
             "打开模型或全景",
             Scope::VIEW,
@@ -94,7 +110,12 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
             [key(K::KeyO).with(CTRL)],
             |app: &mut App, _| app.open_dialog(false),
         )
-        .mount(ctx, bus, "file_open_dialog")?;
+        .mount_local_only(
+            ctx,
+            bus,
+            "file_open_dialog",
+            "依赖本机文件选择器；打开模型用 model_import",
+        )?;
     }
     Ok(())
 }

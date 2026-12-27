@@ -1,5 +1,5 @@
 //! 材质命令随编辑服务装卸；即使没有检查器，文档的历史和 GPU 同步仍然有效。
-use super::{Empty, Main, Replay, SHARED};
+use super::{Empty, Main, Replay};
 use anyhow::{Context as _, Result, ensure};
 use cordis::Context;
 use cordis_commands::{Commands, Output};
@@ -25,7 +25,6 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ctx,
         "material_list",
         "列出当前材质和参数",
-        SHARED,
         move |_: Empty| {
             let a = a.clone();
             async move {
@@ -51,7 +50,6 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ctx,
         "material_emission",
         "提交线性 RGB 发光颜色和强度，0 关闭",
-        SHARED,
         move |p: Emission| {
             let a = a.clone();
             async move {
@@ -78,7 +76,6 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         ctx,
         "material_history",
         "撤销材质编辑，redo=true 重做。返回时已提交到当前文档。",
-        SHARED,
         move |p: Replay| {
             let h = h.clone();
             async move {

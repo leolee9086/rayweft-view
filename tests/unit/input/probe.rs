@@ -27,13 +27,13 @@ impl Plugin for Probe {
                 Ok(())
             },
         )
-        .mount(&ctx, bus, "probe.mark")
+        .mount_local_only(&ctx, bus, "probe.mark", "测试原生按键捕获与释放")
         .map_err(std::io::Error::other)?;
         let l = log.clone();
         Binding::hold("预览测点", Scope::VIEW, [key(KeyCode::F8)], move |on| {
             l.lock().unwrap().push(if on { "开始" } else { "结束" })
         })
-        .mount(&ctx, bus, "probe.preview")
+        .mount_local_only(&ctx, bus, "probe.preview", "测试原生按键捕获与释放")
         .map_err(std::io::Error::other)
     }
 }
@@ -50,7 +50,7 @@ async fn plugin_routes_drive_press_hold_and_unload() -> Result<(), cordis::BoxEr
     Binding::listen("常驻标记", Scope::VIEW, Trigger::Press, [remap], |_| {
         Ok(())
     })
-    .mount(&ctx, &bus, "resident.mark")?;
+    .mount_local_only(&ctx, &bus, "resident.mark", "测试原生按键捕获与释放")?;
     let mut input = super::Input::with_settings(bus.clone(), super::Settings::open(path));
     assert_eq!(input.hint("resident.mark"), "F9");
     let mut wake = input.notifications();

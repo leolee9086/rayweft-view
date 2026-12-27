@@ -1,9 +1,10 @@
 //! 离线文档入口只做参数适配；与窗口共用导入器、相机、ECS 提取和标准发布器。
 use anyhow::{Context as _, Result, ensure};
 use cordis::Context;
-use cordis_commands::{Commands, Output, Source};
+use cordis_commands::{Commands, Output};
 use rayweft_view::{
     camera::{Orbit, ViewSnapshot},
+    environment::Lighting,
     import::Importers,
 };
 use schemars::JsonSchema;
@@ -94,7 +95,23 @@ enum Operation {
     Save(Destination),
 }
 
-fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value> {
+/// 一次离线操作的输入。进入文件队列前冻结已选天球，绝不在后台读可能已换图的会话。
+struct Input<'a> {
+    importer: &'a Importers,
+    path: &'a Path,
+    sky: Option<Lighting>,
+}
+impl Input<'_> {
+    fn open(self) -> Result<rayweft_view::scene::Document> {
+        let mut doc = self.importer.open(self.path)?;
+        if let Some(sky) = self.sky {
+            doc.world.insert_resource(sky);
+        }
+        Ok(doc)
+    }
+}
+
+fn run(input: Input<'_>, operation: Operation) -> Result<Value> {
     let save = match operation {
         Operation::Inspect(query) => {
             ensure!(
@@ -102,11 +119,11 @@ fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value
                 "请分别查询节点和材质"
             );
             if let Some(offset) = query.node_offset {
-                let page = selection::catalog(&mut importer.open(input)?, offset);
+                let page = selection::catalog(&mut input.open()?, offset);
                 return Ok(json!({"node_page":page}));
             }
             if let Some(offset) = query.material_offset {
-                let names = importer.open(input)?.material_names()?;
+                let names = input.open()?.material_names()?;
                 let items: Vec<_> = names
                     .iter()
                     .enumerate()
@@ -128,24 +145,16 @@ fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value
                     dst.views.is_none() && dst.material_row.is_none(),
                     "选区不能带机位或单独指定材质"
                 );
-                return selection::save(
-                    importer.open(input)?,
-                    selection::Target::Nodes(rows),
-                    &target,
-                );
+                return selection::save(input.open()?, selection::Target::Nodes(rows), &target);
             }
             if let Some(row) = dst.material_row {
                 ensure!(dst.views.is_none(), "单材质不能带机位");
-                return selection::save(
-                    importer.open(input)?,
-                    selection::Target::Material(row),
-                    &target,
-                );
+                return selection::save(input.open()?, selection::Target::Material(row), &target);
             }
             Some((target, dst.views))
         }
     };
-    let mut doc = importer.open(input)?;
+    let mut doc = input.open()?;
     let raster = doc.extract()?;
     let (min, max, triangles) = (raster.min, raster.max, raster.triangles);
     drop(raster);
@@ -177,14 +186,17 @@ fn run(importer: &Importers, input: &Path, operation: Operation) -> Result<Value
 pub fn cli(
     importer: &Importers,
     mode: &str,
+    sky: Option<Lighting>,
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<()> {
     let input = PathBuf::from(args.next().context("需要输入模型")?).canonicalize()?;
+    let input = Input {
+        importer,
+        path: &input,
+        sky,
+    };
     if matches!(mode, "--export-section" | "--save-section") {
-        println!(
-            "{}",
-            section::cli(importer, &input, args, mode == "--save-section")?
-        );
+        println!("{}", section::cli(input, args, mode == "--save-section")?);
         return Ok(());
     }
     let operation = if mode == "--save-model" {
@@ -237,7 +249,7 @@ pub fn cli(
         Operation::Inspect(query)
     };
     ensure!(args.next().is_none(), "多余的文档参数");
-    println!("{}", run(importer, &input, operation)?);
+    println!("{}", run(input, operation)?);
     Ok(())
 }
 
@@ -291,22 +303,32 @@ struct Session {
     input: PathBuf,
     root: PathBuf,
     gate: Arc<Semaphore>,
+    environment: Arc<dyn Fn() -> Result<Option<Lighting>> + Send + Sync>,
 }
 
 impl Session {
     async fn execute(
         self,
         lane: crate::files::Lane,
-        task: impl FnOnce(&Importers, &Path, &Path) -> Result<Value> + Send + 'static,
+        task: impl FnOnce(Input<'_>, &Path) -> Result<Value> + Send + 'static,
     ) -> Result<Output> {
         let permit = self
             .gate
             .try_acquire_owned()
             .context("已有文档或渲染任务")?;
+        let sky = (self.environment)()?;
         self.files
             .run(lane, move || {
                 let _permit = permit;
-                task(&self.importer, &self.input, &self.root).map(Output::Json)
+                task(
+                    Input {
+                        importer: &self.importer,
+                        path: &self.input,
+                        sky,
+                    },
+                    &self.root,
+                )
+                .map(Output::Json)
             })
             .await
     }
@@ -319,6 +341,7 @@ pub fn register(
     input: &Path,
     root: &Path,
     gate: &Arc<Semaphore>,
+    environment: impl Fn() -> Result<Option<Lighting>> + Send + Sync + 'static,
 ) -> Result<()> {
     let session = Session {
         files: ctx.try_service::<crate::files::Files>()?,
@@ -326,17 +349,17 @@ pub fn register(
         input: input.into(),
         root: root.into(),
         gate: gate.clone(),
+        environment: Arc::new(environment),
     };
     let inspect = session.clone();
     bus.register(
         ctx,
         "model_inspect",
-        "读取几何、材质、机位及各机位生效的独立框与可用截面；传 node_offset 或 material_offset 时分别列出源模型节点或材质（每页 128 行，从 0 开始）。",
-        &[Source::Automation],
+        "读取几何、材质、环境光照、机位及各机位生效的独立框与可用截面；传 node_offset 或 material_offset 时分别列出源模型节点或材质（每页 128 行，从 0 开始）。",
         move |query: Inspect| {
             inspect
                 .clone()
-                .execute(crate::files::Lane::Model,move |importer, input, _| run(importer, input, Operation::Inspect(query)))
+                .execute(crate::files::Lane::Model,move |input, _| run(input, Operation::Inspect(query)))
         },
     )?;
     let diagram = session.clone();
@@ -344,25 +367,22 @@ pub fn register(
         ctx,
         "model_section_svg",
         "从生效框面导出带文档图案的 SVG。场景材质只导出轮廓。可只高亮一个实区，或用内联 PAT 或图片临时替代文档图案。保孔，开放线用虚线，不封口；只写启动输出目录中的新文件。",
-        &[Source::Automation],
-        move |s:section::Request| diagram.clone().execute(crate::files::Lane::ModelOutput,move |importer,input,root|s.export(importer,input,root)),
+        move |s:section::Request| diagram.clone().execute(crate::files::Lane::ModelOutput,move |input,root|s.export(input,root)),
     )?;
     let drawings = session.clone();
     bus.register(
         ctx,
         "model_section_save",
         "在单个实区放置 PAT、内联图片或清除填充；也可用 material_row 将场景材质赋给单区或整面。另存到启动目录的新 USD 文件。",
-        &[Source::Automation],
-        move |s:section::Save| drawings.clone().execute(crate::files::Lane::ModelOutput,move |importer,input,root|s.save(importer,input,root)),
+        move |s:section::Save| drawings.clone().execute(crate::files::Lane::ModelOutput,move |input,root|s.save(input,root)),
     )?;
     bus.register(
         ctx,
         "model_save",
-        "导出整场、选中模型分支（node_rows）或单材质 MTLX（material_row）；仅写入启动目录的新文件，完成才回执。",
-        &[Source::Automation],
+        "导出整场（含当前 HDR 和环境主灯）、选中模型分支（node_rows）或单材质 MTLX（material_row）；仅写入启动目录的新文件，完成才回执。",
         move |s: Save| {
-            session.clone().execute(crate::files::Lane::ModelOutput,move |importer, input, root| {
-                run(importer, input, Operation::Save(s.destination(root)?))
+            session.clone().execute(crate::files::Lane::ModelOutput,move |input, root| {
+                run(input, Operation::Save(s.destination(root)?))
             })
         },
     )

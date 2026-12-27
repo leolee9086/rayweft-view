@@ -26,7 +26,12 @@ pub(crate) fn register_inputs(
         [mouse(M::Left)],
         Gesture::Start,
     )
-    .mount(ctx, bus, "handle_drag")?;
+    .mount_local_only(
+        ctx,
+        bus,
+        "handle_drag",
+        "在命中手柄处捕获指针；数值拖动用 transform_drag_begin",
+    )?;
     Binding::state(
         "取消手柄变换",
         GRAB,
@@ -34,7 +39,12 @@ pub(crate) fn register_inputs(
         [key(K::Escape), mouse(M::Right)],
         Gesture::Cancel,
     )
-    .mount(ctx, bus, "handle_cancel")?;
+    .mount_local_only(
+        ctx,
+        bus,
+        "handle_cancel",
+        "释放当前手柄捕获；远程事务用 transform_drag_cancel",
+    )?;
     Binding::on(
         "还原拖动前的数值",
         NUMERIC,
@@ -47,7 +57,12 @@ pub(crate) fn register_inputs(
             Ok(())
         },
     )
-    .mount(ctx, bus, "numeric_cancel")
+    .mount_local_only(
+        ctx,
+        bus,
+        "numeric_cancel",
+        "还原当前输入框尚未提交的数值草稿",
+    )
 }
 pub use modifiers::Edit as ModifierEdit;
 use rayweft_view::trace::TransformRow;

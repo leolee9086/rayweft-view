@@ -1,5 +1,6 @@
 //! 天球会话归宿主所有。关闭工具窗只释放预览纹理，不中断目录或用户明确选择的照明。
 mod command;
+pub(crate) mod environment;
 mod window;
 use anyhow::{Result, ensure};
 pub(crate) use command::{Action, register};
@@ -215,7 +216,10 @@ impl Browser {
             self.requests.push_back(work);
         }
     }
-    fn supersede(&mut self) {
+    pub(crate) fn selection(&self) -> (Option<u64>, Option<u64>) {
+        (self.current, self.apply_request)
+    }
+    pub(crate) fn supersede(&mut self) {
         self.next_local = None;
         if let Some(id) = self.apply_request.take()
             && let Some(receipt) = self.history.back_mut()

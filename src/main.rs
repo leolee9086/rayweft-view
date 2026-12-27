@@ -102,7 +102,7 @@ enum Message {
     ImportBounds(u64, glam::Vec3),
     Texture(u64, usize, rayweft_view::preview::Albedo),
     Browser(u64, Result<browser::Reply>),
-    Traced(u64, Result<Box<Trace>>),
+    Traced(u64, Result<Box<Trace>>, Option<Lighting>),
     Device(viewport::Graphics),
     Engine(Box<Result<Gpu>>),
     Loaded(u64, Box<Result<Loaded>>),
@@ -253,7 +253,8 @@ struct App {
     texture_count: usize,
     texture_logged: bool,
     browser: browser::Browser,
-    lighting: Option<Lighting>,
+    // 无文档时显式选择的天球只交给第一份成功打开的文档。
+    startup_lighting: Option<Lighting>,
     rig: Option<Arc<rayweft_view::light_rig::Rig>>,
     loading: bool,
     imports: model_queue::Queue,
@@ -274,6 +275,7 @@ struct App {
     benchmark: Option<benchmark::OrbitRun>,
     motion_bench: Option<benchmark::selection::MotionRun>,
     input: input::Input,
+    command_runtime: tokio::runtime::Handle,
     navigation: automation::navigation::Navigation,
     clock: automation::navigation::Clock,
     capture: Option<files::Origin>,
@@ -441,7 +443,7 @@ impl App {
         if self.parked.is_none() && view.gpu.is_none() {
             return;
         }
-        let lighting = self.lighting.clone();
+        let lighting = model._document.world.get_resource::<Lighting>().cloned();
         let rig = self.rig.clone();
         let prior = self.parked.take();
         let gpu = view.gpu.take();
@@ -473,27 +475,21 @@ impl App {
                 .and_then(Gpu::pipeline_batch);
             let started = Instant::now();
             let build = || -> Result<Box<Trace>> {
+                let illumination = if rig.is_none()
+                    && lighting.is_none()
+                    && let Some(path) = calibration
+                {
+                    let surfaces: Vec<headless::SurfaceBinding> =
+                        serde_json::from_slice(&std::fs::read(path)?)?;
+                    headless::apply_surfaces(&mut native, &surfaces)?;
+                    rayweft_view::trace::Illumination::UniformSky(1.)
+                } else {
+                    rayweft_view::trace::Illumination::from_scene(lighting.clone(), rig)
+                };
                 if let Some(mut trace) = prior {
-                    trace.reopen_lit(
-                        &path,
-                        camera,
-                        dims,
-                        native.as_ref(),
-                        rig.map(|r| rayweft_view::trace::Illumination::Rig(r, 0.))
-                            .unwrap_or_default(),
-                    )?;
+                    trace.reopen_lit(&path, camera, dims, native.as_ref(), illumination)?;
                     Ok(trace)
                 } else {
-                    let illumination = if let Some(r) = rig {
-                        rayweft_view::trace::Illumination::Rig(r, 0.)
-                    } else if let Some(path) = calibration {
-                        let surfaces: Vec<headless::SurfaceBinding> =
-                            serde_json::from_slice(&std::fs::read(path)?)?;
-                        headless::apply_surfaces(&mut native, &surfaces)?;
-                        rayweft_view::trace::Illumination::UniformSky(1.)
-                    } else {
-                        Default::default()
-                    };
                     Ok(Box::new(Trace::open_lit(
                         gpu.context("RT device unavailable")?,
                         &path,
@@ -508,11 +504,8 @@ impl App {
             // 提交第一帧；不能在临时机位上先写一次历史、缓存和随机序列。
             let prepare = || -> Result<Box<Trace>> {
                 println!("rt_phase=construct generation={id}");
-                let mut trace = build()?;
+                let trace = build()?;
                 println!("rt_phase=constructed generation={id}");
-                if let Some(sky) = lighting {
-                    trace.environment(&sky)?;
-                }
                 let constructed = started.elapsed();
                 if std::env::var_os("THREERT_GPU_TIMING").is_some() {
                     println!("scene_timings={:?}", trace.core.load_timings());
@@ -528,7 +521,7 @@ impl App {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("RT initialization panicked")));
             drop(work);
-            let _ = proxy.send_event(Message::Traced(id, result));
+            let _ = proxy.send_event(Message::Traced(id, result, lighting));
         });
     }
     // 模型可能在首次重绘之前已解码。正常窗口先提交一次定位框，
@@ -626,6 +619,16 @@ impl App {
                 b.clear();
             }
             self.transforms.attach_camera(&mut document.world, camera);
+            if self.active.is_some() {
+                self.browser.replace_document();
+                if let Some(panel) = &mut view.panel {
+                    panel.pending = None;
+                }
+            } else if let Some(sky) = self.startup_lighting.take() {
+                document.world.insert_resource(sky);
+            }
+            self.windows.refresh("environment");
+            self.windows.refresh("browser");
             self.active = Some(ActiveModel {
                 render: self.generation,
                 files: 1,
@@ -845,7 +848,7 @@ impl ApplicationHandler<Message> for App {
                 self.receive_sky(id, r);
                 return;
             }
-            Message::Traced(id, result) => {
+            Message::Traced(id, result, built_sky) => {
                 self.tracing = false;
                 let (Some(view), Some(model)) = (&mut self.view, &mut self.active) else {
                     return;
@@ -890,9 +893,10 @@ impl ApplicationHandler<Message> for App {
                         if let Some(panel) = &mut view.panel {
                             panel.transform.refresh = panel.transform.open;
                         }
-                        // 建场期间用户可能已经换过天球。即使暂时只能光栅显示，也要同步最新选择。
-                        if let Some(lighting) = self.lighting.clone() {
-                            self.restore_lighting(lighting);
+                        // 仅追赶后台建场期间新增的编辑。相同天球不再上传或刷新整套材质。
+                        if let Some(sky) = model._document.world.get_resource::<Lighting>().cloned()
+                        {
+                            self.restore_lighting(sky, built_sky.as_ref());
                             return;
                         }
                         view.invalidate();
@@ -954,7 +958,7 @@ impl ApplicationHandler<Message> for App {
                 });
                 match view {
                     Ok(mut v) => {
-                        if self.lighting.is_some() {
+                        if self.lighting().is_some() {
                             v.toggle_panel(true);
                         }
                         self.view = Some(v);
@@ -1581,9 +1585,8 @@ impl App {
                                         Err(e) => return self.fail(el, e),
                                     };
                                     let start = Instant::now();
-                                    self.set_lighting(sky);
-                                    if self.lighting.is_none() {
-                                        return self.fail(el, anyhow::anyhow!("应用测试 HDR 失败"));
+                                    if let Err(e) = self.set_lighting(sky) {
+                                        return self.fail(el, e);
                                     }
                                     println!("hdr_apply_us={}", start.elapsed().as_micros());
                                     return;
@@ -1863,9 +1866,9 @@ fn run(
         anyhow::ensure!(
             matches!(
                 first.as_deref().and_then(|v| v.to_str()),
-                Some("--render" | "--mcp")
+                Some("--render" | "--mcp" | "--save-model" | "--save-section")
             ),
-            "--panorama 后应接 --render 或 --mcp"
+            "--panorama 后应接 --render、--mcp、--save-model 或 --save-section"
         );
         Some(Arc::new(rayweft_view::light_rig::Rig::panorama(&path)?))
     } else if first.as_deref() == Some(std::ffi::OsStr::new("--light-rig")) {
@@ -1915,7 +1918,8 @@ fn run(
         mode @ ("--save-model" | "--inspect-model" | "--export-section" | "--save-section"),
     ) = first.as_deref().and_then(|s| s.to_str())
     {
-        return model_io::cli(&importer, mode, args);
+        let sky = rig.as_ref().and_then(|r| r.environment());
+        return model_io::cli(&importer, mode, sky, args);
     }
     let stdio = first.as_deref() == Some(std::ffi::OsStr::new("--mcp"));
     if stdio {
@@ -2085,6 +2089,8 @@ fn run(
                 .map_err(|_| anyhow::anyhow!("窗口已关闭"))
         }));
     }
+    // 只有实体灯组属于会话，启动天球只交给第一份成功载入的文档。
+    let (rig, startup_lighting) = rayweft_view::light_rig::Rig::split(rig);
     let mut app = App {
         picking: ctx.try_service()?,
         trees: ctx.try_service()?,
@@ -2122,7 +2128,7 @@ fn run(
         texture_count: 0,
         texture_logged: false,
         browser: browser::Browser::default(),
-        lighting: None,
+        startup_lighting,
         rig,
         loading: false,
         imports: Default::default(),
@@ -2143,6 +2149,7 @@ fn run(
         benchmark: bench.then(benchmark::OrbitRun::default),
         motion_bench: motion_bench.then(benchmark::selection::MotionRun::default),
         input: input::Input::new(ctx.try_service()?),
+        command_runtime: runtime.handle().clone(),
         navigation: Default::default(),
         clock: Default::default(),
         capture: None,
@@ -2172,7 +2179,11 @@ fn run(
     let input_watch = runtime.spawn(async move {
         while changes.changed().await.is_ok() {
             if proxy
-                .send_event(Message::Execute(Box::new(App::refresh_inputs)))
+                .send_event(Message::Execute(Box::new(|app| {
+                    app.refresh_inputs();
+                    // 无快捷键的命令也会热装卸，不能用按键列表是否变化决定目录重绘。
+                    app.windows.refresh("shortcuts");
+                })))
                 .is_err()
             {
                 break;

@@ -2,7 +2,7 @@
 use super::{Browser, LEVELS, PAGE_SIZE};
 use anyhow::{Context as _, Result, ensure};
 use cordis::Context;
-use cordis_commands::{Commands, Output, Source};
+use cordis_commands::{Commands, Output};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -44,18 +44,16 @@ where
     F: Fn(Action) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Result<Output>> + Send + 'static,
 {
-    let sources = &[Source::Local, Source::Automation];
     let browse = submit.clone();
     bus.register(
         ctx,
         "sky_catalog",
         "浏览或更新 Poly Haven 目录；每页四项。首次异步读取，后续用 sky_status 查询，不下载天球。",
-        sources,
         move |p: Browse| browse(Action::Browse(p)),
     )?;
     let apply = submit.clone();
-    bus.register(ctx, "sky_apply", "应用目录内指定编号和分辨率的天球；返回 receipt.request，用 sky_status 查结果。无窗只更改后续渲染。", sources, move |p: Apply| apply(Action::Apply(p)))?;
-    bus.register(ctx, "sky_status", "只读当前页、应用回执与当前天球编号，不联网。configured 表示已配置，applied 表示窗口光追已提交。", sources, move |p: Status| submit(Action::Status(p)))?;
+    bus.register(ctx, "sky_apply", "应用目录内指定编号和分辨率的天球；返回 receipt.request，用 sky_status 查结果。无窗更改后续整场另存和渲染。", move |p: Apply| apply(Action::Apply(p)))?;
+    bus.register(ctx, "sky_status", "只读当前页、应用回执与当前天球编号，不联网。configured 表示已配置，applied 表示窗口光追已提交。", move |p: Status| submit(Action::Status(p)))?;
     Ok(())
 }
 

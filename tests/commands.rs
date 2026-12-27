@@ -1,5 +1,5 @@
 use cordis::{Context, Plugin, PreparedPlugin};
-use cordis_commands::{Commands, Output, Source::*};
+use cordis_commands::{Commands, Only, Output, Source::*};
 use serde_json::json;
 use std::sync::Arc;
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -29,7 +29,7 @@ async fn same_name_nested_patterns() -> Result<(), cordis::BoxError> {
             &ctx,
             "pointer",
             "指针",
-            (&[Local, Automation], pattern),
+            pattern,
             move |p: Action| async move {
                 assert_eq!(flag, p.state.pick);
                 Ok(Output::Json(json!(flag)))
@@ -38,14 +38,27 @@ async fn same_name_nested_patterns() -> Result<(), cordis::BoxError> {
     }
     assert_eq!(bus.list(Automation).len(), 1);
     assert!(
-        bus.register(&ctx, "pointer", "指针", &[Local], |_: Action| async {
+        bus.register(&ctx, "pointer", "指针", |_: Action| async {
             Ok(Output::Json(json!(null)))
         })
         .is_err()
     );
-    for flag in [false, true] {
+    for source in [Local, Automation] {
+        for flag in [false, true] {
+            assert!(
+                matches!(bus.call(source,"pointer",json!({"state":{"pick":flag}})).await?,Output::Json(v) if v==flag)
+            );
+        }
+        let shown = bus.list(source).pop().unwrap();
+        for pick in [true, false] {
+            assert!(
+                matches!(bus.call_listed(source, &shown, json!({"state":{"pick":pick}})).await?, Output::Json(v) if v==pick)
+            );
+        }
         assert!(
-            matches!(bus.call(Automation,"pointer",json!({"state":{"pick":flag}})).await?,Output::Json(v) if v==flag)
+            bus.call(source, "pointer", json!({"state":{}}))
+                .await
+                .is_err()
         );
     }
     Ok(())
@@ -60,14 +73,14 @@ impl Plugin for Example {
         Ok(c)
     }
     async fn apply(&self, ctx: Context, bus: &Self::Input) -> Result<(), Self::ApplyError> {
-        bus.register(&ctx, "echo", "局部命令", &[Local], |a: Args| async move {
+        bus.register(&ctx, "echo", "共享命令", |a: Args| async move {
             Ok(Output::Json(json!(a.value)))
         })
         .map_err(std::io::Error::other)
     }
 }
 #[tokio::test]
-async fn disjoint_and_dispose() -> Result<(), cordis::BoxError> {
+async fn shared_by_default_and_disposed_together() -> Result<(), cordis::BoxError> {
     let ctx = Context::new();
     let bus = Arc::new(Commands::default());
     let mut changes = bus.subscribe();
@@ -77,24 +90,100 @@ async fn disjoint_and_dispose() -> Result<(), cordis::BoxError> {
     assert!(changes.has_changed()?);
     changes.borrow_and_update();
     let args = json!({"value":42});
-    assert!(matches!(bus.call(Local,"echo",args.clone()).await?,Output::Json(v) if v==42));
+    let local = bus.list(Local);
+    let remote = bus.list(Automation);
+    assert!(Arc::ptr_eq(&local[0], &remote[0]));
+    assert!(local[0].only.is_none() && local[0].accepts_json());
+    for source in [Local, Automation] {
+        assert!(matches!(bus.call(source,"echo",args.clone()).await?,Output::Json(v) if v==42));
+        assert!(
+            bus.call(source, "echo", json!({"value":true}))
+                .await
+                .is_err()
+        );
+        let only = Only {
+            source,
+            reason: "测试来源重叠",
+        };
+        assert!(
+            bus.register_only(&ctx, "echo", "共享命令", only, |_: Args| async {
+                Ok(Output::Json(json!(false)))
+            })
+            .is_err()
+        );
+    }
+    assert!(!changes.has_changed()?);
+    h.dispose().await?;
+    assert!(changes.has_changed()?);
+    for source in [Local, Automation] {
+        assert!(bus.list(source).is_empty());
+        assert!(bus.call(source, "echo", args.clone()).await.is_err());
+    }
+    let replacement = ctx
+        .spawn(PreparedPlugin::from_input(Example, bus.clone()))
+        .await?;
     assert!(
-        bus.call(Local, "echo", json!({"value":true}))
+        bus.call_listed(Local, &local[0], args.clone())
             .await
             .is_err()
     );
-    assert!(bus.call(Automation, "echo", args.clone()).await.is_err());
-    let run = |_: Args| async { Ok(Output::Json(json!(false))) };
+    let fresh = bus.list(Local).pop().unwrap();
+    assert!(matches!(bus.call_listed(Local, &fresh, args).await?, Output::Json(v) if v==42));
+    replacement.dispose().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_exceptions_are_enforced_for_discovery_and_execution()
+-> Result<(), cordis::BoxError> {
+    let ctx = Context::new();
+    let bus = Arc::new(Commands::default());
+    let changes = bus.subscribe();
+    let run = |a: Args| async move { Ok(Output::Json(json!(a.value))) };
+    let blank = Only {
+        source: Automation,
+        reason: "  \t",
+    };
     assert!(
-        bus.register(&ctx, "echo", "重叠", &[Automation, Local], run)
+        bus.register_only(&ctx, "remote", "诊断", blank, run)
             .is_err()
     );
-    assert!(bus.list(Automation).is_empty());
-    bus.register(&ctx, "echo", "另一来源", &[Automation], run)?;
-    changes.borrow_and_update();
-    h.dispose().await?;
-    assert!(changes.has_changed()?);
-    assert!(bus.list(Local).is_empty());
-    assert!(matches!(bus.call(Automation,"echo",args).await?,Output::Json(v) if v==false));
+    assert!(
+        bus.register_local_only(&ctx, "hold", "持续按下", "", 7_u8)
+            .is_err()
+    );
+    assert!(!changes.has_changed()?);
+    for (source, other, name, reason) in [
+        (Automation, Local, "remote", "仅传输层可读"),
+        (Local, Automation, "window", "依赖本机授权"),
+    ] {
+        let only = Only { source, reason };
+        bus.register_only(&ctx, name, "诊断", only, run)?;
+        assert_eq!(
+            bus.list(source)
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap()
+                .only,
+            Some(only)
+        );
+        assert!(!bus.list(other).iter().any(|r| r.name == name));
+        assert!(bus.call(other, name, json!({"value":1})).await.is_err());
+        assert!(
+            matches!(bus.call(source, name, json!({"value":1})).await?, Output::Json(v) if v==1)
+        );
+    }
+    bus.register_local_only(&ctx, "hold", "持续按下", "依赖物理键释放", 7_u8)?;
+    let hold = bus
+        .list(Local)
+        .into_iter()
+        .find(|r| r.name == "hold")
+        .unwrap();
+    assert!(!hold.accepts_json());
+    assert_eq!(hold.local::<u8>(), Some(&7));
+    assert!(!bus.list(Automation).iter().any(|r| r.name == "hold"));
+    for source in [Local, Automation] {
+        assert!(bus.call(source, "hold", json!({})).await.is_err());
+    }
     Ok(())
 }

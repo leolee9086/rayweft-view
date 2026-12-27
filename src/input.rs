@@ -1,3 +1,4 @@
+pub(crate) mod commands;
 mod settings;
 use cordis_commands::{Commands, Route, Source};
 pub(crate) use rayweft_view::binding::*;
@@ -48,6 +49,8 @@ pub(crate) struct Input {
     changes: tokio::sync::watch::Receiver<()>,
     rows: Vec<Row>,
     settings: Settings,
+    commands: commands::Page,
+    show_commands: bool,
     detector: Detector,
     held: Vec<Held>,
     press: Option<PointerPress>,
@@ -57,7 +60,31 @@ pub(crate) struct Input {
 }
 impl crate::App {
     pub(crate) fn shortcuts_ui(&mut self, ui: &mut egui::Ui) {
-        let Some(write) = self.input.settings.show(ui, &self.input.rows) else {
+        let input = &mut self.input;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut input.show_commands, false, "快捷键与鼠标");
+            if ui
+                .selectable_value(&mut input.show_commands, true, "全部命令")
+                .changed()
+            {
+                input.settings.stop();
+            }
+        });
+        ui.separator();
+        if input.show_commands {
+            if let Some(request) = input.commands.show(ui) {
+                let proxy = self.proxy.clone();
+                // 事件线程绝不等待命令；Main::ask 可能正在等待这个线程处理文档。
+                request.start(&self.command_runtime, input.bus.clone(), move |reply| {
+                    let _ = proxy.send_event(crate::Message::Execute(Box::new(move |app| {
+                        app.input.commands.finish(reply);
+                        app.windows.refresh("shortcuts");
+                    })));
+                });
+            }
+            return;
+        }
+        let Some(write) = input.settings.show(ui, &input.rows) else {
             return;
         };
         let queued = self.app_file_work(
@@ -99,6 +126,8 @@ impl Input {
             bus,
             rows: vec![],
             settings,
+            commands: Default::default(),
+            show_commands: false,
             detector: Detector::default(),
             held: vec![],
             press: None,
@@ -114,9 +143,9 @@ impl Input {
     }
     fn refresh(&mut self) -> bool {
         self.changes.borrow_and_update();
-        let mut rows: Vec<_> = self
-            .bus
-            .list(Source::Local)
+        let routes = self.bus.list(Source::Local);
+        self.commands.refresh(&routes);
+        let mut rows: Vec<_> = routes
             .into_iter()
             .filter(|r| r.local::<Binding>().is_some())
             .map(|route| Row {
@@ -168,6 +197,7 @@ impl Input {
                     "name": r.route.name, "title": b.title, "scope": b.scope.label(),
                     "trigger": b.trigger.label(), "editable": b.trigger.editable(),
                     "keys": labels(&r.keys), "default": labels(&b.defaults),
+                    "local_only_reason": r.route.only.map(|only| only.reason),
                 })
             })
             .collect();

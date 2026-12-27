@@ -1,5 +1,5 @@
 //! 灯光命令只定义协议和实体操作；窗口与渲染后端由宿主负责。
-use super::{SHARED, documents::EntityAccess};
+use super::documents::EntityAccess;
 use anyhow::{Context as _, Result};
 use cordis::Context;
 use cordis_commands::{Commands, Output};
@@ -43,7 +43,6 @@ pub(super) fn register<D: EntityAccess>(
         ctx,
         "light_get",
         "查询灯种、强度单位、色温和有效线性光色。返回当前及初始参数。",
-        SHARED,
         move |Query { document, entity }| {
             let documents = documents.clone();
             async move {
@@ -65,7 +64,6 @@ pub(super) fn register<D: EntityAccess>(
         ctx,
         "light_edit",
         "set 修改指定属性（kelvin 与线性 color 互斥）；exposure 按 stops 调整灯光强度（+1 加倍，-1 减半）；reset 恢复导入值。支持撤销。",
-        SHARED,
         move |q: Change| {
             let documents = documents.clone();
             async move {

@@ -8,59 +8,79 @@ use std::{
     sync::{Arc, RwLock},
 };
 use winit::{event::WindowEvent, event_loop::ActiveEventLoop, window::WindowId};
-pub(crate) fn register_inputs(ctx: &Context, bus: &Arc<cordis_commands::Commands>) -> Result<()> {
+pub(crate) fn register_inputs(
+    ctx: &Context,
+    bus: &Arc<cordis_commands::Commands>,
+    host: &crate::automation::Main,
+) -> Result<()> {
     use crate::{
         input::{Binding, CTRL, SHIFT, Scope, Trigger, key, mouse, wheel},
         window_group::InstanceTitle,
     };
     use winit::{event::MouseButton as M, keyboard::KeyCode as K};
-    Binding::on(
-        "切换全屏",
-        Scope::VIEW,
-        Trigger::Press,
-        [key(K::F11)],
-        |a: &mut App, _| {
-            if let Some(w) = &a.window {
-                crate::fullscreen(w);
-            }
-            Ok(())
-        },
-    )
-    .mount(ctx, bus, "window_fullscreen")?;
-    Binding::on(
-        "显示视口信息",
-        Scope::VIEW,
-        Trigger::Press,
-        [key(K::KeyI)],
-        |a: &mut App, _| {
-            if let (Some(view), Some(model)) = (&a.view, &a.active) {
-                let size = view.window.inner_size();
-                let mode = if view.trace.is_some() && view.enabled {
-                    "Hardware RT"
-                } else {
-                    "Preview"
-                };
-                view.window.set_instance_title(&format!(
-                    "{} · {}×{} · {} · {} RT frames",
-                    model.title, size.width, size.height, mode, a.rt_frames
-                ));
-            }
-            Ok(())
-        },
-    )
-    .mount(ctx, bus, "frame_info")?;
+    host.bind(
+        ctx,
+        bus,
+        "window_fullscreen",
+        Binding::on(
+            "切换全屏",
+            Scope::VIEW,
+            Trigger::Press,
+            [key(K::F11)],
+            |a: &mut App, _| {
+                crate::fullscreen(a.window.as_ref().context("等待窗口")?);
+                Ok(())
+            },
+        ),
+        crate::automation::press,
+    )?;
+    host.bind(
+        ctx,
+        bus,
+        "frame_info",
+        Binding::on(
+            "显示视口信息",
+            Scope::VIEW,
+            Trigger::Press,
+            [key(K::KeyI)],
+            |a: &mut App, _| {
+                {
+                    let view = a.view.as_ref().context("等待窗口")?;
+                    let model = a.active.as_ref().context("等待模型")?;
+                    let size = view.window.inner_size();
+                    let mode = if view.trace.is_some() && view.enabled {
+                        "Hardware RT"
+                    } else {
+                        "Preview"
+                    };
+                    view.window.set_instance_title(&format!(
+                        "{} · {}×{} · {} · {} RT frames",
+                        model.title, size.width, size.height, mode, a.rt_frames
+                    ));
+                }
+                Ok(())
+            },
+        ),
+        crate::automation::press,
+    )?;
     let ui = Scope::region("egui", "基础操作 · 界面");
-    Binding::native("按钮、选择与文本定位", ui, "单击", [mouse(M::Left)]).mount(
+    Binding::native("按钮、选择与文本定位", ui, "单击", [mouse(M::Left)]).mount_local_only(
         ctx,
         bus,
         "ui_activate",
+        "由 egui 依当前焦点和指针处理，不注入系统输入",
     )?;
-    Binding::native("滑块、选中文字、调整数值", ui, "拖动", [mouse(M::Left)])
-        .mount(ctx, bus, "ui_drag")?;
-    Binding::native("滚动面板", ui, "滚动", [wheel(true), wheel(false)]).mount(
+    Binding::native("滑块、选中文字、调整数值", ui, "拖动", [mouse(M::Left)]).mount_local_only(
+        ctx,
+        bus,
+        "ui_drag",
+        "由 egui 依当前焦点和指针处理，不注入系统输入",
+    )?;
+    Binding::native("滚动面板", ui, "滚动", [wheel(true), wheel(false)]).mount_local_only(
         ctx,
         bus,
         "ui_scroll",
+        "由 egui 依当前焦点和指针处理，不注入系统输入",
     )?;
     Binding::native(
         "切换控件焦点",
@@ -68,7 +88,12 @@ pub(crate) fn register_inputs(ctx: &Context, bus: &Arc<cordis_commands::Commands
         "按下",
         [key(K::Tab), key(K::Tab).with(SHIFT)],
     )
-    .mount(ctx, bus, "ui_focus")?;
+    .mount_local_only(
+        ctx,
+        bus,
+        "ui_focus",
+        "由 egui 依当前焦点和指针处理，不注入系统输入",
+    )?;
     for (name, title, k) in [
         ("ui_copy", "文本框复制", K::KeyC),
         ("ui_cut", "文本框剪切", K::KeyX),
@@ -76,7 +101,12 @@ pub(crate) fn register_inputs(ctx: &Context, bus: &Arc<cordis_commands::Commands
         ("ui_select_all", "文本框全选", K::KeyA),
         ("ui_undo", "文本框撤销", K::KeyZ),
     ] {
-        Binding::native(title, ui, "文本编辑", [key(k).with(CTRL)]).mount(ctx, bus, name)?;
+        Binding::native(title, ui, "文本编辑", [key(k).with(CTRL)]).mount_local_only(
+            ctx,
+            bus,
+            name,
+            "由 egui 依当前焦点和指针处理，不注入系统输入",
+        )?;
     }
     Binding::native(
         "文本框重做",
@@ -84,7 +114,12 @@ pub(crate) fn register_inputs(ctx: &Context, bus: &Arc<cordis_commands::Commands
         "文本编辑",
         [key(K::KeyZ).with(CTRL | SHIFT)],
     )
-    .mount(ctx, bus, "ui_redo")
+    .mount_local_only(
+        ctx,
+        bus,
+        "ui_redo",
+        "由 egui 依当前焦点和指针处理，不注入系统输入",
+    )
 }
 type Key = &'static str;
 #[derive(Clone, Copy)]
@@ -350,7 +385,7 @@ fn specs() -> Vec<Spec> {
             browser_open,
             |a, ui| a.browser.show(ui)
         ),
-        panel!("shortcuts", "快捷键与鼠标", shortcuts, |a, ui| {
+        panel!("shortcuts", "命令与快捷键", shortcuts, |a, ui| {
             a.shortcuts_ui(ui);
         }),
         panel!("tools", "查看工具", tools.visible, |a, ui| {
@@ -378,10 +413,11 @@ fn specs() -> Vec<Spec> {
             }
         ),
         panel!("environment", "环境光照", open, |a, ui| {
+            let sky = a.lighting().cloned();
             if let Some(v) = &mut a.view
                 && let Some(p) = &mut v.panel
             {
-                p.environment_ui(ui, a.lighting.as_ref());
+                p.environment_ui(ui, sky.as_ref());
                 if p.pick || p.pending.is_some() {
                     v.window.request_redraw();
                 }
@@ -641,7 +677,8 @@ impl App {
                 .and_then(|v| v.panel.as_mut())
                 .and_then(|p| p.pending.take())
         {
-            self.set_lighting(next);
+            // set_lighting 已在窗口报告错误；面板下一帧仍读取最后一次提交。
+            let _ = self.set_lighting(next);
         }
         // 等 egui 完成整帧（可能有多次布局）并归还窗口，再消费属性操作。
         // 不等待主视口下一帧，避免快速调节覆盖上一个值，也能立即回显提交错误。

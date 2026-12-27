@@ -176,7 +176,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         [key(K::ShiftLeft)],
         Bucket,
     )
-    .mount(ctx, bus, BUCKET)?;
+    .mount_local_only(ctx, bus, BUCKET, "按住 Shift 临时切换，松开或失焦释放")?;
     Binding::on(
         "将当前材质涂到目标材质槽",
         PAINT,
@@ -187,28 +187,37 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
             Ok(())
         },
     )
-    .mount(ctx, bus, BRUSH)?;
-    Binding::on(
-        "退出材质工具",
-        BOTH,
-        Trigger::Press,
-        [key(K::Escape), mouse(M::Right)],
-        |a: &mut App, _| {
-            if let Some(p) = a.view.as_mut().and_then(|v| v.panel.as_mut()) {
-                p.material.cancel();
-            }
-            a.input.interrupt();
-            a.windows.refresh("material");
-            Ok(())
-        },
-    )
-    .mount(ctx, bus, CANCEL)?;
+    .mount_local_only(
+        ctx,
+        bus,
+        BRUSH,
+        "依赖当前指针命中；按坐标涂刷用 material_pointer 的 paint",
+    )?;
+    host.bind(
+        ctx,
+        bus,
+        CANCEL,
+        Binding::on(
+            "退出材质工具",
+            BOTH,
+            Trigger::Press,
+            [key(K::Escape), mouse(M::Right)],
+            |a: &mut App, _| {
+                if let Some(p) = a.view.as_mut().and_then(|v| v.panel.as_mut()) {
+                    p.material.cancel();
+                }
+                a.input.interrupt();
+                a.windows.refresh("material");
+                Ok(())
+            },
+        ),
+        press_document,
+    )?;
     let h = host.clone();
     bus.register(
         ctx,
         "material_panel",
         "打开或关闭材质检查器，设置吸管模式",
-        SHARED,
         move |p: Panel| {
             let h = h.clone();
             async move {
@@ -226,12 +235,11 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
         },
     )?;
     let h = host.clone();
-    bus.register_local(
+    bus.register_with_binding(
         ctx,
         PICK,
         "按截图物理像素悬停、吸取或涂刷材质槽，不移动系统鼠标",
-        SHARED,
-        Binding::on("吸取材质",SAMPLE,Trigger::Press,[mouse(M::Left)],|a:&mut App,_|{a.material_at(a.pointer.last.context("请指向模型表面")?,false)?;Ok(())}),
+        Arc::new(Binding::on("吸取材质",SAMPLE,Trigger::Press,[mouse(M::Left)],|a:&mut App,_|{a.material_at(a.pointer.last.context("请指向模型表面")?,false)?;Ok(())})),
         move |p: Pointer| {
             let h = h.clone();
             async move {
