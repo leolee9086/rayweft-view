@@ -143,7 +143,7 @@ fn model_corner_preview_opposite_history_and_selection_identity() -> Result<()> 
         .look_at(Vec3::new(3., 5., 11.), Vec3::ZERO)?;
     let paint = |e: &mut Editor, w: &mut World, scene| {
         let active = Trees.selected(w);
-        e.sync_modifiers(&Modifiers::default(), w, active);
+        e.sync_modifiers(&std::sync::Arc::new(Modifiers::default()), w, active);
         e.sync_markers(&service, w, active);
         e.sync_corners(&Trees, w, scene);
         let _ = crate::ui_frame::run(

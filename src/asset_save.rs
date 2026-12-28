@@ -16,10 +16,12 @@ pub(crate) enum Format {
     Usda,
     Usdz,
     Material,
+    Mtlx,
 }
 
 impl Format {
-    pub(crate) const MODELS: [Self; 4] = [Self::Usdc, Self::Usda, Self::Usdz, Self::Usd];
+    /// 模型和选区无条件默认 USDZ；源文件只用于生成默认文件名，不再决定默认类型。
+    pub(crate) const MODELS: [Self; 4] = [Self::Usdz, Self::Usdc, Self::Usda, Self::Usd];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -27,7 +29,8 @@ impl Format {
             Self::Usd => "USD  ·  二进制模型",
             Self::Usda => "USDA  ·  文本场景",
             Self::Usdz => "USDZ  ·  单文件交付",
-            Self::Material => "MaterialX  ·  OpenPBR",
+            Self::Material => "USDZ  ·  单文件材质",
+            Self::Mtlx => "MaterialX  ·  OpenPBR 文本",
         }
     }
 
@@ -36,33 +39,40 @@ impl Format {
             Self::Usdc => "usdc",
             Self::Usd => "usd",
             Self::Usda => "usda",
-            Self::Usdz => "usdz",
-            Self::Material => "mtlx",
+            Self::Usdz | Self::Material => "usdz",
+            Self::Mtlx => "mtlx",
         }
     }
 
-    /// 只有能实际写回的后缀才能作为默认项。其它导入格式仍另存为 USDC。
     /// 列表、默认扩展名与文件名来自相同的首选项，不继承上一次选择。
+    /// USDZ 始终排在默认项，不因源文件后缀而改变；其它格式须明确选择。
     pub(crate) fn model_request(source: &Path, suffix: &str) -> Request {
-        let mut formats = Self::MODELS;
-        if let Some(ext) = source.extension()
-            && let Some(index) = formats
-                .iter()
-                .position(|f| ext.eq_ignore_ascii_case(f.extension()))
-        {
-            formats[..=index].rotate_right(1);
-        }
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         Request::File {
-            types: formats
+            types: Self::MODELS
                 .into_iter()
                 .map(|f| (f.label(), f.extension()))
                 .collect(),
-            name: format!("{stem}-{suffix}.{}", formats[0].extension()),
+            name: format!("{stem}-{suffix}.{}", Self::MODELS[0].extension()),
         }
     }
 
-    fn request(self, source: &Path, suffix: &str) -> Request {
+    /// 材质默认存 USDZ 单文件；MaterialX 作为显式备选保留在同一保存窗口。
+    pub(crate) fn material_request(source: &Path, suffix: &str) -> Request {
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        Request::File {
+            types: vec![
+                (Self::Material.label(), Self::Material.extension()),
+                (Self::Mtlx.label(), Self::Mtlx.extension()),
+            ],
+            name: format!("{stem}-{suffix}.{}", Self::Material.extension()),
+        }
+    }
+
+    pub(crate) fn request(self, source: &Path, suffix: &str) -> Request {
+        if self == Self::Material {
+            return Self::material_request(source, suffix);
+        }
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         let ext = self.extension();
         Request::file(self.label(), ext, format!("{stem}-{suffix}.{ext}"))
@@ -85,7 +95,7 @@ impl App {
         self.choose_asset(output, request, export, true)
     }
 
-    /// 工具栏与快捷键未指定格式；材质菜单中明确写着 USDC 的命令仍是 USDC。
+    /// 工具栏与快捷键未指定格式，无条件默认 USDZ；菜单中明确写着 USDC/USDA/USDZ 的命令仍用所选格式。
     pub(crate) fn save_model_dialog(&mut self) -> Result<()> {
         self.save_document(None, None)
     }

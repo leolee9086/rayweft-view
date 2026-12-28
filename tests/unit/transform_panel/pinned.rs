@@ -9,6 +9,7 @@ use rayweft_view::{
         modifiers::Modifiers,
     },
 };
+use std::sync::Arc;
 
 fn click(mut draw: impl FnMut(Vec<egui::Event>) -> egui::FullOutput, label: &str) {
     draw(vec![]);
@@ -34,7 +35,7 @@ fn open(main: &mut Editor, w: &mut World, label: &str) -> anyhow::Result<Pinned>
 
 fn edit(pin: &mut Pinned, w: &mut World, main: &Editor, label: &str) {
     let ctx = egui::Context::default();
-    let modifiers = Modifiers::default();
+    let modifiers = Arc::new(Modifiers::default());
     assert!(pin.sync(w, main, &modifiers).is_some());
     click(
         |events| {
@@ -75,7 +76,7 @@ fn pinned_clip_ignores_later_selection_and_follows_document_history() -> anyhow:
     main.change_marks(&mut w, Marks::Toggle(b))?;
     let mut pin = open(&mut main, &mut w, "打开绑定副本")?;
     let mut other = open(&mut main, &mut w, "打开绑定副本")?;
-    let modifiers = Modifiers::default();
+    let modifiers = Arc::new(Modifiers::default());
     assert_eq!(other.sync(&w, &main, &modifiers), Some(true));
     assert_eq!(other.sync(&w, &main, &modifiers), Some(false));
     other.editor.rotation = [0., 30., 0.];
@@ -123,24 +124,31 @@ fn pinned_group_only_loses_deleted_members_and_never_edits_an_outsider() -> anyh
     main.change_marks(&mut w, Marks::Clear)?;
     main.change_marks(&mut w, Marks::Toggle(c))?;
     main.focus_entity(None);
-    edit(&mut pin, &mut w, &main, "应用世界增量");
-    let Some(Action::World(handles, _, _)) = pin.editor.pending.take() else {
-        panic!("未生成组变换")
-    };
-    assert_eq!(
-        handles.into_iter().collect::<Marked>(),
-        [a, b].map(|id| id.to_bits().to_string()).into()
-    );
-    let modifiers = Modifiers::default();
+    let modifiers = Arc::new(Modifiers::default());
+    assert!(pin.sync(&w, &main, &modifiers).is_some());
     Transforms.delete_branch(&mut w, a, |_, _| Ok(()))?;
     assert_eq!(pin.sync(&w, &main, &modifiers), Some(true));
     assert!(pin.editor.showing_entity(Some(b)) && !pin.editor.checked(a));
+    // 绑定副本的世界增量只作用于冻结成员，不跟随主窗后来的选择。
+    pin.editor.shift = [0.5, 0., 0.];
+    pin.editor.live_world(true, true, true, true);
+    let Some(Action::Operation(op)) = pin.editor.pending.take() else {
+        panic!("未生成组变换")
+    };
+    op.run(&Transforms, &mut w, &mut |_, _| Ok((1, false)))?;
+    assert_eq!(
+        Transforms.transform_row(&w, b).unwrap().position,
+        [0.5, 0., 0.]
+    );
+    assert_eq!(Transforms.transform_row(&w, c).unwrap().position, [0.; 3]);
+    pin.editor.reset_world();
+    // 实体属性的即时位姿也只提交到绑定成员。
     pin.editor.position = [1., 2., 3.];
-    edit(&mut pin, &mut w, &main, "应用变换");
-    let Some(Action::Apply(handle, pose)) = pin.editor.pending.take() else {
+    pin.editor.live_pose(true, true, true);
+    let Some(Action::Operation(op)) = pin.editor.pending.take() else {
         panic!("未生成局部变换")
     };
-    Transforms.edit_pose(&mut w, &handle, pose, |_, _| Ok(()))?;
+    op.run(&Transforms, &mut w, &mut |_, _| Ok((1, false)))?;
     assert_eq!(
         Transforms.transform_row(&w, b).unwrap().position,
         [1., 2., 3.]

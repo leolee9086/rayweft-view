@@ -2,7 +2,7 @@
 use super::{Action, App, Arc, Commands, Context, Main, Output, execute_transform};
 use anyhow::{Context as _, Result, ensure};
 use rayweft_view::{
-    camera::{ClipSet, Orbit},
+    camera::{ClipSet, Exposure, Orbit},
     transforms::CameraEdit,
 };
 use schemars::JsonSchema;
@@ -28,33 +28,58 @@ struct View {
     focal_mm: Option<f32>,
     /// 从眼点沿光轴量起的近裁平面（米，≥ 0.00001 且 < 1000000），不移除光照遮挡。
     near_clip: Option<f32>,
+    /// 曝光对象：mode（manual/physical/auto）与 ev100、aperture、shutter_seconds、iso、compensation。
+    /// 省略时保持当前曝光；给出时整体替换，未写字段按手动 EV0 的默认值补齐。
+    exposure: Option<Exposure>,
 }
 
 impl View {
+    fn has_lens(&self) -> bool {
+        self.vertical_fov
+            .or(self.focal_mm)
+            .or(self.near_clip)
+            .is_some()
+    }
+
     fn edit(&self, camera: Orbit) -> Result<Option<CameraEdit>> {
+        // 先校验曝光；无效值不得进入历史，也不能只改成功一半。
+        let exposure = self
+            .exposure
+            .map(|exposure| camera.with_exposure(exposure).map(Orbit::exposure))
+            .transpose()?;
         if self.eye.is_some()
             || self.target.is_some()
             || self.orientation.is_some()
             || self.orbit_distance.is_some()
         {
-            let shot = camera
+            let mut shot = camera
                 .with_lens(self.vertical_fov, self.focal_mm, self.near_clip)?
                 .with_world_view(self.eye, self.target, self.orientation, self.orbit_distance)?;
+            if let Some(exposure) = exposure {
+                shot = shot.with_exposure(exposure)?;
+            }
             Ok(Some(CameraEdit::Recall(shot)))
-        } else if self
-            .vertical_fov
-            .or(self.focal_mm)
-            .or(self.near_clip)
-            .is_some()
-        {
-            Ok(Some(CameraEdit::Lens {
-                vertical_fov: self.vertical_fov,
-                focal_mm: self.focal_mm,
-                near_clip: self.near_clip,
+        } else if self.has_lens() {
+            match exposure {
+                // 同时改镜头和曝光时合成一次提交，撤销与重做保持一条历史。
+                Some(exposure) => {
+                    let shot = camera
+                        .with_lens(self.vertical_fov, self.focal_mm, self.near_clip)?
+                        .with_exposure(exposure)?;
+                    Ok(Some(CameraEdit::Recall(shot)))
+                }
+                None => Ok(Some(CameraEdit::Lens {
+                    vertical_fov: self.vertical_fov,
+                    focal_mm: self.focal_mm,
+                    near_clip: self.near_clip,
+                    continuing: false,
+                })),
+            }
+        } else {
+            Ok(exposure.map(|exposure| CameraEdit::Exposure {
+                exposure,
                 continuing: false,
             }))
-        } else {
-            Ok(None)
         }
     }
 
@@ -71,14 +96,20 @@ impl View {
         };
         let cam = app.active.as_ref().context("等待文档")?.camera;
         // view 可直接并入无头出图请求；不会同时带上互斥的 target 或 focal_mm。
-        result["view"] = json!({
-            "eye": cam.eye().to_array(), "orientation": cam.rotation().to_array(),
-            "orbit_distance": cam.distance(), "vertical_fov": cam.vertical_fov(),
-            "near_clip": cam.near_clip(),
-        });
+        result["view"] = view_report(cam);
         result["focal_mm"] = json!(cam.focal_mm());
         Ok(Output::Json(result))
     }
+}
+
+/// 与 `CameraOptions`、`--views` 和 `Frame` 共用的机位字段；`exposure` 是同构对象，
+/// 原样并入 `render_frame` / 预览参数即可复现同一曝光。
+fn view_report(cam: Orbit) -> serde_json::Value {
+    json!({
+        "eye": cam.eye().to_array(), "orientation": cam.rotation().to_array(),
+        "orbit_distance": cam.distance(), "vertical_fov": cam.vertical_fov(),
+        "near_clip": cam.near_clip(), "exposure": cam.exposure(),
+    })
 }
 
 pub(crate) fn submit(app: &mut App, document: u64, edit: CameraEdit) -> Result<Output> {
@@ -194,7 +225,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
     bus.register(
         ctx,
         "camera_view",
-        "查询或设置世界机位、焦距、垂直视角与近裁（米）。仅 document 查询；返回的 view 可直接用于无头出图。",
+        "查询或设置世界机位、焦距、垂直视角、近裁（米）与曝光。exposure 为对象：mode=manual/physical/auto，字段 ev100、aperture（光圈 f 值）、shutter_seconds、iso、compensation；省略 exposure 保持当前曝光，未写字段取默认值。仅 document 查询；返回的 view（含 exposure）可直接用于无头出图。",
         move |p: View| {
             let h = h.clone();
             async move { h.ask(move |app| p.run(app)).await }
@@ -204,7 +235,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
     bus.register(
         ctx,
         "camera_bookmarks",
-        "机位：list、remember、recall、remove，编号从 1 开始。set_clips 指定当前镜头的框句柄数组，[] 不使用；follow_scene 跟随场景（返回 clips 为 null）。记住时一起保存，取回可撤销。",
+        "机位：list、remember、recall、remove，编号从 1 开始；每个机位一起保存位姿、镜头、曝光和框名单。set_clips 指定当前镜头的框句柄数组，[] 不使用；follow_scene 跟随场景（返回 clips 为 null）。取回可撤销，并恢复该机位的曝光。",
         move |p: Bookmarks| {
             let h = h.clone();
             async move { h.ask(move |app| p.run(app)).await }

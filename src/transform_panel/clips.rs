@@ -1,4 +1,4 @@
-//! 属性面板持有当前框的边界草稿；应用后仍由文档事务提供下一份快照。
+//! 属性面板持有当前框的边界草稿；数值输入或拖动即时提交，松手、失焦或外部改动即回读文档。
 mod targets;
 use super::{Action, Marked};
 use bevy_ecs::{
@@ -8,9 +8,10 @@ use bevy_ecs::{
 use rayweft_view::{
     clipping::ClipVolume,
     transforms::{
+        LiveGesture,
         clip_edit::{Edit, Targets},
         clips::{Clip, clip},
-        operation::Target,
+        operation::{Operation, Target},
     },
 };
 
@@ -19,9 +20,23 @@ pub(super) struct Controls {
     id: Entity,
     saved: Clip,
     lists: targets::Lists,
-    // 关闭一个面时保留输入值，便于在应用前反复切换。
     enabled: [[bool; 3]; 2],
     values: [[f32; 3]; 2],
+    gesture: Option<LiveGesture>,
+    sent: Option<Clip>,
+    error: Option<String>,
+}
+
+fn live_action(world: WorldId, id: Entity, after: Clip, gesture: LiveGesture) -> Action {
+    Action::Operation(Operation::new(
+        Target::Local(world, id),
+        move |api, w, id, publish| {
+            let update = api
+                .configure_clip_live(w, id, after, &gesture, |w, change| publish(w, change))?
+                .unwrap_or_default();
+            Ok(update)
+        },
+    ))
 }
 
 impl Controls {
@@ -42,7 +57,6 @@ impl Controls {
             && s.world == w.id()
             && s.id == id
         {
-            // 开关和过滤立即生效，不应覆盖尚未提交的尺寸草稿。
             let shape_changed = s.saved.shape != config.shape;
             if !shape_changed
                 && s.saved.enabled == config.enabled
@@ -50,11 +64,19 @@ impl Controls {
             {
                 return false;
             }
+            // 自己刚提交的边界保持手势；撤销、其他窗口或脚本的改动立即结束手势并回读。
+            let ours = s.sent.as_ref() == Some(config);
+            if ours {
+                s.sent = None;
+            } else {
+                s.gesture = None;
+            }
             if !std::sync::Arc::ptr_eq(&s.saved.filter, &config.filter) {
                 s.lists.sync(&config.filter);
             }
             s.saved = config.clone();
-            if shape_changed {
+            if shape_changed || !ours {
+                s.error = None;
                 s.reset();
             }
             return true;
@@ -66,6 +88,9 @@ impl Controls {
             lists: targets::Lists::default(),
             enabled: [[false; 3]; 2],
             values: [[0.; 3]; 2],
+            gesture: None,
+            sent: None,
+            error: None,
         };
         s.reset();
         s.lists.sync(&config.filter);
@@ -77,8 +102,18 @@ impl Controls {
         Action::Operation(edit.on(Target::Local(self.world, self.id)))
     }
 
+    /// 结束边界手势并把草稿还原为已提交配置。
+    pub(super) fn end_gesture(&mut self) {
+        self.gesture = None;
+        self.sent = None;
+        self.reset();
+    }
+
     fn bounds(&mut self, ui: &mut egui::Ui, pending: &mut Option<Action>) {
         ui.weak("局部边界（米） · 取消勾选可打开该面");
+        let mut changed = false;
+        let mut started = false;
+        let mut held = false;
         egui::Grid::new("clip_faces")
             .spacing([5., 4.])
             .show(ui, |ui| {
@@ -91,43 +126,68 @@ impl Controls {
                     for side in 0..2 {
                         ui.horizontal(|ui| {
                             let enabled = &mut self.enabled[side][i];
-                            ui.checkbox(enabled, "");
-                            ui.add_enabled(
+                            let face = ui.checkbox(enabled, "");
+                            let value = ui.add_enabled(
                                 *enabled,
                                 egui::DragValue::new(&mut self.values[side][i])
                                     .speed(0.01)
                                     .max_decimals(6),
                             );
+                            for response in [&face, &value] {
+                                changed |= response.changed();
+                                started |= response.drag_started() || response.gained_focus();
+                                held |= response.has_focus()
+                                    || response.dragged()
+                                    || response.is_pointer_button_down_on();
+                            }
                         });
                     }
                     ui.end_row();
                 }
             });
-        let edge =
-            |s: usize| std::array::from_fn(|i| self.enabled[s][i].then_some(self.values[s][i]));
-        let (lower, upper) = (edge(0), edge(1));
-        let dirty = (lower, upper) != self.saved.shape.bounds();
-        let shape = ClipVolume::new(lower, upper);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(dirty && shape.is_ok(), egui::Button::new("应用边界"))
-                .clicked()
-            {
-                *pending = Some(self.change(Edit {
-                    lower: Some(lower),
-                    upper: Some(upper),
-                    ..Default::default()
-                }));
+        fn edge(enabled: &[[bool; 3]; 2], values: &[[f32; 3]; 2], side: usize) -> [Option<f32>; 3] {
+            std::array::from_fn(|i| enabled[side][i].then_some(values[side][i]))
+        }
+        let (mut lower, mut upper) = (
+            edge(&self.enabled, &self.values, 0),
+            edge(&self.enabled, &self.values, 1),
+        );
+        let mut checked = ClipVolume::new(lower, upper);
+        if started && checked.is_err() {
+            // 换到另一个输入时丢弃上一控件留下的无效边界，避免它阻塞新的有效输入。
+            self.reset();
+            self.error = None;
+            lower = edge(&self.enabled, &self.values, 0);
+            upper = edge(&self.enabled, &self.values, 1);
+            checked = ClipVolume::new(lower, upper);
+        }
+        match checked {
+            Ok(shape) => {
+                self.error = None;
+                if changed && shape != self.saved.shape && pending.is_none() {
+                    let after = Clip {
+                        shape,
+                        enabled: self.saved.enabled,
+                        filter: self.saved.filter.clone(),
+                    };
+                    let gesture = self
+                        .gesture
+                        .get_or_insert_with(LiveGesture::default)
+                        .clone();
+                    *pending = Some(live_action(self.world, self.id, after.clone(), gesture));
+                    self.sent = Some(after);
+                }
             }
-            if ui
-                .add_enabled(dirty, egui::Button::new("还原草稿"))
-                .clicked()
-            {
-                self.reset();
-            }
-        });
-        if let Err(err) = shape {
-            ui.colored_label(ui.visuals().error_fg_color, err.to_string());
+            Err(err) => self.error = Some(err.to_string()),
+        }
+        if let Some(err) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+        // 松手或失焦后回到文档状态；失败时不会把无效草稿留在控件里，也不会重复提交。
+        if !held && pending.is_none() {
+            self.gesture = None;
+            self.sent = None;
+            self.reset();
         }
     }
 
@@ -145,6 +205,8 @@ impl Controls {
         ui.push_id(self.id, |ui| {
             let mut enabled = self.saved.enabled;
             if ui.checkbox(&mut enabled, "启用裁剪").changed() {
+                self.gesture = None;
+                self.sent = None;
                 *pending = Some(self.change(Edit {
                     enabled: Some(enabled),
                     ..Default::default()

@@ -9,7 +9,7 @@ struct Save {
     document: u64,
     /// 新文件的绝对路径，父目录必须存在。
     path: std::path::PathBuf,
-    /// 保存单个 MaterialX 时指定材质面板行号（从 0 开始）。
+    /// 保存单个材质时指定材质面板行号（从 0 开始）；目标后缀用 .usdz 单文件（含贴图）或 .mtlx。
     material_row: Option<usize>,
     /// 由当前文档 entity_tree 返回的模型或组合句柄。不能与 material_row 同用。
     entities: Option<Vec<String>>,
@@ -21,7 +21,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
     bus.register(
         ctx,
         "model_save",
-        "另存整场到新 USD/USDA/USDC/USDZ，含环境 HDR、环境主灯、当前相机与书签；指定 entities 则只存模型分支。单材质用 material_row 和 MTLX。不弹框，写入成功后才返回。",
+        "另存整场到新 USD/USDA/USDC/USDZ，含环境 HDR、环境主灯、当前相机与书签；指定 entities 则只存模型分支。单材质用 material_row 和 .usdz 单文件或 .mtlx。不弹框，写入成功后才返回。",
         move |p: Save| {
             let h = h.clone();
             let files = files.clone();

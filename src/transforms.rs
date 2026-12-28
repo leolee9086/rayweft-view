@@ -136,6 +136,17 @@ impl WorldEdit {
         Ok(m)
     }
 }
+
+/// 一次连续数值调节的身份。面板在拖动或输入焦点期间复用同一个值，松手或失焦后丢弃；
+/// 脚本和单击操作不共享身份。只有同一身份、同一目标且前后连续的记录才合并为一步撤销。
+#[derive(Clone, Default)]
+pub struct LiveGesture(Arc<()>);
+
+impl LiveGesture {
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 pub struct TransformPlugin;
 pub struct Transforms;
 impl Service for Transforms {
@@ -500,10 +511,11 @@ impl WorldDrag {
         mut self,
         w: &mut World,
         delta: Mat4,
-        sync: impl FnMut(&World, &[Entity]) -> Result<T>,
+        gesture: Option<LiveGesture>,
+        sync: impl FnMut(&mut World, &[Entity]) -> Result<T>,
     ) -> Result<T> {
         let status = self.sample(w, delta, sync)?;
-        self.commit(w);
+        self.commit(w, gesture);
         Ok(status)
     }
 
@@ -512,7 +524,7 @@ impl WorldDrag {
         &mut self,
         w: &mut World,
         delta: Mat4,
-        mut sync: impl FnMut(&World, &[Entity]) -> Result<T>,
+        mut sync: impl FnMut(&mut World, &[Entity]) -> Result<T>,
     ) -> Result<T> {
         ensure!(
             delta.is_finite() && delta.row(3) == glam::Vec4::W && delta.inverse().is_finite(),
@@ -557,10 +569,10 @@ impl WorldDrag {
         }
         Ok(status)
     }
-    fn commit(mut self, w: &mut World) {
+    fn commit(mut self, w: &mut World, gesture: Option<LiveGesture>) {
         self.roots.retain(|e| e.before != e.after);
         if !self.roots.is_empty() {
-            History::push(w, Entry::Pose(self.roots.into()));
+            History::push(w, Entry::Pose(self.roots.into(), gesture));
         }
     }
 }
@@ -603,9 +615,22 @@ impl Transforms {
         w: &mut World,
         ids: &[Entity],
         delta: Mat4,
-        sync: impl FnMut(&World, &[Entity]) -> Result<T>,
+        mut sync: impl FnMut(&World, &[Entity]) -> Result<T>,
     ) -> Result<T> {
-        WorldDrag::capture(w, ids)?.apply_once(w, delta, sync)
+        WorldDrag::capture(w, ids)?
+            .apply_once(w, delta, None, |world, changed| sync(world, changed))
+    }
+
+    /// 面板连续手势：同一手势内的相邻世界增量在历史中合并为一步撤销。
+    pub fn world_batch_live<T>(
+        &self,
+        w: &mut World,
+        ids: &[Entity],
+        delta: Mat4,
+        gesture: &LiveGesture,
+        sync: impl FnMut(&mut World, &[Entity]) -> Result<T>,
+    ) -> Result<T> {
+        WorldDrag::capture(w, ids)?.apply_once(w, delta, Some(gesture.clone()), sync)
     }
 
     /// 编辑时读取快照中的世界原点；中间没有可供另一条命令改变选集姿态的间隙。
@@ -615,7 +640,7 @@ impl Transforms {
         ids: &[Entity],
         mut edit: WorldEdit,
         mode: PivotMode,
-        sync: impl FnMut(&World, &[Entity]) -> Result<T>,
+        mut sync: impl FnMut(&World, &[Entity]) -> Result<T>,
     ) -> Result<T> {
         if mode == PivotMode::Fixed {
             return self.world_batch(w, ids, edit.matrix()?, sync);
@@ -623,7 +648,28 @@ impl Transforms {
         mode.validate(edit.pivot)?;
         let drag = WorldDrag::capture(w, ids)?;
         edit.pivot = Some(drag.center()?);
-        drag.apply_once(w, edit.matrix()?, sync)
+        drag.apply_once(w, edit.matrix()?, None, |world, changed| {
+            sync(world, changed)
+        })
+    }
+
+    /// 面板世界增量的实时采样：每次从当前文档重新取枢轴和根快照，连续手势合并为一步撤销。
+    pub fn world_edit_live<T>(
+        &self,
+        w: &mut World,
+        ids: &[Entity],
+        mut edit: WorldEdit,
+        mode: PivotMode,
+        gesture: &LiveGesture,
+        sync: impl FnMut(&mut World, &[Entity]) -> Result<T>,
+    ) -> Result<T> {
+        if mode == PivotMode::Fixed {
+            return self.world_batch_live(w, ids, edit.matrix()?, gesture, sync);
+        }
+        mode.validate(edit.pivot)?;
+        let drag = WorldDrag::capture(w, ids)?;
+        edit.pivot = Some(drag.center()?);
+        drag.apply_once(w, edit.matrix()?, Some(gesture.clone()), sync)
     }
     /// 只有完整快照与中心都成功后才发布会话。后续采样不再计算中心。
     pub(crate) fn begin_centered(&self, w: &mut World, ids: &[Entity]) -> Result<[f32; 3]> {
@@ -642,14 +688,14 @@ impl Transforms {
         &self,
         w: &mut World,
         delta: Mat4,
-        sync: impl FnMut(&World, &[Entity]) -> Result<T>,
+        mut sync: impl FnMut(&World, &[Entity]) -> Result<T>,
     ) -> Result<T> {
         ensure!(w.contains_resource::<History>(), "尚未开始拖动");
         w.resource_scope(|w, mut h: bevy_ecs::prelude::Mut<History>| {
             h.world_drag
                 .as_mut()
                 .context("尚未开始拖动")?
-                .sample(w, delta, sync)
+                .sample(w, delta, |world, changed| sync(world, changed))
         })
     }
     pub fn finish_world(&self, w: &mut World, commit: bool) -> Result<()> {
@@ -664,7 +710,7 @@ impl Transforms {
         }
         let drag = w.resource_mut::<History>().world_drag.take().unwrap();
         if commit {
-            drag.commit(w);
+            drag.commit(w, None);
         }
         Ok(())
     }
@@ -692,7 +738,7 @@ impl Transforms {
             after: local,
         };
         Self::link(w, edit, true)?;
-        History::push(w, Entry::Pose(Arc::from([edit])));
+        History::push(w, Entry::Pose(Arc::from([edit]), None));
         Ok(())
     }
     fn link(w: &mut World, e: Edit, forward: bool) -> Result<()> {
@@ -774,9 +820,56 @@ impl Transforms {
         );
         w.resource_mut::<History>().drag = None;
         if e.before != e.after {
-            History::push(w, Entry::Pose(Arc::from([e])));
+            History::push(w, Entry::Pose(Arc::from([e]), None));
         }
         Ok(())
+    }
+
+    /// 面板实时位姿：把按手势起点基矩阵求出的绝对局部矩阵写入文档，
+    /// 同一手势内的连续采样在历史中合并为一步撤销。同步失败时恢复原矩阵且不写历史。
+    pub fn edit_local_live<T>(
+        &self,
+        w: &mut World,
+        id: Entity,
+        next: Mat4,
+        gesture: &LiveGesture,
+        mut sync: impl FnMut(&mut World, &[Entity]) -> Result<T>,
+    ) -> Result<T> {
+        w.init_resource::<History>();
+        ensure!(w.resource::<History>().idle(), "请先结束拖动或预览");
+        ensure!(
+            next.is_finite() && next.row(3) == glam::Vec4::W && next.inverse().is_finite(),
+            "变换需要有限且可逆的仿射矩阵"
+        );
+        let n = w.get::<Node>(id).context("节点已移除")?;
+        let edit = Edit {
+            id,
+            parent: n.parent,
+            next_parent: n.parent,
+            before: n.local,
+            after: n.local,
+        };
+        let mut drag = Drag::new(w, edit)?;
+        let changed = drag.apply(w, next)?;
+        match sync(w, &changed) {
+            Ok(status) => {
+                let e = drag.edit;
+                let node = w.get::<Node>(id).context("节点已删除")?;
+                ensure!(
+                    node.parent == e.parent && node.local == e.after,
+                    "提交时位姿已被其他系统修改"
+                );
+                if e.before != e.after {
+                    History::push(w, Entry::Pose(Arc::from([e]), Some(gesture.clone())));
+                }
+                Ok(status)
+            }
+            Err(err) => {
+                let restored = drag.apply(w, edit.before)?;
+                sync(w, &restored)?;
+                Err(err)
+            }
+        }
     }
     pub fn cancel(&self, w: &mut World) -> Result<Vec<Entity>> {
         let m = w

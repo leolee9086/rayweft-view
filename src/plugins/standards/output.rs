@@ -203,6 +203,23 @@ token outputs:surface
     out.push_str("}\n}\n");
     Ok(())
 }
+/// 单材质 USDZ 只写 /Model/Looks/M0，不附带几何、节点、相机或环境。
+pub fn material_stage(l: &Look, folder: &str) -> Result<String> {
+    let mut o = String::from(
+        r#"#usda 1.0
+(
+ defaultPrim = "Model"
+ metersPerUnit = 1
+ upAxis = "Y"
+)
+def Xform "Model" {
+def Scope "Looks" {
+"#,
+    );
+    material(&mut o, 0, l, folder)?;
+    o.push_str("}\n}\n");
+    Ok(o)
+}
 fn array<const N: usize>(o: &mut String, name: &str, vs: &[[f32; N]], uv: bool) -> Result<()> {
     write!(o, "{name} = [")?;
     for (i, v) in vs.iter().enumerate() {

@@ -1,5 +1,5 @@
 //! Native ThreeRT scene with a studio sky and the same orbit as the preview.
-use crate::camera::Orbit;
+use crate::camera::{Exposure, ExposureMode, Orbit};
 use crate::light_rig::Distribution;
 use crate::transforms::camera_frame;
 use crate::transforms::lights::Lamp;
@@ -8,6 +8,7 @@ use glam::{Quat, Vec3};
 use serde_json::{from_value, json};
 use std::path::Path;
 use threert_render::{
+    desc::{Camera as Lens, Exposure as Meter},
     gpu::Gpu,
     live::LiveCore,
     world::{Kind, Settings, World},
@@ -450,6 +451,19 @@ impl Illumination {
         }
     }
 }
+fn meter(exposure: Exposure) -> Meter {
+    match exposure.mode {
+        ExposureMode::Manual | ExposureMode::Physical => Meter::Manual {
+            ev100: exposure.manual_ev100(),
+        },
+        ExposureMode::Auto => Meter::Auto {
+            compensation: exposure.compensation,
+            min_ev100: Exposure::AUTO_MIN_EV100,
+            max_ev100: Exposure::AUTO_MAX_EV100,
+        },
+    }
+}
+
 fn studio(
     uri: String,
     camera: Orbit,
@@ -460,10 +474,13 @@ fn studio(
     let mut lights = Vec::new();
     // 主射线采用与光栅、选区一致的前向近面。描述符要求有限 far，
     // ThreeRT 主射线没有远裁面，使用引擎的无穷距离哨值。
-    let lens = from_value(
-        json!({"near": camera.near_clip(), "far": 3.0e38_f32, "fov": camera.vertical_fov(),
-               "exposure":{"mode":"manual","ev100":0}}),
-    )?;
+    let lens = Lens {
+        near: camera.near_clip(),
+        far: 3.0e38,
+        fov: camera.vertical_fov(),
+        exposure: meter(camera.exposure()),
+        dof: None,
+    };
     world.set_object(
         CAMERA,
         "Orbit".into(),
@@ -1064,12 +1081,17 @@ impl Trace {
         let pose = (camera.eye(), camera.rotation());
         let lens = self.world.scene_camera().context("缺少当前相机")?;
         let fov_changed = lens.fov != camera.vertical_fov();
-        let changed = fov_changed || lens.near != camera.near_clip();
+        let exposure = meter(camera.exposure());
+        let metering_changed = lens.exposure != exposure;
+        let changed = fov_changed || lens.near != camera.near_clip() || metering_changed;
         if changed {
             let mut lens = lens.clone();
             lens.fov = camera.vertical_fov();
             lens.near = camera.near_clip();
+            lens.exposure = exposure;
             self.world.set_camera_desc(CAMERA, lens)?;
+            // ThreeRT 的 view 更改只刷新着色参数；显影快照与 EXR 重放还需同步 post。
+            self.world.changes.settings |= metering_changed;
         }
         if changed || pose != self.pose {
             if pose != self.pose {
@@ -1082,7 +1104,8 @@ impl Trace {
             );
             // 大步滚轮和取景跳转容易在细轮廓留下上帧残影；平滑漫游保留时域累积。
             // 近裁变更由内核按实际提交值清历史，与宿主是否导航无关。
-            if fov_changed
+            if metering_changed
+                || fov_changed
                 || self.pose.1.angle_between(pose.1) > 0.08
                 || self.pose.0.distance(pose.0) > camera.distance() * 0.045
             {

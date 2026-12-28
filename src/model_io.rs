@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result, ensure};
 use cordis::Context;
 use cordis_commands::{Commands, Output};
 use rayweft_view::{
-    camera::{Orbit, ViewSnapshot},
+    camera::{Exposure, Orbit, ViewSnapshot},
     environment::Lighting,
     import::Importers,
 };
@@ -32,12 +32,16 @@ struct Pose {
     vertical_fov: f32,
     /// 光轴方向的近裁距离（米），兼容不含此字段的原有机位。
     near_clip: Option<f32>,
+    /// 曝光设置；旧机位 JSON 没有该字段时沿用手动 EV0。
+    #[serde(default)]
+    exposure: Exposure,
     aspect_ratio: f32,
 }
 
 impl Pose {
     fn camera(&self, base: Orbit) -> Result<Orbit> {
         base.with_lens(Some(self.vertical_fov), None, self.near_clip)?
+            .with_exposure(self.exposure)?
             .with_world_view(
                 Some(self.eye),
                 self.target,
@@ -271,7 +275,7 @@ struct Save {
     views: Option<ViewSet>,
     /// 从 model_inspect 的 node_page 选择节点行号，保存各自完整的模型分支。
     node_rows: Option<Vec<usize>>,
-    /// 仅保存单个 MaterialX 时使用，从 0 开始。
+    /// 仅保存单个材质时使用，从 0 开始；目标后缀用 .usdz 单文件（含贴图）或 .mtlx。
     material_row: Option<usize>,
 }
 
@@ -379,11 +383,58 @@ pub fn register(
     bus.register(
         ctx,
         "model_save",
-        "导出整场（含当前 HDR 和环境主灯）、选中模型分支（node_rows）或单材质 MTLX（material_row）；仅写入启动目录的新文件，完成才回执。",
+        "导出整场（含当前 HDR 和环境主灯）、选中模型分支（node_rows）或单个材质（material_row：首选 .usdz 单文件，亦可 .mtlx）；仅写入启动目录的新文件，完成才回执。",
         move |s: Save| {
             session.clone().execute(crate::files::Lane::ModelOutput,move |input, root| {
                 run(input, Operation::Save(s.destination(root)?))
             })
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rayweft_view::camera::ExposureMode;
+
+    fn pose(value: serde_json::Value) -> Result<Pose> {
+        Ok(serde_json::from_value(value)?)
+    }
+
+    #[test]
+    fn view_poses_keep_legacy_exposure_default_and_apply_explicit_exposure() -> Result<()> {
+        let base = Orbit::fit(glam::Vec3::splat(-1.), glam::Vec3::splat(1.), 1.);
+        // 旧机位 JSON 没有 exposure：保持手动 EV0，与旧档和旧脚本一致。
+        let legacy = pose(json!({
+            "eye": [0.0, 0.0, 3.0], "target": [0.0, 0.0, 0.0],
+            "vertical_fov": 45.0, "aspect_ratio": 1.0
+        }))?;
+        assert_eq!(legacy.exposure, Exposure::default());
+        assert_eq!(legacy.camera(base)?.exposure(), Exposure::default());
+        // 自动曝光连同补偿一起写入机位；未写字段按默认补齐。
+        let auto = pose(json!({
+            "eye": [0.0, 0.0, 3.0], "target": [0.0, 0.0, 0.0],
+            "vertical_fov": 45.0, "aspect_ratio": 1.0,
+            "exposure": {"mode": "auto", "compensation": 1.5}
+        }))?;
+        let camera = auto.camera(base)?;
+        assert_eq!(camera.exposure().mode, ExposureMode::Auto);
+        assert_eq!(camera.exposure().compensation, 1.5);
+        // 物理模式按光圈、快门与 ISO 折算 EV100：log2(4² / 0.5 × 100 / 800) = 2。
+        let physical = pose(json!({
+            "eye": [0.0, 0.0, 3.0], "orientation": [0.0, 0.0, 0.0, 1.0],
+            "orbit_distance": 3.0, "vertical_fov": 45.0, "aspect_ratio": 1.0,
+            "exposure": {"mode": "physical", "aperture": 4.0, "shutter_seconds": 0.5, "iso": 800.0}
+        }))?;
+        let camera = physical.camera(base)?;
+        assert!((camera.exposure().manual_ev100() - 2.0).abs() < 1e-4);
+        // 越界曝光在进入 ViewSnapshot 前就拒绝，不会把无效机位写进文件。
+        let bad = pose(json!({
+            "eye": [0.0, 0.0, 3.0], "target": [0.0, 0.0, 0.0],
+            "vertical_fov": 45.0, "aspect_ratio": 1.0,
+            "exposure": {"mode": "manual", "ev100": 100.0}
+        }))?;
+        assert!(bad.camera(base).is_err());
+        Ok(())
+    }
 }

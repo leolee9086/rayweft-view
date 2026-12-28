@@ -572,8 +572,15 @@ impl Host {
             )?,
         };
         clock.mark("device");
+        // 诊断的原始均值以同一 EV0 参考采样。ThreeRT 的间接光上限随镜头
+        // 变化，不能只跳过后期；回执仍记录请求的机位而非这个内部参考值。
+        let lens = if r.sample_stats {
+            camera.with_exposure(Default::default())?
+        } else {
+            camera
+        };
         let (mut trace, physical) =
-            evaluated.open_with_caps(gpu, camera, initial_size, stop, &view.caps)?;
+            evaluated.open_with_caps(gpu, lens, initial_size, stop, &view.caps)?;
         view.physical = physical;
         // 包括诊断样本、分块和先导在内，均在第一次发射射线前绑定同一份快照。
         view.sync(&mut trace)?;
@@ -791,7 +798,8 @@ impl Host {
                     stop,
                 )?);
             }
-            let plan = session.plan(core, view, size, provider.map(|p| p.label))?;
+            let mut plan = session.plan(core, view, size, provider.map(|p| p.label))?;
+            plan.prepare_exposure(&mut trace, paging.is_some())?;
             if !r.display_only {
                 plan.require_linear()?;
             }
@@ -801,6 +809,7 @@ impl Host {
                 session.trace_pages();
             }
         }
+        let core = &mut trace.core;
         let d = core.g.device.clone();
         d.poll(wgpu::PollType::wait_indefinitely())?;
         clock.mark("film_prepare");

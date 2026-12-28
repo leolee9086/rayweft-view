@@ -1,5 +1,5 @@
 //! 场景框只记录局部几何和文档内的实例引用。位姿、父子传播和历史都归变换服务。
-use super::{History, Node, SceneChange, Transforms, history::Entry};
+use super::{History, LiveGesture, Node, SceneChange, Transforms, history::Entry};
 use crate::{
     camera::{ClipSet, ViewState},
     clipping::{ClipVolume, Filter, Placed, Visibility},
@@ -299,10 +299,11 @@ pub(super) fn publish_branch<T>(
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Change {
-    id: Entity,
-    before: Clip,
-    after: Clip,
+    pub(super) id: Entity,
+    pub(super) before: Clip,
+    pub(super) after: Clip,
 }
 
 impl Change {
@@ -442,6 +443,29 @@ impl Transforms {
         after: Clip,
         sync: impl FnOnce(&mut World, SceneChange) -> Result<T>,
     ) -> Result<Option<T>> {
+        self.configure_clip_gesture(w, id, after, None, sync)
+    }
+
+    /// 面板实时边界：同一手势内的相邻配置在历史中合并为一步撤销。
+    pub fn configure_clip_live<T>(
+        &self,
+        w: &mut World,
+        id: Entity,
+        after: Clip,
+        gesture: &LiveGesture,
+        sync: impl FnOnce(&mut World, SceneChange) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.configure_clip_gesture(w, id, after, Some(gesture.clone()), sync)
+    }
+
+    fn configure_clip_gesture<T>(
+        &self,
+        w: &mut World,
+        id: Entity,
+        after: Clip,
+        gesture: Option<LiveGesture>,
+        sync: impl FnOnce(&mut World, SceneChange) -> Result<T>,
+    ) -> Result<Option<T>> {
         w.init_resource::<History>();
         ensure!(w.resource::<History>().idle(), "请先结束拖动");
         let before = clip(w, id).context("需要活动的裁剪框")?.clone();
@@ -450,7 +474,13 @@ impl Transforms {
         }
         let change = Arc::new(Change { id, before, after });
         let status = change.apply(w, true, sync)?;
-        History::push(w, Entry::Clip(change));
+        History::push(
+            w,
+            match gesture {
+                Some(gesture) => Entry::ClipLive(change, gesture),
+                None => Entry::Clip(change),
+            },
+        );
         Ok(Some(status))
     }
 }

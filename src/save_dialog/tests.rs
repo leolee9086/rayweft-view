@@ -494,22 +494,22 @@ async fn unavailable_reselection_keeps_frozen_section_until_real_receipt()
 }
 
 #[test]
-fn model_save_defaults_to_source_and_rechecks_the_chosen_type() -> Result<()> {
+fn model_save_always_defaults_to_usdz_and_rechecks_the_chosen_type() -> Result<()> {
     use crate::asset_save::Format;
-    for (source, ext) in [
-        ("灯.第一版.UsDz", "usdz"),
-        ("灯.第一版.usda", "usda"),
-        ("灯.第一版.USD", "usd"),
-        ("灯.第一版.usdc", "usdc"),
-        ("灯.第一版.glb", "usdc"),
+    for source in [
+        "灯.第一版.UsDz",
+        "灯.第一版.usda",
+        "灯.第一版.USD",
+        "灯.第一版.usdc",
+        "灯.第一版.glb",
     ] {
         for suffix in ["导出", "选区"] {
             let request = Format::model_request(Path::new(source), suffix);
             let Request::File { types, name } = &request else {
                 panic!()
             };
-            assert_eq!(types[0].1, ext);
-            assert_eq!(*name, format!("灯.第一版-{suffix}.{ext}"));
+            assert_eq!(types[0].1, "usdz");
+            assert_eq!(*name, format!("灯.第一版-{suffix}.usdz"));
             assert_eq!(types.len(), 4);
             for (index, &(_, selected)) in types.iter().enumerate() {
                 let chosen = PathBuf::from("交付").with_extension(selected);
@@ -519,6 +519,36 @@ fn model_save_defaults_to_source_and_rechecks_the_chosen_type() -> Result<()> {
             assert!(request.paths("未知".into(), 4).is_err());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn material_save_defaults_to_single_file_usdz_and_keeps_mtlx_explicit() -> Result<()> {
+    use crate::asset_save::Format;
+    let request = Format::Material.request(Path::new("客厅.usdc"), "材质2");
+    let Request::File { types, name } = &request else {
+        panic!()
+    };
+    assert_eq!(types.len(), 2);
+    assert_eq!(types[0].1, "usdz");
+    assert_eq!(types[1].1, "mtlx");
+    assert_eq!(*name, "客厅-材质2.usdz");
+    assert_eq!(
+        request.paths("交付".into(), 0)?,
+        [PathBuf::from("交付.usdz")]
+    );
+    assert_eq!(
+        request.paths("交付".into(), 1)?,
+        [PathBuf::from("交付.mtlx")]
+    );
+    assert!(request.paths("交付".into(), 2).is_err());
+    let explicit = Format::Mtlx.request(Path::new("客厅.usdc"), "材质2");
+    let Request::File { types, name } = &explicit else {
+        panic!()
+    };
+    assert_eq!(types.len(), 1);
+    assert_eq!(types[0], ("MaterialX  ·  OpenPBR 文本", "mtlx"));
+    assert_eq!(*name, "客厅-材质2.mtlx");
     Ok(())
 }
 

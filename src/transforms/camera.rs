@@ -1,6 +1,6 @@
 //! 活动相机是同一棵树上的叶节点。导航、改焦距和取回机位共用文档的变换历史。
 use super::{Entry, History, Node, Transforms, modifiers};
-use crate::camera::{ClipSet, Frame, Orbit, ViewState};
+use crate::camera::{ClipSet, Exposure, Frame, Orbit, ViewState};
 use anyhow::{Context, Result, ensure};
 use bevy_ecs::prelude::{Entity, Resource, World};
 use glam::{Affine3A, Mat4, Quat, Vec3};
@@ -63,6 +63,11 @@ pub enum CameraEdit {
         near_clip: Option<f32>,
         continuing: bool,
     },
+    /// 只修改曝光；位姿、镜头和框名单保持不变，随活动相机一起撤销。
+    Exposure {
+        exposure: Exposure,
+        continuing: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,6 +75,7 @@ pub(super) enum Gesture {
     Navigation,
     Lens,
     NearClip,
+    Exposure,
 }
 
 // 仅相机记录持有附加的镜头数据，普通模型的变换记录不扩容。保留完整 Orbit，
@@ -212,6 +218,17 @@ impl Transforms {
                     _ => None, // 同时修改多项的命令必须独立撤销。
                 };
                 self.commit_camera(w, cam, gesture, !continuing, None)
+            }
+            CameraEdit::Exposure {
+                exposure,
+                continuing,
+            } => {
+                let cam = w
+                    .get_resource::<ViewCamera>()
+                    .context("尚未绑定活动相机")?
+                    .last
+                    .with_exposure(exposure)?;
+                self.commit_camera(w, cam, Some(Gesture::Exposure), !continuing, None)
             }
         }
     }

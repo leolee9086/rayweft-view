@@ -16,6 +16,23 @@ fn texture(path: &Path, name: &str) -> Result<Vec<u8>> {
     ensure!(file.starts_with(&root), "贴图超出场景目录");
     Ok(fs::read(file)?)
 }
+fn package(
+    tmp: &mut fs::File,
+    layer_name: &str,
+    layer: &[u8],
+    images: &[std::path::PathBuf],
+) -> Result<()> {
+    let mut zip = usdz::ArchiveWriter::new(tmp);
+    zip.add_layer(layer_name, layer)?;
+    for p in images {
+        zip.add_layer(
+            &format!("textures/{}", p.file_name().unwrap().to_string_lossy()),
+            &fs::read(p)?,
+        )?;
+    }
+    zip.finish()?;
+    Ok(())
+}
 pub(super) fn publish(
     export: &Export,
     looks: &[Look],
@@ -62,23 +79,29 @@ pub(super) fn publish(
         if ext == "mtlx" {
             std::io::Write::write_all(tmp, graph::xml(&looks[0], resource)?.as_bytes())?;
         } else {
-            let text = output::stage(export, looks, lookup, resource)?;
+            let material_only = export.nodes.is_empty();
+            let text = if material_only {
+                output::material_stage(&looks[0], resource)?
+            } else {
+                output::stage(export, looks, lookup, resource)?
+            };
             if ext == "usda" {
                 std::io::Write::write_all(tmp, text.as_bytes())?;
             } else {
                 let data = usda::parse(&text)?;
+                let mut layer = Cursor::new(Vec::new());
+                usdc::CrateWriter::write(&data, &mut layer)?;
                 if packed {
-                    let mut layer = Cursor::new(Vec::new());
-                    usdc::CrateWriter::write(&data, &mut layer)?;
-                    let mut zip = usdz::ArchiveWriter::new(tmp);
-                    zip.add_layer("model.usdc", layer.get_ref())?;
-                    for p in images {
-                        zip.add_layer(
-                            &format!("textures/{}", p.file_name().unwrap().to_string_lossy()),
-                            &fs::read(p)?,
-                        )?;
-                    }
-                    zip.finish()?;
+                    package(
+                        tmp,
+                        if material_only {
+                            "material.usdc"
+                        } else {
+                            "model.usdc"
+                        },
+                        layer.get_ref(),
+                        &images,
+                    )?;
                 } else {
                     usdc::CrateWriter::write(&data, tmp)?;
                 }

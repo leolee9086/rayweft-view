@@ -418,7 +418,7 @@ impl RenderSession {
             queue: core.g.queue.clone(),
             trace_size,
             exposure,
-            automatic,
+            automatic: automatic || request.plan.metered_ev100.is_some(),
             history: core.history_len,
             frame,
             transition,

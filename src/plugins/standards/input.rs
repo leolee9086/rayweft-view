@@ -16,6 +16,22 @@ pub(in crate::archive) fn material(
     path: &Path,
     textures: &crate::texture_plugins::Snapshot<'_>,
 ) -> Result<Recipe> {
+    match path
+        .extension()
+        .and_then(|x| x.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("usdz") => {
+            let mut z = usdz::Archive::open(path)?;
+            let d = z.read_root()?;
+            material_asset(&*d, textures, |n| Ok(z.entry(n)?.to_vec()))
+        }
+        // 其余路径沿用 MaterialX 文本读取，保持旧调用方对 .mtlx 的既有行为。
+        _ => material_mtlx(path, textures),
+    }
+}
+fn material_mtlx(path: &Path, textures: &crate::texture_plugins::Snapshot<'_>) -> Result<Recipe> {
     let xml = fs::read_to_string(path)?;
     let doc = roxmltree::Document::parse(&xml)?;
     let root = doc.root_element();
@@ -100,6 +116,51 @@ pub(in crate::archive) fn material(
     }
     Ok(r)
 }
+fn recipe(d: &dyn AbstractData, p: &str) -> Result<(String, Recipe)> {
+    let mut s = serde_json::to_value(Settings::default())?;
+    for (k, v) in s.as_object_mut().unwrap() {
+        *v = match attr(d, p, &format!("rayweft:{k}"))? {
+            Some(Value::Double(x)) => json!(x),
+            Some(Value::DoubleVec(x)) => json!(x),
+            Some(Value::Bool(x)) => json!(x),
+            _ => anyhow::bail!("不支持的光纬材质参数 {k}"),
+        };
+    }
+    let r = Recipe {
+        settings: serde_json::from_value(s)?,
+        ..Default::default()
+    };
+    crate::materials::validate(&r.settings)?;
+    Ok((display(d, p)?, r))
+}
+/// 读取单材质 USDZ 的根层；贴图只从包内取，移动单文件后仍可独立载入。
+fn material_asset(
+    d: &dyn AbstractData,
+    textures: &crate::texture_plugins::Snapshot<'_>,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<Recipe> {
+    ensure!(
+        children(d, "/Model/Geometry")?.is_empty() && children(d, "/Model/Nodes")?.is_empty(),
+        "需要单材质 USDZ，请选择材质另存文件而不是模型"
+    );
+    ensure!(children(d, "/Model/Looks")?.len() == 1, "需要单个材质");
+    let p = "/Model/Looks/M0";
+    let (_, mut r) = recipe(d, p)?;
+    let mut images = HashMap::new();
+    for (k, map) in r.maps.iter_mut().enumerate() {
+        if let Some(Value::AssetPath(file)) = attr(d, p, &format!("rayweft:map{k}"))? {
+            let image = match images.entry(file.as_str().to_owned()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let image = textures.resolve(None, &read(e.key())?)?;
+                    e.insert(image)
+                }
+            };
+            *map = Some(image.pixels().clone());
+        }
+    }
+    Ok(r)
+}
 pub(super) fn field(d: &dyn AbstractData, p: &str, k: &str) -> Result<Option<Value>> {
     let path = sdf::Path::new(p)?;
     if !d.has_spec(&path) {
@@ -156,21 +217,7 @@ fn decode(
     let mut images = HashMap::new();
     for i in 0..children(d, "/Model/Looks")?.len() {
         let p = format!("/Model/Looks/M{i}");
-        let mut s = serde_json::to_value(Settings::default())?;
-        for (k, v) in s.as_object_mut().unwrap() {
-            *v = match attr(d, &p, &format!("rayweft:{k}"))? {
-                Some(Value::Double(x)) => json!(x),
-                Some(Value::DoubleVec(x)) => json!(x),
-                Some(Value::Bool(x)) => json!(x),
-                _ => anyhow::bail!("不支持的光纬材质参数 {k}"),
-            };
-        }
-        let mut r = Recipe {
-            settings: serde_json::from_value(s)?,
-            ..Default::default()
-        };
-        crate::materials::validate(&r.settings)?;
-        let name = display(d, &p)?;
+        let (name, mut r) = recipe(d, &p)?;
         let mut m = json!({"name":name,"color":r.settings.base,"double":r.settings.double,"cutoff":(r.settings.cutoff>0.).then_some(r.settings.cutoff)});
         for (k, map) in r.maps.iter_mut().enumerate() {
             if let Some(Value::AssetPath(file)) = attr(d, &p, &format!("rayweft:map{k}"))? {

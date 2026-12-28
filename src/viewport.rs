@@ -1113,7 +1113,6 @@ impl Viewport {
         view: &FrozenView,
         world: &mut bevy_ecs::world::World,
     ) -> Result<()> {
-        let pose = view.camera;
         let editor = self.trace.as_deref_mut().context("未准备场景")?;
         let (mut shot, trace) = match &mut self.shot {
             Some(active) => {
@@ -1128,6 +1127,10 @@ impl Viewport {
                 job.request.plan.size
             });
         let paging = shot.as_ref().and_then(|j| j.request.mode());
+        let pose = match shot.as_ref() {
+            Some(job) => job.request.plan.capture_camera()?,
+            None => view.camera,
+        };
         if paging.is_some() {
             if !self.session.paging() {
                 trace.update(pose, crate::render_session::pilot_size(dim))?;

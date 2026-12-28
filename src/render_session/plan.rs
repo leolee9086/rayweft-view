@@ -1,7 +1,12 @@
 //! 计划只描述图像，不含目的地、格式、刷新频率和预算。
 use anyhow::{Result, ensure};
 use bevy_ecs::world::{World, WorldId};
-use rayweft_view::{camera::Orbit, clipping::Visibility, scene::Document};
+use rayweft_view::{
+    camera::{ExposureMode, Orbit},
+    clipping::Visibility,
+    scene::Document,
+    trace::Trace,
+};
 use serde::Serialize;
 use threert_render::live::LiveCore;
 
@@ -129,6 +134,9 @@ pub(crate) struct RenderPlan {
     pub view: FrozenView,
     pub size: [u32; 2],
     pub(super) profile: Profile,
+    // 预览或上一个机位的配置只作模板；首次提交前绑定目标镜头。
+    retarget_optics: bool,
+    pub(super) metered_ev100: Option<f32>,
 }
 
 impl RenderPlan {
@@ -138,15 +146,69 @@ impl RenderPlan {
             view,
             size,
             profile,
+            retarget_optics: false,
+            metered_ev100: None,
         }
     }
 
     pub fn retarget(&self, view: FrozenView, size: [u32; 2]) -> Self {
         Self {
+            retarget_optics: self.retarget_optics
+                || self.metered_ev100.is_some()
+                || view.camera.exposure() != self.view.camera.exposure(),
+            metered_ev100: None,
             view,
             size,
             ..self.clone()
         }
+    }
+
+    /// 曝光锁只属于当前成片；不改文档、书签和回执里的原始自动模式。
+    pub fn capture_camera(&self) -> Result<Orbit> {
+        let camera = self.view.camera;
+        let Some(ev100) = self.metered_ev100 else {
+            return Ok(camera);
+        };
+        camera.with_exposure(rayweft_view::camera::Exposure {
+            mode: ExposureMode::Manual,
+            ev100,
+            ..camera.exposure()
+        })
+    }
+
+    /// 场景、裁剪、材质与镜头都已提交。整幅和分页用同一全画幅先导，
+    /// 曝光锁定后才启动正式帧计数；增强、不同网格与逆序复核均复用该值。
+    pub fn prepare_exposure(&mut self, trace: &mut Trace, paged: bool) -> Result<()> {
+        if self.retarget_optics {
+            self.profile.optics = trace.core.display_profile().clone();
+            self.retarget_optics = false;
+        }
+        if self.view.camera.exposure().mode != ExposureMode::Auto || self.metered_ev100.is_some() {
+            return Ok(());
+        }
+        ensure!(
+            self.profile.optics.fixed_exposure().is_none(),
+            "未启用目标机位自动测光"
+        );
+        let pilot = super::pilot_size(self.size);
+        trace.update(self.view.camera, pilot)?;
+        trace.core.reset_history();
+        let mut valid = false;
+        trace.core.render_with_inputs(1, None, |_, frame| {
+            valid = frame.automatic && !frame.reconstruction_failed;
+        });
+        ensure!(valid, "全画幅自动测光失败");
+        self.metered_ev100 = Some(trace.core.read_ev100()?);
+        trace.update(
+            self.capture_camera()?,
+            if paged { pilot } else { self.size },
+        )?;
+        self.profile.optics = trace.core.display_profile().clone();
+        ensure!(
+            self.profile.optics.fixed_exposure().is_some(),
+            "未能锁定全画幅曝光"
+        );
+        Ok(())
     }
 
     /// 新核心只复用积分参数，不移植像素、光照缓存或运动历史。相机和后期由
@@ -177,8 +239,13 @@ impl RenderPlan {
             ensure!(ready, "摄影场景重建初始化失败");
             core.reset_history();
         }
+        let mut expected = p.clone();
+        if self.retarget_optics {
+            // 独立裁剪世界已从目标机位建场，原模板仍是上一机位的曝光。
+            expected.optics = core.display_profile().clone();
+        }
         ensure!(
-            Profile::capture(core, p.display_provider)? == *p,
+            Profile::capture(core, p.display_provider)? == expected,
             "摄影场景无法复现预览的积分、重建或显影配置"
         );
         Ok(())
@@ -229,6 +296,7 @@ impl RenderPlan {
             "eye":camera.eye().to_array(), "rotation":camera.rotation().to_array(),
             "vertical_fov":camera.vertical_fov(), "orbit_distance":camera.distance(),
             "near_clip":camera.near_clip(),
+            "camera_exposure":camera.exposure(), "metered_ev100":self.metered_ev100,
         })
     }
 }

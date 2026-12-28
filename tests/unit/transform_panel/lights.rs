@@ -31,7 +31,7 @@ fn fixture() -> Result<(World, Entity, Entity)> {
 
 fn focus(editor: &mut Editor, w: &World, id: Entity) {
     editor.focus_entity(Transforms.transform_row(w, id));
-    editor.sync_modifiers(&Modifiers::default(), w, Some(id));
+    editor.sync_modifiers(&std::sync::Arc::new(Modifiers::default()), w, Some(id));
 }
 
 fn frame(
@@ -79,7 +79,7 @@ fn commit(editor: &mut Editor, w: &mut World, id: Entity) -> Result<f32> {
         Ok((1, false))
     })?;
     assert_eq!(published, [intensity(w, id)]);
-    assert!(editor.sync_modifiers(&Modifiers::default(), w, Some(id)));
+    assert!(editor.sync_modifiers(&std::sync::Arc::new(Modifiers::default()), w, Some(id)));
     Ok(published[0])
 }
 
@@ -171,7 +171,7 @@ fn typed_intensity_is_live_and_a_failed_edit_does_not_retry() -> Result<()> {
         .is_err()
     );
     assert_eq!(intensity(&w, id), 0.56);
-    editor.sync_modifiers(&Modifiers::default(), &w, Some(id));
+    editor.sync_modifiers(&std::sync::Arc::new(Modifiers::default()), &w, Some(id));
     assert!(!frame(&ctx, &mut editor, vec![], false).1);
     assert!(!render(&mut editor, vec![]).1);
     focus(&mut editor, &w, other);

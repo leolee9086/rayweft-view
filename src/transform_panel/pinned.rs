@@ -10,6 +10,7 @@ use rayweft_view::{
     scene::Node,
     transforms::{Transforms, modifiers::Modifiers},
 };
+use std::sync::Arc;
 
 pub(super) enum Source {
     Current(String),
@@ -101,7 +102,12 @@ impl Pinned {
 
     /// 只在树变更时清理成员。删除用活动 Node 判定：撤销栈中的占位实体不再可编辑。
     /// 切换文档即旧世界已卸载，即使新世界重用了相同位型也不能接管旧窗口。
-    pub(crate) fn sync(&mut self, w: &World, main: &Editor, modifiers: &Modifiers) -> Option<bool> {
+    pub(crate) fn sync(
+        &mut self,
+        w: &World,
+        main: &Editor,
+        modifiers: &Arc<Modifiers>,
+    ) -> Option<bool> {
         if w.id() != self.world {
             return None;
         }
@@ -159,7 +165,7 @@ impl Pinned {
         ui: &mut egui::Ui,
         w: &mut World,
         main: &Editor,
-        modifiers: &Modifiers,
+        modifiers: &Arc<Modifiers>,
     ) {
         if self.members.len() > 1 {
             ui.horizontal_wrapped(|ui| {

@@ -4,6 +4,7 @@ mod clips;
 mod gizmo;
 pub(crate) mod lamp_markers;
 mod lights;
+mod live;
 mod modifiers;
 mod pinned;
 pub(crate) use pinned::Pinned;
@@ -66,7 +67,7 @@ pub(crate) fn register_inputs(
 }
 pub use modifiers::Edit as ModifierEdit;
 use rayweft_view::trace::TransformRow;
-use rayweft_view::transforms::PivotMode;
+use rayweft_view::transforms::{LiveGesture, PivotMode};
 pub enum Action {
     StartBoundary(rayweft_view::gizmos::BoundaryStart),
     StartCorner(gizmo::CornerStart),
@@ -123,6 +124,10 @@ pub struct Editor {
     position: [f32; 3],
     rotation: [f32; 3],
     scale: [f32; 3],
+    // 实时数值编辑：当前文档、当前实体位姿手势和世界多选手势。
+    world: Option<bevy_ecs::world::WorldId>,
+    pose: Option<live::PoseLive>,
+    world_live: live::WorldLive,
 }
 impl Editor {
     fn current_clip(&self) -> bool {
@@ -172,10 +177,22 @@ impl Editor {
     }
     pub fn sync_modifiers(
         &mut self,
-        api: &rayweft_view::transforms::modifiers::Modifiers,
+        api: &std::sync::Arc<rayweft_view::transforms::modifiers::Modifiers>,
         w: &bevy_ecs::world::World,
         id: Option<bevy_ecs::entity::Entity>,
     ) -> bool {
+        if self.world != Some(w.id()) {
+            // 切换文档后旧快照里的手势和草稿都不再属于当前场景；首次绑定不碰尚未提交的草稿。
+            let switched = self.world.is_some();
+            self.world = Some(w.id());
+            if switched {
+                self.end_live();
+            } else {
+                // 首次绑定只记下当前多选快照，不清掉调用方已经设置的草稿。
+                self.world_live.marked = self.marked.clone();
+            }
+        }
+        self.settle_world_result();
         // 预览只移动世界姿态，避免逐帧重载局部输入框，保留未提交的旋转和缩放草稿。
         if let (Some(row), Some(id)) = (&mut self.row, id)
             && row.entity.parse::<u64>().ok() == Some(id.to_bits())
@@ -209,6 +226,9 @@ impl Editor {
         }
         if self.row.as_ref().is_some_and(|row| row.entity == handle) {
             self.load(None);
+        }
+        if self.world_live.marked != self.marked {
+            self.reset_world();
         }
     }
     /// 关闭属性窗时也保留失效通知；主视口和属性窗只消费一次。
@@ -335,6 +355,8 @@ impl Editor {
                 Some(Action::Drag([0.; 3], Some(false)))
             };
         }
+        // Esc、关闭属性窗或切换文档时丢弃尚未提交的数值草稿；已生效的修改留在文档里。
+        self.end_live();
     }
     pub fn focus_entity(&mut self, row: Option<TransformRow>) {
         self.open = true;
@@ -345,12 +367,164 @@ impl Editor {
     }
     pub fn load(&mut self, row: Option<TransformRow>) {
         self.gizmo.invalidate_frame();
+        // 连续手势中回读自己刚提交的目标时保留累计草稿；外部改动或换对象则结束手势。
+        let keep = match (&row, self.pose.as_mut()) {
+            (Some(row), Some(session)) if session.entity == row.entity => {
+                session.observe(glam::Mat4::from_cols_array(&row.local_matrix))
+            }
+            _ => false,
+        };
         self.row = row;
+        if keep {
+            return;
+        }
+        self.pose = None;
         if let Some(row) = &self.row {
             self.position = row.position;
             self.rotation = [0.; 3];
             self.scale = [1.; 3];
         }
+    }
+    /// 结束全部即时编辑手势，把草稿还原为文档状态。关闭面板、撤销/重做或切换文档时使用。
+    fn end_live(&mut self) {
+        self.end_pose();
+        self.reset_world();
+        self.modifiers.end_gesture();
+        if let Some(clip) = &mut self.clip {
+            clip.end_gesture();
+        }
+    }
+    fn end_pose(&mut self) {
+        self.pose = None;
+        if let Some(row) = &self.row {
+            self.position = row.position;
+        }
+        self.rotation = [0.; 3];
+        self.scale = [1.; 3];
+    }
+    fn reset_world(&mut self) {
+        self.shift = [0.; 3];
+        self.turn = [0.; 3];
+        self.factors = None;
+        self.world_live = live::WorldLive {
+            marked: self.marked.clone(),
+            ..Default::default()
+        };
+    }
+    /// 结算上一条世界多选提交：成功才推进确认量，失败保留草稿等用户修正；松手后复位。
+    fn settle_world_result(&mut self) {
+        if self.world_live.pending.is_some() && self.pending.is_none() {
+            if self.error.is_some() {
+                self.world_live.pending = None;
+            } else if let Some(done) = self.world_live.pending.take() {
+                self.world_live.confirmed = done;
+            }
+        }
+        if !self.world_live.held
+            && self.world_live.pending.is_none()
+            && self.world_live.gesture.is_some()
+        {
+            self.reset_world();
+        }
+    }
+    /// 位置/旋转/缩放的即时提交。旋转和缩放是相对手势起点基矩阵的累计量，
+    /// 每次都以起点求绝对目标；松手、失焦或外部改动后复位草稿。
+    fn live_pose(&mut self, changed: bool, started: bool, held: bool) {
+        let Some(entity) = self.row.as_ref().map(|row| row.entity.clone()) else {
+            self.pose = None;
+            return;
+        };
+        if self
+            .pose
+            .as_ref()
+            .is_some_and(|session| session.entity != entity)
+        {
+            self.end_pose();
+        }
+        if started {
+            // 换到另一个数值控件时，上一控件残留的无效草稿不能阻塞新的有效输入。
+            if !self.rotation.iter().all(|v| v.is_finite()) {
+                self.rotation = [0.; 3];
+            }
+            if !self.scale.iter().all(|v| v.is_finite() && *v > 0.) {
+                self.scale = [1.; 3];
+            }
+            if !self.position.iter().all(|v| v.is_finite())
+                && let Some(row) = &self.row
+            {
+                self.position = row.position;
+            }
+        }
+        if self.pose.is_none()
+            && (started || changed)
+            && let Some(row) = &self.row
+        {
+            self.pose = Some(live::PoseLive::new(row));
+        }
+        if changed
+            && self.pending.is_none()
+            && let Some((base, committed, gesture)) = self
+                .pose
+                .as_ref()
+                .map(|session| (session.base, session.committed, session.gesture.clone()))
+        {
+            let edit = rayweft_view::transforms::PoseEdit {
+                position: Some(self.position),
+                rotate_deg: (self.rotation != [0.; 3]).then_some(self.rotation),
+                scale_by: (self.scale != [1.; 3]).then_some(self.scale),
+            };
+            match edit.matrix(base) {
+                Ok(target) => {
+                    if target != committed
+                        && let Some(action) = live_pose_action(self.world, &entity, target, gesture)
+                    {
+                        self.pending = Some(action);
+                        if let Some(session) = self.pose.as_mut() {
+                            session.sent = Some(target);
+                        }
+                        self.error = None;
+                    }
+                }
+                Err(err) => self.error = Some(err.to_string()),
+            }
+        }
+        if !held && self.pending.is_none() && self.pose.is_some() {
+            self.end_pose();
+        }
+    }
+    /// 位置/旋转/缩放输入框；返回（是否改动，是否开始交互，是否仍在拖动或编辑）。
+    fn pose_fields(&mut self, ui: &mut egui::Ui) -> (bool, bool, bool) {
+        if self.row.is_none() {
+            return (false, false, false);
+        }
+        let mut changed = false;
+        let mut started = false;
+        let mut held = false;
+        egui::Grid::new("pose_fields").show(ui, |ui| {
+            for label in ["轴", "位置 m", "旋转 +°", "缩放 ×"] {
+                ui.label(label);
+            }
+            ui.end_row();
+            for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+                ui.label(axis);
+                let position = ui.add(
+                    egui::DragValue::new(&mut self.position[i])
+                        .speed(0.01)
+                        .max_decimals(6),
+                );
+                let rotation = ui.add(egui::DragValue::new(&mut self.rotation[i]).speed(0.5));
+                let scale = ui.add(egui::DragValue::new(&mut self.scale[i]).speed(0.01));
+                for response in [&position, &rotation, &scale] {
+                    changed |= response.changed();
+                    started |= response.drag_started() || response.gained_focus();
+                    held |= response.has_focus()
+                        || response.dragged()
+                        || response.is_pointer_button_down_on();
+                }
+                ui.end_row();
+            }
+        });
+        (changed, started, held)
     }
     fn world_controls(
         &mut self,
@@ -423,6 +597,9 @@ impl Editor {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
         let fixed = self.pivot_mode == PivotMode::Fixed;
+        let mut changed = false;
+        let mut started = false;
+        let mut held = false;
         egui::Grid::new("world_batch").show(ui, |ui| {
             for label in ["轴", "平移 m", "枢轴 m", "旋转 °", "缩放 ×"] {
                 ui.label(label);
@@ -431,31 +608,86 @@ impl Editor {
             let scale = self.factors.get_or_insert([1.; 3]);
             for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
                 ui.label(axis);
-                ui.add(egui::DragValue::new(&mut self.shift[i]).speed(0.01));
-                ui.add_enabled(fixed, egui::DragValue::new(&mut self.pivot[i]).speed(0.01));
-                for v in [&mut self.turn[i], &mut scale[i]] {
-                    ui.add(egui::DragValue::new(v).speed(0.01));
+                let shift = ui.add(egui::DragValue::new(&mut self.shift[i]).speed(0.01));
+                // 枢轴只决定后续旋转/缩放的轴心，单独修改不会移动任何实体。
+                let _ = ui.add_enabled(fixed, egui::DragValue::new(&mut self.pivot[i]).speed(0.01));
+                let turn = ui.add(egui::DragValue::new(&mut self.turn[i]).speed(0.01));
+                let factor = ui.add(egui::DragValue::new(&mut scale[i]).speed(0.01));
+                for response in [&shift, &turn, &factor] {
+                    changed |= response.changed();
+                    started |= response.drag_started() || response.gained_focus();
+                    held |= response.has_focus()
+                        || response.dragged()
+                        || response.is_pointer_button_down_on();
                 }
                 ui.end_row();
             }
         });
-        if ui
-            .add_enabled(!self.marked.is_empty(), egui::Button::new("应用世界增量"))
-            .clicked()
-        {
-            self.pending = Some(Action::World(
-                self.marked.iter().cloned().collect(),
-                rayweft_view::transforms::WorldEdit {
-                    translation: Some(self.shift),
-                    pivot: fixed.then_some(self.pivot),
-                    rotate_deg: Some(self.turn),
-                    scale_by: self.factors,
-                },
-                self.pivot_mode,
-            ));
-            self.shift = [0.; 3];
-            self.turn = [0.; 3];
-            self.factors = None;
+        self.live_world(changed, started, held, fixed);
+    }
+
+    /// 世界多选增量的即时提交。输入框是相对手势起点的累计草稿，每次从已确认状态求差。
+    fn live_world(&mut self, changed: bool, started: bool, held: bool, fixed: bool) {
+        if self.world_live.marked != self.marked {
+            self.reset_world();
+        }
+        self.world_live.held = held;
+        if self.marked.is_empty() {
+            self.reset_world();
+            return;
+        }
+        if started && self.world_live.gesture.is_none() {
+            self.world_live.gesture = Some(LiveGesture::default());
+        }
+        if changed && self.pending.is_none() {
+            let current = live::WorldDraft {
+                shift: self.shift,
+                turn: self.turn,
+                factors: self.factors.unwrap_or([1.; 3]),
+            };
+            let confirmed = self.world_live.confirmed;
+            let translation = std::array::from_fn(|i| current.shift[i] - confirmed.shift[i]);
+            let rotation = std::array::from_fn(|i| current.turn[i] - confirmed.turn[i]);
+            let scale = std::array::from_fn(|i| current.factors[i] / confirmed.factors[i]);
+            let edit = rayweft_view::transforms::WorldEdit {
+                translation: (translation != [0.; 3]).then_some(translation),
+                pivot: fixed.then_some(self.pivot),
+                rotate_deg: (rotation != [0.; 3]).then_some(rotation),
+                scale_by: (scale != [1.; 3]).then_some(scale),
+            };
+            match edit.matrix() {
+                Err(err) => self.error = Some(err.to_string()),
+                Ok(_)
+                    if edit.translation.is_some()
+                        || edit.rotate_deg.is_some()
+                        || edit.scale_by.is_some() =>
+                {
+                    if let Some(world) = self.world {
+                        let gesture = self
+                            .world_live
+                            .gesture
+                            .get_or_insert_with(LiveGesture::default)
+                            .clone();
+                        self.pending = Some(Action::Operation(
+                            rayweft_view::transforms::operation::Operation::document(
+                                live::LiveWorld {
+                                    world,
+                                    handles: self.marked.iter().cloned().collect(),
+                                    edit,
+                                    mode: self.pivot_mode,
+                                    gesture,
+                                },
+                            ),
+                        ));
+                        self.world_live.pending = Some(current);
+                        self.error = None;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        if !held && self.world_live.pending.is_none() && self.world_live.gesture.is_some() {
+            self.reset_world();
         }
     }
 
@@ -482,6 +714,7 @@ impl Editor {
         let previous_selection = (self.marked.len(), self.pivot, self.pivot_mode);
         let mut mode_changed = false;
         let mut details_changed = false;
+        let mut pose_edit = (false, false, false);
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -547,24 +780,8 @@ impl Editor {
                         .show(ui, |ui| self.world_controls(ui, selection_center, pinned));
                 }
                 ui.separator();
+                pose_edit = self.pose_fields(ui);
                 if let Some(row) = &self.row {
-                    egui::Grid::new("pose_fields").show(ui, |ui| {
-                        for label in ["轴", "位置 m", "旋转 +°", "缩放 ×"] {
-                            ui.label(label);
-                        }
-                        ui.end_row();
-                        for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
-                            ui.label(axis);
-                            ui.add(
-                                egui::DragValue::new(&mut self.position[i])
-                                    .speed(0.01)
-                                    .max_decimals(6),
-                            );
-                            ui.add(egui::DragValue::new(&mut self.rotation[i]).speed(0.5));
-                            ui.add(egui::DragValue::new(&mut self.scale[i]).speed(0.01));
-                            ui.end_row();
-                        }
-                    });
                     ui.weak("位置为局部坐标；绕父轴 XYZ 依次旋转，沿本地轴缩放。");
                     ui.weak(format!(
                         "世界位置  {:.3} / {:.3} / {:.3}",
@@ -596,42 +813,27 @@ impl Editor {
                             self.pending = Some(Action::Reparent(row.entity.clone(), None));
                         }
                     });
-                    ui.horizontal(|ui| {
-                        let apply = ui.add_enabled(
-                            self.position != row.position
-                                || self.rotation != [0.; 3]
-                                || self.scale != [1.; 3],
-                            egui::Button::new("应用变换"),
-                        );
-                        if apply.clicked() {
-                            self.pending = Some(Action::Apply(
-                                row.entity.clone(),
-                                rayweft_view::transforms::PoseEdit {
-                                    position: (self.position != row.position)
-                                        .then_some(self.position),
-                                    rotate_deg: (self.rotation != [0.; 3]).then_some(self.rotation),
-                                    scale_by: (self.scale != [1.; 3]).then_some(self.scale),
-                                },
-                            ));
-                        }
-                    });
                 }
                 self.modifiers.show(
                     ui,
                     self.row.as_ref().map(|r| r.entity.as_str()),
                     &mut self.pending,
+                    &mut self.error,
                 );
                 // 撤销新建后可能没有当前行。历史是文档的操作，始终保留入口。
                 ui.horizontal(|ui| {
                     if ui.button("撤销").clicked() {
+                        self.end_live();
                         self.pending = Some(Action::History(false));
                     }
                     let redo = ui.button("重做");
                     if redo.clicked() {
+                        self.end_live();
                         self.pending = Some(Action::History(true));
                     }
                 });
             });
+        self.live_pose(pose_edit.0, pose_edit.1, pose_edit.2);
         self.poll_scrub(&ctx);
         let selection_changed = self.mark_request.is_some()
             || previous_selection != (self.marked.len(), self.pivot, self.pivot_mode);
@@ -641,6 +843,33 @@ impl Editor {
         }
         self.pending.is_some() || details_changed || mode_changed || selection_changed
     }
+}
+
+/// 位置/旋转/缩放的实时请求：目标矩阵已按手势起点算出，文档线程再校验收敛与当前状态。
+fn live_pose_action(
+    world: Option<bevy_ecs::world::WorldId>,
+    entity: &str,
+    target: glam::Mat4,
+    gesture: LiveGesture,
+) -> Option<Action> {
+    let world = world?;
+    let id = entity
+        .parse::<u64>()
+        .ok()
+        .and_then(bevy_ecs::entity::Entity::try_from_bits)?;
+    Some(Action::Operation(
+        rayweft_view::transforms::operation::Operation::new(
+            rayweft_view::transforms::operation::Target::Local(world, id),
+            move |api, w, id, publish| {
+                api.edit_local_live(w, id, target, &gesture, |w, ids| {
+                    publish(
+                        w,
+                        rayweft_view::transforms::SceneChange::Poses(ids.to_vec()),
+                    )
+                })
+            },
+        ),
+    ))
 }
 
 #[cfg(test)]

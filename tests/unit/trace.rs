@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn exposure_uses_the_same_descriptor_for_open_and_live_updates() {
+    let physical = Exposure {
+        mode: ExposureMode::Physical,
+        aperture: 2.,
+        shutter_seconds: 0.25,
+        iso: 400.,
+        ..Default::default()
+    };
+    assert_eq!(meter(Exposure::default()).start(), 1.);
+    assert_eq!(meter(physical), Meter::Manual { ev100: 2. });
+    assert_eq!(
+        meter(Exposure {
+            shutter_seconds: 0.5,
+            ..physical
+        })
+        .start(),
+        2. * meter(physical).start()
+    );
+    let auto = meter(Exposure {
+        mode: ExposureMode::Auto,
+        compensation: 1.,
+        ..physical
+    });
+    assert_eq!(
+        auto,
+        Meter::Auto {
+            compensation: 1.,
+            min_ev100: -10.,
+            max_ev100: 20.
+        }
+    );
+}
+
+#[test]
 fn photometric_node_motion() -> Result<()> {
     use crate::transforms::Transforms;
     use glam::Mat4;

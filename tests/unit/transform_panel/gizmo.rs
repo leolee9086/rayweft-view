@@ -212,11 +212,10 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
         Some(Action::Drag(_, Some(true)))
     ));
     e.turn[2] = 90.;
-    assert!(click(&mut e, "应用世界增量"));
-    assert!(
-        matches!(e.pending.take(), Some(Action::World(ids, edit, super::super::PivotMode::Fixed))
-        if ids.len() == 2 && edit.pivot == Some([0.; 3]) && edit.rotate_deg == Some([0., 0., 90.]))
-    );
+    e.world = Some(world.borrow().id());
+    e.live_world(true, true, true, true);
+    assert!(matches!(e.pending.take(), Some(Action::Operation(_))));
+    e.reset_world();
     assert_eq!(reads.get(), 2);
     assert!(click(&mut e, "跟随选集中心"));
     assert_eq!(reads.get(), 3);
@@ -233,11 +232,11 @@ fn selection_center_refreshes_the_viewport_and_feeds_all_inputs() -> anyhow::Res
     assert!(e.refresh_center(&Transforms, &world.borrow()));
     assert_eq!(e.pivot, [0.; 3]);
     assert_eq!(reads.get(), 3);
-    assert!(click(&mut e, "应用世界增量"));
-    assert!(
-        matches!(e.pending.take(), Some(Action::World(_, edit, super::super::PivotMode::SelectionCenter))
-        if edit.pivot.is_none())
-    );
+    e.world = Some(world.borrow().id());
+    e.turn[2] = 30.;
+    e.live_world(true, true, true, false);
+    assert!(matches!(e.pending.take(), Some(Action::Operation(_))));
+    e.reset_world();
     // 新手势不能把显示坐标作为显式 pivot 发回执行器。
     assert!(click(&mut e, "移动"));
     paint(&mut e);

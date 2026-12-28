@@ -97,7 +97,7 @@ fn clip_box_frame_press_drag_release_undo_and_hide() -> Result<()> {
     editor.set_handles(service.handles());
     let eg = egui::Context::default();
     let paint = |e: &mut Editor, w: &World, cam: Option<Orbit>, selected| {
-        e.sync_modifiers(&Modifiers::default(), w, selected);
+        e.sync_modifiers(&std::sync::Arc::new(Modifiers::default()), w, selected);
         e.sync_markers(&service, w, selected);
         crate::ui_frame::run(
             &eg,

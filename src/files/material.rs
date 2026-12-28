@@ -78,8 +78,8 @@ impl App {
             }
         } else {
             Input {
-                label: "MaterialX",
-                extensions: vec!["mtlx"],
+                label: "材质（USDZ 或 MaterialX）",
+                extensions: vec!["usdz", "mtlx"],
             }
         };
         let intent = self.material_intent(index)?;

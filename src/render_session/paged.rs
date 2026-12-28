@@ -350,7 +350,7 @@ impl RenderSession {
             .profile
             .optics
             .fixed_exposure()
-            .context("尚不支持跨块自动曝光")?;
+            .context("分页前未锁定全画幅曝光")?;
         if let Some(pending) = &mut pages.pending {
             let plugin = pass.context("缺少分块增强插件")?;
             // 读回后即隔离插件历史，包括失败、用户取消后马上回到同尺寸视口的情况。

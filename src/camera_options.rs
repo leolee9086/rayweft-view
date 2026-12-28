@@ -1,7 +1,7 @@
 //! CLI 只把拼写转为数值。无头 MCP、光追与快速预览在这里选机位、应用覆盖。
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use glam::Vec3;
-use rayweft_view::camera::{Orbit, Views};
+use rayweft_view::camera::{Exposure, Orbit, Views};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,6 +22,9 @@ pub(crate) struct CameraOptions {
     pub focal_mm: Option<f32>,
     /// 近裁平面沿光轴的距离（米），仅作用于主射线。省略时继承机位。
     pub near_clip: Option<f32>,
+    /// 曝光设置（mode、ev100、aperture、shutter_seconds、iso、compensation）。
+    /// 省略时继承所选机位的曝光；给出时整体替换，未写字段按手动 EV0 的默认值补齐。
+    pub exposure: Option<Exposure>,
 }
 
 impl CameraOptions {
@@ -40,10 +43,16 @@ impl CameraOptions {
         {
             camera = camera.refit(min, max, aspect);
         }
-        camera.with_world_view(self.eye, self.target, self.orientation, self.orbit_distance)
+        let camera =
+            camera.with_world_view(self.eye, self.target, self.orientation, self.orbit_distance)?;
+        match self.exposure {
+            Some(exposure) => camera.with_exposure(exposure),
+            None => Ok(camera),
+        }
     }
 
     pub fn record(&self, camera: Orbit, record: &mut Value) {
+        record["exposure"] = json!(camera.exposure());
         record["shot"] = json!(self.shot);
         record["near_clip"] = json!(camera.near_clip());
         record["vertical_fov"] = json!(camera.vertical_fov());
@@ -72,6 +81,27 @@ pub(crate) fn camera_arg(
         "orientation" => json!([number()?, number()?, number()?, number()?]),
         "orbit_distance" | "near_clip" | "vertical_fov" | "focal_mm" => json!(number()?),
         "shot" | "width" | "height" => json!(take()?.parse::<u32>()?),
+        // 曝光与 camera_view / --views 共用同一个 JSON 对象，避免平铺字段与
+        // 无头诊断的 aperture（天球采样窗口）等已有参数重名。
+        "exposure" => {
+            let raw = take()?;
+            // frame_args 写成 --exposure '<紧凑JSON>'。按空白拆词时引号仍在；
+            // PowerShell 等已剥去引号时原样解析。只有首尾引号成对才剥离。
+            let raw = ['\'', '"']
+                .into_iter()
+                .find_map(|quote| raw.strip_prefix(quote).and_then(|v| v.strip_suffix(quote)))
+                .unwrap_or(&raw);
+            // serde 也可按位置从数组解码结构体；命令只接受具名字段。
+            ensure!(
+                raw.trim_start().starts_with('{'),
+                "{key} 需要曝光 JSON 对象"
+            );
+            let exposure: Exposure = serde_json::from_str(raw).with_context(|| {
+                format!("{key} 需要曝光 JSON 对象，例如 {{\"mode\":\"auto\",\"compensation\":0.5}}")
+            })?;
+            // 在解析阶段就校验全部字段，避免非有限值经 JSON 变成 null 后悄悄回退默认值。
+            json!(exposure.validate()?)
+        }
         _ => return Ok(None),
     }))
 }

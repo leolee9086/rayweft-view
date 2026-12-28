@@ -5,7 +5,7 @@ use super::{
     output::tuple,
     *,
 };
-use crate::camera::{ClipSet, Frame, Orbit, ViewSnapshot};
+use crate::camera::{ClipSet, Exposure, Frame, Orbit, ViewSnapshot};
 use glam::{Mat4, Vec3};
 use sdf::AbstractData;
 
@@ -56,6 +56,22 @@ fn write_one(out: &mut String, name: &str, frame: &Frame, export: &Export) -> Re
         frame.near_clip(),
         Orbit::USD_FAR,
         frame.orbit_distance
+    )?;
+    let exposure = frame.exposure;
+    writeln!(
+        out,
+        r#" custom token rayweft:exposureMode = "{}"
+ custom float rayweft:ev100 = {}
+ custom float rayweft:aperture = {}
+ custom float rayweft:shutterSeconds = {}
+ custom float rayweft:iso = {}
+ custom float rayweft:compensation = {}"#,
+        exposure.mode.as_str(),
+        exposure.ev100,
+        exposure.aperture,
+        exposure.shutter_seconds,
+        exposure.iso,
+        exposure.compensation
     )?;
     if let Some(index) = frame.node {
         clips::relation(out, "node", &[index], &export.nodes)?;
@@ -178,6 +194,39 @@ fn read_one(d: &dyn AbstractData, path: &str) -> Result<Frame> {
     let camera = base
         .with_vertical_fov(fov.clamp(Orbit::FOV_MIN, Orbit::FOV_MAX))?
         .with_near_clip(near)?
-        .with_pose(eye, q, scalar("rayweft:orbitDistance")?)?;
+        .with_pose(eye, q, scalar("rayweft:orbitDistance")?)?
+        .with_exposure(read_exposure(d, path)?)?;
     Frame::capture(camera, aspect)
+}
+
+/// 旧机位没有曝光属性，保持手动 EV0。已写出的属性逐项读取；缺少的项沿用默认值，
+/// 类型不符或数值越界直接报错，不把损坏的曝光设置悄悄换成默认。
+fn read_exposure(d: &dyn AbstractData, path: &str) -> Result<Exposure> {
+    let mut exposure = Exposure::default();
+    match attr(d, path, "rayweft:exposureMode")? {
+        None => {}
+        Some(Value::Token(mode)) => {
+            exposure.mode = mode
+                .as_str()
+                .parse()
+                .with_context(|| format!("无效的曝光模式 {path}.rayweft:exposureMode"))?;
+        }
+        Some(_) => anyhow::bail!("无效的 {path}.rayweft:exposureMode 类型"),
+    }
+    let number = |name: &str, target: &mut f32| -> Result<()> {
+        match attr(d, path, name)? {
+            None => {}
+            Some(Value::Float(value)) => *target = value,
+            Some(_) => anyhow::bail!("无效的 {path}.{name} 类型"),
+        }
+        Ok(())
+    };
+    number("rayweft:ev100", &mut exposure.ev100)?;
+    number("rayweft:aperture", &mut exposure.aperture)?;
+    number("rayweft:shutterSeconds", &mut exposure.shutter_seconds)?;
+    number("rayweft:iso", &mut exposure.iso)?;
+    number("rayweft:compensation", &mut exposure.compensation)?;
+    exposure
+        .validate()
+        .with_context(|| format!("无效的曝光参数 {path}"))
 }

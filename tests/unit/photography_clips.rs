@@ -187,6 +187,76 @@ fn physical_clips_batch_keeps_sealed_pixels_after_core_release() -> Result<()> {
     run_batch(true)
 }
 
+#[test]
+#[ignore = "需要硬件光追；同一视口连续切换曝光和独立裁剪建场"]
+fn camera_exposure_batch_rebinds_optics_without_moving_the_lens() -> Result<()> {
+    use rayweft_view::camera::{Exposure, ExposureMode};
+    let dir = tempfile::tempdir()?;
+    let (mut doc, base, _) = setup()?;
+    let size = [192, 192];
+    let (mut editor, mut session) = preview(&mut doc, base, size)?;
+    let mut builder = SceneBuilder::default();
+    for physical in [false, true] {
+        let exposures = [
+            Exposure {
+                ev100: 2.,
+                ..Default::default()
+            },
+            Exposure {
+                mode: ExposureMode::Auto,
+                compensation: 1.,
+                ..Default::default()
+            },
+            Exposure {
+                mode: ExposureMode::Physical,
+                aperture: 1.,
+                shutter_seconds: 0.5,
+                iso: 100.,
+                ..Default::default()
+            },
+            Exposure::default(),
+        ];
+        let views = exposures
+            .into_iter()
+            .map(|e| FrozenView::selected(&mut doc, base.with_exposure(e)?, Some(4)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut options = settings();
+        options.frames = 2;
+        let paths = options.batch_paths(dir.path(), views.len());
+        let rayweft_output::Selection::Ready(targets) =
+            rayweft_output::Target::select(paths, |_| unreachable!())?
+        else {
+            anyhow::bail!("缺少机位目标")
+        };
+        let job = Photography.schedule(&session, size, options, views, targets)?;
+        let mut active =
+            ActiveShot::new(job, physical, Some(&editor), &mut doc, Path::new(FIXTURE))?;
+        for (i, e) in exposures.into_iter().enumerate() {
+            if physical {
+                prepare(&mut builder, &mut active, &mut editor)?;
+            }
+            let (shot, trace) = active.split(&mut editor)?;
+            while !shot.finished() {
+                trace.update(shot.request.plan.capture_camera()?, size)?;
+                shot.request.plan.view.sync(trace)?;
+                shot.submit(&mut session, trace, DisplayState::Ready, None)?;
+            }
+            let info = session.finish(&mut trace.core, shot.request.id)?.metadata();
+            assert_eq!(info["plan"]["camera_exposure"], serde_json::json!(e));
+            let scale = info["exposure_scale"].as_f64().context("缺少曝光读回")?;
+            assert_eq!(info["automatic"], e.mode == ExposureMode::Auto);
+            if e.mode == ExposureMode::Auto {
+                assert!(info["plan"]["metered_ev100"].is_number() && scale > 0.);
+            } else {
+                assert_eq!(scale, f64::from((-e.manual_ev100()).exp2()));
+            }
+            println!("独立世界={physical}，机位 {i}，曝光倍率 {scale}");
+            assert_eq!(active.advance(), i != 3);
+        }
+    }
+    Ok(())
+}
+
 fn run_batch(physical: bool) -> Result<()> {
     let (mut doc, base, behind) = setup()?;
     let dir = tempfile::tempdir()?;

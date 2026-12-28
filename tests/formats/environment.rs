@@ -116,3 +116,106 @@ fn detached_environment_renders_the_same_and_allows_explicit_override() -> Resul
     assert!(black[2].abs() < 0.01);
     Ok(())
 }
+
+#[test]
+#[ignore = "需要硬件光追；原始样本、实际显影及同画幅两种分块顺序"]
+fn photography_exposure_preserves_path_means_and_locks_the_whole_sensor() -> Result<()> {
+    use serde_json::{Value, json};
+    let dir = super::dir();
+    let root = dir.path();
+    let render = |name: &str, exposure: Value, extra: &[&str]| -> Result<Value> {
+        let out = Command::new(EXE)
+            .env("THREERT_CACHE", "0")
+            .env("THREERT_SEED", "24301")
+            .args(["--render", MODEL])
+            .arg(root)
+            .arg(name)
+            .args([
+                "--width",
+                "768",
+                "--height",
+                "432",
+                "--frames",
+                "2",
+                "--uniform-sky",
+                "1",
+                "--exposure",
+            ])
+            .arg(exposure.to_string())
+            .args(extra)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&fs::read(
+            root.join(name).join("result.json"),
+        )?)?)
+    };
+    let physical = |seconds: f32| json!({"mode":"physical","aperture":2.,"iso":400.,"shutter_seconds":seconds});
+    let auto = |ev: f32| json!({"mode":"auto", "compensation": ev});
+    let read = |name: &str, file: &str| -> Result<Vec<f32>> {
+        Ok(image::open(root.join(name).join(file))?
+            .into_rgb32f()
+            .into_raw())
+    };
+    let scale = |v: &Value| {
+        v["result"]["exposure_scale"]
+            .as_f64()
+            .expect("缺少曝光倍率")
+    };
+    render("raw1", physical(0.25), &["--sample-stats"])?;
+    render("raw2", physical(0.5), &["--sample-stats"])?;
+    let a = read("raw1", "sample-mean.exr")?;
+    let b = read("raw2", "sample-mean.exr")?;
+    assert!(a.iter().any(|x| *x > 0.) && a.iter().all(|x| x.is_finite()));
+    let max = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max);
+    println!("{} 个原始线性通道，快门加倍最大绝对误差 {max}", a.len());
+    assert_eq!(max, 0.);
+    let fast = render("fast", physical(0.25), &[])?;
+    let slow = render("slow", physical(0.5), &[])?;
+    assert_eq!((scale(&fast), scale(&slow)), (0.25, 0.5));
+    let linear = |name| read(name, "linear.exr");
+    let sky = (linear("fast")?[0], linear("slow")?[0]);
+    assert!(sky.0 > 0. && (sky.0 - sky.1).abs() < 1e-5);
+    assert!((sky.1 as f64 * scale(&slow) / (sky.0 as f64 * scale(&fast)) - 2.).abs() < 1e-4);
+    let png = |name: &str| -> Result<_> {
+        Ok(image::open(root.join(name).join("display.png"))?.into_rgb8())
+    };
+    assert!(png("slow")?[(0, 0)][0] > png("fast")?[(0, 0)][0]);
+    let neutral = render("neutral", auto(0.), &[])?;
+    let plus = render("plus", auto(1.), &[])?;
+    let paged = render("paged", auto(1.), &["--tile", "384", "--verify-order"])?;
+    println!(
+        "快门倍率 {} → {}，自动补偿 {} → {}，分页 {}",
+        scale(&fast),
+        scale(&slow),
+        scale(&neutral),
+        scale(&plus),
+        scale(&paged)
+    );
+    assert!((scale(&plus) / scale(&neutral) - 2.).abs() < 1e-4);
+    assert_eq!(paged["result"]["automatic"], true);
+    assert_eq!(paged["result"]["plan"]["camera_exposure"]["mode"], "auto");
+    assert_eq!(scale(&plus), scale(&paged));
+    assert_eq!(scale(&paged), scale(&paged["comparison"]["repeat"]));
+    assert_eq!(
+        png("paged")?
+            .as_raw()
+            .iter()
+            .zip(
+                image::open(root.join("paged/opposite.png"))?
+                    .into_rgb8()
+                    .as_raw()
+            )
+            .filter(|(a, b)| a != b)
+            .count(),
+        0
+    );
+    Ok(())
+}

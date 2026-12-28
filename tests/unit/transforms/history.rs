@@ -17,6 +17,15 @@ fn play(w: &mut World, redo: bool) -> Result<SceneChange> {
     Transforms.replay_with(w, redo, |_, change| Ok(change))
 }
 
+/// 函数项对任意借用生命周期都满足 FnMut 约束；闭包变量在多次传入时会被固定成单一生命周期。
+fn no_sync(_: &mut World, _: &[Entity]) -> Result<()> {
+    Ok(())
+}
+
+fn fail_sync(_: &mut World, _: &[Entity]) -> Result<()> {
+    anyhow::bail!("模拟同步失败")
+}
+
 #[test]
 fn creation_reuses_handle_and_orders_pose_parent_and_navigation() -> Result<()> {
     let mut w = World::new();
@@ -133,5 +142,179 @@ fn abandoned_branch_reclaims_only_parked_entities() -> Result<()> {
     Transforms.invalidate_history(&mut w);
     assert!(w.get_entity(orphan).is_err());
     assert!(w.get::<Node>(keep).is_some());
+    Ok(())
+}
+
+#[test]
+fn live_pose_gesture_merges_cancels_and_rejects_invalid_or_stale() -> Result<()> {
+    use crate::transforms::LiveGesture;
+    let mut w = World::new();
+    let id = w.spawn(root()).id();
+    let gesture = LiveGesture::default();
+    Transforms.edit_local_live(
+        &mut w,
+        id,
+        Mat4::from_translation(Vec3::X),
+        &gesture,
+        no_sync,
+    )?;
+    Transforms.edit_local_live(
+        &mut w,
+        id,
+        Mat4::from_translation(Vec3::X * 2.),
+        &gesture,
+        no_sync,
+    )?;
+    assert_eq!(w.get::<Node>(id).unwrap().local.w_axis.x, 2.);
+    // 同一手势的连续采样只占一步撤销。
+    Transforms.undo(&mut w)?;
+    assert_eq!(w.get::<Node>(id).unwrap().local, Mat4::IDENTITY);
+    assert!(Transforms.undo(&mut w).is_err());
+    Transforms.redo(&mut w)?;
+    assert_eq!(w.get::<Node>(id).unwrap().local.w_axis.x, 2.);
+    // 手势回到起点：整条记录撤回，不留下净零步骤。
+    Transforms.edit_local_live(&mut w, id, Mat4::IDENTITY, &gesture, no_sync)?;
+    assert_eq!(w.get::<Node>(id).unwrap().local, Mat4::IDENTITY);
+    assert!(Transforms.redo(&mut w).is_err());
+    // 新身份不合并：新的一次编辑独立成步。
+    let other = LiveGesture::default();
+    Transforms.edit_local_live(
+        &mut w,
+        id,
+        Mat4::from_translation(Vec3::X * 3.),
+        &other,
+        no_sync,
+    )?;
+    Transforms.undo(&mut w)?;
+    assert_eq!(w.get::<Node>(id).unwrap().local, Mat4::IDENTITY);
+    assert!(Transforms.undo(&mut w).is_err());
+    // 不可逆、非有限与已删除实体都在事务前拒绝，不产生历史。
+    assert!(
+        Transforms
+            .edit_local_live(
+                &mut w,
+                id,
+                Mat4::from_scale(Vec3::new(0., 1., 1.)),
+                &other,
+                no_sync
+            )
+            .is_err()
+    );
+    let mut bad = Mat4::IDENTITY;
+    bad.w_axis.y = f32::INFINITY;
+    assert!(
+        Transforms
+            .edit_local_live(&mut w, id, bad, &other, no_sync)
+            .is_err()
+    );
+    w.despawn(id);
+    assert!(
+        Transforms
+            .edit_local_live(&mut w, id, Mat4::IDENTITY, &other, no_sync)
+            .is_err()
+    );
+    assert!(Transforms.undo(&mut w).is_err());
+    Ok(())
+}
+
+#[test]
+fn live_world_gesture_merges_and_rolls_back_failed_sync() -> Result<()> {
+    use crate::transforms::{LiveGesture, PivotMode, WorldEdit};
+    let mut w = World::new();
+    let a = w.spawn(root()).id();
+    let b = w
+        .spawn(Node {
+            local: Mat4::from_translation(Vec3::X * 2.),
+            global: Mat4::from_translation(Vec3::X * 2.),
+            ..root()
+        })
+        .id();
+    let gesture = LiveGesture::default();
+    let shift = WorldEdit {
+        translation: Some([1., 0., 0.]),
+        ..Default::default()
+    };
+    Transforms.world_edit_live(&mut w, &[a, b], shift, PivotMode::Fixed, &gesture, no_sync)?;
+    Transforms.world_edit_live(&mut w, &[a, b], shift, PivotMode::Fixed, &gesture, no_sync)?;
+    assert_eq!(w.get::<Node>(a).unwrap().local.w_axis.x, 2.);
+    assert_eq!(w.get::<Node>(b).unwrap().local.w_axis.x, 4.);
+    // 同步失败：两个根都恢复，不写历史也不截断重做分支。
+    let failed = Transforms.world_edit_live(
+        &mut w,
+        &[a, b],
+        shift,
+        PivotMode::Fixed,
+        &gesture,
+        fail_sync,
+    );
+    assert!(failed.is_err());
+    assert_eq!(w.get::<Node>(a).unwrap().local.w_axis.x, 2.);
+    assert_eq!(w.get::<Node>(b).unwrap().local.w_axis.x, 4.);
+    Transforms.undo(&mut w)?;
+    assert_eq!(w.get::<Node>(a).unwrap().local.w_axis.x, 0.);
+    assert_eq!(w.get::<Node>(b).unwrap().local.w_axis.x, 2.);
+    assert!(Transforms.undo(&mut w).is_err());
+    // 过期句柄整单拒绝，不移动仍在的根。
+    w.despawn(b);
+    let stale =
+        Transforms.world_edit_live(&mut w, &[a, b], shift, PivotMode::Fixed, &gesture, no_sync);
+    assert!(stale.is_err());
+    assert_eq!(w.get::<Node>(a).unwrap().local.w_axis.x, 0.);
+    Ok(())
+}
+
+#[test]
+fn live_pose_merge_matches_roots_by_entity_not_iteration_order() -> Result<()> {
+    use crate::transforms::LiveGesture;
+    use std::sync::Arc;
+    let mut w = World::new();
+    let a = w.spawn(root()).id();
+    let b = w
+        .spawn(Node {
+            local: Mat4::from_translation(Vec3::X * 2.),
+            global: Mat4::from_translation(Vec3::X * 2.),
+            ..root()
+        })
+        .id();
+    let gesture = LiveGesture::default();
+    let edit = |id, before, after| Edit {
+        id,
+        parent: None,
+        next_parent: None,
+        before,
+        after,
+    };
+    let (a1, a2, a3) = (
+        Mat4::IDENTITY,
+        Mat4::from_translation(Vec3::X),
+        Mat4::from_translation(Vec3::X * 2.),
+    );
+    let (b1, b2, b3) = (
+        Mat4::from_translation(Vec3::X * 2.),
+        Mat4::from_translation(Vec3::X * 3.),
+        Mat4::from_translation(Vec3::X * 4.),
+    );
+    w.init_resource::<History>();
+    History::push(
+        &mut w,
+        Entry::Pose(
+            Arc::from([edit(a, a1, a2), edit(b, b1, b2)]),
+            Some(gesture.clone()),
+        ),
+    );
+    // for_each_root 用 HashSet 遍历根：第二次采样的根顺序与第一次相反，仍必须合并。
+    History::push(
+        &mut w,
+        Entry::Pose(
+            Arc::from([edit(b, b2, b3), edit(a, a2, a3)]),
+            Some(gesture.clone()),
+        ),
+    );
+    w.get_mut::<Node>(a).unwrap().local = a3;
+    w.get_mut::<Node>(b).unwrap().local = b3;
+    Transforms.undo(&mut w)?;
+    assert_eq!(w.get::<Node>(a).unwrap().local, a1);
+    assert_eq!(w.get::<Node>(b).unwrap().local, b1);
+    assert!(Transforms.undo(&mut w).is_err());
     Ok(())
 }

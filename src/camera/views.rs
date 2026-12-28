@@ -1,5 +1,5 @@
 //! 随场景保存的世界机位。Orbit 还含导航半径，不能把它当成跨模型的数据格式。
-use super::{ClipSet, Orbit};
+use super::{ClipSet, Exposure, Orbit};
 use crate::{
     native::Label,
     scene::{Document, Node},
@@ -16,6 +16,8 @@ pub struct Frame {
     pub orientation: [f32; 4],
     pub orbit_distance: f32,
     pub vertical_fov: f32,
+    /// 曝光随取景一起捕获与恢复；旧文件没有该字段时为手动 EV0。
+    pub exposure: Exposure,
     #[serde(rename = "near_clip", serialize_with = "serialize_near")]
     clip: crate::clipping::ClipVolume,
     pub aspect_ratio: f32,
@@ -53,6 +55,7 @@ impl Frame {
             orientation: camera.rotation().to_array(),
             orbit_distance: camera.distance(),
             vertical_fov: camera.vertical_fov(),
+            exposure: camera.exposure(),
             clip: camera.clip(),
             aspect_ratio: aspect,
             clips: ClipSet::default(),
@@ -65,7 +68,8 @@ impl Frame {
 
     /// 只继承当前模型的导航尺度。不得从 yaw/pitch 重建带滚转的镜头。
     pub fn restore(&self, base: Orbit) -> Result<Orbit> {
-        base.with_vertical_fov(self.vertical_fov)?
+        base.with_exposure(self.exposure)?
+            .with_vertical_fov(self.vertical_fov)?
             .with_clip(self.clip)
             .with_pose(
                 self.eye.into(),
@@ -83,6 +87,7 @@ impl Frame {
         self.matrix().abs_diff_eq(camera.world_matrix(), 1e-5)
             && (self.orbit_distance - camera.distance()).abs() <= 1e-5
             && (self.vertical_fov - camera.vertical_fov()).abs() <= 1e-4
+            && self.exposure == camera.exposure()
             && self.clip == camera.clip()
     }
 }
@@ -113,6 +118,7 @@ pub struct Bookmark {
     order: u64,
     orbit_distance: f32,
     vertical_fov: f32,
+    exposure: Exposure,
     clip: crate::clipping::ClipVolume,
     aspect_ratio: f32,
     clips: ClipSet,
@@ -124,6 +130,7 @@ impl Bookmark {
             order,
             orbit_distance: frame.orbit_distance,
             vertical_fov: frame.vertical_fov,
+            exposure: frame.exposure,
             clip: frame.clip,
             aspect_ratio: frame.aspect_ratio,
             clips: frame.clips.clone(),
@@ -175,6 +182,7 @@ impl Bookmark {
             orientation: rotation.to_array(),
             orbit_distance: lens.orbit_distance,
             vertical_fov: lens.vertical_fov,
+            exposure: lens.exposure,
             clip: lens.clip,
             aspect_ratio: lens.aspect_ratio,
             clips: lens.clips.clone(),

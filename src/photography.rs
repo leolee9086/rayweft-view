@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
 use rayweft_output::Target;
 use rayweft_view::{
-    camera::{Orbit, Views},
+    camera::{Exposure, ExposureMode, Orbit, Views},
     transforms::CameraEdit,
 };
 use std::{convert::Infallible, path::PathBuf, sync::Arc};
@@ -69,6 +69,79 @@ impl Default for Settings {
     }
 }
 
+/// 摄影面板的曝光字段。模式只决定显示哪一行；所有字段都保存在同一个 Exposure 里，
+/// 切换模式不会丢失已经调好的光圈、快门或 ISO。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExposureField {
+    Ev100,
+    Aperture,
+    ShutterSeconds,
+    Iso,
+    Compensation,
+}
+
+impl ExposureField {
+    fn read(self, exposure: Exposure) -> f32 {
+        match self {
+            Self::Ev100 => exposure.ev100,
+            Self::Aperture => exposure.aperture,
+            Self::ShutterSeconds => exposure.shutter_seconds,
+            Self::Iso => exposure.iso,
+            Self::Compensation => exposure.compensation,
+        }
+    }
+
+    /// 只替换本字段，其余模式与数值原样保留。
+    fn write(self, exposure: Exposure, value: f32) -> Exposure {
+        match self {
+            Self::Ev100 => Exposure {
+                ev100: value,
+                ..exposure
+            },
+            Self::Aperture => Exposure {
+                aperture: value,
+                ..exposure
+            },
+            Self::ShutterSeconds => Exposure {
+                shutter_seconds: value,
+                ..exposure
+            },
+            Self::Iso => Exposure {
+                iso: value,
+                ..exposure
+            },
+            Self::Compensation => Exposure {
+                compensation: value,
+                ..exposure
+            },
+        }
+    }
+}
+
+/// 秒数旁的小字，便于把 0.008 读成 1/125 秒；数值本身仍以秒保存与编辑。
+fn shutter_text(seconds: f32) -> String {
+    if seconds >= 1. {
+        format!("{seconds:.2} 秒")
+    } else {
+        format!("≈ 1/{:.0} 秒", 1. / seconds)
+    }
+}
+
+/// 机位列表里提示保存的曝光，与面板当前值、USD 属性及无头回执同名同义。
+fn exposure_summary(exposure: Exposure) -> String {
+    match exposure.mode {
+        ExposureMode::Manual => format!("手动 EV100 {:.2}", exposure.ev100),
+        ExposureMode::Physical => format!(
+            "物理 f/{:.1} · {} · ISO {:.0}（等效 EV100 {:.2}）",
+            exposure.aperture,
+            shutter_text(exposure.shutter_seconds),
+            exposure.iso,
+            exposure.manual_ev100()
+        ),
+        ExposureMode::Auto => format!("自动测光 · 补偿 {:+.2} EV", exposure.compensation),
+    }
+}
+
 #[derive(Default)]
 pub struct Controls {
     pub open: bool,
@@ -122,6 +195,165 @@ impl Controls {
             self.lens_dragging = response.dragged().then_some(id);
             self.recall = Some(edit(continuing));
         }
+    }
+
+    /// 曝光数值控件：有效改动立即提交 CameraEdit::Exposure，不另设应用按钮。
+    fn exposure_value(
+        &mut self,
+        ui: &mut egui::Ui,
+        field: ExposureField,
+        exposure: Exposure,
+        speed: f64,
+        range: std::ops::RangeInclusive<f32>,
+        suffix: &'static str,
+    ) {
+        // 单击编辑后不改字就离开，也不能把精确曝光值四舍五入到拖动步长。
+        let shortest = |value: f64, _: std::ops::RangeInclusive<usize>| (value as f32).to_string();
+        let mut value = field.read(exposure);
+        let r = ui.add(
+            egui::DragValue::new(&mut value)
+                .speed(speed)
+                .suffix(suffix)
+                .range(range)
+                .custom_formatter(shortest)
+                .update_while_editing(false),
+        );
+        self.field(r, value != field.read(exposure), |continuing| {
+            CameraEdit::Exposure {
+                exposure: field.write(exposure, value),
+                continuing,
+            }
+        });
+    }
+
+    fn exposure_controls(&mut self, ui: &mut egui::Ui, camera: Orbit) {
+        let exposure = camera.exposure();
+        let set = |exposure: Exposure, continuing: bool| CameraEdit::Exposure {
+            exposure,
+            continuing,
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("曝光");
+            for (mode, label, help) in [
+                (
+                    ExposureMode::Manual,
+                    "手动 EV",
+                    "直接指定 EV100；数值越大画面越暗。旧机位默认为手动 EV0。",
+                ),
+                (
+                    ExposureMode::Physical,
+                    "光圈 · 快门 · ISO",
+                    "按光圈 f 值、快门秒数和 ISO 换算 EV100；等效于手动曝光。",
+                ),
+                (
+                    ExposureMode::Auto,
+                    "自动测光",
+                    "由引擎按画面测光再叠加曝光补偿；正补偿更亮。",
+                ),
+            ] {
+                if ui
+                    .selectable_label(exposure.mode == mode, label)
+                    .on_hover_text(help)
+                    .clicked()
+                    && exposure.mode != mode
+                {
+                    // 只换模式，已经调好的其他字段原样保留。
+                    self.recall = Some(set(Exposure { mode, ..exposure }, false));
+                }
+            }
+        });
+        egui::Grid::new("photo-exposure")
+            .num_columns(3)
+            .spacing([8., 5.])
+            .show(ui, |ui| match exposure.mode {
+                ExposureMode::Manual => {
+                    ui.label("EV100")
+                        .on_hover_text("手动曝光值。数值越大画面越暗，旧机位默认为 0。");
+                    self.exposure_value(
+                        ui,
+                        ExposureField::Ev100,
+                        exposure,
+                        0.05,
+                        Exposure::EV100_RANGE,
+                        " EV",
+                    );
+                    ui.small("越大越暗");
+                    ui.end_row();
+                }
+                ExposureMode::Physical => {
+                    ui.label("光圈 (f/N)")
+                        .on_hover_text("光圈 f 值 = 焦距 / 入瞳直径。数值越小画面越亮。");
+                    self.exposure_value(
+                        ui,
+                        ExposureField::Aperture,
+                        exposure,
+                        0.05,
+                        Exposure::APERTURE_RANGE,
+                        "",
+                    );
+                    ui.small("越小越亮");
+                    ui.end_row();
+                    ui.label("快门 (秒)")
+                        .on_hover_text("快门开启时间，以秒计。时间越长画面越亮。");
+                    self.exposure_value(
+                        ui,
+                        ExposureField::ShutterSeconds,
+                        exposure,
+                        0.001,
+                        Exposure::SHUTTER_SECONDS_RANGE,
+                        " s",
+                    );
+                    ui.small(shutter_text(exposure.shutter_seconds));
+                    ui.end_row();
+                    ui.label("感光度 (ISO)").on_hover_text("数值越高画面越亮。");
+                    self.exposure_value(
+                        ui,
+                        ExposureField::Iso,
+                        exposure,
+                        1.,
+                        Exposure::ISO_RANGE,
+                        "",
+                    );
+                    ui.small("越高越亮");
+                    ui.end_row();
+                }
+                ExposureMode::Auto => {
+                    ui.label("曝光补偿")
+                        .on_hover_text("自动测光上的 EV 偏移：正值更亮，负值更暗。");
+                    self.exposure_value(
+                        ui,
+                        ExposureField::Compensation,
+                        exposure,
+                        0.05,
+                        Exposure::COMPENSATION_RANGE,
+                        " EV",
+                    );
+                    ui.small("由引擎测光");
+                    ui.end_row();
+                }
+            });
+        ui.horizontal_wrapped(|ui| {
+            match exposure.mode {
+                ExposureMode::Manual => {
+                    ui.small(format!("当前 EV100 {:.2}", exposure.manual_ev100()));
+                }
+                ExposureMode::Physical => {
+                    ui.small(format!("等效 EV100 {:.2}", exposure.manual_ev100()))
+                        .on_hover_text("等效 EV100 = log2(N² / t × 100 / ISO)");
+                }
+                ExposureMode::Auto => {
+                    ui.small(format!("自动测光 · 补偿 {:+.2} 档", exposure.compensation));
+                }
+            }
+            if exposure != Exposure::default()
+                && ui
+                    .small_button("重置曝光")
+                    .on_hover_text("恢复手动 EV0 与默认光圈、快门、ISO 和补偿")
+                    .clicked()
+            {
+                self.recall = Some(set(Exposure::default(), false));
+            }
+        });
     }
 
     fn lens_controls(&mut self, ui: &mut egui::Ui, camera: Orbit) {
@@ -285,6 +517,7 @@ impl Controls {
                     return;
                 }
                 self.lens_controls(ui, camera);
+                self.exposure_controls(ui, camera);
                 self.clip_controls(ui, world);
                 let views = Views::read(world);
                 let shots = views.shots();
@@ -299,7 +532,7 @@ impl Controls {
                                 Ok((pose, frame)) => {
                                     let text = format!("{} · {:.1} mm · {:.2}:1", shot.name, pose.focal_mm(), frame.aspect_ratio);
                                     if ui.selectable_label(frame.matches(camera) && frame.clips() == views.current_clips(), text)
-                                        .on_hover_text(format!("第 {} 个机位 · 垂直视角 {:.3}° · 近裁 {} m", i+1, frame.vertical_fov, frame.near_clip())).clicked() {
+                                        .on_hover_text(format!("第 {} 个机位 · 垂直视角 {:.3}° · 近裁 {} m · 曝光 {}", i+1, frame.vertical_fov, frame.near_clip(), exposure_summary(frame.exposure))).clicked() {
                                         self.recall = Some(CameraEdit::FromEntity(shot.id));
                                     }
                                 }
@@ -309,7 +542,7 @@ impl Controls {
                         }));
                     }
                 });
-                ui.small("机位随 USD 模型保存。切换时保持垂直视角，批量使用下方统一画幅。");
+                ui.small("机位随 USD 模型保存，包含位姿、镜头、曝光与框名单。切换时保持垂直视角，批量使用下方统一画幅。");
                 ui.separator();
                 ui.strong("输出画幅");
                 ui.horizontal_wrapped(|ui| {
@@ -537,6 +770,11 @@ impl Shot {
         state: crate::render_session::DisplayState,
         pass: Option<&mut Box<dyn rayweft_render_device_api::FramePass>>,
     ) -> Result<Option<u32>> {
+        // 程序内无窗口批量与窗口共用同一个曝光锁定入口；分页在首帧前已自行锁定全画幅。
+        if self.done == 0 && !session.paging() {
+            let paged = self.request.mode().is_some();
+            self.request.plan.prepare_exposure(trace, paged)?;
+        }
         let warming = session.warming(&self.request);
         self.begin_tick(warming);
         let ready = session.advance(&mut trace.core, &self.request, self.done, state, pass)?;

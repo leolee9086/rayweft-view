@@ -1,8 +1,10 @@
 //! Shared vertical FOV and world-space camera pose for raster and RT.
 mod clip_set;
+mod exposure;
 mod views;
 use crate::clipping::{ClipVolume, Interval};
 pub use clip_set::ClipSet;
+pub use exposure::{Exposure, ExposureMode};
 use glam::{Mat4, Quat, Vec3};
 pub use views::{Bookmark, Frame, Shot, ViewEdit, ViewSnapshot, ViewState, Views};
 #[derive(Clone, Copy, PartialEq)]
@@ -15,6 +17,7 @@ pub struct Orbit {
     yaw: f32,
     pitch: f32,
     vertical_fov: f32,
+    exposure: Exposure,
     clip: ClipVolume,
 }
 impl Orbit {
@@ -26,12 +29,33 @@ impl Orbit {
     pub const FOV_MIN: f32 = 5.;
     pub const FOV_MAX: f32 = 120.;
     pub fn fit(min: Vec3, max: Vec3, aspect: f32) -> Self {
-        Self::fit_lens(min, max, aspect, Self::FOV, ClipVolume::behind(Self::NEAR))
+        Self::fit_lens(
+            min,
+            max,
+            aspect,
+            Self::FOV,
+            ClipVolume::behind(Self::NEAR),
+            Exposure::default(),
+        )
     }
     pub fn refit(self, min: Vec3, max: Vec3, aspect: f32) -> Self {
-        Self::fit_lens(min, max, aspect, self.vertical_fov, self.clip)
+        Self::fit_lens(
+            min,
+            max,
+            aspect,
+            self.vertical_fov,
+            self.clip,
+            self.exposure,
+        )
     }
-    fn fit_lens(min: Vec3, max: Vec3, aspect: f32, vertical_fov: f32, clip: ClipVolume) -> Self {
+    fn fit_lens(
+        min: Vec3,
+        max: Vec3,
+        aspect: f32,
+        vertical_fov: f32,
+        clip: ClipVolume,
+        exposure: Exposure,
+    ) -> Self {
         let radius = (max - min).length() * 0.5;
         // 以窄边的半视场角包住整个球体，竖屏也能容纳模型。
         let half_angle = ((vertical_fov.to_radians() * 0.5).tan() * aspect.min(1.)).atan();
@@ -43,6 +67,7 @@ impl Orbit {
             pose: None,
             pitch: -0.25,
             vertical_fov,
+            exposure,
             clip,
         }
     }
@@ -75,6 +100,15 @@ impl Orbit {
             "垂直视角必须在5°至120°之间"
         );
         self.vertical_fov = degrees;
+        Ok(self)
+    }
+    /// 机位附带的曝光设置。旧机位和新建机位默认是手动 EV0。
+    pub fn exposure(self) -> Exposure {
+        self.exposure
+    }
+    /// 替换曝光设置；只改变曝光，不动位姿、焦距与近裁。
+    pub fn with_exposure(mut self, exposure: Exposure) -> anyhow::Result<Self> {
+        self.exposure = exposure.validate()?;
         Ok(self)
     }
     /// 机位附带的局部框；当前快捷入口只设置 -Z 方向单面。
@@ -209,10 +243,11 @@ impl Orbit {
     /// 世界空间机位参数，可直接粘贴到随包脚本的命令末尾。只描述镜头，不隐式复制资产和环境。
     pub fn frame_args(&self, [width, height]: [u32; 2]) -> String {
         let [x, y, z] = self.eye().to_array();
+        let exposure = self.exposure_arg();
         if let Some((_, q)) = self.pose {
             let [a, b, c, d] = q.to_array();
             return format!(
-                "--eye {x} {y} {z} --orientation {a} {b} {c} {d} --orbit-distance {} --vertical-fov {} --near-clip {} --width {width} --height {height}",
+                "--eye {x} {y} {z} --orientation {a} {b} {c} {d} --orbit-distance {} --vertical-fov {} --near-clip {} --width {width} --height {height}{exposure}",
                 self.distance,
                 self.vertical_fov,
                 self.near_clip()
@@ -220,10 +255,21 @@ impl Orbit {
         }
         let [tx, ty, tz] = self.target.to_array();
         format!(
-            "--eye {x} {y} {z} --target {tx} {ty} {tz} --vertical-fov {} --near-clip {} --width {width} --height {height}",
+            "--eye {x} {y} {z} --target {tx} {ty} {tz} --vertical-fov {} --near-clip {} --width {width} --height {height}{exposure}",
             self.vertical_fov,
             self.near_clip()
         )
+    }
+
+    /// 非默认曝光随复制的命令一起带上。紧凑 JSON 用单引号包住，PowerShell 可直接粘贴。
+    fn exposure_arg(&self) -> String {
+        if self.exposure == Exposure::default() {
+            return String::new();
+        }
+        match serde_json::to_string(&self.exposure) {
+            Ok(json) => format!(" --exposure '{json}'"),
+            Err(_) => String::new(),
+        }
     }
 
     pub fn projection(&self, aspect: f32) -> Mat4 {

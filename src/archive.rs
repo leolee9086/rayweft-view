@@ -197,13 +197,19 @@ impl Export {
             .and_then(|x| x.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let material_only = self.nodes.is_empty();
+        let message = if material_only {
+            "单材质仅支持标准 USDZ 单文件或 MTLX，请选择匹配的文件扩展名"
+        } else {
+            "请选择匹配的标准文件扩展名"
+        };
         ensure!(
-            if self.nodes.is_empty() {
-                ext == "mtlx"
+            if material_only {
+                matches!(ext.as_str(), "usdz" | "mtlx")
             } else {
                 matches!(ext.as_str(), "usd" | "usdc" | "usda" | "usdz")
             },
-            "请选择匹配的标准文件扩展名"
+            "{message}"
         );
         let dir = tempfile::tempdir_in(target.directory())?;
         let mut textures = HashMap::new();
@@ -233,6 +239,7 @@ impl Export {
         standards::publish(self, &looks, &lookup, dir.path(), target, &ext)
     }
 }
+/// 读取单材质 USDZ 单文件（贴图随包）或 MaterialX 文本，供「载入材质」复用。
 pub fn load_material(path: &Path) -> Result<Recipe> {
     load_material_with(
         path,

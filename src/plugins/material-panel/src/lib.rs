@@ -289,7 +289,7 @@ impl MaterialPanel {
                 if ui
                     .button("另存当前材质…")
                     .on_hover_text(format!(
-                        "另存 #{} {} 的编辑值为 MaterialX，即使关闭覆盖也保留修改。",
+                        "另存 #{} {} 的编辑值为可独立载入的 USDZ 单文件（含贴图）或 MaterialX，即使关闭覆盖也保留修改。",
                         self.selected + 1,
                         entry.name
                     ))
@@ -309,8 +309,8 @@ impl MaterialPanel {
                         ("USDC  ·  二进制工程", Edit::SaveModel),
                         ("USDZ  ·  单文件交付", Edit::ExportBundle),
                         ("USDA  ·  文本场景", Edit::ExportText),
-                        ("保存材质  ·  MaterialX", Edit::SaveMaterial(self.selected)),
-                        ("载入材质  ·  MaterialX", Edit::LoadMaterial(self.selected)),
+                        ("保存材质…  ·  USDZ / MaterialX", Edit::SaveMaterial(self.selected)),
+                        ("载入材质  ·  USDZ / MaterialX", Edit::LoadMaterial(self.selected)),
                     ] {
                         let needs_row =
                             matches!(cmd, Edit::SaveMaterial(_) | Edit::LoadMaterial(_));

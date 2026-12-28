@@ -63,6 +63,13 @@ impl Editor {
 
     /// 仅选择或结构改变时投影。不同文档即使有相同实体编号，也不能复用旧行。
     pub(crate) fn sync_selection(&mut self, w: &World) {
+        if self.world != Some(w.id()) {
+            let switched = self.world.is_some();
+            self.world = Some(w.id());
+            if switched {
+                self.end_live();
+            }
+        }
         let stamp = (w.id(), Trees.selection_revision(w), Trees.revision(w));
         if self.selection_stamp == Some(stamp) {
             return;
@@ -78,7 +85,14 @@ impl Editor {
         let old_count = self.marked.len();
         let mut ids = Trees.members(w).peekable();
         let first = ids.peek().copied();
-        self.marked = ids.map(|id| id.to_bits().to_string()).collect();
+        let previous = std::mem::replace(
+            &mut self.marked,
+            ids.map(|id| id.to_bits().to_string()).collect(),
+        );
+        if previous != self.marked {
+            // 多选变了，世界增量的累计草稿不再对应同一批根节点。
+            self.reset_world();
+        }
         if switched || self.marked.is_empty() {
             self.fix_pivot();
         }

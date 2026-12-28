@@ -92,8 +92,11 @@ impl Panels {
     }
 
     fn sync(&mut self) {
-        self.editor
-            .sync_modifiers(&Modifiers::default(), &self.world, Some(self.current));
+        self.editor.sync_modifiers(
+            &std::sync::Arc::new(Modifiers::default()),
+            &self.world,
+            Some(self.current),
+        );
         self.editor.prepare_targets(&Trees, &mut self.world);
     }
 

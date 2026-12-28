@@ -10,15 +10,17 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) enum Entry {
-    Pose(Arc<[Edit]>),
+    Pose(Arc<[Edit]>, Option<super::LiveGesture>),
     Camera(Arc<super::camera::Change>),
     // 保存创建时的根位姿，用于拒绝外部未登记的覆盖。普通位姿记录无需为矩阵留空间。
     Created(Arc<(Entity, Mat4)>),
     Branch(Arc<[Entity]>, bool, Arc<[super::clips::Change]>),
     Label(Entity, Option<Arc<str>>, Arc<str>),
-    Modifier(Arc<super::modifiers::StackEdit>),
+    Modifier(Arc<super::modifiers::StackEdit>, Option<super::LiveGesture>),
     Light(Arc<super::lights::Change>),
     Clip(Arc<super::clips::Change>),
+    /// 面板连续调节的裁剪配置；相邻同手势记录合并为一步撤销。
+    ClipLive(Arc<super::clips::Change>, super::LiveGesture),
     Drawing(Arc<super::drawings::Change>),
 }
 
@@ -92,11 +94,77 @@ impl History {
     pub(super) fn push(w: &mut World, entry: Entry) {
         let mut h = w.resource_mut::<Self>();
         h.navigation = None;
+        // 同一连续手势只占一步撤销：栈顶是同一身份、同一目标且前后连续的记录时，
+        // 把新状态并入或整条撤回；其他操作、撤销/重做分支和重做栈都会自然断开。
+        let merged = if h.redo.is_empty() {
+            h.undo.last_mut().and_then(|last| merge(last, &entry))
+        } else {
+            None
+        };
+        if let Some(cancel) = merged {
+            if cancel {
+                h.undo.pop();
+            }
+            return;
+        }
         h.undo.push(entry);
         if !h.redo.is_empty() {
             let abandoned = std::mem::take(&mut h.redo);
             Self::discard(w, abandoned, true);
         }
+    }
+}
+
+/// 返回 None 表示不能合并；Some(true) 表示手势回到起点，应撤回栈顶记录。
+fn merge(last: &mut Entry, next: &Entry) -> Option<bool> {
+    match (last, next) {
+        (Entry::Pose(before, Some(a)), Entry::Pose(after, Some(b))) if a.same(b) => {
+            if before.is_empty() || after.is_empty() {
+                return None;
+            }
+            // 根集合来自 HashSet 遍历且会略过本轮未移动的根：按实体匹配，顺序不参与比较。
+            let indices: std::collections::HashMap<_, _> = before
+                .iter()
+                .enumerate()
+                .map(|(index, edit)| (edit.id, index))
+                .collect();
+            // 先验证整组连续性，再更新栈顶；未移动的根保持上次的 after。
+            for new in after.iter() {
+                let old = &before[*indices.get(&new.id)?];
+                if old.parent != new.parent
+                    || old.next_parent != new.next_parent
+                    || old.after != new.before
+                {
+                    return None;
+                }
+            }
+            let target = Arc::make_mut(before);
+            for new in after.iter() {
+                target[indices[&new.id]].after = new.after;
+            }
+            Some(target.iter().all(|edit| edit.before == edit.after))
+        }
+        (Entry::Modifier(before, Some(a)), Entry::Modifier(after, Some(b))) if a.same(b) => {
+            if before.id != after.id || before.after != after.before {
+                return None;
+            }
+            if before.before == after.after {
+                return Some(true);
+            }
+            Arc::make_mut(before).after = after.after.clone();
+            Some(false)
+        }
+        (Entry::ClipLive(before, a), Entry::ClipLive(after, b)) if a.same(b) => {
+            if before.id != after.id || before.after != after.before {
+                return None;
+            }
+            if before.before == after.after {
+                return Some(true);
+            }
+            Arc::make_mut(before).after = after.after.clone();
+            Some(false)
+        }
+        _ => None,
     }
 }
 
@@ -150,7 +218,7 @@ impl Transforms {
             .clone();
         let result = match &entry {
             Entry::Drawing(edit) => edit.apply(w, redo, &mut sync)?,
-            Entry::Clip(edit) => edit.apply(w, redo, &mut sync)?,
+            Entry::Clip(edit) | Entry::ClipLive(edit, _) => edit.apply(w, redo, &mut sync)?,
             Entry::Light(edit) => {
                 let id = edit.apply(w, redo)?;
                 match sync(w, SceneChange::Light(id)) {
@@ -161,7 +229,7 @@ impl Transforms {
                     }
                 }
             }
-            Entry::Modifier(edit) => {
+            Entry::Modifier(edit, _) => {
                 edit.apply(w, redo)?;
                 match sync(w, SceneChange::Poses(Vec::new())) {
                     Ok(value) => value,
@@ -215,7 +283,7 @@ impl Transforms {
                     }
                 }
             }
-            Entry::Pose(edits) => {
+            Entry::Pose(edits, _) => {
                 let apply = |w: &mut World, forward| -> Result<SceneChange> {
                     if let [e] = edits.as_ref()
                         && e.parent != e.next_parent

@@ -1,6 +1,6 @@
 //! 编辑层保存可撤销的创作姿态。插件只贡献局部矩阵求值器，不能直接写文档或 GPU。
 //! 求值顺序为导入基 → 手工变换 → 按挂载顺序采样 → 父子传播 → 渲染提取。
-use super::{Drag, Entry, History, Node, PoseSource, Step, Transforms, WorldDrag};
+use super::{Drag, Entry, History, LiveGesture, Node, PoseSource, Step, Transforms, WorldDrag};
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::prelude::{Component, Entity, Resource, World};
 use cordis::{Context, Service};
@@ -74,7 +74,7 @@ impl Spec {
             values: self.parameters.iter().map(|p| p.default).collect(),
         }
     }
-    fn check(&self, values: &[f32]) -> Result<()> {
+    pub fn check(&self, values: &[f32]) -> Result<()> {
         ensure!(
             self.parameters.len() == values.len(),
             "{}需要 {} 个参数",
@@ -110,9 +110,9 @@ fn put(w: &mut World, id: Entity, stack: Stack) {
 }
 #[derive(Clone)]
 pub(super) struct StackEdit {
-    id: Entity,
-    before: Stack,
-    after: Stack,
+    pub(super) id: Entity,
+    pub(super) before: Stack,
+    pub(super) after: Stack,
 }
 impl StackEdit {
     pub(super) fn apply(&self, w: &mut World, forward: bool) -> Result<()> {
@@ -198,22 +198,57 @@ impl Modifiers {
     }
     /// 同一实体每类一个实例。更新已有项保持次序，新增项接在末尾。
     pub fn configure(&self, w: &mut World, id: Entity, layer: Layer) -> Result<()> {
-        {
-            let reg = self.0.read().unwrap();
-            let spec = &reg
-                .entries
-                .get(&layer.kind)
-                .context("修改器插件未加载")?
-                .spec;
-            spec.check(&layer.values)?;
-        }
+        self.validate(&layer)?;
         let kind = layer.kind.clone();
-        self.change(w, id, &kind, Some(layer))
+        self.change(w, id, &kind, Some(layer), None)
+    }
+    /// 面板实时调节：与 configure 同样的插件规格校验，同一手势内的连续采样合并为一步撤销。
+    /// 宿主同步失败时恢复原挂载栈且不写历史。
+    pub fn configure_live<T>(
+        &self,
+        w: &mut World,
+        id: Entity,
+        layer: Layer,
+        gesture: &LiveGesture,
+        mut sync: impl FnMut(&mut World) -> Result<T>,
+    ) -> Result<T> {
+        self.validate(&layer)?;
+        let kind = layer.kind.clone();
+        let Some(edit) = self.prepare_edit(w, id, &kind, Some(layer))? else {
+            return sync(w);
+        };
+        edit.apply(w, true)?;
+        match sync(w) {
+            Ok(status) => {
+                History::push(w, Entry::Modifier(edit, Some(gesture.clone())));
+                Ok(status)
+            }
+            Err(err) => {
+                edit.apply(w, false)?;
+                Err(err)
+            }
+        }
+    }
+    fn validate(&self, layer: &Layer) -> Result<()> {
+        let reg = self.0.read().unwrap();
+        let spec = &reg
+            .entries
+            .get(&layer.kind)
+            .context("修改器插件未加载")?
+            .spec;
+        spec.check(&layer.values)
     }
     pub fn remove(&self, w: &mut World, id: Entity, kind: &str) -> Result<()> {
-        self.change(w, id, kind, None)
+        self.change(w, id, kind, None, None)
     }
-    fn change(&self, w: &mut World, id: Entity, kind: &str, layer: Option<Layer>) -> Result<()> {
+    /// 按当前挂载栈构造变更；相同内容返回 None，不占历史。
+    fn prepare_edit(
+        &self,
+        w: &mut World,
+        id: Entity,
+        kind: &str,
+        layer: Option<Layer>,
+    ) -> Result<Option<Arc<StackEdit>>> {
         w.init_resource::<History>();
         ensure!(
             w.resource::<History>().idle() && !Self::active(w),
@@ -230,15 +265,26 @@ impl Modifiers {
             (None, None) => anyhow::bail!("节点上没有该修改器"),
         }
         if items == before.layers() {
-            return Ok(());
+            return Ok(None);
         }
-        let edit = Arc::new(StackEdit {
+        Ok(Some(Arc::new(StackEdit {
             id,
             before,
             after: Stack(items.into()),
-        });
-        edit.apply(w, true)?;
-        History::push(w, Entry::Modifier(edit));
+        })))
+    }
+    fn change(
+        &self,
+        w: &mut World,
+        id: Entity,
+        kind: &str,
+        layer: Option<Layer>,
+        gesture: Option<LiveGesture>,
+    ) -> Result<()> {
+        if let Some(edit) = self.prepare_edit(w, id, kind, layer)? {
+            edit.apply(w, true)?;
+            History::push(w, Entry::Modifier(edit, gesture));
+        }
         Ok(())
     }
     pub fn reset<T>(
