@@ -87,10 +87,10 @@ fn selection_save_follows_members_and_never_falls_back_to_whole_scene() -> anyho
     let current = Transforms.group(&mut w, None, "属性目标")?;
     let marked = Transforms.group(&mut w, None, "模型组合")?;
     let mut editor = Editor::default();
-    assert!(editor.export_roots(&w).is_err());
+    assert!(Trees.export_roots(&w).is_err());
     Trees.select(&mut w, current)?;
     editor.sync_selection(&w);
-    assert_eq!(editor.export_roots(&w)?, [current]);
+    assert_eq!(Trees.export_roots(&w)?, [current]);
     for i in 0..2 {
         if i == 1 {
             editor.change_marks(&mut w, Marks::Toggle(marked))?;
@@ -139,16 +139,16 @@ fn selection_save_follows_members_and_never_falls_back_to_whole_scene() -> anyho
         }
         assert!(outline.save_selection);
         assert_eq!(
-            editor.export_roots(&w)?.into_iter().collect::<HashSet<_>>(),
+            Trees.export_roots(&w)?.into_iter().collect::<HashSet<_>>(),
             expected.into_iter().collect()
         );
         assert_eq!(Trees.selected(&w), Some(current));
     }
     Transforms.delete_branch(&mut w, marked, |_, _| Ok(()))?;
-    assert_eq!(editor.export_roots(&w)?, [current]);
+    assert_eq!(Trees.export_roots(&w)?, [current]);
     editor.change_marks(&mut w, Marks::Clear)?;
     assert_eq!(Trees.selected(&w), None);
-    assert!(editor.export_roots(&w).is_err());
+    assert!(Trees.export_roots(&w).is_err());
     Ok(())
 }
 
@@ -350,7 +350,7 @@ fn single_click_replaces_the_previous_export_and_drag_set() -> anyhow::Result<()
     editor.focus_entity(Transforms.transform_row(&w, c));
     editor.prepare_targets(&Trees, &mut w);
     assert!(editor.showing_entity(Some(c)));
-    assert_eq!(editor.export_roots(&w)?, [c]);
+    assert_eq!(Trees.export_roots(&w)?, [c]);
     assert_eq!(
         editor.outline_roots(Trees.selected(&w)).collect::<Vec<_>>(),
         [c]

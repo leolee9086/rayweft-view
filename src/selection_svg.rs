@@ -32,8 +32,43 @@ impl Snapshot {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn svg_menu(
+    ctx: &cordis::Context,
+    bus: &Arc<cordis_commands::Commands>,
+    _: &(),
+) -> Result<()> {
+    use crate::viewport_context::{Item, State};
+    Item {
+        group: 20,
+        order: 20,
+        state: |app, subject| {
+            if subject.on_selection() == State::Hidden {
+                State::Hidden
+            } else if app.svg_slots.available_permits() == 0 {
+                State::Disabled("上一份矢量稿尚未导出完毕")
+            } else {
+                State::Enabled
+            }
+        },
+        run: |app, target| {
+            let chosen = target.selection;
+            app.save_svg_roots(chosen.stamp.document, Some(&chosen.roots))
+        },
+    }
+    .mount(ctx, bus, "viewport.svg", "导出 SVG（七视图）…")
+}
+
 impl App {
     pub(crate) fn svg_selection(&mut self, document: u64) -> Result<Snapshot> {
+        self.svg_snapshot(document, None)
+    }
+
+    fn svg_snapshot(
+        &mut self,
+        document: u64,
+        explicit: Option<&[bevy_ecs::entity::Entity]>,
+    ) -> Result<Snapshot> {
         ensure!(!self.loading, "等待场景就绪");
         let model = self.active.as_mut().context("请先打开模型")?;
         ensure!(model.id == document, "文档已切换，请重新选择模型");
@@ -42,18 +77,21 @@ impl App {
             .clone()
             .try_acquire_owned()
             .context("正在导出上一份矢量稿，请稍后再试")?;
-        let panel = self
-            .view
-            .as_ref()
-            .and_then(|v| v.panel.as_ref())
-            .context("等待视口就绪")?;
+        let angle = self.view.as_ref().map_or_else(
+            || rayweft_outline::Style::default().angle,
+            |v| v.selection_style.angle,
+        );
         let world = &mut model._document.world;
-        let roots = panel
-            .transform
-            .outline_roots(self.trees.selected(world))
-            .collect::<Vec<_>>();
+        // 右键使用经代次校验的快照。其它入口直接读文档，不拿 UI 的勾选行冒充选集。
+        let current;
+        let roots = if let Some(roots) = explicit {
+            roots
+        } else {
+            current = self.trees.export_roots(world)?;
+            &current
+        };
         ensure!(!roots.is_empty(), "请先选择模型或包含模型的组合");
-        let ids = descendants(self.trees.get(world), &roots);
+        let ids = descendants(self.trees.get(world), roots);
         ensure!(!ids.is_empty(), "选区没有可导出的网格");
         let items = ids
             .into_iter()
@@ -66,7 +104,7 @@ impl App {
         Ok(Snapshot {
             outlines: self.outlines.clone(),
             items,
-            angle: panel.tools.selection.angle,
+            angle,
             _permit: permit,
         })
     }
@@ -85,16 +123,21 @@ impl App {
 
     #[cfg(windows)]
     pub(crate) fn save_svg_dialog(&mut self, document: u64) {
-        let output = match self.reserve_output() {
-            Ok(output) => output,
-            Err(e) => return self.svg_message(e.to_string(), false),
-        };
-        let snapshot = match self.svg_selection(document) {
-            Ok(s) => s,
-            Err(e) => return self.svg_message(e.to_string(), false),
-        };
+        if let Err(e) = self.save_svg_roots(document, None) {
+            self.svg_message(format!("无法导出：{e:#}"), false);
+        }
+    }
+
+    #[cfg(windows)]
+    fn save_svg_roots(
+        &mut self,
+        document: u64,
+        roots: Option<&[bevy_ecs::entity::Entity]>,
+    ) -> Result<()> {
+        let output = self.reserve_output()?;
+        let snapshot = self.svg_snapshot(document, roots)?;
         let request = crate::save_dialog::Request::file("七视图矢量稿", "svg", "选区七视图.svg");
-        let dialog = output.choose_file(self, request, move |app, choice| {
+        output.choose_file(self, request, move |app, choice| {
             let job = choice.and_then(|target| {
                 let Some(target) = target else { return Ok(()) };
                 let task = app.status.begin("导出选区七视图");
@@ -122,9 +165,6 @@ impl App {
             if let Err(e) = job {
                 app.svg_message(format!("无法导出：{e:#}"), false);
             }
-        });
-        if let Err(e) = dialog {
-            self.svg_message(format!("无法选择目标：{e:#}"), false);
-        }
+        })
     }
 }

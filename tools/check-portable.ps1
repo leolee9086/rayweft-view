@@ -20,6 +20,9 @@ foreach($relative in @('presets/cinematic.json','LICENSE','README.md','third-par
     $item=Get-Item -LiteralPath (Join-Path $exe.DirectoryName $relative)
     if(!$item.Length){throw "发行文件为空：$relative"}
 }
+$skp=@(Get-ChildItem -LiteralPath (Join-Path $exe.DirectoryName 'third-party') -File -Filter 'skpwright-*-LICENSE-*.txt')
+if($skp.Count -ne 1 -or !$skp[0].Length){throw '发行包缺少 skpwright GPL-3.0-only 许可'}
+if(Test-Path -LiteralPath (Join-Path $exe.DirectoryName 'plugins/sketchup')){throw '发行包不应再包含旧 SKP 桥'}
 $mode=if($HardwareRT){'--smoke-rt'}else{'--smoke'}
 $output=Join-Path $root.FullName '验收.png'
 Push-Location -LiteralPath $empty.FullName

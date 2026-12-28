@@ -130,8 +130,7 @@ impl MotionRun {
         if self.step == 1 {
             view.overlay
                 .set_enabled(self.second != self.case.is_multiple_of(2));
-            let panel = view.panel.as_mut().context("缺少视口界面")?;
-            let style = &mut panel.tools.selection;
+            let style = &mut view.selection_style;
             *style = Default::default();
             if self.case.is_multiple_of(2) {
                 style.contour = 0.;

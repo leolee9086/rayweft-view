@@ -13,6 +13,71 @@ use crate::scene::{Geometry, Node, bounds::Bounds};
 use bevy_ecs::prelude::Mut;
 use rayweft_outline::{Box3, Footprint, Layer};
 pub use rayweft_outline::{Ink, Style};
+mod scope;
+pub use scope::{FrameScene, Scope, ScopeStyle};
+/// 选择与范围共用批次分区：遍历较小的一侧，逐网格消费槽号而不复制几何。
+fn partitions<'a>(
+    meshes: &'a [Mesh],
+    members: &'a HashSet<Entity>,
+) -> impl Iterator<Item = (&'a [Batch], Vec<u32>)> {
+    meshes.iter().map(move |mesh| {
+        let slots = if mesh.slots.len() < members.len() {
+            mesh.slots
+                .iter()
+                .filter(|(id, _)| members.contains(id))
+                .map(|(_, s)| s.0 as u32)
+                .collect()
+        } else {
+            members
+                .iter()
+                .filter_map(|id| mesh.slots.get(id).map(|s| s.0 as u32))
+                .collect()
+        };
+        (mesh.batches.as_slice(), slots)
+    })
+}
+
+/// 普通选区超过上限由图层做全屏解析。范围框则合并为一个世界包围盒，
+/// 不分配与实例数成正比的临时数组；任一成员缺失时不画残缺的边框。
+fn refresh_footprint(
+    footprint: &mut Footprint,
+    world: &mut World,
+    ids: &HashSet<Entity>,
+    merge: bool,
+) {
+    footprint.refresh(if merge { 1 } else { ids.len() }, |boxes| {
+        world.init_resource::<Bounds>();
+        world.resource_scope(|w, mut cache: Mut<Bounds>| {
+            let mut min = glam::Vec3::splat(f32::INFINITY);
+            let mut max = -min;
+            for &id in ids {
+                let Some(node) = w.get::<Node>(id) else {
+                    return;
+                };
+                let Some(bounds) = w.get::<Geometry>(id).and_then(|g| cache.get(g)) else {
+                    return;
+                };
+                if merge {
+                    let placed = bounds.transformed(node.global);
+                    min = min.min(placed.min);
+                    max = max.max(placed.max);
+                } else {
+                    boxes.push((
+                        Box3 {
+                            min: bounds.min,
+                            max: bounds.max,
+                        },
+                        node.global,
+                    ));
+                }
+            }
+            if merge {
+                boxes.push((Box3 { min, max }, glam::Mat4::IDENTITY));
+            }
+        });
+    });
+}
+
 pub fn descendants(tree: &Forest, roots: &[Entity]) -> HashSet<Entity> {
     let mut todo = roots.to_vec();
     let mut visited = HashSet::new();
@@ -35,6 +100,7 @@ pub struct Outline {
     roots: Vec<Entity>,
     instances: Option<std::sync::Arc<HashSet<Entity>>>,
     revision: Option<(u64, u64)>,
+    selection_revision: Option<u64>,
     selected: HashSet<Entity>,
     footprint: Footprint,
     layer: Layer,
@@ -56,6 +122,7 @@ impl Outline {
     /// 新批次即便只包含遮挡者也会改变可见性。文档实体编号可在另一文档重用。
     pub fn reset(&mut self) {
         self.revision = None;
+        self.selection_revision = None;
         self.instances = None;
         self.layer.release();
         self.selected.clear();
@@ -80,26 +147,30 @@ impl Outline {
         }
     }
     fn refresh(&mut self, world: &mut World) {
-        let ids = &self.selected;
-        self.footprint.refresh(ids.len(), |boxes| {
-            world.init_resource::<Bounds>();
-            world.resource_scope(|w, mut cache: Mut<Bounds>| {
-                for &id in ids {
-                    let Some(node) = w.get::<Node>(id) else { break };
-                    let Some(bounds) = w.get::<Geometry>(id).and_then(|g| cache.get(g)) else {
-                        break;
-                    };
-                    boxes.push((
-                        Box3 {
-                            min: bounds.min,
-                            max: bounds.max,
-                        },
-                        node.global,
-                    ));
-                }
-            });
-        });
+        refresh_footprint(&mut self.footprint, world, &self.selected, false);
     }
+    /// 常规视口直接取文档选集。不依赖属性面板，也不逐帧遍历选集或解析显示用字符串。
+    pub fn sync_document(
+        &mut self,
+        document: u64,
+        trees: &Trees,
+        world: &mut World,
+        meshes: &[Mesh],
+    ) {
+        let stamp = (document, trees.revision(world));
+        let selected = trees.selection_revision(world);
+        if self.revision == Some(stamp) && self.selection_revision == Some(selected) {
+            self.refresh(world);
+            return;
+        }
+        self.selection_revision = Some(selected);
+        self.instances = None;
+        self.roots.clear();
+        self.roots.extend(trees.members(world));
+        self.rebuild_roots(stamp, trees, world, meshes);
+    }
+
+    /// 非文档的显式目标（例如独立预览）仍支持外部提供根迭代器。
     pub fn sync(
         &mut self,
         document: u64,
@@ -108,6 +179,7 @@ impl Outline {
         roots: impl Iterator<Item = Entity>,
         meshes: &[Mesh],
     ) {
+        self.selection_revision = None;
         let stamp = (document, trees.revision(world));
         // 不在每次光追累积时复制选区、展开层级或扫描批次。
         let mut n = 0;
@@ -125,6 +197,16 @@ impl Outline {
             return;
         }
         self.roots.truncate(n);
+        self.rebuild_roots(stamp, trees, world, meshes);
+    }
+
+    fn rebuild_roots(
+        &mut self,
+        stamp: (u64, u64),
+        trees: &Trees,
+        world: &mut World,
+        meshes: &[Mesh],
+    ) {
         self.revision = Some(stamp);
         self.selected = if self.roots.is_empty() {
             HashSet::new()
@@ -143,6 +225,7 @@ impl Outline {
         ids: &std::sync::Arc<HashSet<Entity>>,
         meshes: &[Mesh],
     ) {
+        self.selection_revision = None;
         let stamp = (document, trees.revision(world));
         if self.revision == Some(stamp)
             && self
@@ -170,21 +253,7 @@ impl Outline {
             self.layer.replace(std::iter::empty());
             return;
         }
-        self.layer.replace(meshes.iter().map(|mesh| {
-            let slots = if mesh.slots.len() < self.selected.len() {
-                mesh.slots
-                    .iter()
-                    .filter(|(id, _)| self.selected.contains(id))
-                    .map(|(_, s)| s.0 as u32)
-                    .collect()
-            } else {
-                self.selected
-                    .iter()
-                    .filter_map(|id| mesh.slots.get(id).map(|s| s.0 as u32))
-                    .collect()
-            };
-            (mesh.batches.as_slice(), slots)
-        }));
+        self.layer.replace(partitions(meshes, &self.selected));
     }
     pub fn active(&self, style: Style) -> bool {
         self.layer.active(style)

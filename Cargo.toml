@@ -1,7 +1,8 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.158"
+version = "0.1.0-alpha.159"
 edition = "2024"
+rust-version = "1.100"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leolee9086/rayweft-view"
 publish = false
@@ -71,6 +72,8 @@ ureq = "3"
 rayon = "1.10"
 md5 = "0.8"
 tempfile = "3"
+skpwright = { git = "https://github.com/leolee9086/skpwright.git", rev = "b0b4894677fa9385e3691fc9ab7f190de9f3f824" }
+earcutr = "0.5"
 ufbx = "0.11.7"
 stl_io = "0.11"
 ply-rs = "0.1.3"

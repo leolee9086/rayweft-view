@@ -14,17 +14,64 @@ use std::sync::Arc;
 
 /// 操作按同一份活动拓扑快照遍历整条分支，根本身也计入。
 pub(super) fn branch_ids(w: &mut World, id: Entity) -> Result<Vec<Entity>> {
+    forest(w, [id])
+}
+
+/// 从若干互不嵌套的根出发，一次广度优先走完它们的完整子树；根先于子。
+fn forest(w: &mut World, roots: impl IntoIterator<Item = Entity>) -> Result<Vec<Entity>> {
     let children = &ChildrenIndex::get(w).children;
-    let mut ids = vec![id];
+    let mut ids: Vec<Entity> = roots.into_iter().collect();
+    let mut seen: std::collections::HashSet<Entity> = ids.iter().copied().collect();
+    ensure!(seen.len() == ids.len(), "层级存在循环");
     let mut i = 0;
-    let mut seen = std::collections::HashSet::new();
     while i < ids.len() {
         let e = ids[i];
-        ensure!(seen.insert(e), "层级存在循环");
-        ids.extend(children.get(&e).into_iter().flatten().copied());
+        for &child in children.get(&e).into_iter().flatten() {
+            ensure!(seen.insert(child), "层级存在循环");
+            ids.push(child);
+        }
         i += 1;
     }
     Ok(ids)
+}
+
+/// 整批删除的实体集合：合并重复根，忽略已被其它根包含的嵌套根，再一次遍历全部子树。
+/// 结果以有效根开头（其余按广度优先），`presence` 依赖这个次序核对结构。
+fn batch_ids(w: &mut World, roots: &[Entity]) -> Result<Vec<Entity>> {
+    ensure!(!roots.is_empty(), "需要选择实体");
+    // 整批预检：任何根失效都拒绝，不先删除其它根。
+    for &id in roots {
+        ensure!(
+            w.get::<Node>(id).is_some() && w.get::<Parked>(id).is_none(),
+            "节点已删除"
+        );
+    }
+    let wanted: std::collections::HashSet<Entity> = roots.iter().copied().collect();
+    let mut effective = Vec::with_capacity(wanted.len());
+    let mut kept = std::collections::HashSet::with_capacity(wanted.len());
+    let mut ancestors = std::collections::HashSet::new();
+    for &id in roots {
+        if !kept.insert(id) {
+            continue;
+        }
+        // 祖先里已有本批的根：它会被随祖先一起删除，不再单独作为根。
+        ancestors.clear();
+        let mut nested = false;
+        let mut cursor = w.get::<Node>(id).unwrap().parent;
+        while let Some(parent) = cursor {
+            if wanted.contains(&parent) {
+                nested = true;
+                break;
+            }
+            ensure!(ancestors.insert(parent), "层级存在循环");
+            cursor = w.get::<Node>(parent).context("父节点已删除")?.parent;
+        }
+        if !nested {
+            effective.push(id);
+        }
+    }
+    ensure!(!effective.is_empty(), "层级存在循环");
+    forest(w, effective)
 }
 
 pub(super) fn name(value: &str) -> Result<Arc<str>> {
@@ -54,7 +101,7 @@ pub(super) fn label(w: &mut World, id: Entity, value: Option<Arc<str>>) -> Resul
     Ok(())
 }
 
-/// 先校验整个分支，防止中途遇到已被其它系统接管的节点。
+/// 先校验整批节点及其结构，防止中途遇到已被其它系统接管的节点。
 fn presence(w: &mut World, ids: &[Entity], present: bool) -> Result<()> {
     for &id in ids {
         let active = w.get::<Node>(id).is_some();
@@ -65,13 +112,32 @@ fn presence(w: &mut World, ids: &[Entity], present: bool) -> Result<()> {
             "节点状态已变化"
         );
     }
+    let members: std::collections::HashSet<_> = ids.iter().copied().collect();
+    ensure!(members.len() == ids.len(), "分支结构已变化");
     if present {
-        if let Some(parent) = w.get::<Parked>(ids[0]).unwrap().0.parent {
-            ensure!(w.get::<Node>(parent).is_some(), "父节点已移除");
+        // 批内节点的父级随批恢复；只有各棵子树的根需要批外父级仍然活动。
+        for &id in ids {
+            if let Some(parent) = w.get::<Parked>(id).unwrap().0.parent
+                && !members.contains(&parent)
+            {
+                ensure!(w.get::<Node>(parent).is_some(), "父节点已移除");
+            }
         }
     } else {
+        // 有效根连续位于队首，其余每个节点必须仍是批内节点的子项。
+        let mut order = Vec::with_capacity(ids.len());
+        let mut descendants = false;
+        for &id in ids {
+            let parent = w.get::<Node>(id).unwrap().parent;
+            if parent.is_none_or(|parent| !members.contains(&parent)) {
+                ensure!(!descendants, "分支结构已变化");
+                order.push(id);
+            } else {
+                descendants = true;
+            }
+        }
+        ensure!(!order.is_empty(), "分支结构已变化");
         let children = &ChildrenIndex::get(w).children;
-        let mut order = vec![ids[0]];
         for &id in ids {
             order.extend(children.get(&id).into_iter().flatten().copied());
         }
@@ -158,9 +224,18 @@ impl Transforms {
         id: Entity,
         sync: impl FnMut(&mut World, SceneChange) -> Result<T>,
     ) -> Result<T> {
+        self.delete_branches(w, &[id], sync)
+    }
+    /// 一次删除选中的多棵子树：重复和嵌套根合并为一批，整批预检后只发布一次、只记一步撤销。
+    pub fn delete_branches<T>(
+        &self,
+        w: &mut World,
+        roots: &[Entity],
+        sync: impl FnMut(&mut World, SceneChange) -> Result<T>,
+    ) -> Result<T> {
         idle(w)?;
+        let ids = batch_ids(w, roots)?;
         let camera = super::active_camera(w);
-        let ids = branch_ids(w, id)?;
         ensure!(
             camera.is_none_or(|active| !ids.contains(&active)),
             "请先将活动相机移出此分支"

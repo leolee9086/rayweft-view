@@ -23,23 +23,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: 安装稳定版 Rust 和检查工具
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: 安装最低支持版 Rust 和检查工具
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
       - name: 格式检查
-        run: cargo +stable fmt --all --check
+        run: cargo +1.100.0 fmt --all --check
       - name: 检查所有目标
-        run: cargo +stable clippy --locked --release --all-targets -- -D warnings
+        run: cargo +1.100.0 clippy --locked --release --all-targets -- -D warnings
       # 托管机器没有专用光追显卡。窗口和 GPU 质量回归在实体机器运行。
       - name: 运行主库、桌面单元测试和离线集成测试
-        run: cargo +stable test --locked --release --lib --bin rayweft-view --test glb --test formats --test commands --test material_api --test materials --test messages
+        run: cargo +1.100.0 test --locked --release --lib --bin rayweft-view --test glb --test formats --test commands --test material_api --test materials --test messages
       - name: 生成共享平面剖分库
-        run: cargo +stable build --locked --release -p rayweft-regions
+        run: cargo +1.100.0 build --locked --release -p rayweft-regions
       - name: 生成临时 3DM，验证曲面、孔洞、拖放队列、块实例和保存重开
-        run: cargo +stable test --locked --release --bin rayweft-view rhino_drop_open_append_and_reopen -- --ignored --nocapture
+        run: cargo +1.100.0 test --locked --release --bin rayweft-view rhino_drop_open_append_and_reopen -- --ignored --nocapture
       - name: 从主工程锁验证增强插件的设备契约
-        run: cargo +stable test --locked --release -p rayweft-open-dlss-nr --lib --test device
+        run: cargo +1.100.0 test --locked --release -p rayweft-open-dlss-nr --lib --test device
       - name: 独立验证 Calibur 集合代数
-        run: cargo +stable test --locked --manifest-path src/plugins/calibur-rs/Cargo.toml
+        run: cargo +1.100.0 test --locked --manifest-path src/plugins/calibur-rs/Cargo.toml
 
   installer:
     # 一次性 Windows 主机上验证真实注册表和卸载，不改开发机的文件关联。

@@ -26,11 +26,15 @@ pub struct ToolPanel {
     pub hdr_ready: bool,
     pub hdr_message: Option<String>,
     pub message: Option<String>,
-    pub selection: rayweft_view::preview::outline::Style,
     pub visible: bool,
 }
 impl ToolPanel {
-    pub fn show(&mut self, ui: &mut egui::Ui, status: &mut rayweft_status_overlay::Overlay) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        status: &mut rayweft_status_overlay::Overlay,
+        selection: &mut rayweft_view::preview::outline::Style,
+    ) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.strong("光纬 · 标准视角");
             ui.horizontal_wrapped(|ui| {
@@ -69,7 +73,7 @@ impl ToolPanel {
                 ui.label(message);
             }
             ui.separator();
-            self.selection.controls(ui);
+            selection.controls(ui);
             #[cfg(windows)]
             {
                 ui.separator();
@@ -83,7 +87,9 @@ impl ToolPanel {
     }
 }
 pub struct Panel {
+    pub(crate) viewport_menu: Option<crate::viewport_context::Popup>,
     pub(crate) selection_save: crate::selection_save::Controls,
+    pub selection_ui: crate::selection_ui::Controls,
     pub tasks: Vec<crate::status::Row>,
     pub shortcuts: bool,
     #[cfg(windows)]
@@ -285,7 +291,9 @@ impl Panel {
     pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let state = egui_state(window);
         Self {
+            viewport_menu: None,
             selection_save: Default::default(),
+            selection_ui: Default::default(),
             #[cfg(windows)]
             save_model: false,
             #[cfg(windows)]
@@ -323,13 +331,19 @@ impl Panel {
     pub(crate) fn egui_context(&self) -> egui::Context {
         self.state.egui_ctx().clone()
     }
+    pub(crate) fn modal(&self) -> bool {
+        self.prompt.is_some()
+            || self.section.modal()
+            || self.viewport_menu.is_some()
+            || self.selection_save.modal()
+    }
     pub fn event(
         &mut self,
         window: &Window,
         event: &WindowEvent,
         gesture: crate::input::Gesture,
     ) -> bool {
-        if self.prompt.is_some() || self.section.modal() || self.selection_save.modal() {
+        if self.modal() {
             let r = self.state.on_window_event(window, event);
             if r.repaint && !matches!(event, WindowEvent::RedrawRequested) {
                 window.request_redraw();
@@ -421,6 +435,13 @@ impl Panel {
             if self.loading_only {
                 return;
             }
+            if let Some(popup) = &mut self.viewport_menu {
+                if popup.dismissed(root.ctx()) {
+                    self.viewport_menu = None;
+                    root.ctx().request_repaint();
+                }
+                return;
+            }
             if self.selection_save.modal() {
                 self.selection_save.show(root.ctx());
                 return;
@@ -459,6 +480,7 @@ impl Panel {
                                 self.request_nav = Some(nav);
                                 root.ctx().request_repaint();
                             }
+                            self.selection_ui.toolbar(ui);
                             if ui
                                 .selectable_label(self.shortcuts, "命令与快捷键")
                                 .clicked()

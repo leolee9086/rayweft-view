@@ -10,6 +10,42 @@ use rayweft_outline::Region;
 #[path = "outline_clip.rs"]
 mod clip;
 
+#[test]
+fn document_selection_is_independent_of_panel_and_temporary_draw_targets() {
+    let mut w = World::new();
+    let a = w
+        .spawn((node(None, 0, Mat4::IDENTITY), Geometry([].into())))
+        .id();
+    let b = w
+        .spawn((node(None, 1, Mat4::IDENTITY), Geometry([].into())))
+        .id();
+    let mut o = Outline::default();
+    Trees.select(&mut w, a).unwrap();
+    o.sync_document(1, &Trees, &mut w, &[]);
+    assert_eq!(o.selected, HashSet::from([a]));
+    o.sync_instances(
+        1,
+        &Trees,
+        &mut w,
+        &std::sync::Arc::new(HashSet::from([b])),
+        &[],
+    );
+    assert_eq!(o.selected, HashSet::from([b]));
+    o.sync_document(1, &Trees, &mut w, &[]);
+    assert_eq!(o.selected, HashSet::from([a]));
+    o.sync(1, &Trees, &mut w, [b].into_iter(), &[]);
+    o.sync_document(1, &Trees, &mut w, &[]);
+    assert_eq!(o.selected, HashSet::from([a]));
+    Trees
+        .mark(&mut w, crate::hierarchy::Marks::Toggle(b))
+        .unwrap();
+    o.sync_document(1, &Trees, &mut w, &[]);
+    assert_eq!(o.selected, HashSet::from([a, b]));
+    Trees.clear_selection(&mut w);
+    o.sync_document(1, &Trees, &mut w, &[]);
+    assert!(o.selected.is_empty());
+}
+
 fn node(parent: Option<Entity>, source_index: usize, global: Mat4) -> Node {
     Node {
         source_index,

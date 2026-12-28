@@ -6,7 +6,19 @@ use crate::{
 };
 use bevy_ecs::prelude::*;
 use cordis::{Context, Plugin, Service};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
+/// 选择模式。直接模式保持原有任意多选；层次模式把视口命中提升到当前范围内的直接孩子。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    /// 视口命中即原节点，任意层级可多选。
+    #[default]
+    Direct,
+    /// 进入组合后只选当前范围的直接孩子，多选只限同级。
+    Hierarchical,
+}
 pub struct TreePlugin;
 pub struct Trees;
 impl Service for Trees {
@@ -60,6 +72,7 @@ impl Forest {
     }
 }
 
+mod scope;
 mod selection;
 pub use selection::Marks;
 
@@ -115,3 +128,7 @@ impl Trees {
 #[cfg(test)]
 #[path = "../tests/unit/hierarchy.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/scope.rs"]
+mod scope_tests;

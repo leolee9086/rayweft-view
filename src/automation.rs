@@ -68,7 +68,7 @@ impl Main {
             },
         )
     }
-    async fn ask<T: Send + 'static>(
+    pub(crate) async fn ask<T: Send + 'static>(
         &self,
         run: impl FnOnce(&mut App) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -113,6 +113,17 @@ struct Orbit {
     /// 垂直增量（像素）
     dy: f32,
 }
+// 各贡献点只依赖本机命令表，各自装入独立的 Fiber；不持有窗口代理。
+pub(crate) const VIEWPORT_MENUS: &[Provider<()>] = &[
+    Provider(crate::selection_scope::navigation_menu),
+    Provider(crate::viewport_context::delete_menu),
+    Provider(crate::selection_save::origin_menu),
+    #[cfg(windows)]
+    Provider(crate::selection_save::save_menu),
+    #[cfg(windows)]
+    Provider(crate::selection_svg::svg_menu),
+];
+
 // 相同装配模板，不同 Fiber。任一贡献者卸载都只影响自己的命令。
 pub(super) struct Provider<T>(pub(super) fn(&Context, &Arc<Commands>, &T) -> Result<()>);
 impl<T: Send + Sync + 'static> Plugin for Provider<T> {
@@ -156,12 +167,7 @@ fn pick_node(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
         navigation::SCENE,
         Trigger::Click,
         [mouse(M::Left)],
-        |app: &mut App, _| {
-            if let (Some(pos), Some(m)) = (app.pointer.last, &app.active) {
-                app.pick_node(m.id, [pos.x as f32, pos.y as f32], true, true)?;
-            }
-            Ok(())
-        },
+        |app: &mut App, _| app.selection_click(false),
     );
     bus.register_with_binding(
         ctx, "transform_pick", "按左上原点物理像素 [x,y] 查询最近几何与材质行，markers=true 优先选择视口图标，select=true 联动实体树",
@@ -794,7 +800,7 @@ fn sync_markers(app: &mut App) {
         && let Some(view) = app.view.as_mut()
     {
         let world = &mut model._document.world;
-        view.sync_selection(model.id, &app.trees, world);
+        view.sync_selection(model.id, &app.trees, world, app.selection_scope.options());
         let Some(panel) = &mut view.panel else {
             return;
         };
@@ -1036,7 +1042,10 @@ pub(super) fn execute_transform(
             api.rename(w, id, &name)?;
             (0, false)
         }
-        Action::Delete(_) | Action::History(_) | Action::Operation(_) => {
+        Action::Delete(_)
+        | Action::DeleteSelection(_)
+        | Action::History(_)
+        | Action::Operation(_) => {
             use rayweft_view::transforms::SceneChange;
             let mut publish = |w: &mut bevy_ecs::world::World, change| {
                 refresh_pose |= !matches!(
@@ -1092,6 +1101,7 @@ pub(super) fn execute_transform(
                     let id = api.resolve(w, &entity)?;
                     api.delete_branch(w, id, publish)?
                 }
+                Action::DeleteSelection(roots) => api.delete_branches(w, &roots, publish)?,
                 Action::History(redo) => api.replay_with(w, redo, publish)?,
                 Action::Operation(operation) => {
                     let outcome = operation.execute(api, w, &mut publish)?;
@@ -1360,6 +1370,7 @@ pub(super) async fn install(
         windows,
         ies,
         pick_node,
+        crate::selection_scope::register,
         transforms,
         gizmos,
         camera::register,
@@ -1371,6 +1382,15 @@ pub(super) async fn install(
             ctx.spawn(PreparedPlugin::from_input(
                 Provider(register),
                 (bus.clone(), main.clone()),
+            ))
+            .await?,
+        );
+    }
+    for register in VIEWPORT_MENUS {
+        handles.push(
+            ctx.spawn(PreparedPlugin::from_input(
+                Provider(register.0),
+                (bus.clone(), ()),
             ))
             .await?,
         );

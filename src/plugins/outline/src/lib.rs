@@ -1,12 +1,16 @@
 //! 编辑器选择线。层级变化时拆分原有实例区间，视图变化时渲染可见面；
 //! 静止帧只混合一张覆盖率图。既不遍历三角形，也不要求模型拓扑封闭。
+mod frame;
 mod gpu;
 mod region;
 pub mod vector;
+mod veil;
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
+pub use frame::{Frame, FrameStyle};
 use rayweft_render_device_api::{Pipelines, geometry::Batch};
-pub use region::{Box3, Footprint, Region};
+pub use region::{Box3, Footprint, MAX_BOXES, Region};
 use std::sync::Arc;
+pub use veil::{Veil, VeilScene};
 use wgpu as w;
 
 pub struct OutlinePlugin;

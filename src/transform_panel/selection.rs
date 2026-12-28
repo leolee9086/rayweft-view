@@ -10,6 +10,20 @@ use rayweft_view::{
 
 pub(crate) use rayweft_view::hierarchy::Marks;
 
+/// 主视口可能尚未创建面板；文档级拖动与动画的互斥检查始终有效。
+pub(crate) fn ensure_selectable(editor: Option<&Editor>, w: &World) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !w.contains_resource::<Gesture>()
+            && Transforms.editing_idle(w)
+            && editor.is_none_or(|e| !e.grabbing()
+                && e.drag.is_none()
+                && e.pending.is_none()
+                && !e.deferred_cancel),
+        "请先结束拖动或播放，再更改选择"
+    );
+    Ok(())
+}
+
 impl Editor {
     pub(crate) fn checked(&self, id: Entity) -> bool {
         self.marked.contains(&id.to_bits().to_string())
@@ -24,19 +38,6 @@ impl Editor {
         self.marked.iter()
     }
 
-    /// 另存只取导出选集；裁剪框的过滤候选是编辑草稿，不能混进来。
-    /// 从文档取同一组选项，绝不因显示缓存过期而落到另一组或整个场景。
-    #[cfg(windows)]
-    pub(crate) fn export_roots(&self, w: &World) -> anyhow::Result<Vec<Entity>> {
-        anyhow::ensure!(
-            !Trees.editing_filter(w),
-            "正在编辑裁剪框的过滤候选，请先选择模型或组合再另存"
-        );
-        let roots: Vec<_> = Trees.members(w).collect();
-        anyhow::ensure!(!roots.is_empty(), "请先选中模型或组合");
-        Ok(roots)
-    }
-
     pub(super) fn marks_changed(&mut self) {
         self.marks_revision = self.marks_revision.wrapping_add(1);
         self.gizmo.invalidate_frame();
@@ -46,21 +47,8 @@ impl Editor {
         }
     }
 
-    pub(crate) fn ensure_selectable(&self, w: &World) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.grabbing()
-                && self.drag.is_none()
-                && self.pending.is_none()
-                && !self.deferred_cancel
-                && !w.contains_resource::<Gesture>()
-                && Transforms.editing_idle(w),
-            "请先结束拖动或播放，再更改多选"
-        );
-        Ok(())
-    }
-
     pub(crate) fn change_marks(&mut self, w: &mut World, change: Marks) -> anyhow::Result<()> {
-        self.ensure_selectable(w)?;
+        ensure_selectable(Some(self), w)?;
         Trees.mark(w, change)?;
         self.sync_selection(w);
         Ok(())
@@ -118,6 +106,9 @@ impl Editor {
         self.marked_camera = active_camera(w)
             .filter(|&id| self.checked(id))
             .and_then(|id| Some((id, w.get::<Node>(id)?.global.w_axis.truncate().to_array())));
+        if let Some(point) = crate::selection_save::placement_pivot(w) {
+            self.set_placement_pivot(point);
+        }
         self.marks_changed();
     }
 

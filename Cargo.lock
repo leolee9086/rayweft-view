@@ -1149,6 +1149,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "earcutr"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "afc28d89ac6cb489f679fcf51aaa62b4667bb0fb73a30f1d4d23949069707c07"
+dependencies = [
+ "itertools 0.14.0",
+ "num-traits",
+]
+
+[[package]]
 name = "ecolor"
 version = "0.36.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1169,7 +1179,7 @@ dependencies = [
  "bitflags 2.13.2",
  "emath",
  "epaint",
- "itertools",
+ "itertools 0.15.0",
  "log",
  "nohash-hasher",
  "profiling",
@@ -2021,6 +2031,15 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "itertools"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "itertools"
@@ -3592,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "rayweft-view"
-version = "0.1.0-alpha.158"
+version = "0.1.0-alpha.159"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3604,6 +3623,7 @@ dependencies = [
  "cordis-rs",
  "cordis-shm",
  "dds",
+ "earcutr",
  "egui",
  "egui-wgpu",
  "egui-winit",
@@ -3635,6 +3655,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "skpwright",
  "stl_io",
  "tempfile",
  "threert-render",
@@ -4209,6 +4230,14 @@ dependencies = [
  "pulldown-cmark",
  "tempfile",
  "walkdir",
+]
+
+[[package]]
+name = "skpwright"
+version = "0.11.0"
+source = "git+https://github.com/leolee9086/skpwright.git?rev=b0b4894677fa9385e3691fc9ab7f190de9f3f824#b0b4894677fa9385e3691fc9ab7f190de9f3f824"
+dependencies = [
+ "miniz_oxide 0.9.1",
 ]
 
 [[package]]
@@ -5210,7 +5239,7 @@ dependencies = [
  "derive_more",
  "glob",
  "half",
- "itertools",
+ "itertools 0.15.0",
  "num-traits",
  "serde",
  "thiserror 2.0.21",
@@ -5233,7 +5262,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac8767ec26e75262a8e581d5f188b1f63a288baaf885bb33c9f4f73a693e06fc"
 dependencies = [
- "itertools",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -5418,7 +5447,7 @@ checksum = "37cee524ba5cfabfd65d10a316b646f8a4c50f3663e7e787471f21b783261f47"
 dependencies = [
  "annotate-snippets",
  "derive_more",
- "itertools",
+ "itertools 0.15.0",
  "lalrpop-util",
  "lexical",
  "logos",
@@ -5433,7 +5462,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e119dd12e57d937397535201959ddddb5dbf26505402db5ef305ebb1ca9a7e5f"
 dependencies = [
  "half",
- "itertools",
+ "itertools 0.15.0",
  "num-traits",
 ]
 

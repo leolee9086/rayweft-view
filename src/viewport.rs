@@ -118,6 +118,9 @@ pub struct Viewport {
     config: w::SurfaceConfiguration,
     preview: Preview,
     outline: outline::Outline,
+    pub(crate) selection_style: outline::Style,
+    scope: outline::Scope,
+    scope_display: outline::ScopeStyle,
     ink: outline::Ink,
     depth: w::TextureView,
     meshes: Vec<Mesh>,
@@ -228,6 +231,9 @@ impl Viewport {
             config,
             preview,
             outline: outline::Outline::new(layer),
+            selection_style: outline::Style::default(),
+            scope: outline::Scope::default(),
+            scope_display: outline::ScopeStyle::default(),
             ink: outline::Ink::Selection,
             depth,
             meshes: vec![],
@@ -493,6 +499,7 @@ impl Viewport {
             self.panel.take(),
             self.presenter,
             self.outline,
+            self.scope,
             self.preview,
             self.depth,
             self.meshes,
@@ -552,6 +559,7 @@ impl Viewport {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
             self.outline.release();
+            self.scope.release();
             if let Err(err) = self.park_trace() {
                 eprintln!("释放最小化窗口的帧资源失败：{err:#}");
             }
@@ -577,6 +585,7 @@ impl Viewport {
             mesh.textures
                 .insert(id, self.preview.albedo(&self.device, &self.queue, img)?);
             self.outline.textures_changed();
+            self.scope.visibility_changed();
             self.window.request_redraw();
         }
         Ok(())
@@ -628,6 +637,7 @@ impl Viewport {
         for mesh in &self.meshes {
             mesh.update_instances(&self.queue, w, ids, |id, moved| {
                 self.outline.moved(id);
+                self.scope.moved(id);
                 if (!native || (pending && present)) && moved {
                     self.dirty.insert(id);
                 } else {
@@ -681,6 +691,7 @@ impl Viewport {
         for mesh in &self.meshes {
             count += mesh.update_instances(&self.queue, w, ids, |id, moved| {
                 self.outline.moved(id);
+                self.scope.moved(id);
                 if pending || !native {
                     if moved {
                         self.dirty.insert(id);
@@ -741,6 +752,7 @@ impl Viewport {
             self.caps = CapLayer::default();
         }
         self.outline.reset();
+        self.scope.clear();
         self.meshes.push(mesh);
         self.dirty.clear();
         self.window.request_redraw();
@@ -761,6 +773,7 @@ impl Viewport {
                 snapshot,
                 |affected| {
                     self.outline.visibility_changed(affected);
+                    self.scope.visibility_changed();
                 },
             )?;
         }
@@ -771,37 +784,46 @@ impl Viewport {
         document: u64,
         trees: &rayweft_view::hierarchy::Trees,
         world: &mut bevy_ecs::world::World,
+        options: crate::selection_scope::Preferences,
     ) {
-        let Some(panel) = &mut self.panel else {
-            return;
+        // 范围合成只依赖文档和已提交的应用选项；主面板可以尚未创建。
+        self.scope_display = outline::ScopeStyle {
+            frame: options.show_frame,
+            fade: if options.fade {
+                options.fade_amount
+            } else {
+                0.
+            },
         };
-        if !panel.tools.selection.enabled() || self.shot.is_some() {
+        if self.shot.is_some() || !(self.scope_display.frame || self.scope_display.fade > 0.) {
+            self.scope.clear();
+        } else {
+            self.scope.sync(document, trees, world, &self.meshes);
+        }
+        if !self.selection_style.enabled() || self.shot.is_some() {
             self.outline.release();
             return;
         }
-        let active = trees.selected(world);
-        let editor = &mut panel.transform;
-        editor.prepare_targets(trees, world);
-        if let Some((ink, ids)) = editor.clip_hint(world, active) {
-            self.ink = ink;
-            self.outline
-                .sync_instances(document, trees, world, ids, &self.meshes);
-        } else {
-            self.ink = outline::Ink::Selection;
-            self.outline.sync(
-                document,
-                trees,
-                world,
-                editor.outline_roots(active),
-                &self.meshes,
-            );
+        // 临时裁剪提示可以替换本帧的颜色和实例，但不能改变文档选集。
+        if let Some(panel) = &mut self.panel {
+            let editor = &mut panel.transform;
+            editor.prepare_targets(trees, world);
+            if let Some((ink, ids)) = editor.clip_hint(world, trees.selected(world)) {
+                self.ink = ink;
+                self.outline
+                    .sync_instances(document, trees, world, ids, &self.meshes);
+                return;
+            }
         }
+        self.ink = outline::Ink::Selection;
+        self.outline
+            .sync_document(document, trees, world, &self.meshes);
     }
     // 只在呈现目标合成，面板与手柄还会覆盖在笔触上。摄影输出可能使用另外的相机。
     fn selection_scene(&self) -> Option<outline::Style> {
         let style = outline::Style {
             ink: self.ink,
-            ..self.panel.as_ref()?.tools.selection
+            ..self.selection_style
         };
         if self.shot.is_some() || self.session.held() || !self.outline.active(style) {
             return None;
@@ -826,6 +848,33 @@ impl Viewport {
             style,
         };
         self.outline.draw(scene, encoder, color);
+    }
+    // 范围框与淡化只在交互呈现时叠加；摄影、冻结结果与纯截图都不经过这里。
+    fn scope_style(&self) -> Option<outline::ScopeStyle> {
+        if self.shot.is_some() || self.session.held() {
+            return None;
+        }
+        let style = self.scope_display;
+        self.scope.active(style).then_some(style)
+    }
+    fn paint_scope(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        color: &w::TextureView,
+        camera: Orbit,
+        style: outline::ScopeStyle,
+    ) {
+        let scene = outline::FrameScene {
+            pipelines: &self.pipelines,
+            queue: &self.queue,
+            preview: &self.preview,
+            meshes: &self.meshes,
+            format: self.config.format,
+            size: [self.config.width, self.config.height],
+            camera,
+            style,
+        };
+        self.scope.draw(scene, encoder, color);
     }
 
     /// 仅用户请求截图时，使用与窗口相同的渲染通道重画至可读纹理。
@@ -880,10 +929,14 @@ impl Viewport {
                 self.caps.mesh(),
             );
         }
-        if material_inspector.is_some()
-            && let Some(style) = self.selection_scene()
-        {
-            self.paint_selection(&mut encoder, &color, *camera, style);
+        // 带界面的自动化截图与主窗口使用相同的合成顺序，纯图和出图不叠加。
+        if material_inspector.is_some() {
+            if let Some(style) = self.scope_style() {
+                self.paint_scope(&mut encoder, &color, *camera, style);
+            }
+            if let Some(style) = self.selection_scene() {
+                self.paint_selection(&mut encoder, &color, *camera, style);
+            }
         }
         if let Some(inspector) = material_inspector
             && let Some(panel) = &mut self.panel
@@ -1259,6 +1312,7 @@ impl Viewport {
             self.samples = 0;
         }
         let selection = self.selection_scene();
+        let scope = self.scope_style();
         let mut waiting_for_result = false;
         let requested = self.shot.as_ref().map(|a| a.job.request.id);
         if self.enabled && self.trace.is_some() {
@@ -1290,9 +1344,15 @@ impl Viewport {
                     self.queue.submit([encoder.finish()]);
                 }
             }
-            if let Some(style) = selection {
+            // 淡化垫在选区描边下面，选区提示不被范围框压暗。
+            if !waiting_for_result && (scope.is_some() || selection.is_some()) {
                 let mut encoder = self.device.create_command_encoder(&Default::default());
-                self.paint_selection(&mut encoder, &color, *camera, style);
+                if let Some(style) = scope {
+                    self.paint_scope(&mut encoder, &color, *camera, style);
+                }
+                if let Some(style) = selection {
+                    self.paint_selection(&mut encoder, &color, *camera, style);
+                }
                 self.queue.submit([encoder.finish()]);
             }
         } else {
@@ -1308,6 +1368,9 @@ impl Viewport {
                 &self.meshes,
                 self.caps.mesh(),
             );
+            if let Some(style) = scope {
+                self.paint_scope(&mut encoder, &color, *camera, style);
+            }
             if let Some(style) = selection {
                 self.paint_selection(&mut encoder, &color, *camera, style);
             }

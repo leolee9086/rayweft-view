@@ -22,6 +22,8 @@ mod sample_film;
 mod save_dialog;
 mod section_drop;
 mod selection_save;
+mod selection_scope;
+mod selection_ui;
 mod status;
 mod surface_pick;
 mod tiled_exr;
@@ -155,6 +157,7 @@ struct Pointer {
 }
 impl App {
     fn sync_tree(&mut self) {
+        self.sync_selection_scope();
         let Some(v) = self.view.as_mut() else { return };
         let o = &mut self.outliner;
         if v.panel
@@ -194,10 +197,7 @@ impl App {
             return Ok(false);
         };
         let w = &mut m._document.world;
-        anyhow::ensure!(!w.contains_resource::<gizmos::Gesture>(), "请先结束拖动");
-        if let Some(p) = &v.panel {
-            p.transform.ensure_selectable(w)?;
-        }
+        transform_panel::ensure_selectable(v.panel.as_ref().map(|p| &p.transform), w)?;
         self.trees.select(w, id)?;
         let tree = self.trees.get(w);
         let o = &mut self.outliner;
@@ -221,6 +221,7 @@ impl App {
 struct App {
     picking: Arc<rayweft_view::picking::Picking>,
     trees: Arc<rayweft_view::hierarchy::Trees>,
+    selection_scope: selection_scope::Controller,
     outliner: outliner::Outliner,
     windows: panel_host::Host,
     modifiers: Arc<rayweft_view::transforms::modifiers::Modifiers>,
@@ -310,6 +311,7 @@ impl App {
         }
         if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
             panel.section = Default::default();
+            panel.viewport_menu = None;
             panel.selection_save = Default::default();
             #[cfg(windows)]
             {
@@ -612,6 +614,8 @@ impl App {
                 path.file_name().unwrap_or_default().to_string_lossy(),
                 raster.triangles
             );
+            self.selection_scope
+                .activate(&self.trees, &mut document.world);
             if let Some(panel) = &mut view.panel {
                 panel.material = Default::default();
                 panel.photo = Default::default();
@@ -1066,7 +1070,9 @@ impl ApplicationHandler<Message> for App {
         let redraw = matches!(event, WindowEvent::RedrawRequested);
         self.main_window_event(el, event);
         if redraw && !el.exiting() {
+            self.finish_viewport_menu();
             self.finish_selection_action();
+            self.finish_scope_request();
         }
         // 绘制可能因首帧启动光追等原因提前返回。等主视口归还文档，
         // 在交还事件循环前取走按钮请求，不把点击交给下一帧的模型。
@@ -2099,6 +2105,7 @@ fn run(
     let mut app = App {
         picking: ctx.try_service()?,
         trees: ctx.try_service()?,
+        selection_scope: Default::default(),
         outliner: Default::default(),
         windows: panel_host::Host::new(ctx.try_service()?),
         photometry: ctx.try_service()?,

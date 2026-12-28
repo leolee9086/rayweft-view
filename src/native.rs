@@ -10,6 +10,8 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Deserialize)]
 struct Header {
     nodes: Vec<Record>,
+    // 旧消息只允许节点 0 为根。显式根表让 SKP 无须创建可选中的文件伪组。
+    roots: Option<Vec<usize>>,
     materials: Vec<Material>,
     images: usize,
     meshes: usize,
@@ -187,13 +189,13 @@ fn decode_with(
     )));
     // 写入端按父节点优先排列。前向引用与唯一父节点约束同时排除环和重复挂载。
     let mut parents = vec![None; h.nodes.len()];
+    for &root in h.roots.as_deref().unwrap_or(&[0]) {
+        let slot = parents.get_mut(root).context("根节点越界")?;
+        ensure!(slot.is_none(), "重复的根节点");
+        *slot = Some((None, Mat4::IDENTITY));
+    }
     for (source_index, r) in h.nodes.into_iter().enumerate() {
-        let (parent, base) = if source_index == 0 {
-            (None, Mat4::IDENTITY)
-        } else {
-            let (p, g) = parents[source_index].context("孤立节点")?;
-            (Some(p), g)
-        };
+        let (parent, base) = parents[source_index].take().context("孤立节点")?;
         let local = Mat4::from_cols_array(&r.matrix);
         let global = base * local;
         ensure!(global.is_finite(), "变换溢出");
@@ -214,7 +216,7 @@ fn decode_with(
                 child > source_index && child < parents.len() && parents[child].is_none(),
                 "节点层级无效"
             );
-            parents[child] = Some((entity.id(), global));
+            parents[child] = Some((Some(entity.id()), global));
         }
     }
     Ok(Document {

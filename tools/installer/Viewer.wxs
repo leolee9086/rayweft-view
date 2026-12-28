@@ -99,7 +99,7 @@
         <Control Id="Hint" Type="Text" X="18" Y="38" Width="334" Height="26" Text="可多选。全部留空只安装程序。升级时会显示上次选中的格式。" />
         <?include Formats.wxi?>
         <Control Id="System" Type="Text" X="18" Y="161" Width="334" Height="37" Text="勾选后点“完成”，在 Windows 的“默认应用”中确认。若系统只显示总列表，请搜索光纬看模或相应扩展名。" />
-        <Control Id="Skp" Type="Text" X="18" Y="204" Width="334" Height="22" Text="打开 SKP 仍需本机具备 SketchUp 读取环境。" />
+        <Control Id="Skp" Type="Text" X="18" Y="204" Width="334" Height="22" Text="SKP 由内置解析器直接读取，无需安装 SketchUp。" />
         <Control Id="Line" Type="Line" X="0" Y="234" Width="370" Height="0" />
         <Control Id="Back" Type="PushButton" Text="上一步" X="174" Y="243" Width="56" Height="17">
           <Publish Event="NewDialog" Value="WelcomeDlg">1</Publish>

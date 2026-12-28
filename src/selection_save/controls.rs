@@ -1,16 +1,14 @@
-//! 编辑与另存共用一份表单；只有明确“应用”才会改变当前选区的偏好。
-use super::{Selection, SelectionOrigin as Origin, Stamp};
+//! 编辑与另存共用的临时草稿。已应用原点由文档提供，取消或关闭不改变它。
+use super::{Selection, SelectionOrigin as Origin};
 
 #[derive(Default)]
 pub(crate) struct Controls {
-    pub(super) applied: Option<(Stamp, Origin)>,
     pub(super) draft: Option<Draft>,
     confirmed: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Page {
-    Menu([f32; 2]),
     Edit,
     #[cfg(windows)]
     Save,
@@ -29,7 +27,6 @@ pub(super) struct Draft {
 enum Action {
     #[default]
     Wait,
-    Open(Page),
     Confirm,
     Cancel,
 }
@@ -39,15 +36,13 @@ impl Controls {
         self.draft.is_some()
     }
 
-    pub(super) fn origin(&self, selection: &Selection) -> Origin {
-        self.applied
-            .filter(|(stamp, _)| !selection.pinned && *stamp == selection.stamp)
-            .map(|(_, origin)| origin)
-            .unwrap_or_default()
-    }
-
-    pub(super) fn begin(&mut self, selection: Selection, page: Page, hit: Option<[f32; 3]>) {
-        let choice = self.origin(&selection);
+    pub(super) fn begin(
+        &mut self,
+        selection: Selection,
+        page: Page,
+        hit: Option<[f32; 3]>,
+        choice: Origin,
+    ) {
         let custom = match choice {
             Origin::Custom { point } => point,
             _ => hit.unwrap_or_default(),
@@ -73,52 +68,13 @@ impl Controls {
 
     pub(crate) fn show(&mut self, ctx: &egui::Context) {
         let Some(draft) = &mut self.draft else { return };
-        let action = match draft.page {
-            Page::Menu(pixel) => menu(ctx, pixel),
-            _ => draft.options(ctx),
-        };
-        match action {
+        match draft.options(ctx) {
             Action::Wait => return,
-            Action::Open(page) => draft.page = page,
             Action::Confirm => self.confirmed = true,
             Action::Cancel => self.draft = None,
         }
         ctx.request_repaint();
     }
-}
-
-fn menu(ctx: &egui::Context, pixel: [f32; 2]) -> Action {
-    let pos = egui::pos2(pixel[0], pixel[1]) / ctx.pixels_per_point();
-    let mut action = Action::Wait;
-    let popup = egui::Area::new("selection-actions".into())
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .movable(false)
-        .constrain(true)
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(154.);
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                    #[cfg(windows)]
-                    if ui.button("另存选中…").clicked() {
-                        action = Action::Open(Page::Save);
-                    }
-                    if ui.button("编辑摆放原点…").clicked() {
-                        action = Action::Open(Page::Edit);
-                    }
-                });
-            });
-        });
-    // 打开菜单本身是右键释放，不应被同帧的 clicked_elsewhere() 关闭。
-    let dismiss = ctx.input(|i| {
-        i.key_pressed(egui::Key::Escape)
-            || !i.focused
-            || (i.pointer.any_pressed()
-                && i.pointer
-                    .interact_pos()
-                    .is_some_and(|p| !popup.response.rect.contains(p)))
-    });
-    if dismiss { Action::Cancel } else { action }
 }
 
 impl Draft {
@@ -216,6 +172,7 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::selection_save::{Placement, Stamp};
 
     fn selection(document: u64, revision: u64, pinned: bool) -> Selection {
         Selection {
@@ -233,12 +190,18 @@ mod tests {
     fn placement_defaults_are_local_to_the_selection_and_not_the_save_dialog() {
         let mut ui = Controls::default();
         let edited = selection(1, 2, false);
-        ui.applied = Some((edited.stamp, Origin::TopCenter));
-        assert_eq!(ui.origin(&edited), Origin::TopCenter);
-        assert_eq!(ui.origin(&selection(1, 3, false)), Origin::World);
-        assert_eq!(ui.origin(&selection(2, 2, false)), Origin::World);
-        assert_eq!(ui.origin(&selection(1, 2, true)), Origin::World);
-        ui.begin(edited, Page::Edit, Some([0.1, 0.8, -0.2]));
+        let mut world = bevy_ecs::world::World::new();
+        world.insert_resource(Placement {
+            stamp: edited.stamp,
+            origin: Origin::TopCenter,
+            point: [0., 1., 0.],
+        });
+        let initial = edited.origin(&world);
+        assert_eq!(initial, Origin::TopCenter);
+        assert_eq!(selection(1, 3, false).origin(&world), Origin::World);
+        assert_eq!(selection(2, 2, false).origin(&world), Origin::World);
+        assert_eq!(selection(1, 2, true).origin(&world), Origin::World);
+        ui.begin(edited, Page::Edit, Some([0.1, 0.8, -0.2]), initial);
         let draft = ui.draft.as_mut().unwrap();
         draft.choice = Origin::Custom { point: [0.; 3] };
         assert_eq!(
@@ -248,6 +211,6 @@ mod tests {
             }
         );
         assert!(ui.take_confirmed().is_none());
-        assert_eq!(ui.origin(&selection(1, 2, false)), Origin::TopCenter);
+        assert_eq!(selection(1, 2, false).origin(&world), Origin::TopCenter);
     }
 }

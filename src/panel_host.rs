@@ -392,11 +392,16 @@ fn specs() -> Vec<Spec> {
             if let Some(v) = &mut a.view
                 && let Some(p) = &mut v.panel
             {
-                let selection = p.tools.selection;
+                // UI 只编辑本帧副本；渲染和 SVG 使用同一份已提交的视口样式。
+                let mut selection = v.selection_style;
                 let old_status = v.overlay.enabled();
-                p.tools.show(ui, &mut v.overlay);
+                p.tools.show(ui, &mut v.overlay, &mut selection);
+                let changed = selection != v.selection_style;
+                if changed {
+                    v.selection_style = selection;
+                }
                 if old_status != v.overlay.enabled()
-                    || selection != p.tools.selection
+                    || changed
                     || p.tools.fullscreen
                     || p.tools.direction.is_some()
                 {

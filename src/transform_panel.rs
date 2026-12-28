@@ -11,7 +11,7 @@ pub(crate) use pinned::Pinned;
 mod scrub;
 mod selection;
 use crate::input::{Binding, Gesture, Scope, Trigger, key, mouse};
-pub(crate) use selection::Marks;
+pub(crate) use selection::{Marks, ensure_selectable};
 pub(crate) const HANDLE: Scope = Scope::region("transform.handle", "变换手柄");
 pub(crate) const GRAB: Scope = Scope::region("transform.grab", "手柄拖动中");
 pub(crate) const NUMERIC: Scope = Scope::region("properties.drag", "属性数值拖动");
@@ -86,6 +86,7 @@ pub enum Action {
     Group(String, Option<String>),
     Rename(String, String),
     Delete(String),
+    DeleteSelection(Vec<bevy_ecs::entity::Entity>),
 }
 /// 右键另存时明确的导出目标；固定面板用冻结成员，属性面板用当前显示行。
 #[derive(Clone, Debug)]

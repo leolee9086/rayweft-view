@@ -22,7 +22,7 @@ Write-Verbose "WiX 构建目录：$build"
 
 # 页面布局、功能、完成时打开设置的条件都由同一份格式清单生成。
 $formats = @('SKP','3DM','FBX','OBJ','GLB','GLTF','STL','PLY','USD','USDA','USDC','USDZ')
-foreach ($entry in @('rayweft-view.exe','plugins/sketchup/rayweft-skp.exe','plugins/rhino/rayweft-3dm.exe','presets/cinematic.json')) {
+foreach ($entry in @('rayweft-view.exe','plugins/rhino/rayweft-3dm.exe','presets/cinematic.json')) {
     if (!(Test-Path -LiteralPath (Join-Path $root.FullName $entry) -PathType Leaf)) { throw "发布目录缺少 $entry" }
 }
 $checks = @(

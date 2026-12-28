@@ -17,7 +17,7 @@ if ((Test-Path $install) -or (Test-Path $state)) { throw "运行器上已有安�
 function New-Package([int]$serial) {
     $name = "rayweft-view-v0.1.0-alpha.$serial-windows-x64"
     $pkg = Join-Path $build $name
-    foreach ($file in 'rayweft-view.exe','plugins/sketchup/rayweft-skp.exe','plugins/rhino/rayweft-3dm.exe','presets/cinematic.json') {
+    foreach ($file in 'rayweft-view.exe','plugins/rhino/rayweft-3dm.exe','presets/cinematic.json') {
         $path = Join-Path $pkg $file
         [void][IO.Directory]::CreateDirectory((Split-Path $path))
         [IO.File]::WriteAllText($path, "Installer test build $serial")
@@ -42,6 +42,7 @@ function Assert-Installed([string]$version) {
     if (!(Test-Path $menu) -or !(Test-Path $exe) -or !(Test-Path "$install/plugins/rhino/rayweft-3dm.exe")) {
         throw '未安装当前用户入口或读取插件'
     }
+    if (Test-Path "$install/plugins/sketchup") { throw 'SKP 已内置，不应安装旧桥' }
     if ([IO.File]::ReadAllText($exe) -ne "Installer test build $version") { throw "安装内容版本不符" }
 }
 function Assert-Associations([string[]]$selected) {

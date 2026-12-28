@@ -382,7 +382,7 @@ fn clip_candidates_are_not_selection_or_export() -> anyhow::Result<()> {
     assert_eq!(Trees.candidates(&w).collect::<HashSet<_>>(), [a].into());
     assert!(Trees.editing_filter(&w));
     assert!(editor.checked(a) && !editor.checked(clip_id));
-    let error = editor.export_roots(&w).unwrap_err().to_string();
+    let error = Trees.export_roots(&w).unwrap_err().to_string();
     assert!(error.contains("裁剪框"), "{error}");
 
     tree_checkbox(&ctx, &mut outline, &mut w, &mut editor, "乙板");
@@ -407,7 +407,7 @@ fn clip_candidates_are_not_selection_or_export() -> anyhow::Result<()> {
     assert!(!Trees.editing_filter(&w));
     assert!(Trees.candidates(&w).next().is_none());
     assert_eq!(Trees.members(&w).collect::<Vec<_>>(), [a]);
-    assert_eq!(editor.export_roots(&w)?, [a]);
+    assert_eq!(Trees.export_roots(&w)?, [a]);
     Ok(())
 }
 

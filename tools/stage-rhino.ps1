@@ -1,5 +1,9 @@
 # 固定版 McNeel Rhino3dm，独立 x64 进程。运行包不需要 Rhino 或 Python。
-param([Parameter(Mandatory)][string]$Destination, [string]$CacheDir="target/rhino3dm")
+param(
+    [Parameter(Mandatory)][string]$Destination,
+    [string]$CacheDir="target/rhino3dm",
+    [string]$ReleaseDir=(Join-Path $PSScriptRoot "../target/release")
+)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 foreach ($dir in $CacheDir,$Destination) {
@@ -39,7 +43,7 @@ Install-Notice 'draco' '9036ecd96bfe9746046117607bc17366894ec8e1' 'D3709B0FB4B8A
 $source=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "../src/plugins/rhino/Reader.cs")).Path
 $mesher=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "../src/plugins/rhino/Mesher.cs")).Path
 # 使用发布构建目录中的本机库。此脚本也在 cargo test 内运行，不递归启动构建。
-$regions=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "../target/release/rayweft_regions.dll")).Path
+$regions=(Resolve-Path -LiteralPath (Join-Path $ReleaseDir "rayweft_regions.dll")).Path
 Copy-Item -LiteralPath $regions -Destination $Destination
 $compiler=Join-Path $env:WINDIR "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 $library=Join-Path $Destination "Rhino3dm.dll"

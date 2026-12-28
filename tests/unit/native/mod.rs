@@ -602,6 +602,34 @@ fn emission_receiver() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn explicit_scene_roots_are_disjoint_and_complete() -> Result<()> {
+    use serde_json::{Value, json};
+    let original = fixture();
+    let size = u64::from_le_bytes(original[8..16].try_into()?) as usize;
+    let mut h: Value = serde_json::from_slice(&original[16..16 + size])?;
+    let build = |h: &Value| -> Result<Document> {
+        let mut data = b"RWAS0001".to_vec();
+        let json = serde_json::to_vec(h)?;
+        data.extend((json.len() as u64).to_le_bytes());
+        data.extend(json);
+        data.extend(&original[16 + size..]);
+        decode(&data)
+    };
+    // 单根旧消息保持兼容；同一子节点不能既有父级又是显式根。
+    assert!(build(&h).is_ok());
+    h["roots"] = json!([0, 1]);
+    assert!(build(&h).is_err());
+    h["nodes"][0]["children"] = json!([]);
+    let mut doc = build(&h)?;
+    assert_eq!(crate::hierarchy::Trees.get(&mut doc.world).roots.len(), 2);
+    for roots in [json!([]), json!([0]), json!([0, 0, 1]), json!([0, 1, 2])] {
+        h["roots"] = roots;
+        assert!(build(&h).is_err());
+    }
+    Ok(())
+}
+
 fn fixture() -> Vec<u8> {
     let header=serde_json::to_vec(&serde_json::json!({"nodes":[{"name":"root","matrix":Mat4::IDENTITY.to_cols_array(),"mesh":0,"children":[1]},{"name":"child","matrix":Mat4::from_translation(glam::Vec3::X).to_cols_array(),"mesh":0}],"materials":[{"name":"m","double":true,"color":[1,1,1,1]}],"images":0,"meshes":1})).unwrap();
     let mut bytes = b"RWAS0001".to_vec();

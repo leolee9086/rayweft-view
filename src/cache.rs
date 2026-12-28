@@ -1,5 +1,5 @@
 //! 持久化只是一项优化。目录不可写时继续使用原始加载路径。
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -69,25 +69,13 @@ pub(crate) fn gpu_options() -> GpuOptions {
     opts
 }
 
-// 使用文件版本而不是重读整个建筑模型。插件升级、模型另存和 SDK 切换都会改变键。
-pub(crate) fn key(path: &Path, reader: &Path) -> Result<String> {
-    if let Some(dll) = env::var_os("SKETCHUP_API_DLL").filter(|x| !x.is_empty()) {
-        return identify(path, reader, Path::new(&dll));
-    } else if let Some(root) = env::var_os("ProgramFiles") {
-        let sdk = fs::read_dir(PathBuf::from(root).join("SketchUp"))?
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("SketchUp "))
-            .map(|e| e.path().join("SketchUpAPI.dll"))
-            .filter(|p| p.is_file())
-            .max()
-            .context("缺少 SketchUp SDK")?;
-        return identify(path, reader, &sdk);
-    }
-    anyhow::bail!("缺少 SketchUp SDK 目录")
+// 读取器和转换逻辑已链接在主程序内；文件身份、大小和写入时间使缓存随两者更新失效。
+pub(crate) fn key(path: &Path) -> Result<String> {
+    identify(path, &env::current_exe()?)
 }
-fn identify(path: &Path, reader: &Path, sdk: &Path) -> Result<String> {
+fn identify(path: &Path, reader: &Path) -> Result<String> {
     let mut hash = md5::Context::new();
-    hash.consume(b"skp-v1");
+    hash.consume(b"skpwright-rwas-v1");
     let mut add = |p: &Path| -> Result<()> {
         let p = p.canonicalize()?;
         let meta = p.metadata()?;
@@ -103,7 +91,6 @@ fn identify(path: &Path, reader: &Path, sdk: &Path) -> Result<String> {
     };
     add(path)?;
     add(reader)?;
-    add(sdk)?;
     Ok(format!("{:x}.rwas", hash.finalize()))
 }
 // 只清理由当前版本创建的缓存文件，文档不持有缓存文件。

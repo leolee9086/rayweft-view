@@ -22,6 +22,7 @@ impl App {
         self.input.clear();
         self.clock.tick(false);
         self.pointer = Default::default();
+        self.selection_scope.interrupt();
         if let Some(preview) = &mut self.imports.preview {
             preview.dragging = false;
         }
@@ -65,12 +66,16 @@ impl App {
         }
         if matches!(e, WindowEvent::CursorLeft { .. }) {
             self.pointer.last = None;
+            self.selection_scope.interrupt();
             self.input.cancel_pointer();
         }
         let signal = self.input.signal(e);
+        if signal.is_some_and(|s| s.down) && !matches!(e, WindowEvent::MouseInput { .. }) {
+            self.selection_scope.interrupt();
+        }
         let panel = self.view.as_ref().and_then(|v| v.panel.as_ref());
         let prompt = panel.is_some_and(|p| p.prompt.is_some());
-        let modal = prompt || panel.is_some_and(|p| p.section.modal() || p.selection_save.modal());
+        let modal = panel.is_some_and(|p| p.modal());
         let material = panel.is_some_and(|p| p.material.picking && p.material.open);
         let mode = self.input_mode();
         if modal {
@@ -127,6 +132,9 @@ impl App {
             return Ok(false);
         }
         if consumed || modal {
+            if signal.is_some() {
+                self.selection_scope.interrupt();
+            }
             if let WindowEvent::CursorMoved { position, .. } = e {
                 self.input.cancel_pointer();
                 // 模态弹层关闭后的下一次点击可能不会再发 CursorMoved；
@@ -141,9 +149,14 @@ impl App {
         if let WindowEvent::CursorMoved { position, .. } = e {
             if let Some(last) = self.pointer.last.replace(*position)
                 && let Some(v) = &self.view
-                && let Some((r, x, y)) = self.input.motion(last, *position, v.window.scale_factor())
             {
-                self.dispatch(&r, Pulse::Drag(x, y))?;
+                let drag = self.input.motion(last, *position, v.window.scale_factor());
+                if self.input.dragging() {
+                    self.selection_scope.interrupt();
+                }
+                if let Some((r, x, y)) = drag {
+                    self.dispatch(&r, Pulse::Drag(x, y))?;
+                }
             }
         } else if let Some(s) = signal {
             let fire = if s.down {

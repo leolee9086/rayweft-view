@@ -179,9 +179,9 @@ impl Plugin for ImportPlugin {
         if let Some(reader) = crate::rhino::Rhino::discover() {
             formats.register(reader).expect("3DM 插件冲突");
         }
-        if let Some(reader) = crate::sketchup::SketchUp::discover(ctx.clone()) {
-            formats.register(reader).expect("SKP 插件冲突");
-        }
+        formats
+            .register(crate::sketchup::SketchUp::default())
+            .expect("SKP 插件冲突");
         let _publication = ctx.provide(Arc::new(formats))?;
         Ok(())
     }

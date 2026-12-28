@@ -219,7 +219,7 @@ fn tree_range_and_clip_lists_roundtrip() -> anyhow::Result<()> {
     p.hint(Ink::Candidate, &[a]);
     // 候选不是导出选集：选中仍然是裁剪框自己。
     assert_eq!(Trees.members(&p.world).collect::<Vec<_>>(), [p.current]);
-    assert!(p.editor.export_roots(&p.world).is_err());
+    assert!(Trees.export_roots(&p.world).is_err());
     p.click(true, "乙板", Keys::SHIFT);
     p.hint(Ink::Candidate, &[a, b]);
     p.click(true, "甲板", Keys::CTRL);
@@ -364,7 +364,7 @@ fn clip_mode_property_context_menu_targets_current_clip_not_candidates() -> anyh
     let (mut p, [_, _, _, _]) = Panels::load()?;
     p.mark("甲板");
     assert_eq!(Trees.members(&p.world).collect::<Vec<_>>(), [p.current]);
-    assert!(p.editor.export_roots(&p.world).is_err());
+    assert!(Trees.export_roots(&p.world).is_err());
     let first = p.frame(false, Keys::NONE, vec![]);
     let title =
         label_position(&first, |text| text.starts_with("裁剪框 · 当前框")).expect("属性标题未出现");
@@ -405,6 +405,6 @@ fn clip_mode_property_context_menu_targets_current_clip_not_candidates() -> anyh
         Some(SaveRequest::Row(id)) if id == p.current
     ));
     assert_eq!(Trees.members(&p.world).collect::<Vec<_>>(), [p.current]);
-    assert!(p.editor.export_roots(&p.world).is_err());
+    assert!(Trees.export_roots(&p.world).is_err());
     Ok(())
 }

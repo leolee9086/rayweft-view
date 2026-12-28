@@ -48,6 +48,7 @@ pub(crate) struct Input {
     bus: Arc<Commands>,
     changes: tokio::sync::watch::Receiver<()>,
     rows: Vec<Row>,
+    pub(crate) menu: crate::viewport_context::Contributions,
     settings: Settings,
     commands: commands::Page,
     show_commands: bool,
@@ -128,6 +129,7 @@ impl Input {
             changes: bus.subscribe(),
             bus,
             rows: vec![],
+            menu: Default::default(),
             settings,
             commands: Default::default(),
             show_commands: false,
@@ -149,6 +151,7 @@ impl Input {
         self.changes.borrow_and_update();
         let routes = self.bus.list(Source::Local);
         self.commands.refresh(&routes);
+        self.menu.refresh(&routes);
         let mut rows: Vec<_> = routes
             .into_iter()
             .filter(|r| r.local::<Binding>().is_some())
@@ -353,6 +356,10 @@ impl Input {
         }
         fire
     }
+    /// 超出点击阈值即中断双击配对，即便当前按键只绑定了点击而没有拖拽动作。
+    pub fn dragging(&self) -> bool {
+        self.press.as_ref().is_some_and(|p| p.moved)
+    }
     pub fn motion(
         &mut self,
         last: PhysicalPosition<f64>,
@@ -428,6 +435,21 @@ mod context_click_tests {
         assert_eq!((dx, dy), (30.0, 0.0));
         assert!(input.release(right().key).is_none());
         assert_eq!(input.click_origin(), None);
+    }
+
+    #[test]
+    fn click_only_move_past_threshold_cancels_click_even_after_returning() {
+        let (_tmp, mut input) = input();
+        input.rows.retain(|r| r.spec().trigger != Trigger::Drag);
+        let origin = PhysicalPosition::new(100., 80.);
+        let away = PhysicalPosition::new(108., 80.);
+        input.press(right(), "orbit", Some(origin));
+        assert!(!input.dragging());
+        assert!(input.motion(origin, away, 2.).is_none());
+        assert!(input.dragging());
+        assert!(input.motion(away, origin, 2.).is_none());
+        assert!(input.release(right().key).is_none());
+        assert!(!input.dragging());
     }
 
     #[test]
