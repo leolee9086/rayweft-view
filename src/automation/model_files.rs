@@ -1,5 +1,6 @@
 use super::*;
 use crate::input::{CTRL, Gesture, SHIFT};
+use rayweft_view::archive::SelectionOrigin;
 pub(crate) const PIN: Scope = Scope::region("placement.pin", "模型放置点");
 pub(crate) const PROMPT: Scope = Scope::region("open.dialog", "打开模型对话框");
 
@@ -13,11 +14,36 @@ struct Save {
     material_row: Option<usize>,
     /// 由当前文档 entity_tree 返回的模型或组合句柄。不能与 material_row 同用。
     entities: Option<Vec<String>>,
+    /// 仅选区可用。省略保留世界坐标，custom.point 为世界米。
+    origin: Option<SelectionOrigin>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PlacementOrigin {
+    document: u64,
+    /// 省略时只查询；修改对当前选区的手柄和 GUI 另存默认值生效。
+    origin: Option<SelectionOrigin>,
 }
 
 pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Result<()> {
     let h = host.clone();
     let files = ctx.try_service::<crate::files::Files>()?;
+    let editor = host.clone();
+    bus.register(
+        ctx,
+        "selection_origin",
+        "查询或编辑当前选区的摆放原点（世界米）；不移动模型。将返回的 origin 传入 model_save 可按此导出。",
+        move |request: PlacementOrigin| {
+            let editor = editor.clone();
+            async move {
+                editor.ask(move |app| {
+                    let result = app.selection_origin(request.document, request.origin)?;
+                    Ok(Output::Json(result))
+                }).await
+            }
+        },
+    )?;
     bus.register(
         ctx,
         "model_save",
@@ -26,7 +52,8 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
             let h = h.clone();
             let files = files.clone();
             async move {
-                let Save { document, path, material_row, entities } = p;
+                let Save { document, path, material_row, entities, origin } = p;
+                ensure!(entities.is_some() || origin.is_none(), "只有指定 entities 的选区另存才能设置原点");
                 ensure!(entities.is_none() || material_row.is_none(), "选区不能同时指定单材质");
                 let selected = entities.is_some();
                 let snapshot = h.ask(move |app| {
@@ -35,7 +62,7 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
                     ensure!(model.id == document, "文档已切换");
                     if let Some(handles) = entities {
                         let ids = app.transforms.resolve_selection(&model._document.world, handles)?;
-                        return model._document.export_selection(&ids);
+                        return model._document.export_selection_at(&ids, origin.unwrap_or_default());
                     }
                     let view = app.view.as_ref().context("等待视口")?;
                     model.export_snapshot(material_row, &view.window)

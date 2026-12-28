@@ -1,7 +1,7 @@
 //! 无窗口操作只接受本次源模型的行号，不能跨进程复用 ECS 句柄。
 use super::*;
 use bevy_ecs::entity::Entity;
-use rayweft_view::{hierarchy::Trees, scene::Document};
+use rayweft_view::{archive::SelectionOrigin, hierarchy::Trees, scene::Document};
 use std::collections::HashMap;
 
 // 与实体树相同的兄弟顺序，不受折叠和筛选影响。同名实例也可以独立选中。
@@ -38,6 +38,7 @@ pub(super) fn catalog(doc: &mut Document, offset: usize) -> Value {
 pub(super) fn save(
     mut doc: Document,
     target: Target<'_>,
+    origin: SelectionOrigin,
     output: &rayweft_output::Target,
 ) -> Result<Value> {
     let snapshot = match target {
@@ -51,7 +52,7 @@ pub(super) fn save(
                         .with_context(|| format!("无效节点行号 {i}"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            doc.export_selection(&chosen)?
+            doc.export_selection_at(&chosen, origin)?
         }
         Target::Material(row) => doc.export_snapshot(Some(row))?,
     };

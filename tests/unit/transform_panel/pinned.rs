@@ -27,6 +27,24 @@ fn click(mut draw: impl FnMut(Vec<egui::Event>) -> egui::FullOutput, label: &str
     }
 }
 
+fn press(
+    draw: &mut impl FnMut(Vec<egui::Event>) -> egui::FullOutput,
+    pos: egui::Pos2,
+    button: egui::PointerButton,
+) {
+    for pressed in [true, false] {
+        let _ = draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+}
+
 fn open(main: &mut Editor, w: &mut World, label: &str) -> anyhow::Result<Pinned> {
     let frame = frames();
     click(|events| frame(main, events), label);
@@ -120,7 +138,7 @@ fn pinned_group_only_loses_deleted_members_and_never_edits_an_outsider() -> anyh
     Trees.select(&mut w, a)?;
     main.focus_entity(Transforms.transform_row(&w, a));
     main.change_marks(&mut w, Marks::Extend(vec![a, b]))?;
-    let mut pin = open(&mut main, &mut w, "绑定勾选的 2 项")?;
+    let mut pin = open(&mut main, &mut w, "绑定所选 2 项")?;
     main.change_marks(&mut w, Marks::Clear)?;
     main.change_marks(&mut w, Marks::Toggle(c))?;
     main.focus_entity(None);
@@ -156,5 +174,71 @@ fn pinned_group_only_loses_deleted_members_and_never_edits_an_outsider() -> anyh
     assert_eq!(Transforms.transform_row(&w, c).unwrap().position, [0.; 3]);
     Transforms.delete_branch(&mut w, b, |_, _| Ok(()))?;
     assert!(pin.sync(&w, &main, &modifiers).is_none());
+    Ok(())
+}
+
+#[test]
+fn pinned_right_click_exports_fixed_members_and_main_handle_follows_placement() -> anyhow::Result<()>
+{
+    use egui::PointerButton;
+    let mut w = World::new();
+    let a = Transforms.group(&mut w, None, "甲柜")?;
+    let b = Transforms.group(&mut w, None, "乙桌")?;
+    let c = Transforms.group(&mut w, None, "丙椅")?;
+    let mut main = Editor::default();
+    Trees.select(&mut w, a)?;
+    main.focus_entity(Transforms.transform_row(&w, a));
+    main.change_marks(&mut w, Marks::Toggle(b))?;
+    // 主选多选手柄跟随摆放原点，单选同样生效。
+    main.set_placement_pivot([1., 2., 3.]);
+    assert_eq!(main.world_pivot(main.row.as_ref().unwrap()), [1., 2., 3.]);
+    let mut pin = open(&mut main, &mut w, "绑定所选 2 项")?;
+    let modifiers = Arc::new(Modifiers::default());
+    main.change_marks(&mut w, Marks::Clear)?;
+    main.change_marks(&mut w, Marks::Toggle(c))?;
+    main.focus_entity(Transforms.transform_row(&w, c));
+    main.set_placement_pivot([4., 5., 6.]);
+    assert_eq!(main.world_pivot(main.row.as_ref().unwrap()), [4., 5., 6.]);
+    assert!(pin.sync(&w, &main, &modifiers).is_some());
+
+    let ctx = egui::Context::default();
+    let mut draw = |events| {
+        crate::ui_frame::run(
+            &ctx,
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                pin.show(ui, &mut w, &main, &modifiers);
+            },
+        )
+    };
+    let _ = draw(vec![]);
+    let shown = draw(vec![]);
+    let title =
+        label_position(&shown, |text| text.starts_with("组合 · 甲柜")).expect("固定面板标题未出现");
+    press(&mut draw, title, PointerButton::Secondary);
+    let shown = draw(vec![]);
+    let menu = label_position(&shown, |text| text == "另存选中…").expect("固定面板右键菜单未出现");
+    press(&mut draw, menu, PointerButton::Primary);
+    match pin.editor.save_request.take() {
+        Some(SaveRequest::Handles(handles)) => {
+            let expected: std::collections::HashSet<_> =
+                [a, b].iter().map(|id| id.to_bits().to_string()).collect();
+            assert_eq!(
+                handles
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>(),
+                expected
+            );
+        }
+        other => panic!("固定面板应导出绑定成员：{other:?}"),
+    }
+    assert_eq!(Trees.members(&w).collect::<Vec<_>>(), [c]);
     Ok(())
 }

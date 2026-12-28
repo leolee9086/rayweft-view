@@ -1,4 +1,4 @@
-//! 勾选是编辑器草稿。名单则是属于当前框、可撤销、精确到实例的文档状态。
+//! 候选是编辑器草稿。名单则是属于当前框、可撤销、精确到实例的文档状态。
 use super::{Action, Controls, Edit, Entity, Marked, Targets, World};
 use rayweft_view::{
     clipping::Filter,
@@ -169,19 +169,19 @@ impl Controls {
         };
         ui.label(format!("{scope} · 排除 {}", lists.excluded.len()));
         ui.small(if viewport {
-            "在实体树右侧打勾，组合会展开到网格。点名称切换属性。"
+            "在实体树右侧选择裁剪候选，组合会展开到网格。点名称切换属性。"
         } else {
-            "在实体树勾选裁剪对象。切换主选不会改变此框。"
+            "在实体树选择裁剪候选。切换主选不会改变此框。"
         });
         let ids = &lists.candidates;
         let any = !ids.is_empty();
         ui.label(format!(
-            "已勾 {} 项 · {} 个模型实例",
+            "已选候选 {} 项 · {} 个模型实例",
             marked.len(),
             ids.len()
         ));
         if !marked.is_empty() && !any {
-            ui.weak("勾选项下没有可用网格。");
+            ui.weak("所选候选下没有可用网格。");
         }
         let mut change = None;
         let mut button = |ui: &mut egui::Ui, action, enabled, label, help| {
@@ -199,38 +199,44 @@ impl Controls {
                 Add,
                 any,
                 "添加包含",
-                "首次添加改为只裁勾选项；以后追加。解除这些项的排除。",
+                "首次添加改为只裁所选候选；以后追加。解除这些候选的排除。",
             );
             button(
                 ui,
                 Remove,
                 any && filter.include.is_some(),
                 "移出包含",
-                "从包含表移除勾选项；移完后一个也不裁。",
+                "从包含表移除所选候选；移完后一个也不裁。",
             );
             button(
                 ui,
                 Replace,
                 any,
                 "替换包含",
-                "只包含此次勾选的模型，解除这些项的排除。",
+                "只包含此次选择的候选模型，解除这些候选的排除。",
             );
         });
         ui.horizontal_wrapped(|ui| {
-            button(ui, Exclude, any, "添加排除", "追加到排除表；优先于包含。");
+            button(
+                ui,
+                Exclude,
+                any,
+                "添加排除",
+                "把所选候选追加到排除表；优先于包含。",
+            );
             button(
                 ui,
                 Restore,
                 any && !filter.exclude.is_empty(),
                 "解除排除",
-                "从排除表移除勾选项，按原包含范围裁剪。",
+                "从排除表移除所选候选，按原包含范围裁剪。",
             );
             button(
                 ui,
                 ReplaceExcluded,
                 any,
                 "替换排除",
-                "只排除此次勾选的模型，保留包含范围。",
+                "只排除此次选择的候选模型，保留包含范围。",
             );
         });
         ui.horizontal_wrapped(|ui| {
@@ -253,7 +259,7 @@ impl Controls {
             ui.horizontal_wrapped(|ui| {
                 ui.label("描边");
                 for (ink, name, color, enabled) in [
-                    (Ink::Candidate, "勾选", egui::Color32::LIGHT_BLUE, any),
+                    (Ink::Candidate, "候选", egui::Color32::LIGHT_BLUE, any),
                     (
                         Ink::Include,
                         "包含",

@@ -45,7 +45,7 @@ pub struct MaterialPanel {
     powers: std::collections::HashMap<usize, f32>,
 }
 use egui::{Color32 as C, Pos2, RichText as Text, Stroke, Ui, vec2};
-use rayweft_ui::{Ramp, card, parameter};
+use rayweft_ui::{Ramp, card, material_parameter as parameter};
 const ACCENT: C = C::from_rgb(103, 220, 199);
 const INK: C = C::from_rgb(22, 26, 33);
 fn title(ui: &mut Ui, text: &str) {
@@ -567,11 +567,11 @@ impl MaterialPanel {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
                         title(ui, "自发光");
-                        let mut lit = s.intensity > 0.;
+                        let mut lit = s.intensity != 0.;
                         if ui
                             .checkbox(
                                 &mut lit,
-                                if s.intensity > 0. {
+                                if s.intensity != 0. {
                                     "已开启"
                                 } else {
                                     "已关闭"
@@ -596,7 +596,7 @@ impl MaterialPanel {
                             .max_decimals(3),
                         Ramp::Light,
                     ));
-                    if s.intensity > 0. && s.emission == [0.; 3] {
+                    if s.intensity != 0. && s.emission == [0.; 3] {
                         ui.colored_label(C::LIGHT_YELLOW, "黑色不会发光");
                     }
                 });
@@ -634,7 +634,7 @@ impl MaterialPanel {
                         egui::Slider::new(&mut s.cutoff, 0.0..=1.0),
                         Ramp::Amount,
                     ));
-                    ui.small("阈值 0 关闭裁切；透明玻璃请使用透射。");
+                    ui.small("负阈值：连续透明；0：关闭裁切；正值：镂空。玻璃请用透射。");
                 });
             }
             if self.tab == 2 {
@@ -652,7 +652,6 @@ impl MaterialPanel {
                                 .add(
                                     egui::DragValue::new(&mut s.repeat[axis])
                                         .speed(0.02)
-                                        .range(-10000.0..=10000.)
                                         .prefix(["U ", "V "][axis]),
                                 )
                                 .changed()
@@ -773,11 +772,12 @@ impl MaterialPanel {
                         ui.small("与贴图相乘");
                     }
                     4 => {
-                        if ui.color_edit_button_rgb(&mut s.emission).changed()
-                            && s.intensity == 0.
-                            && s.emission != [0.; 3]
-                        {
-                            s.light_up(*self.powers.get(&i).unwrap_or(&4.));
+                        let mut rgb = s.emission;
+                        if ui.color_edit_button_rgb(&mut rgb).changed() {
+                            s.emission = rgb;
+                            if s.intensity == 0. && rgb != [0.; 3] {
+                                s.light_up(*self.powers.get(&i).unwrap_or(&4.));
+                            }
                         }
                         ui.small("线性强度");
                     }

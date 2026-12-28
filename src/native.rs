@@ -37,7 +37,10 @@ impl Material {
             metal: 0.,
             rough: 0.8,
             double: self.double,
-            cutoff: self.cutoff.unwrap_or_default(),
+            // 与 ThreeRT 的连续 alpha 标记一致：半透明但没有裁切阈值。
+            cutoff: self
+                .cutoff
+                .unwrap_or(if self.color[3] < 1. { -1. } else { 0. }),
             ..Default::default()
         }
     }

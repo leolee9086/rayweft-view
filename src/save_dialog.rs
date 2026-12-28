@@ -158,17 +158,36 @@ impl Output {
         request: Request,
         receive: impl FnOnce(&mut App, Result<Option<Target>>) + Send + 'static,
     ) -> Result<()> {
-        self.choose_output(app, request, move |app, reply| {
-            let result = reply.and_then(|targets| {
-                targets
-                    .map(|mut targets| {
-                        ensure!(targets.len() == 1, "单文件请求的目标数量不符");
-                        Ok(targets.remove(0))
-                    })
-                    .transpose()
-            });
-            receive(app, result);
-        })
+        self.choose_reviewed_file(app, request, Default::default(), receive)
+    }
+
+    /// 路径确定后才知道是否要写 USD 预览。在同一个系统对话框预留内征求同意。
+    pub(crate) fn choose_reviewed_file(
+        self,
+        app: &App,
+        request: Request,
+        review: rayweft_view::archive::MaterialReview,
+        receive: impl FnOnce(&mut App, Result<Option<Target>>) + Send + 'static,
+    ) -> Result<()> {
+        self.dialog(
+            app,
+            move |live| {
+                let Some(targets) = native::show(request, live)? else {
+                    return Ok(None);
+                };
+                let [target] = targets.as_slice() else {
+                    anyhow::bail!("单文件请求的目标数量不符")
+                };
+                if native::confirm_materials(review.changes(target.path()), live)? {
+                    Ok(Some(targets))
+                } else {
+                    Ok(None)
+                }
+            },
+            Box::new(move |app, reply| {
+                receive(app, reply.map(|targets| targets.and_then(|mut v| v.pop())));
+            }),
+        )
     }
 }
 

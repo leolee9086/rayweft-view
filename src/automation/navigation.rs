@@ -436,7 +436,9 @@ pub(super) fn register(ctx: &Context, bus: &Arc<Commands>, host: &Main) -> Resul
             },
         ),
         |p: super::Orbit| Ok((p.document, delta(p.dx, p.dy)?)),
-    )
+    )?;
+    // 右键点击与上面的右键拖拽共用 Input 的阈值分流，不能绕过绑定的作用域和改键。
+    crate::viewport_context::register(ctx, bus)
 }
 
 #[cfg(test)]

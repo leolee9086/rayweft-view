@@ -77,9 +77,9 @@ fn material(out: &mut String, i: usize, l: &Look, folder: &str) -> Result<()> {
         }
         out.push_str("}\n");
     }
-    let a = s.degrees.to_radians();
-    let sy = s.repeat[1];
-    let tr = [s.offset[0] - a.sin() * sy, 1. - s.offset[1] - a.cos() * sy];
+    // 与保存前的变更清单共用精度转换；完整配方始终保存原有独立参数。
+    let preview =
+        super::super::material_review::Preview::new(s, l.maps.map(|m| m.is_some()), |_, _, _| {});
     if l.maps.iter().any(Option::is_some) {
         writeln!(
             out,
@@ -98,7 +98,7 @@ def Shader "UV" {{
 }}"#,
             tuple(&s.repeat),
             -s.degrees,
-            tuple(&tr)
+            tuple(&preview.translation)
         )?;
     }
     let mut prev = String::from(
@@ -118,7 +118,7 @@ token outputs:surface
             "normal",
             "normal3f",
             "rgb",
-            [2. * s.normal, 2. * s.normal, 2., 1.],
+            [preview.normal, preview.normal, 2., 1.],
         ),
         ("roughness", "float", "g", [s.rough; 4]),
         ("metallic", "float", "b", [s.metal; 4]),
@@ -127,9 +127,9 @@ token outputs:surface
             "color3f",
             "rgb",
             [
-                s.emission[0] * s.intensity,
-                s.emission[1] * s.intensity,
-                s.emission[2] * s.intensity,
+                preview.emission[0],
+                preview.emission[1],
+                preview.emission[2],
                 1.,
             ],
         ),
@@ -179,23 +179,23 @@ token outputs:surface
             )?;
         }
     }
-    if l.maps[0].is_some() && s.cutoff > 0. {
+    if l.maps[0].is_some() && s.cutoff != 0. {
         writeln!(
             prev,
             "float inputs:opacity.connect = <{path}/Texture0.outputs:a>"
         )?;
     } else {
-        writeln!(
-            prev,
-            "float inputs:opacity = {}",
-            s.base[3] * (1. - s.transmission * 0.9)
-        )?;
+        writeln!(prev, "float inputs:opacity = {}", preview.opacity)?;
     }
     for (n, v) in [
         ("ior", s.ior),
         ("clearcoat", s.coat),
         ("clearcoatRoughness", s.coat_rough),
-        ("opacityThreshold", s.cutoff),
+        // ThreeRT 用负阈值表示连续 alpha；USD Preview 用零阈值表达相同模式。
+        (
+            "opacityThreshold",
+            if s.cutoff < 0. { 0. } else { s.cutoff },
+        ),
     ] {
         writeln!(prev, "float inputs:{n} = {v}")?;
     }

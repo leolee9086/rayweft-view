@@ -80,17 +80,21 @@ impl Format {
 }
 
 impl App {
-    /// 冻结当前选区；对话框打开期间的改选不会改变导出对象。
     pub(super) fn queue_selection_save(&mut self) -> Result<()> {
+        self.open_selection_save(crate::selection_save::Target::Current)
+    }
+
+    /// 先冻结选区和原点，再选择路径；等待系统对话框时不再读取活动文档。
+    pub(super) fn save_selection_at(
+        &mut self,
+        document: u64,
+        roots: &[bevy_ecs::entity::Entity],
+        origin: rayweft_view::archive::SelectionOrigin,
+    ) -> Result<()> {
         let output = self.reserve_output()?;
         let model = self.active.as_mut().context("等待文档")?;
-        let panel = self
-            .view
-            .as_ref()
-            .and_then(|v| v.panel.as_ref())
-            .context("等待实体树")?;
-        let roots = panel.transform.export_roots(&model._document.world)?;
-        let export = model._document.export_selection(&roots)?;
+        anyhow::ensure!(!self.loading && model.id == document, "文档已切换");
+        let export = model._document.export_selection_at(roots, origin)?;
         let request = Format::model_request(&model.path, "选区");
         self.choose_asset(output, request, export, true)
     }
@@ -139,7 +143,8 @@ impl App {
         export: Export,
         selection: bool,
     ) -> Result<()> {
-        output.choose_file(self, request, move |app, choice| {
+        let (export, review) = export.review_materials();
+        output.choose_reviewed_file(self, request, review, move |app, choice| {
             let dispatch = choice.and_then(|choice| {
                 let Some(target) = choice else { return Ok(()) };
                 app.save_feedback(selection).submit(|ticket| {

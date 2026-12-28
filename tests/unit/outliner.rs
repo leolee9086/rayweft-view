@@ -95,11 +95,7 @@ fn selection_save_follows_members_and_never_falls_back_to_whole_scene() -> anyho
         if i == 1 {
             editor.change_marks(&mut w, Marks::Toggle(marked))?;
         }
-        let label = if i == 0 {
-            "另存选中…"
-        } else {
-            "另存勾选…"
-        };
+        let label = "另存选中…";
         let expected = if i == 0 {
             vec![current]
         } else {
@@ -431,6 +427,67 @@ fn tree_click_shift_ctrl_and_plain_reselect_share_one_set() -> anyhow::Result<()
     assert_eq!(click("甲柜", Keys::CTRL)?, [b, c].into());
     assert_eq!(click("乙桌", Keys::NONE)?, [b].into());
     assert_eq!(click("丙椅", Keys::CTRL)?, [b, c].into());
-    assert_eq!(click("清空勾选", Keys::NONE)?, HashSet::new());
+    assert_eq!(click("清空选择", Keys::NONE)?, HashSet::new());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn tree_right_click_requests_row_target_without_changing_selection() -> anyhow::Result<()> {
+    use egui::{Event, PointerButton};
+    use rayweft_view::transforms::Transforms;
+    let mut w = World::new();
+    let a = Transforms.group(&mut w, None, "甲柜")?;
+    let b = Transforms.group(&mut w, None, "乙桌")?;
+    let mut editor = Editor::default();
+    Trees.select(&mut w, a)?;
+    editor.focus_entity(Transforms.transform_row(&w, a));
+    editor.change_marks(&mut w, Marks::Toggle(b))?;
+    let mut outline = Outline::default();
+    outline.invalidate();
+    let ctx = egui::Context::default();
+    let mut frame = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(460., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = outline.show(ui, &mut w, None, Some(&editor));
+            },
+        )
+    };
+    let _ = frame(vec![]);
+    let row = text_center(&frame(vec![]), "乙桌");
+    for pressed in [true, false] {
+        let _ = frame(vec![
+            Event::PointerMoved(row),
+            Event::PointerButton {
+                pos: row,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    let shown = frame(vec![]);
+    let menu = text_center(&shown, "另存选中…");
+    for pressed in [true, false] {
+        let _ = frame(vec![
+            Event::PointerMoved(menu),
+            Event::PointerButton {
+                pos: menu,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    assert_eq!(outline.save_row, Some(b));
+    assert_eq!(Trees.members(&w).collect::<HashSet<_>>(), [a, b].into());
     Ok(())
 }

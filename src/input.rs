@@ -54,6 +54,8 @@ pub(crate) struct Input {
     detector: Detector,
     held: Vec<Held>,
     press: Option<PointerPress>,
+    // 最近一次真实点击的按下点；松开时消费，供视口右键使用按下位置而不是松开位置。
+    last_click: Option<PhysicalPosition<f64>>,
     capture: Option<(Scope, Button)>,
     pub tools: Detector,
     pub document: Option<u64>,
@@ -111,6 +113,7 @@ impl crate::App {
 impl Input {
     pub fn cancel_pointer(&mut self) {
         self.press = None;
+        self.last_click = None;
     }
     pub fn forget(&mut self, area: Scope) {
         if self.capture.is_some_and(|(scope, _)| scope == area) {
@@ -131,6 +134,7 @@ impl Input {
             detector: Detector::default(),
             held: vec![],
             press: None,
+            last_click: None,
             tools: Detector::default(),
             capture: None,
             document: None,
@@ -171,6 +175,7 @@ impl Input {
     pub fn clear(&mut self) {
         self.held.clear();
         self.press = None;
+        self.last_click = None;
         self.capture = None;
         self.detector = Detector::default();
         self.tools = Detector::default();
@@ -184,6 +189,7 @@ impl Input {
     pub fn interrupt(&mut self) {
         self.held.clear();
         self.press = None;
+        self.last_click = None;
         self.capture = None;
     }
     // 同步由窗口宿主负责；查询不消费通知，避免遗漏宿主侧的捕获释放。
@@ -263,10 +269,22 @@ impl Input {
             h.keys.retain(|k| *k != key);
             !h.keys.is_empty()
         });
+        self.last_click = None;
         if self.press.as_ref().is_some_and(|p| p.key == key) {
-            return self.press.take().filter(|p| !p.moved).and_then(|p| p.click);
+            let press = self.press.take()?;
+            if press.moved {
+                return None;
+            }
+            if press.click.is_some() {
+                self.last_click = Some(press.origin);
+            }
+            return press.click;
         }
         None
+    }
+    /// 刚松开的按钮若是未超过拖拽阈值的点击，返回按下时的物理像素位置。
+    pub fn click_origin(&self) -> Option<PhysicalPosition<f64>> {
+        self.last_click
     }
     pub fn context(&mut self, mode: &str) {
         self.held.retain(|h| spec(&h.route).scope.active(mode));
@@ -355,3 +373,70 @@ impl Input {
 #[cfg(test)]
 #[path = "../tests/unit/input/probe.rs"]
 mod input_probe;
+
+#[cfg(test)]
+mod context_click_tests {
+    use super::*;
+    use winit::{dpi::PhysicalPosition, event::MouseButton};
+
+    fn right() -> Chord {
+        mouse(MouseButton::Right)
+    }
+
+    fn input() -> (tempfile::TempDir, Input) {
+        let ctx = cordis::Context::new();
+        let bus = Arc::new(Commands::default());
+        let scope = Scope::modes("测试视口", &["orbit"]);
+        Binding::listen("视口右键菜单", scope, Trigger::Click, [right()], |_| Ok(()))
+            .mount_local_only(&ctx, &bus, "test.click", "测试点击")
+            .unwrap();
+        Binding::listen("平移相机", scope, Trigger::Drag, [right()], |_| Ok(()))
+            .mount_local_only(&ctx, &bus, "test.drag", "测试拖拽")
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let input = Input::with_settings(bus, Settings::open(tmp.path().join("shortcuts.json")));
+        (tmp, input)
+    }
+
+    #[test]
+    fn right_click_fires_only_without_drag_and_keeps_press_origin() {
+        let (_tmp, mut input) = input();
+        let origin = PhysicalPosition::new(100.0, 80.0);
+        assert!(input.press(right(), "orbit", Some(origin)).is_none());
+        // 阈值内的抖动仍是点击，不提前触发平移。
+        assert!(
+            input
+                .motion(origin, PhysicalPosition::new(103.0, 81.0), 1.0)
+                .is_none()
+        );
+        let route = input
+            .release(right().key)
+            .expect("未拖动的右键应返回点击路由");
+        assert_eq!(route.name, "test.click");
+        assert_eq!(input.click_origin(), Some(origin));
+    }
+
+    #[test]
+    fn right_drag_keeps_navigation_and_never_clicks() {
+        let (_tmp, mut input) = input();
+        let origin = PhysicalPosition::new(100.0, 80.0);
+        assert!(input.press(right(), "orbit", Some(origin)).is_none());
+        let (route, dx, dy) = input
+            .motion(origin, PhysicalPosition::new(130.0, 80.0), 1.0)
+            .expect("超过阈值应进入拖拽");
+        assert_eq!(route.name, "test.drag");
+        assert_eq!((dx, dy), (30.0, 0.0));
+        assert!(input.release(right().key).is_none());
+        assert_eq!(input.click_origin(), None);
+    }
+
+    #[test]
+    fn cancel_drops_pending_click() {
+        let (_tmp, mut input) = input();
+        let origin = PhysicalPosition::new(10.0, 20.0);
+        input.press(right(), "orbit", Some(origin));
+        input.cancel_pointer();
+        assert!(input.release(right().key).is_none());
+        assert_eq!(input.click_origin(), None);
+    }
+}

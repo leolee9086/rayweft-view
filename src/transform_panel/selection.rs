@@ -24,11 +24,16 @@ impl Editor {
         self.marked.iter()
     }
 
-    /// 另存从文档取同一组选项，绝不因显示缓存过期而落到另一组或整个场景。
+    /// 另存只取导出选集；裁剪框的过滤候选是编辑草稿，不能混进来。
+    /// 从文档取同一组选项，绝不因显示缓存过期而落到另一组或整个场景。
     #[cfg(windows)]
     pub(crate) fn export_roots(&self, w: &World) -> anyhow::Result<Vec<Entity>> {
+        anyhow::ensure!(
+            !Trees.editing_filter(w),
+            "正在编辑裁剪框的过滤候选，请先选择模型或组合再另存"
+        );
         let roots: Vec<_> = Trees.members(w).collect();
-        anyhow::ensure!(!roots.is_empty(), "请先选中模型或勾选分支");
+        anyhow::ensure!(!roots.is_empty(), "请先选中模型或组合");
         Ok(roots)
     }
 
@@ -76,6 +81,8 @@ impl Editor {
         }
         let switched = self.selection_stamp.is_some_and(|old| old.0 != w.id());
         self.selection_stamp = Some(stamp);
+        // 与另存表单共用失效条件：文档、选区或树结构改变都不能沿用旧挂点。
+        let reset_placement = self.placement.take().is_some();
         let primary = Trees.selected(w);
         if switched || !self.showing_entity(primary) {
             self.load(primary.and_then(|id| Transforms.transform_row(w, id)));
@@ -83,11 +90,16 @@ impl Editor {
             self.warning = None;
         }
         let old_count = self.marked.len();
-        let mut ids = Trees.members(w).peekable();
-        let first = ids.peek().copied();
+        // 裁剪框编辑时面板投影候选草稿；其余时候投影导出选集，与树勾选保持同一份。
+        let ids: Vec<Entity> = if Trees.editing_filter(w) {
+            Trees.candidates(w).collect()
+        } else {
+            Trees.members(w).collect()
+        };
+        let first = ids.first().copied();
         let previous = std::mem::replace(
             &mut self.marked,
-            ids.map(|id| id.to_bits().to_string()).collect(),
+            ids.iter().map(|id| id.to_bits().to_string()).collect(),
         );
         if previous != self.marked {
             // 多选变了，世界增量的累计草稿不再对应同一批根节点。
@@ -97,7 +109,7 @@ impl Editor {
             self.fix_pivot();
         }
         // 单选期间对象可能移动过。第一次扩为组时从此刻的主项取世界枢轴。
-        if (switched || old_count <= 1 || self.marked.len() == 1)
+        if (reset_placement || switched || old_count <= 1 || self.marked.len() == 1)
             && let Some(id) = primary.filter(|&id| self.checked(id)).or(first)
             && let Some(node) = w.get::<Node>(id)
         {

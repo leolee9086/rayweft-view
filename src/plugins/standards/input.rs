@@ -218,7 +218,7 @@ fn decode(
     for i in 0..children(d, "/Model/Looks")?.len() {
         let p = format!("/Model/Looks/M{i}");
         let (name, mut r) = recipe(d, &p)?;
-        let mut m = json!({"name":name,"color":r.settings.base,"double":r.settings.double,"cutoff":(r.settings.cutoff>0.).then_some(r.settings.cutoff)});
+        let mut m = json!({"name":name,"color":r.settings.base,"double":r.settings.double,"cutoff":(r.settings.cutoff!=0.).then_some(r.settings.cutoff)});
         for (k, map) in r.maps.iter_mut().enumerate() {
             if let Some(Value::AssetPath(file)) = attr(d, &p, &format!("rayweft:map{k}"))? {
                 let (image, id) = match images.entry(file.as_str().to_owned()) {

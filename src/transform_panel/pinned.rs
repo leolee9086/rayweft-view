@@ -1,5 +1,5 @@
 //! 固定窗口只持有这次明确选出的 ECS 引用和本窗输入，不建立第二棵树。
-use super::Editor;
+use super::{Editor, SaveRequest};
 use anyhow::{Context, Result};
 use bevy_ecs::{
     entity::Entity,
@@ -30,8 +30,8 @@ impl Editor {
             }
             if !self.marked.is_empty()
                 && ui
-                    .button(format!("绑定勾选的 {} 项", self.marked.len()))
-                    .on_hover_text("新窗口仅绑定勾选项，可逐项编辑或同时变换")
+                    .button(format!("绑定所选 {} 项", self.marked.len()))
+                    .on_hover_text("新窗口仅绑定所选对象，可逐项编辑或同时变换")
                     .clicked()
             {
                 self.pin_request = Some(Source::Checked);
@@ -197,10 +197,18 @@ impl Pinned {
             clip.prepare(&Trees, w, &main.marked);
         }
         // 切换成员不能复用上一个实体的焦点或正在拖动的控件。
+        let handles = self
+            .members
+            .iter()
+            .map(|id| id.to_bits().to_string())
+            .collect();
         ui.push_id(self.current, |ui| {
-            self.editor.show_properties(ui, Some(main), |handles| {
-                Transforms.selection_center_handles(w, handles)
-            });
+            self.editor.show_properties(
+                ui,
+                Some(main),
+                Some(SaveRequest::Handles(handles)),
+                |handles| Transforms.selection_center_handles(w, handles),
+            );
         });
     }
 }

@@ -32,7 +32,7 @@ fn toggle_reset_and_rollback() -> anyhow::Result<()> {
     Editor.attach(&mut world, vec![(id.clone(), BASE)]);
     let mut layer = world.resource_mut::<Layer>();
     let value = SurfaceFactors {
-        metallic: 0.94,
+        metallic: 1.94,
         ..BASE
     };
     assert!(

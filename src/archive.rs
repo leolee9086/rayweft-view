@@ -7,8 +7,77 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bevy_ecs::prelude::{Entity, Resource, World};
 use rayweft_material_api::{Recipe, Settings};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, sync::Arc};
+
+/// 选区另存时的摆放原点。默认保留世界坐标；其余模式把对应锚点平移到世界原点。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "mode",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    try_from = "SelectionOriginWire"
+)]
+pub enum SelectionOrigin {
+    /// 保留原世界坐标，不做平移。
+    #[default]
+    World,
+    /// 选区实际几何世界包围盒的底面中心。
+    BottomCenter,
+    /// 选区实际几何世界包围盒的顶面中心。
+    TopCenter,
+    /// 任意世界挂点（米），导出后落在原点。
+    Custom { point: [f32; 3] },
+}
+
+impl SelectionOrigin {
+    /// 回执与命令行共用的模式名。
+    pub fn mode(self) -> &'static str {
+        match self {
+            Self::World => "world",
+            Self::BottomCenter => "bottom_center",
+            Self::TopCenter => "top_center",
+            Self::Custom { .. } => "custom",
+        }
+    }
+}
+
+/// 反序列化中转：空结构变体让 `deny_unknown_fields` 对三个无参模式也真正拒绝多余字段。
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum SelectionOriginWire {
+    World {},
+    BottomCenter {},
+    TopCenter {},
+    Custom { point: [f32; 3] },
+}
+
+impl TryFrom<SelectionOriginWire> for SelectionOrigin {
+    type Error = String;
+    fn try_from(wire: SelectionOriginWire) -> std::result::Result<Self, Self::Error> {
+        match wire {
+            SelectionOriginWire::World {} => Ok(Self::World),
+            SelectionOriginWire::BottomCenter {} => Ok(Self::BottomCenter),
+            SelectionOriginWire::TopCenter {} => Ok(Self::TopCenter),
+            SelectionOriginWire::Custom { point } => {
+                if point.iter().any(|v| !v.is_finite()) {
+                    return Err("自定义摆放挂点必须是有限的世界坐标".into());
+                }
+                Ok(Self::Custom { point })
+            }
+        }
+    }
+}
+
+/// 选区导出回执：锚点与只施加在导出副本上的平移量。
+#[derive(Clone, Copy, Debug)]
+struct OriginReport {
+    mode: &'static str,
+    point: [f32; 3],
+    offset: [f32; 3],
+}
+
 #[derive(Resource, Clone)]
 pub struct Contents {
     pub enabled: bool,
@@ -36,7 +105,11 @@ pub struct Export {
     clips: Vec<crate::transforms::clips::Record>,
     // 只保留导出快照内的活动框。后台存盘不再接触文档，也不写入运行时句柄。
     clip_nodes: HashMap<Entity, usize>,
+    // 仅选区导出有摆放原点；整场和单材质保持原有回执字段。
+    origin: Option<OriginReport>,
 }
+mod material_review;
+pub use material_review::{MaterialReview, ReviewedExport};
 mod selection;
 #[path = "plugins/standards/mod.rs"]
 mod standards;
@@ -89,6 +162,7 @@ impl Export {
             meshes: vec![],
             clips: vec![],
             clip_nodes: HashMap::new(),
+            origin: None,
         }
     }
 
@@ -174,7 +248,7 @@ impl Export {
                 bindings += 1;
             }
         }
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "nodes": self.nodes.len(), "meshes": self.meshes.len(),
             "clip_volumes": self.clips.len(),
             "section_fills": self.clips.iter().map(|c| c.drawings.len()).sum::<usize>(),
@@ -182,7 +256,15 @@ impl Export {
             "materials": self.contents.items.len(), "texture_bindings": bindings,
             "textures": textures.len(), "views": self.views,
             "environment": self.environment,
-        })
+        });
+        if let Some(origin) = &self.origin {
+            report["origin"] = serde_json::json!({
+                "mode": origin.mode,
+                "point": origin.point,
+                "offset": origin.offset,
+            });
+        }
+        report
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -191,6 +273,11 @@ impl Export {
 
     /// 快照只负责编码，目标持有本次选择的覆盖范围。
     pub fn publish(&self, target: &rayweft_output::Target) -> Result<()> {
+        self.require_lossless(target)?;
+        self.encode(target)
+    }
+
+    fn encode(&self, target: &rayweft_output::Target) -> Result<()> {
         let ext = target
             .path()
             .extension()
@@ -216,7 +303,6 @@ impl Export {
         let mut looks = Vec::new();
         let mut lookup = HashMap::new();
         for (id, name, r) in &self.contents.items {
-            crate::materials::validate(&r.settings)?;
             let mut maps = [None; 8];
             for (k, img) in r.maps.iter().enumerate() {
                 if let Some(img) = img {
@@ -266,3 +352,11 @@ impl ModelFormat for Usd {
         standards::scene(path, textures)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/export_origin.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/material_limits.rs"]
+mod material_limits;

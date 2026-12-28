@@ -70,7 +70,7 @@ impl App {
         let signal = self.input.signal(e);
         let panel = self.view.as_ref().and_then(|v| v.panel.as_ref());
         let prompt = panel.is_some_and(|p| p.prompt.is_some());
-        let modal = prompt || panel.is_some_and(|p| p.section.modal());
+        let modal = prompt || panel.is_some_and(|p| p.section.modal() || p.selection_save.modal());
         let material = panel.is_some_and(|p| p.material.picking && p.material.open);
         let mode = self.input_mode();
         if modal {
@@ -127,9 +127,11 @@ impl App {
             return Ok(false);
         }
         if consumed || modal {
-            if matches!(e, WindowEvent::CursorMoved { .. }) {
+            if let WindowEvent::CursorMoved { position, .. } = e {
                 self.input.cancel_pointer();
-                self.pointer.last = None;
+                // 模态弹层关闭后的下一次点击可能不会再发 CursorMoved；
+                // 保留当前位置，右键才不会退回旧点或因为缺少位置而丢失目标。
+                self.pointer.last = modal.then_some(*position);
             }
             return Ok(true);
         }

@@ -87,6 +87,12 @@ pub enum Action {
     Rename(String, String),
     Delete(String),
 }
+/// 右键另存时明确的导出目标；固定面板用冻结成员，属性面板用当前显示行。
+#[derive(Clone, Debug)]
+pub enum SaveRequest {
+    Row(bevy_ecs::entity::Entity),
+    Handles(Vec<String>),
+}
 type Marked = std::collections::BTreeSet<String>;
 
 #[derive(Default)]
@@ -107,6 +113,8 @@ pub struct Editor {
     pin_request: Option<pinned::Source>,
     shift: [f32; 3],
     pivot: [f32; 3],
+    // 摆放原点只覆盖当前选集的手柄中心；改选或重新选择时清除。
+    placement: Option<[f32; 3]>,
     pivot_mode: PivotMode,
     center_error: Option<String>,
     center_dirty: bool,
@@ -117,6 +125,7 @@ pub struct Editor {
     pub open: bool,
     pub refresh: bool,
     pub pending: Option<Action>,
+    pub save_request: Option<SaveRequest>,
     target: Option<(String, String)>,
     pub error: Option<String>,
     pub warning: Option<String>,
@@ -288,8 +297,21 @@ impl Editor {
         self.center_error = None;
         self.center_dirty = false;
         if self.marked.is_empty() {
+            self.placement = None;
             self.marked_camera = None;
         }
+    }
+
+    /// 主视口编辑摆放原点后同步手柄中心；单选与多选共用这个覆盖点。
+    pub fn set_placement_pivot(&mut self, point: [f32; 3]) {
+        self.placement = Some(point);
+        if self.targets_group() {
+            self.pivot = point;
+            self.pivot_mode = PivotMode::Fixed;
+            self.center_dirty = false;
+            self.center_error = None;
+        }
+        self.gizmo.invalidate_frame();
     }
 
     /// 手柄的绘制中心就是数值条和视口共用的世界枢轴。
@@ -299,7 +321,7 @@ impl Editor {
         } else if row.kind == "clip" {
             self.gizmo.box_pivot().unwrap_or(row.world_position)
         } else {
-            row.world_position
+            self.placement.unwrap_or(row.world_position)
         }
     }
 
@@ -553,6 +575,7 @@ impl Editor {
                 }
                 if ui.button("以当前项为枢轴").clicked() {
                     self.pivot = row.world_position;
+                    self.placement = None;
                     self.fix_pivot();
                     follow = false;
                 }
@@ -582,6 +605,7 @@ impl Editor {
         if self.marked.is_empty() {
             self.fix_pivot();
         } else if take_center || (follow && toggle.changed()) {
+            self.placement = None;
             let mode = if follow {
                 PivotMode::SelectionCenter
             } else {
@@ -697,13 +721,14 @@ impl Editor {
         ui: &mut egui::Ui,
         selection_center: impl FnOnce(&Marked) -> anyhow::Result<[f32; 3]>,
     ) -> bool {
-        self.show_properties(ui, None, selection_center)
+        self.show_properties(ui, None, None, selection_center)
     }
 
     fn show_properties(
         &mut self,
         ui: &mut egui::Ui,
         tree_editor: Option<&Editor>,
+        export: Option<SaveRequest>,
         selection_center: impl FnOnce(&Marked) -> anyhow::Result<[f32; 3]>,
     ) -> bool {
         // 固定副本只向主面板借用裁剪候选，绝不借用主选、手柄或待提交操作。
@@ -716,9 +741,36 @@ impl Editor {
         let mut details_changed = false;
         let mut pose_edit = (false, false, false);
         let ctx = ui.ctx().clone();
+        // 右键导出只认本窗正在显示的行或固定成员，不借用别处的主选缓存。
+        let save_target = export.or_else(|| {
+            self.row
+                .as_ref()
+                .and_then(|row| row.entity.parse::<u64>().ok())
+                .and_then(bevy_ecs::entity::Entity::try_from_bits)
+                .map(SaveRequest::Row)
+        });
+        #[cfg(not(windows))]
+        let _ = &save_target;
+        #[cfg(windows)]
+        let mut save_clicked = false;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                #[cfg(windows)]
+                let bg = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("selection_save_bg"),
+                    egui::Sense::click(),
+                );
+                #[cfg(windows)]
+                if save_target.is_some() {
+                    bg.context_menu(|ui| {
+                        if ui.button("另存选中…").clicked() {
+                            save_clicked = true;
+                            ui.close();
+                        }
+                    });
+                }
                 if let Some(error) = &self.error {
                     ui.colored_label(egui::Color32::LIGHT_RED, error);
                 }
@@ -734,7 +786,16 @@ impl Editor {
                         _ => "网格",
                     };
                     let name = row.name.as_deref().unwrap_or("");
-                    ui.strong(format!("{kind} · {name}  #{}", row.entity));
+                    let header = ui.strong(format!("{kind} · {name}  #{}", row.entity));
+                    #[cfg(windows)]
+                    if save_target.is_some() {
+                        header.context_menu(|ui| {
+                            if ui.button("另存选中…").clicked() {
+                                save_clicked = true;
+                                ui.close();
+                            }
+                        });
+                    }
                     if let Some(clip) = &mut self.clip
                         && row.kind == "clip"
                     {
@@ -833,6 +894,10 @@ impl Editor {
                     }
                 });
             });
+        #[cfg(windows)]
+        if save_clicked && let Some(target) = save_target {
+            self.save_request = Some(target);
+        }
         self.live_pose(pose_edit.0, pose_edit.1, pose_edit.2);
         self.poll_scrub(&ctx);
         let selection_changed = self.mark_request.is_some()
@@ -872,6 +937,9 @@ fn live_pose_action(
     ))
 }
 
+#[cfg(test)]
+#[path = "../tests/unit/outline_selection.rs"]
+mod outline_selection;
 #[cfg(test)]
 #[path = "../tests/unit/transform_panel.rs"]
 mod tests;

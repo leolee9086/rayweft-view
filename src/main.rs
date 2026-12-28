@@ -21,6 +21,7 @@ mod sample_film;
 #[cfg(windows)]
 mod save_dialog;
 mod section_drop;
+mod selection_save;
 mod status;
 mod surface_pick;
 mod tiled_exr;
@@ -62,6 +63,7 @@ use rayweft_view::environment::{Lighting, Panorama};
 use rayweft_view::materials::{Bridge, MaterialPlugin};
 mod present;
 mod viewport;
+mod viewport_context;
 use anyhow::{Context as _, Result};
 use cordis::{BoxError, Context, PreparedPlugin};
 use files::{publish_png, save_png};
@@ -308,6 +310,7 @@ impl App {
         }
         if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
             panel.section = Default::default();
+            panel.selection_save = Default::default();
             #[cfg(windows)]
             {
                 panel.save_model = false;
@@ -1060,9 +1063,11 @@ impl ApplicationHandler<Message> for App {
             }
             return;
         }
-        #[cfg(windows)]
         let redraw = matches!(event, WindowEvent::RedrawRequested);
         self.main_window_event(el, event);
+        if redraw && !el.exiting() {
+            self.finish_selection_action();
+        }
         // 绘制可能因首帧启动光追等原因提前返回。等主视口归还文档，
         // 在交还事件循环前取走按钮请求，不把点击交给下一帧的模型。
         #[cfg(windows)]

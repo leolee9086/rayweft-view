@@ -117,6 +117,26 @@ impl App {
         if !rendered {
             return Ok(());
         }
+        // 固定面板右键另存只导出本窗冻结的成员，不读取主窗选集，也不改主选。
+        if let Some(request) = pin.editor.save_request.take() {
+            let target = match request {
+                crate::transform_panel::SaveRequest::Row(id) => {
+                    crate::selection_save::Target::Row(id)
+                }
+                crate::transform_panel::SaveRequest::Handles(handles) => {
+                    crate::selection_save::Target::Handles(handles)
+                }
+            };
+            let result = self.open_selection_save(target);
+            if let Some(item) = self.windows.copies.live.get_mut(&id) {
+                item.pin.editor.error = result.err().map(|e| format!("{e:#}"));
+                item.win.window.request_redraw();
+            }
+            if let Some(v) = &self.view {
+                v.window.request_redraw();
+            }
+            return Ok(());
+        }
         let Some(action) = pin.editor.pending.take() else {
             return Ok(());
         };

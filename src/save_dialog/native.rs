@@ -17,7 +17,7 @@ use windows::{
             },
             WindowsAndMessaging::{
                 IDCANCEL, IDNO, IDRETRY, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_RETRYCANCEL,
-                MB_SETFOREGROUND, MB_YESNOCANCEL, MessageBoxW,
+                MB_SETFOREGROUND, MB_YESNO, MB_YESNOCANCEL, MessageBoxW,
             },
         },
     },
@@ -79,6 +79,39 @@ pub(super) fn show(request: Request, live: &dyn Fn() -> bool) -> Reply {
     let _apartment = apartment()?;
     let mut native = Native::new(&request)?;
     choose(&request, &mut native, live)
+}
+
+/// 只对不可直接编码的数值征求同意。分批列全，不因长列表遮住取消按钮。
+pub(super) fn confirm_materials<'a>(
+    mut changes: impl Iterator<Item = &'a str>,
+    live: &dyn Fn() -> bool,
+) -> Result<bool> {
+    while live() {
+        let mut batch = changes.by_ref().take(8).peekable();
+        if batch.peek().is_none() {
+            return Ok(true);
+        }
+        let mut text = String::from("下列数值无法直接写入目标格式。仅改导出副本，源场景不变：\n");
+        for change in batch {
+            text.push_str(&change.replace('\0', "�"));
+            text.push('\n');
+        }
+        text.push_str("\n是否接受以上改写？选择否将取消整次保存。");
+        let choice = unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(text),
+                w!("光纬 · 确认材质数值改写"),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+            )
+        };
+        match choice {
+            IDYES => (),
+            IDNO => return Ok(false),
+            _ => return Err(std::io::Error::last_os_error().into()),
+        }
+    }
+    Ok(false)
 }
 
 impl Native {

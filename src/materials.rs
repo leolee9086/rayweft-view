@@ -45,41 +45,20 @@ use crate::{archive::Contents, trace::Trace};
 use anyhow::{Context as _, Result, ensure};
 use api::{Recipe, Settings};
 use threert_render::live::{Coating, SurfaceState};
-pub fn validate(s: &Settings) -> Result<()> {
-    ensure!(
-        s.base
-            .iter()
-            .chain(&s.emission)
-            .all(|x| (0.0..=1.).contains(x))
-            && [
-                s.metal,
-                s.rough,
-                s.spec,
-                s.ao,
-                s.transmission,
-                s.cutoff,
-                s.coat,
-                s.coat_rough
-            ]
-            .into_iter()
-            .all(|v| (0.0..=1.).contains(&v)),
-        "材质系数越界"
-    );
-    ensure!(
-        (1.0..=5.).contains(&s.ior)
-            && (0.0..=1e6).contains(&s.intensity)
-            && (-10.0..=10.).contains(&s.normal)
-            && s.repeat
-                .iter()
-                .chain(&s.offset)
-                .chain([&s.degrees])
-                .all(|v| v.is_finite() && v.abs() <= 1e6),
-        "材质参数无效"
-    );
-    Ok(())
-}
+mod numbers;
+pub(crate) use numbers::non_finite;
+pub use numbers::validate;
+
 fn recipe(c: &Coating) -> Recipe {
-    let intensity = c.emissive.into_iter().fold(0f32, f32::max);
+    // 负辐射也可能是刻意输入。只有能无损复原的分解才使用颜色 × 亮度。
+    let max = c.emissive.into_iter().map(f32::abs).fold(0f32, f32::max);
+    let intensity = if max == 0. && c.emissive == [0.; 3] {
+        0.
+    } else if max.is_finite() && c.emissive.iter().all(|v| (*v / max) * max == *v) {
+        max
+    } else {
+        1.
+    };
     let emission = if intensity > 0. {
         c.emissive.map(|v| v / intensity)
     } else {
@@ -96,7 +75,7 @@ fn recipe(c: &Coating) -> Recipe {
             emission,
             intensity,
             transmission: c.layer[0],
-            ior: c.layer[1].max(1.),
+            ior: c.layer[1],
             coat: c.layer[2],
             coat_rough: c.layer[3],
             thin: c.thin,
@@ -770,8 +749,8 @@ impl Layer {
                     f.color
                         .into_iter()
                         .chain([f.metallic, f.roughness])
-                        .all(|v| (0.0..=1.).contains(&v)),
-                    "PBR 参数越界"
+                        .all(f32::is_finite),
+                    "PBR 颜色、金属度或粗糙度含非有限数值"
                 );
                 if self.enabled {
                     send(&[(e.id.clone(), f)])?;

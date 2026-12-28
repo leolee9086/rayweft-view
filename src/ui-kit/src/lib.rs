@@ -125,6 +125,15 @@ fn ramp_label(ui: &mut Ui, rect: Rect, label: &str) -> egui::Id {
 /// 沿用原生 Slider 的范围映射、对数零点、步进、键盘和可编辑数值。
 /// 仅改变轨道外观，不用另一套公式从指针位置反推值。
 pub fn parameter<'a>(label: &'a str, slider: Slider<'a>, ramp: Ramp) -> impl Widget + 'a {
+    track(label, slider.clamping(egui::SliderClamping::Edits), ramp)
+}
+
+/// 材质滑轨是常用区间，不限制直接键入的值，也不能在显示时改写外部配方。
+pub fn material_parameter<'a>(label: &'a str, slider: Slider<'a>, ramp: Ramp) -> impl Widget + 'a {
+    track(label, slider.clamping(egui::SliderClamping::Never), ramp)
+}
+
+fn track<'a>(label: &'a str, slider: Slider<'a>, ramp: Ramp) -> impl Widget + 'a {
     move |ui: &mut Ui| {
         let width = ui.available_width();
         let value_width = 84.;
@@ -146,11 +155,7 @@ pub fn parameter<'a>(label: &'a str, slider: Slider<'a>, ramp: Ramp) -> impl Wid
                 w.inactive.fg_stroke = Stroke::new(1.5, C::WHITE);
                 w.hovered.bg_fill = C::WHITE;
                 w.active.bg_fill = C::WHITE;
-                ui.add(
-                    slider
-                        .clamping(egui::SliderClamping::Edits)
-                        .handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.09 }),
-                )
+                ui.add(slider.handle_shape(egui::style::HandleShape::Rect { aspect_ratio: 0.09 }))
             })
             .inner;
         let rect = response.rect;

@@ -227,7 +227,7 @@ fn specs() -> Vec<Spec> {
                         .model
                         .show(ui, w, camera, panel.as_deref().map(|p| &p.transform));
                 #[cfg(windows)]
-                if a.outliner.model.save_selection {
+                if a.outliner.model.save_selection || a.outliner.model.save_row.is_some() {
                     return;
                 }
                 let status = if let Some(marks) = a.outliner.model.marks.take() {
@@ -646,10 +646,33 @@ impl App {
         if matches!(result, Ok(true)) {
             match key {
                 "tree" => {
-                    if std::mem::take(&mut self.outliner.model.save_selection)
+                    if let Some(row) = self.outliner.model.save_row.take() {
+                        let result =
+                            self.open_selection_save(crate::selection_save::Target::Row(row));
+                        self.finish_selection_save(result, true);
+                    } else if std::mem::take(&mut self.outliner.model.save_selection)
                         && let Err(e) = self.queue_selection_save()
                     {
                         self.asset_receipt(true, Err(e));
+                    }
+                }
+                "properties" => {
+                    let request = self
+                        .view
+                        .as_mut()
+                        .and_then(|v| v.panel.as_mut())
+                        .and_then(|p| p.transform.save_request.take());
+                    if let Some(request) = request {
+                        let target = match request {
+                            crate::transform_panel::SaveRequest::Row(id) => {
+                                crate::selection_save::Target::Row(id)
+                            }
+                            crate::transform_panel::SaveRequest::Handles(handles) => {
+                                crate::selection_save::Target::Handles(handles)
+                            }
+                        };
+                        let result = self.open_selection_save(target);
+                        self.finish_selection_save(result, false);
                     }
                 }
                 "material" => {
@@ -693,6 +716,38 @@ impl App {
             crate::automation::sync_properties(self);
         }
         result.map(|_| ())
+    }
+
+    /// 右键另存后刷新主窗的选集投影；树行目标可能刚由另存入口替换了 ECS 选集。
+    #[cfg(windows)]
+    fn finish_selection_save(&mut self, result: Result<()>, tree_feedback: bool) {
+        if let Err(e) = result {
+            if tree_feedback {
+                self.asset_receipt(true, Err(e));
+            } else {
+                if let Some(p) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+                    p.transform.error = Some(format!("{e:#}"));
+                }
+                self.windows.refresh("properties");
+                if let Some(v) = &self.view {
+                    v.window.request_redraw();
+                }
+            }
+            return;
+        }
+        if let Some(model) = &self.active {
+            let w = &model._document.world;
+            if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+                panel.transform.sync_selection(w);
+                panel.transform.refresh = panel.transform.open;
+            }
+            self.outliner.model.selected = self.trees.selected(w);
+        }
+        self.windows.refresh("tree");
+        self.windows.refresh("properties");
+        if let Some(v) = &self.view {
+            v.window.request_redraw();
+        }
     }
 }
 

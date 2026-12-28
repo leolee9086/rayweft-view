@@ -1,13 +1,18 @@
 //! 模型另存只持有选中分支的创作数据。节点和共用网格的身份是两回事。
 use super::{
-    Contents, Document, Entity, Export, Geometry, Label, Meshes, Node, Object, ensure_model_ready,
+    Contents, Document, Entity, Export, Geometry, Label, Meshes, Node, Object, OriginReport,
+    Primitive, SelectionOrigin, World, ensure_model_ready,
 };
 use crate::{
     hierarchy::{Forest, Trees},
     transforms::for_each_root,
 };
 use anyhow::{Context, Result, ensure};
-use std::collections::HashSet;
+use glam::{Mat3, Vec3};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// 由叶向根剔除不含网格的分支，避免夹带兄弟对象、空设施和机位。
 /// 每个保留节点只走一次；重叠的父子勾选已经和多选变换共用去重。
@@ -68,9 +73,81 @@ fn branches(
     Ok(compact)
 }
 
+/// 选区实际导出几何的世界紧包围盒。逐顶点按当前世界矩阵求值，旋转后仍以真实顶点为准；
+/// 同一网格共用同一线性部分时只算一次，重复平移的实例不重算。
+fn selection_bounds(world: &World, order: &[(Entity, Option<usize>)]) -> Result<(Vec3, Vec3)> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut cache = HashMap::<(*const Primitive, [u32; 9]), (Vec3, Vec3)>::new();
+    for &(id, _) in order {
+        let Some(geometry) = world.get::<Geometry>(id) else {
+            continue;
+        };
+        let node = world.get::<Node>(id).context("选中节点已移除")?;
+        let linear = Mat3::from_mat4(node.global);
+        let key = (
+            Arc::as_ptr(&geometry.0) as *const Primitive,
+            linear.to_cols_array().map(f32::to_bits),
+        );
+        let (lo, hi) = *cache.entry(key).or_insert_with(|| {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for position in geometry.0.iter().flat_map(|p| &p.positions) {
+                let v = linear * Vec3::from(*position);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            (lo, hi)
+        });
+        let offset = node.global.w_axis.truncate();
+        min = min.min(lo + offset);
+        max = max.max(hi + offset);
+    }
+    ensure!(min.is_finite() && max.is_finite(), "选区没有可用的几何");
+    Ok((min, max))
+}
+
+/// 把模式解析成世界坐标里的锚点；平移量取它的相反数。
+fn anchor(
+    world: &World,
+    order: &[(Entity, Option<usize>)],
+    origin: SelectionOrigin,
+) -> Result<[f32; 3]> {
+    match origin {
+        SelectionOrigin::World => Ok([0.; 3]),
+        SelectionOrigin::Custom { point } => {
+            ensure!(
+                point.iter().all(|v| v.is_finite()),
+                "自定义摆放挂点必须是有限的世界坐标"
+            );
+            Ok(point)
+        }
+        SelectionOrigin::BottomCenter | SelectionOrigin::TopCenter => {
+            let (min, max) = selection_bounds(world, order)?;
+            let center = ((min.as_dvec3() + max.as_dvec3()) * 0.5).as_vec3();
+            let y = if origin == SelectionOrigin::BottomCenter {
+                min.y
+            } else {
+                max.y
+            };
+            Ok([center.x, y, center.z])
+        }
+    }
+}
+
 impl Document {
     /// 冻结完整网格，不把当前镜头、裁剪名单或动画预览带进独立资产。
     pub fn export_selection(&mut self, ids: &[Entity]) -> Result<Export> {
+        self.export_selection_at(ids, SelectionOrigin::World)
+    }
+
+    /// 选区另存并可选摆放原点。只平移导出副本：选区根节点在世界坐标上整体偏移，
+    /// 子节点局部矩阵、共享网格、材质贴图和源文档都不改。
+    pub fn export_selection_at(
+        &mut self,
+        ids: &[Entity],
+        origin: SelectionOrigin,
+    ) -> Result<Export> {
         let world = &mut self.world;
         ensure_model_ready(world)?;
         let mut roots = Vec::new();
@@ -79,13 +156,22 @@ impl Document {
             Ok(())
         })?;
         let order = branches(Trees.get(world), roots, ids)?;
+        let point = anchor(world, &order, origin)?;
+        let offset = point.map(|v| -v);
         let mut meshes = Meshes::default();
         let mut nodes = Vec::with_capacity(order.len());
         for (id, parent) in order {
             let node = world.get::<Node>(id).context("选中节点已移除")?;
             // 选区外的祖先不写入；只在断开处使用世界矩阵，保留剪切和镜像。
             let pose = if parent.is_none() {
-                node.global
+                if offset == [0.; 3] {
+                    node.global
+                } else {
+                    // 只改根的平移分量，线性部分、层级与共享网格保持原样。
+                    let mut pose = node.global;
+                    pose.w_axis = (pose.w_axis.truncate() + Vec3::from(offset)).extend(1.);
+                    pose
+                }
             } else {
                 node.local
             };
@@ -110,6 +196,28 @@ impl Document {
         let mut out = Export::new(contents);
         out.nodes = nodes;
         out.meshes = meshes.items;
+        out.origin = Some(OriginReport {
+            mode: origin.mode(),
+            point,
+            offset,
+        });
         Ok(out)
+    }
+
+    /// 只读当前几何求摆放锚点的世界坐标；不构建材质或导出快照。
+    /// 拖动和动画预览期间也按当前姿态计算，供 GUI 实时显示。
+    pub fn selection_anchor(
+        &mut self,
+        ids: &[Entity],
+        origin: SelectionOrigin,
+    ) -> Result<[f32; 3]> {
+        let world = &mut self.world;
+        let mut roots = Vec::new();
+        for_each_root(world, ids, |id, _| {
+            roots.push(id);
+            Ok(())
+        })?;
+        let order = branches(Trees.get(world), roots, ids)?;
+        anchor(world, &order, origin)
     }
 }

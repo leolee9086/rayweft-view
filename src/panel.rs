@@ -83,6 +83,7 @@ impl ToolPanel {
     }
 }
 pub struct Panel {
+    pub(crate) selection_save: crate::selection_save::Controls,
     pub tasks: Vec<crate::status::Row>,
     pub shortcuts: bool,
     #[cfg(windows)]
@@ -284,6 +285,7 @@ impl Panel {
     pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let state = egui_state(window);
         Self {
+            selection_save: Default::default(),
             #[cfg(windows)]
             save_model: false,
             #[cfg(windows)]
@@ -327,7 +329,7 @@ impl Panel {
         event: &WindowEvent,
         gesture: crate::input::Gesture,
     ) -> bool {
-        if self.prompt.is_some() || self.section.modal() {
+        if self.prompt.is_some() || self.section.modal() || self.selection_save.modal() {
             let r = self.state.on_window_event(window, event);
             if r.repaint && !matches!(event, WindowEvent::RedrawRequested) {
                 window.request_redraw();
@@ -417,6 +419,10 @@ impl Panel {
                 return;
             }
             if self.loading_only {
+                return;
+            }
+            if self.selection_save.modal() {
+                self.selection_save.show(root.ctx());
                 return;
             }
             // 独立于环境窗口；关闭参数或资源浏览器后仍可直接添加天球。

@@ -18,6 +18,8 @@ pub struct Outline {
     pub marks: Option<Marks>,
     #[cfg(windows)]
     pub save_selection: bool,
+    #[cfg(windows)]
+    pub save_row: Option<Entity>,
     positions: std::collections::HashMap<Entity, usize>,
     visible: Vec<(Entity, usize)>,
     dirty: bool,
@@ -306,19 +308,33 @@ impl Outline {
             }
             let branch = selected.filter(|id| t.nodes[id].mesh || !t.nodes[id].children.is_empty());
             if let Some(id) = branch
-                && ui.button("按选中建框").on_hover_text("取当前节点和子模型的世界范围，过滤对象另选").clicked()
+                && ui
+                    .button("按选中建框")
+                    .on_hover_text("取当前节点和子模型的世界范围，过滤对象另选")
+                    .clicked()
             {
                 self.action = Some(Action::Operation(fit_branch(
-                    draft("裁剪框"), Target::Local(w.id(), id), Default::default(), None,
+                    draft("裁剪框"),
+                    Target::Local(w.id(), id),
+                    Default::default(),
+                    None,
                 )));
             }
             let checked = editor.filter(|e| e.checked_count() != 0);
             if (branch.is_some() || checked.is_some())
-                && ui.button("按选中建框并绑定").on_hover_text("有勾选时按勾选项，否则按当前节点。用这些分支的网格取范围，并只裁这些实例。").clicked()
+                && ui
+                    .button("按选中建框并绑定")
+                    .on_hover_text(
+                        "有候选时按候选，否则按当前节点。用这些分支的网格取范围，并只裁这些实例。",
+                    )
+                    .clicked()
             {
                 let targets = match checked {
                     Some(e) => e.checked_handles().cloned().map(Target::Handle).collect(),
-                    None => branch.into_iter().map(|id| Target::Local(w.id(), id)).collect(),
+                    None => branch
+                        .into_iter()
+                        .map(|id| Target::Local(w.id(), id))
+                        .collect(),
                 };
                 self.action = Some(Action::Operation(fit_bound(draft("裁剪框"), targets)));
             }
@@ -494,8 +510,9 @@ impl Outline {
             ui.horizontal_wrapped(|ui| {
                 let kind = if filtering { "框候选" } else { "已选" };
                 ui.label(format!("{kind} {}", editor.checked_count()));
+                let clear = if filtering { "清空候选" } else { "清空选择" };
                 if ui
-                    .add_enabled(editor.checked_count() > 0, egui::Button::new("清空勾选"))
+                    .add_enabled(editor.checked_count() > 0, egui::Button::new(clear))
                     .clicked()
                 {
                     self.marks = Some(Marks::Clear);
@@ -503,17 +520,21 @@ impl Outline {
                 }
                 #[cfg(windows)]
                 {
-                    let marked = editor.checked_count() > 1 || filtering;
-                    ui.add_enabled_ui(editor.checked_count() != 0, |ui| {
-                        let label = if marked { "另存勾选…" } else { "另存选中…" };
+                    // 裁剪框候选只是过滤草稿，不能当作导出选集；有真实选集时才可另存。
+                    ui.add_enabled_ui(!filtering && editor.checked_count() != 0, |ui| {
                         // 与“保存模型”共用系统文件类型列表，避免先在树内再选一次格式。
-                        if ui.button(label).on_hover_text("保存所选模型分支，保留世界位置。在文件框中选择格式。").clicked() {
+                        let help = if filtering {
+                            "裁剪框候选不是导出选集；请先选择模型或组合。"
+                        } else {
+                            "保存所选模型分支，保留世界位置。在文件框中选择格式。"
+                        };
+                        if ui.button("另存选中…").on_hover_text(help).clicked() {
                             self.save_selection = true;
                         }
                     });
                 }
                 ui.weak("Ctrl 切换 · Shift 连选").on_hover_text(
-                    "单击只选这一行。勾选或 Ctrl 切换，Shift 从上次点击行追加可见区间。编辑裁剪框时勾选为过滤候选。",
+                    "单击只选这一行。行末方框、Ctrl 和 Shift 共用同一份选择；编辑裁剪框时方框改为编辑过滤候选，不参与导出。",
                 );
             });
         }
@@ -530,6 +551,8 @@ impl Outline {
         let mut area = egui::ScrollArea::vertical()
             .min_scrolled_height(row)
             .auto_shrink([false, false]);
+        #[cfg(windows)]
+        let mut save_row = None;
         if self.scroll {
             self.scroll = false;
             if let Some(i) = self
@@ -576,24 +599,34 @@ impl Outline {
                             ui,
                             n,
                             Some(id) == camera,
-                            self.selected == Some(id),
+                            // 行高亮与勾选框共用同一活动集：普通模式是选集，裁剪模式是候选草稿。
+                            editor.map_or(Some(id) == self.selected, |editor| editor.checked(id)),
                             row,
                             badge(w, id, filter),
                             editor.is_some(),
                         );
+                        #[cfg(windows)]
+                        response.context_menu(|ui| {
+                            if ui.button("另存选中…").clicked() {
+                                save_row = Some(id);
+                                ui.close();
+                            }
+                        });
                         let toggle = if let Some(editor) = editor {
                             let mut checked = editor.checked(id);
                             ui.checkbox(&mut checked, "")
-                                .on_hover_text(format!("切换「{}」的选择状态", n.name))
+                                .on_hover_text(if filtering {
+                                    format!("切换「{}」的候选状态", n.name)
+                                } else {
+                                    format!("切换「{}」的选择状态", n.name)
+                                })
                                 .changed()
                         } else {
                             false
                         };
                         let keys = ui.input(|input| input.modifiers);
                         if toggle
-                            || (response.clicked()
-                                && editor.is_some()
-                                && (keys.command || keys.ctrl || keys.shift))
+                            || (response.clicked() && (keys.command || keys.ctrl || keys.shift))
                         {
                             self.marks = Some(self.mark_rows(i, keys.shift, filtering));
                         } else if response.clicked() {
@@ -603,6 +636,10 @@ impl Outline {
                 });
             }
         });
+        #[cfg(windows)]
+        {
+            self.save_row = save_row;
+        }
         clicked
     }
 }

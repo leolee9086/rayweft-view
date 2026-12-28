@@ -112,16 +112,12 @@ impl Asset {
         let color = &m.pbr.base_color;
         let v = color.value_vec4;
         let rgb = if color.has_value {
-            [v.x, v.y, v.z].map(|x| x.clamp(0., 1.))
+            [v.x, v.y, v.z]
         } else {
             [1.; 3]
         };
         let scalar = |p: &ufbx::MaterialMap, default: f64| {
-            if p.has_value {
-                p.value_vec4.x.clamp(0., 1.)
-            } else {
-                default
-            }
+            if p.has_value { p.value_vec4.x } else { default }
         };
         let mut pbr = json!({"baseColorFactor":[rgb[0],rgb[1],rgb[2],1.0],"metallicFactor":scalar(&m.pbr.metalness,0.),"roughnessFactor":scalar(&m.pbr.roughness,0.7)});
         let map = if color.texture.is_some() {

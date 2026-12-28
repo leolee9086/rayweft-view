@@ -1,5 +1,5 @@
 //! 选集和主项是同一个文档资源。单击替换，增减保持仍在组内的主项。
-//! 只有显式选中裁剪框时，主项才兼做过滤编辑器，勾选表示它的候选名单。
+//! 只有显式选中裁剪框时，另有一份过滤候选草稿；它不进入导出选集。
 use super::Trees;
 use crate::{scene::Node, transforms::clips::clip};
 use anyhow::{Result, ensure};
@@ -10,8 +10,9 @@ use std::collections::BTreeSet;
 struct Active {
     primary: Option<Entity>,
     members: BTreeSet<Entity>,
-    // 普通组选到了一个框，不能因此把一次变换变成编辑框的过滤名单。
-    candidates: bool,
+    // 裁剪框过滤候选是单独的编辑草稿，不能被当成导出或变换的选集。
+    filter_candidates: BTreeSet<Entity>,
+    candidate_mode: bool,
     revision: u64,
 }
 
@@ -26,9 +27,17 @@ impl Trees {
     /// 只有下一次主动改选才丢弃它们，不在渲染同步可能回滚时改写选集。
     pub fn members<'a>(&self, w: &'a World) -> impl Iterator<Item = Entity> + 'a {
         w.get_resource::<Active>()
-            .filter(|s| !s.candidates || s.primary.is_some_and(|id| w.get::<Node>(id).is_some()))
             .into_iter()
             .flat_map(|s| s.members.iter().copied())
+            .filter(|&id| w.get::<Node>(id).is_some())
+    }
+
+    /// 当前裁剪框的过滤候选草稿。只在主项仍是存活裁剪框时有效，不属于导出选集。
+    pub fn candidates<'a>(&self, w: &'a World) -> impl Iterator<Item = Entity> + 'a {
+        w.get_resource::<Active>()
+            .filter(|s| s.candidate_mode && s.primary.is_some_and(|id| w.get::<Node>(id).is_some()))
+            .into_iter()
+            .flat_map(|s| s.filter_candidates.iter().copied())
             .filter(|&id| w.get::<Node>(id).is_some())
     }
 
@@ -37,7 +46,7 @@ impl Trees {
         let current = state.primary?;
         if w.get::<Node>(current).is_some() {
             Some(current)
-        } else if state.candidates {
+        } else if state.candidate_mode {
             None
         } else {
             self.members(w).next()
@@ -45,7 +54,7 @@ impl Trees {
     }
 
     pub fn editing_filter(&self, w: &World) -> bool {
-        w.get_resource::<Active>().is_some_and(|s| s.candidates) && self.selected(w).is_some()
+        w.get_resource::<Active>().is_some_and(|s| s.candidate_mode) && self.selected(w).is_some()
     }
 
     pub fn selection_revision(&self, w: &World) -> u64 {
@@ -58,11 +67,10 @@ impl Trees {
         let candidate_mode = clip(w, id).is_some();
         let mut s = w.get_resource_or_init::<Active>();
         s.primary = Some(id);
-        s.candidates = candidate_mode;
+        s.candidate_mode = candidate_mode;
         s.members.clear();
-        if !candidate_mode {
-            s.members.insert(id);
-        }
+        s.members.insert(id);
+        s.filter_candidates.clear();
         s.revision = s.revision.wrapping_add(1);
         Ok(())
     }
@@ -76,36 +84,47 @@ impl Trees {
         };
         ensure!(
             requested.iter().all(|&id| w.get::<Node>(id).is_some()),
-            "勾选的节点已移除"
+            "选择的节点已移除"
         );
         let primary = self.selected(w);
         let editing_clip =
-            primary.is_some() && w.get_resource::<Active>().is_some_and(|s| s.candidates);
+            primary.is_some() && w.get_resource::<Active>().is_some_and(|s| s.candidate_mode);
         let first = requested.first().copied();
         w.init_resource::<Active>();
         w.resource_scope(|w, mut s: Mut<Active>| {
-            if s.candidates && !editing_clip {
-                s.members.clear();
-                s.candidates = false;
-            }
-            s.members.retain(|&id| w.get::<Node>(id).is_some());
-            match change {
-                Marks::Toggle(id) => {
-                    if !s.members.remove(&id) {
-                        s.members.insert(id);
+            if editing_clip {
+                // 编辑裁剪框时只改候选草稿，主项和导出选集保持不动。
+                s.filter_candidates
+                    .retain(|&id| w.get::<Node>(id).is_some());
+                match change {
+                    Marks::Toggle(id) => {
+                        if !s.filter_candidates.remove(&id) {
+                            s.filter_candidates.insert(id);
+                        }
                     }
+                    Marks::Extend(ids) => s.filter_candidates.extend(ids),
+                    Marks::Clear => s.filter_candidates.clear(),
                 }
-                Marks::Extend(ids) => s.members.extend(ids),
-                Marks::Clear => s.members.clear(),
-            }
-            s.primary = if editing_clip {
-                primary
             } else {
-                primary
+                if s.candidate_mode {
+                    s.candidate_mode = false;
+                    s.filter_candidates.clear();
+                }
+                s.members.retain(|&id| w.get::<Node>(id).is_some());
+                match change {
+                    Marks::Toggle(id) => {
+                        if !s.members.remove(&id) {
+                            s.members.insert(id);
+                        }
+                    }
+                    Marks::Extend(ids) => s.members.extend(ids),
+                    Marks::Clear => s.members.clear(),
+                }
+                s.primary = primary
                     .filter(|id| s.members.contains(id))
                     .or_else(|| first.filter(|id| s.members.contains(id)))
-                    .or_else(|| s.members.first().copied())
-            };
+                    .or_else(|| s.members.first().copied());
+            }
             s.revision = s.revision.wrapping_add(1);
         });
         Ok(())

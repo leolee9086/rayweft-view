@@ -2,7 +2,7 @@
 use super::*;
 use crate::outliner::Outline;
 use bevy_ecs::{entity::Entity, world::World};
-use egui::{Event, Modifiers as Keys, Pos2};
+use egui::{Event, Modifiers as Keys, PointerButton, Pos2};
 use glam::{Mat4, Vec3};
 use rayweft_view::{
     archive::{Contents, Export, Usd},
@@ -146,7 +146,7 @@ impl Panels {
         self.frame(tree, keys, vec![]);
         let frame = self.frame(tree, keys, vec![]);
         let mut pos = label_center(&frame, label);
-        if tree && keys == Keys::NONE && label != "清空勾选" {
+        if tree && keys == Keys::NONE && !matches!(label, "清空选择" | "清空候选") {
             // 取同一行实际绘制的复选框，不从内部状态绕过鼠标命中。
             pos = frame
                 .shapes
@@ -217,6 +217,9 @@ fn tree_range_and_clip_lists_roundtrip() -> anyhow::Result<()> {
     assert!(p.filter().accepts(c));
     p.mark("甲板");
     p.hint(Ink::Candidate, &[a]);
+    // 候选不是导出选集：选中仍然是裁剪框自己。
+    assert_eq!(Trees.members(&p.world).collect::<Vec<_>>(), [p.current]);
+    assert!(p.editor.export_roots(&p.world).is_err());
     p.click(true, "乙板", Keys::SHIFT);
     p.hint(Ink::Candidate, &[a, b]);
     p.click(true, "甲板", Keys::CTRL);
@@ -228,7 +231,7 @@ fn tree_range_and_clip_lists_roundtrip() -> anyhow::Result<()> {
     assert_eq!(p.filter().include, Some([a, b].into()));
     assert!(!p.filter().accepts(c));
     p.hint(Ink::Include, &[a, b]);
-    p.mark("清空勾选");
+    p.mark("清空候选");
     assert_eq!(p.editor.checked_count(), 0);
     p.hint(Ink::Include, &[a, b]);
     p.mark("乙板");
@@ -323,9 +326,9 @@ fn incremental_lists_and_group_membership_are_independent() -> anyhow::Result<()
     p.tree.invalidate();
     p.sync();
     assert!(p.filter().accepts(c));
-    p.click(false, "勾选", Keys::NONE);
+    p.click(false, "候选", Keys::NONE);
     p.hint(Ink::Candidate, &[a, b, c]);
-    p.mark("清空勾选");
+    p.mark("清空候选");
     p.mark("丙板");
     p.commit("添加排除")?;
     assert_eq!(p.filter().exclude, [a, b, c].into());
@@ -334,7 +337,7 @@ fn incremental_lists_and_group_membership_are_independent() -> anyhow::Result<()
     p.commit("添加包含")?;
     assert!(p.filter().accepts(c));
     assert!(p.filter().exclude.is_empty());
-    p.mark("清空勾选");
+    p.mark("清空候选");
     p.mark("甲板");
     p.commit("添加包含")?;
     assert_eq!(p.filter().include, Some([a, c].into()));
@@ -353,5 +356,55 @@ fn incremental_lists_and_group_membership_are_independent() -> anyhow::Result<()
             .is_err()
     );
     assert!(!p.editor.checked(b));
+    Ok(())
+}
+
+#[test]
+fn clip_mode_property_context_menu_targets_current_clip_not_candidates() -> anyhow::Result<()> {
+    let (mut p, [_, _, _, _]) = Panels::load()?;
+    p.mark("甲板");
+    assert_eq!(Trees.members(&p.world).collect::<Vec<_>>(), [p.current]);
+    assert!(p.editor.export_roots(&p.world).is_err());
+    let first = p.frame(false, Keys::NONE, vec![]);
+    let title =
+        label_position(&first, |text| text.starts_with("裁剪框 · 当前框")).expect("属性标题未出现");
+    for pressed in [true, false] {
+        let _ = p.frame(
+            false,
+            Keys::NONE,
+            vec![
+                Event::PointerMoved(title),
+                Event::PointerButton {
+                    pos: title,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Keys::NONE,
+                },
+            ],
+        );
+    }
+    let shown = p.frame(false, Keys::NONE, vec![]);
+    let menu = label_position(&shown, |text| text == "另存选中…").expect("属性右键菜单未出现");
+    for pressed in [true, false] {
+        let _ = p.frame(
+            false,
+            Keys::NONE,
+            vec![
+                Event::PointerMoved(menu),
+                Event::PointerButton {
+                    pos: menu,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Keys::NONE,
+                },
+            ],
+        );
+    }
+    assert!(matches!(
+        p.editor.save_request.take(),
+        Some(SaveRequest::Row(id)) if id == p.current
+    ));
+    assert_eq!(Trees.members(&p.world).collect::<Vec<_>>(), [p.current]);
+    assert!(p.editor.export_roots(&p.world).is_err());
     Ok(())
 }
