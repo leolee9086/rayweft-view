@@ -382,13 +382,15 @@ fn outline_region_matches_full_frame() -> Result<()> {
                     got.get_pixel(x, y)
                 );
             }
-            Ok(got.pixels().filter(|p| p[0] != 0).count())
+            // 遮挡者移开时同一批轮廓会变亮，非零像素数量未必增加。
+            // 在透明黑底上累计橙线红通道，比较笔触强度；上方仍逐字节对照。
+            Ok(got.pixels().map(|p| usize::from(p[0])).sum())
         };
     let size = [513, 309];
     let style = Style::default();
     let pose = |x, y| Mat4::from_translation(Vec3::new(x, y, 0.));
     let initial = check(&[a], size, style, None)?;
-    assert!(initial > 100);
+    assert!(initial > 100 * 255);
     assert_eq!(check(&[a], size, style, None)?, initial);
     let wide = Style {
         contour: 3.,

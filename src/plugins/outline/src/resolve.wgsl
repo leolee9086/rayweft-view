@@ -1,5 +1,5 @@
 // 每 8×8 输出像素共享几何判别，外加两像素笔触半径。相邻工作组不写同一个像素。
-// 选中层先自遮挡；独立的遮挡层只负责裁线，不参与提线（遮挡者不产生假轮廓）。
+// 选中层先自遮挡；独立的遮挡层只调节笔触强度，不参与提线（遮挡者不产生假轮廓）。
 @group(0) @binding(0) var front: texture_depth_2d;
 @group(0) @binding(1) var blockers: texture_depth_2d;
 @group(0) @binding(2) var plane: texture_2d<f32>;
@@ -8,6 +8,7 @@ struct Params {
     focal: f32, cosine: f32, scale: f32, has_blockers: f32,
     width: vec2f, alpha: vec2f,
     view: vec2f,
+    hidden_alpha: f32, // 普通选区透出淡线，裁剪提示为零（严格遮挡）
 }
 @group(0) @binding(3) var<uniform> style: Params;
 @group(0) @binding(4) var coverage: texture_storage_2d<rgba8unorm, write>;
@@ -52,7 +53,9 @@ fn opening(p: vec2i, step: vec2i) -> f32 {
 fn cross_edge(i: u32, j: u32, p: vec2i, step: vec2i, local: vec2i, size: vec2i) {
     let a = depth[i];
     let b = depth[j];
-    if (a.x == 0.0 && b.x == 0.0) || (a.x <= a.y && b.x <= b.y) { return; }
+    if a.x == 0.0 && b.x == 0.0 { return; }
+    let both_hidden = a.x <= a.y && b.x <= b.y;
+    if both_hidden && style.hidden_alpha == 0.0 { return; }
     var t = 0.5;
     var crease = false;
     if min(a.x,b.x) > 0.0 {
@@ -74,9 +77,10 @@ fn cross_edge(i: u32, j: u32, p: vec2i, step: vec2i, local: vec2i, size: vec2i) 
             if abs(da-db) > tol { t = clamp((delta-db)/(da-db),0.0,1.0); }
         }
     }
-    // 自遮挡的边只属于较近面；不能用远处可见面替前面已被挡住的线作证。
+    // 自遮挡边属于较近面；折棱则由相邻两个面共享。遮挡者不改变选中层的交点。
     let owner = select(b,a,a.x >= b.x);
-    if !crease && owner.x <= owner.y { return; }
+    let hidden = select(owner.x <= owner.y, both_hidden, crease);
+    if hidden && style.hidden_alpha == 0.0 { return; }
     // 交点只投到会覆盖的子样本，而不是让每个像素遍历整块边列表。
     // 无论重复几次，atomicMax 都保留同层的并集，避免高密网格把线画粗。
     let layer = select(0u,1u,crease);
@@ -102,16 +106,20 @@ fn cross_edge(i: u32, j: u32, p: vec2i, step: vec2i, local: vec2i, size: vec2i) 
             let v = vec2f(vec2i(x,y))-at;
             let d2 = dot(v,v);
             if d2 >= reach*reach { continue; }
-            // 笔触越过轮廓时仍然逐子样本检查遮挡层，不能把选区透印到前景。
+            // 笔触可跨越前景边界：交点或落笔子样本被挡都只减弱一次。
+            var strength = 1.0;
             if style.has_blockers > 0.0 {
                 let d = depth[u32(y*12*s+x)];
-                if d.y >= select(owner.x,d.x,d.x>0.0) { continue; }
+                if hidden || d.y >= select(owner.x,d.x,d.x>0.0) {
+                    strength = style.hidden_alpha;
+                    if strength == 0.0 { continue; }
+                }
             }
             let distance_px = sqrt(d2);
             let index = u32((y-2*s)*8*s+x-2*s) + layer*LAYER;
-            atomicMax(&ink[index],bitcast<u32>(coverage_at(distance_px,r)));
+            atomicMax(&ink[index],bitcast<u32>(strength*coverage_at(distance_px,r)));
             if fine > 0.0 && distance_px < fine+0.5 {
-                atomicMax(&ink[index+2u*LAYER],bitcast<u32>(coverage_at(distance_px,fine)));
+                atomicMax(&ink[index+2u*LAYER],bitcast<u32>(strength*coverage_at(distance_px,fine)));
             }
         }
     }
@@ -136,11 +144,11 @@ fn resolve(@builtin(local_invocation_index) id: u32,
         var blocker = 0.0;
         if style.has_blockers > 0.0 { blocker = textureLoad(blockers,uv,0); }
         depth[i] = vec2f(z,blocker);
-        any_visible = any_visible || z > blocker;
+        any_visible = any_visible || z > select(blocker,0.0,style.hidden_alpha > 0.0);
     }
     if any_visible { atomicStore(&visible, 1u); }
     let pixel = offset + gid.xy;
-    // 只有可见样本相邻的交点才可能落笔；空块也要清除上一帧覆盖率。
+    // 透显模式也需处理整块被挡的选中层；空块也要清除上一帧覆盖率。
     workgroupBarrier();
     if atomicLoad(&visible) != 0u {
         for (var i=id; i<side*side; i+=64u) {

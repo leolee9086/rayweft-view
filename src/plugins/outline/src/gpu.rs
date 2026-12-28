@@ -308,7 +308,7 @@ impl Renderer {
         color: &w::TextureView,
         mut dirty: Dirty,
     ) {
-        // 同一批模型从勾选切到名单时，只改静帧合成，不重新录制深度和笔触。
+        // 色彩只参与最终混合。只有从普通选区切到严格遮挡的提示时才需要重解笔触。
         let ink = scene.style.ink;
         if self.ink != Some(ink) {
             let [r, g, b] = ink.linear_rgb();
@@ -319,12 +319,17 @@ impl Renderer {
             );
             self.ink = Some(ink);
         }
-        let style = super::Style {
-            ink: super::Ink::Selection,
-            ..scene.style
-        };
         let parts = &selection.parts;
         let blockers = selection.blockers;
+        // 同一深度策略共用缓存键：三种提示之间只换色；没有遮挡层时四种均可复用。
+        let style = super::Style {
+            ink: if blockers && ink != super::Ink::Selection {
+                super::Ink::Candidate
+            } else {
+                super::Ink::Selection
+            },
+            ..scene.style
+        };
         let size = scene.size;
         let old = self
             .images
@@ -372,7 +377,12 @@ impl Renderer {
                 style.crease_opacity,
                 size[0] as f32,
                 size[1] as f32,
-                0.,
+                // 只衰减被其它对象遮住的选区线，复用原来对齐用的参数槽。
+                if style.ink == super::Ink::Selection {
+                    0.58
+                } else {
+                    0.
+                },
                 0.,
             ];
             scene

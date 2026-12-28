@@ -137,7 +137,13 @@ fn outline_clip_pixels() -> anyhow::Result<()> {
     assert_eq!(bytes, 0);
     let (hidden, counts, _, _) = draw(None, true)?;
     assert_eq!(counts, [1, 1, 1]);
-    assert_eq!(diff(&base, &hidden), 0);
+    let through = diff(&base, &hidden);
+    assert!(through > 100, "完全遮挡时仍应有选中线");
+    assert_eq!(
+        hidden.get_pixel(96, 96),
+        base.get_pixel(96, 96),
+        "不填充选区"
+    );
     let (shown, counts, changes, bytes) = draw(Some(&open), true)?;
     assert_eq!(changes, [Affected::Instance(wall)]);
     assert_eq!(counts, [1, 2, 2]);
@@ -145,11 +151,23 @@ fn outline_clip_pixels() -> anyhow::Result<()> {
     assert!(diff(&plain, &base) > 1000);
     let lines = diff(&shown, &plain);
     assert!(lines > 100);
-    // 只换色不应再次跑遮挡、线型求解，也不能仅凭像素有变化就判颜色正确。
+    // 与无遮挡的同一个方片对照：不能多出墙边，遮挡区的橙色强度必须降低。
+    let contrast = |image: &image::RgbaImage| {
+        image
+            .pixels()
+            .map(|p| p[0].saturating_sub(p[2]))
+            .max()
+            .unwrap()
+    };
+    assert!(hidden.enumerate_pixels().all(|(x, y, p)| {
+        p == base.get_pixel(x, y) || shown.get_pixel(x, y) != plain.get_pixel(x, y)
+    }));
+    assert!(contrast(&hidden) > 35 && contrast(&hidden) < contrast(&shown));
+    // 从透显切到严格遮挡只重解一次，提示之间只换色，始终复用两层深度。
     for (tone, channel) in [(Ink::Candidate, 2), (Ink::Include, 1), (Ink::Exclude, 0)] {
         ink.set(tone);
         let (hint, counts, _, _) = draw(Some(&open), true)?;
-        assert_eq!(counts, [1, 2, 2]);
+        assert_eq!(counts, [1, 2, 3]);
         let primary = hint
             .pixels()
             .filter(|p| {
@@ -165,11 +183,11 @@ fn outline_clip_pixels() -> anyhow::Result<()> {
         let (again, counts, changes, _) = draw(Some(&open), true)?;
         assert_eq!(diff(&again, &shown), 0);
         assert!(changes.is_empty());
-        assert_eq!(counts, [1, 2, 2]);
+        assert_eq!(counts, [1, 2, 4]);
     }
     let (cut, counts, changes, _) = draw(Some(&section), true)?;
     assert_eq!(changes, [Affected::Instance(object)]);
-    assert_eq!(counts, [2, 2, 3]);
+    assert_eq!(counts, [2, 2, 5]);
     let half_plain = draw(Some(&section), false)?.0;
     assert_eq!(half_plain.get_pixel(80, 96), plain.get_pixel(0, 0));
     assert_eq!(half_plain.get_pixel(112, 96), plain.get_pixel(112, 96));
@@ -177,16 +195,28 @@ fn outline_clip_pixels() -> anyhow::Result<()> {
     assert!((93..100).any(|x| cut.get_pixel(x, 96) != half_plain.get_pixel(x, 96)));
     let (gone, counts, changes, _) = draw(Some(&both), true)?;
     assert_eq!(changes, [Affected::Instance(object)]);
-    assert_eq!(counts, [3, 2, 4]);
+    assert_eq!(counts, [3, 2, 6]);
     assert_eq!(diff(&gone, &draw(Some(&both), false)?.0), 0);
     assert!(gone.pixels().all(|p| p == gone.get_pixel(0, 0)));
     let (again, counts, _, _) = draw(Some(&open), true)?;
-    assert_eq!(counts, [4, 2, 5]);
+    assert_eq!(counts, [4, 2, 7]);
     assert_eq!(diff(&again, &shown), 0);
     ink.set(Ink::Exclude);
     let (restored, counts, _, _) = draw(None, true)?;
-    assert_eq!(counts, [4, 3, 6]);
+    assert_eq!(counts, [4, 3, 8]);
     assert_eq!(diff(&restored, &base), 0);
-    eprintln!("clip_pixels={lines} visibility_bytes={bytes} recordings={counts:?}");
+    for tone in [Ink::Candidate, Ink::Include] {
+        ink.set(tone);
+        let (hint, same, _, _) = draw(None, true)?;
+        assert_eq!(same, counts);
+        assert_eq!(diff(&hint, &base), 0, "遮挡时不能透出名单提示");
+    }
+    ink.set(Ink::Selection);
+    let (back, counts, _, _) = draw(None, true)?;
+    assert_eq!(counts, [4, 3, 9]);
+    assert_eq!(diff(&back, &hidden), 0);
+    eprintln!(
+        "clip_pixels={lines} hidden={through} visibility_bytes={bytes} recordings={counts:?}"
+    );
     Ok(())
 }

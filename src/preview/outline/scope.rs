@@ -7,10 +7,13 @@ use crate::{
     camera::Orbit,
     hierarchy::{SelectionMode, Trees},
     preview::{Mesh, Preview},
-    scene::Node,
+    scene::{
+        Geometry, Node,
+        bounds::{Bounds, Box3},
+    },
 };
-use bevy_ecs::{entity::Entity, world::World};
-use rayweft_outline::{Footprint, Frame, FrameStyle, MAX_BOXES, Veil, VeilScene};
+use bevy_ecs::{entity::Entity, prelude::Mut, world::World};
+use rayweft_outline::{Frame, FrameStyle, Veil, VeilScene};
 use rayweft_render_device_api::Pipelines;
 use std::collections::HashSet;
 use wgpu as w;
@@ -41,15 +44,72 @@ const FRAME_DASH: f32 = 9.;
 const FRAME_DUTY: f32 = 0.55;
 const FADE_SHADE: [f32; 3] = [0.035, 0.043, 0.06];
 
+/// 只缓存组坐标下的范围和组的世界变换。转动相机时只需再投影八个角。
+struct ScopeBox {
+    model: glam::Mat4,
+    local: Box3,
+}
+
+impl ScopeBox {
+    fn collect(world: &mut World, root: Entity, members: &HashSet<Entity>) -> Option<Self> {
+        if members.is_empty() {
+            return None;
+        }
+        let model = world.get::<Node>(root)?.global;
+        // 先在双精度中消去父级的大平移。先包成世界轴对齐盒再转回去会撑大旋转组。
+        let basis = model.as_dmat4();
+        if !basis.is_finite() || basis.determinant() == 0. {
+            return None;
+        }
+        let inverse = basis.inverse();
+        world.init_resource::<Bounds>();
+        world.resource_scope(|w, mut cache: Mut<Bounds>| {
+            let mut min = glam::Vec3::splat(f32::INFINITY);
+            let mut max = -min;
+            for &id in members {
+                // 每个共享网格只取一次局部盒，按实例变换合并。任一成员无效都不画残框。
+                let mesh = cache.get(w.get::<Geometry>(id)?)?;
+                let relative = inverse * w.get::<Node>(id)?.global.as_dmat4();
+                let placed = mesh.transformed(relative.as_mat4());
+                if !placed.min.is_finite() || !placed.max.is_finite() {
+                    return None;
+                }
+                min = min.min(placed.min);
+                max = max.max(placed.max);
+            }
+            Some(Self {
+                model,
+                local: Box3 { min, max },
+            })
+        })
+    }
+
+    fn project(&self, vp: glam::Mat4) -> [[f32; 4]; 8] {
+        let clip = vp * self.model;
+        let Box3 { min, max } = self.local;
+        // 角点编号的低三位依次选择 X/Y/Z 高端。保留 w，跨近面时按棱裁剪。
+        std::array::from_fn(|i| {
+            let p = glam::Vec4::new(
+                if i & 1 == 0 { min.x } else { max.x },
+                if i & 2 == 0 { min.y } else { max.y },
+                if i & 4 == 0 { min.z } else { max.z },
+                1.,
+            );
+            (clip * p).to_array()
+        })
+    }
+}
+
 /// 当前范围的虚线框与范围外对象淡化。与选区描边分开持有，各自缓存。
 #[derive(Default)]
 pub struct Scope {
     stamp: Option<(u64, u64)>,
     root: Option<Entity>,
     members: HashSet<Entity>,
-    footprint: Footprint,
+    bounds_dirty: bool,
+    bounds: Option<ScopeBox>,
     key: Option<(Orbit, [u32; 2])>,
-    rect: Option<[f32; 4]>,
+    corners: [[f32; 4]; 8],
     frame: Frame,
     veil: Veil,
 }
@@ -83,8 +143,7 @@ impl Scope {
                 Some(root) => descendants(trees.get(world), &[root]),
                 None => HashSet::new(),
             };
-            self.footprint.invalidate();
-            self.key = None;
+            self.invalidate_bounds();
             if self.members.is_empty() {
                 // 直接模式、根层和空组不拆分全场批次，也不保留深度附件。
                 self.veil.clear();
@@ -92,23 +151,21 @@ impl Scope {
                 self.veil.replace(super::partitions(meshes, &self.members));
             }
         }
-        if self.footprint.stale() {
-            self.key = None;
-            super::refresh_footprint(
-                &mut self.footprint,
-                world,
-                &self.members,
-                self.members.len() > MAX_BOXES,
-            );
+        if self.bounds_dirty {
+            self.bounds = root.and_then(|id| ScopeBox::collect(world, id, &self.members));
+            self.bounds_dirty = false;
         }
         rebuilt
     }
+    fn invalidate_bounds(&mut self) {
+        self.bounds_dirty = true;
+        self.bounds = None;
+        self.key = None;
+    }
     /// 位姿改变只让缓存的包围盒与遮罩失效；范围外对象移动也要更新淡化。
     pub fn moved(&mut self, id: Entity) {
-        let inside = self.members.contains(&id);
-        if inside {
-            self.footprint.invalidate();
-            self.key = None;
+        if self.root == Some(id) || self.members.contains(&id) {
+            self.invalidate_bounds();
         }
         self.veil.changed();
     }
@@ -121,9 +178,7 @@ impl Scope {
         self.stamp = None;
         self.root = None;
         self.members.clear();
-        self.footprint.invalidate();
-        self.key = None;
-        self.rect = None;
+        self.invalidate_bounds();
         self.frame.release();
         self.veil.clear();
     }
@@ -132,20 +187,24 @@ impl Scope {
         self.frame.release();
         self.veil.release();
     }
-    /// 当前范围的屏幕框（物理像素，左上原点）。相机与画幅不变时复用上次投影。
-    fn project(&mut self, camera: Orbit, size: [u32; 2]) -> Option<[f32; 4]> {
+    /// 相机与画幅不变时复用齐次投影。失效后到下次同步之间不显示旧盒。
+    fn project(&mut self, camera: Orbit, size: [u32; 2]) -> Option<[[f32; 4]; 8]> {
+        let bounds = self.bounds.as_ref()?;
+        if size.contains(&0) {
+            return None;
+        }
         let key = (camera, size);
         if self.key != Some(key) {
-            let aspect = size[0].max(1) as f32 / size[1].max(1) as f32;
-            let vp = camera.projection(aspect) * camera.world_matrix().inverse();
-            self.rect = self.footprint.frame(vp, size);
+            let aspect = size[0] as f32 / size[1] as f32;
+            self.corners = bounds.project(camera.matrix(aspect));
             self.key = Some(key);
         }
-        self.rect
+        Some(self.corners)
     }
     /// 根层和直接模式无须让光追呈现多提交一个空的命令缓冲。
     pub fn active(&self, style: ScopeStyle) -> bool {
-        !self.members.is_empty() && (style.frame || self.veil.active(style.fade))
+        !self.members.is_empty()
+            && ((style.frame && self.bounds.is_some()) || self.veil.active(style.fade))
     }
 
     /// 只在视口呈现目标合成。淡化按可见面遮罩盖住范围外对象，含范围框内的
@@ -182,20 +241,14 @@ impl Scope {
         if !scene.style.frame {
             return;
         }
-        let Some(rect) = self.project(scene.camera, scene.size) else {
+        let Some(corners) = self.project(scene.camera, scene.size) else {
             return;
         };
-        let width = FRAME_WIDTH
-            .min(rect[2] - rect[0])
-            .min(rect[3] - rect[1])
-            .max(0.);
-        if width <= 0. {
-            return;
-        }
         let style = FrameStyle {
-            rect,
+            corners,
+            size: scene.size,
             ink: FRAME_INK,
-            width,
+            width: FRAME_WIDTH,
             dash: FRAME_DASH,
             duty: FRAME_DUTY,
         };

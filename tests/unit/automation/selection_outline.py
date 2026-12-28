@@ -115,18 +115,19 @@ def verify(group, single, moved, restored, far, perspective, traced, clean, cuto
         column(img, -1.587, -.21, .65)
         column(img, -1.75, .78, .87, z=.12)
         widths.append(column(img, .81, .23, .88, z=.55))
-        empty(img, -.755, -.675, -.578, 1.16)  # 前景内部：不能穿透
+        empty(img, -.755, -.18, -.578, .54)  # 透出的只有选区线，不能填满孔或给遮挡者着色
         empty(img, -.8, .82, -.51, 1.03)     # 遮挡者两侧不能生成轮廓
         empty(img, -2.42, -.59, -2.07, 1.02)  # 共面拼接、UV、三角剖分、着色法线缝
         empty(img, .44, -.94, 1.16, -.26)    # 镜像且非均匀缩放的 60 段圆弧内部
     column(cutout, -.35, -.25, .25, distance=2.)
     column(cutout, .35, -.25, .25, distance=2.)
     empty(cutout, -.5, -.5, .5, .5)
-    # 只移动未选中的遮挡者，先前被截断的孔边应重新出现。
+    # 同一段孔边在墙后、墙移开后都必须连续，前景不能截断选中物轮廓。
     column(exposed, -.52, -.15, .56)
     row = round(h/2-.7*h/4)
-    assert all(any(ink(exposed.getpixel((x,y))) for y in range(row-2,row+3))
-               for x in range(round(w/2-.75*h/4), round(w/2-.58*h/4)))
+    for img in (group, traced, exposed):
+        assert all(any(ink(img.getpixel((x, y))) for y in range(row-2, row+3))
+                   for x in range(round(w/2-.75*h/4), round(w/2-.58*h/4)))
     empty(single, -2.55, -1.5, -.21, 1.2)     # 同一个网格的第二个实例不亮
     for img in (single, restored):
         column(img, .81, .23, .88, z=.55)

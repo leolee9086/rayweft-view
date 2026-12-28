@@ -37,47 +37,6 @@ fn partitions<'a>(
     })
 }
 
-/// 普通选区超过上限由图层做全屏解析。范围框则合并为一个世界包围盒，
-/// 不分配与实例数成正比的临时数组；任一成员缺失时不画残缺的边框。
-fn refresh_footprint(
-    footprint: &mut Footprint,
-    world: &mut World,
-    ids: &HashSet<Entity>,
-    merge: bool,
-) {
-    footprint.refresh(if merge { 1 } else { ids.len() }, |boxes| {
-        world.init_resource::<Bounds>();
-        world.resource_scope(|w, mut cache: Mut<Bounds>| {
-            let mut min = glam::Vec3::splat(f32::INFINITY);
-            let mut max = -min;
-            for &id in ids {
-                let Some(node) = w.get::<Node>(id) else {
-                    return;
-                };
-                let Some(bounds) = w.get::<Geometry>(id).and_then(|g| cache.get(g)) else {
-                    return;
-                };
-                if merge {
-                    let placed = bounds.transformed(node.global);
-                    min = min.min(placed.min);
-                    max = max.max(placed.max);
-                } else {
-                    boxes.push((
-                        Box3 {
-                            min: bounds.min,
-                            max: bounds.max,
-                        },
-                        node.global,
-                    ));
-                }
-            }
-            if merge {
-                boxes.push((Box3 { min, max }, glam::Mat4::IDENTITY));
-            }
-        });
-    });
-}
-
 pub fn descendants(tree: &Forest, roots: &[Entity]) -> HashSet<Entity> {
     let mut todo = roots.to_vec();
     let mut visited = HashSet::new();
@@ -146,8 +105,28 @@ impl Outline {
             self.footprint.invalidate();
         }
     }
+    /// 描边工作窗只服务于剔除。超过实例上限或缺少任一盒时退回全屏。
     fn refresh(&mut self, world: &mut World) {
-        refresh_footprint(&mut self.footprint, world, &self.selected, false);
+        self.footprint.refresh(self.selected.len(), |boxes| {
+            world.init_resource::<Bounds>();
+            world.resource_scope(|w, mut cache: Mut<Bounds>| {
+                for &id in &self.selected {
+                    let Some(node) = w.get::<Node>(id) else {
+                        return;
+                    };
+                    let Some(bounds) = w.get::<Geometry>(id).and_then(|g| cache.get(g)) else {
+                        return;
+                    };
+                    boxes.push((
+                        Box3 {
+                            min: bounds.min,
+                            max: bounds.max,
+                        },
+                        node.global,
+                    ));
+                }
+            });
+        });
     }
     /// 常规视口直接取文档选集。不依赖属性面板，也不逐帧遍历选集或解析显示用字符串。
     pub fn sync_document(

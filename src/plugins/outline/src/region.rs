@@ -74,26 +74,6 @@ impl Footprint {
             size: (end - origin).to_array(),
         }
     }
-    /// 当前范围框的屏幕矩形：物理像素、左上原点，夹到视口内。与描边共用同一组
-    /// 包围盒和投影误差界；盒未知（空或超过上限）或跨眼平面时返回 None，
-    /// 调用方据此只跳过虚线框。对象淡化使用独立的可见面遮罩。
-    pub fn frame(&self, vp: Mat4, size: [u32; 2]) -> Option<[f32; 4]> {
-        if self.stale || self.boxes.is_empty() || size[0] == 0 || size[1] == 0 {
-            return None;
-        }
-        let mut lo = Vec2::splat(f32::INFINITY);
-        let mut hi = -lo;
-        for &(bounds, model) in &self.boxes {
-            let (a, b) = projected(bounds, model, vp)?;
-            lo = lo.min(a);
-            hi = hi.max(b);
-        }
-        let extent = UVec2::from(size).as_vec2();
-        let half = extent * 0.5;
-        let min = ((lo + 1.) * half).clamp(Vec2::ZERO, extent);
-        let max = ((hi + 1.) * half).clamp(Vec2::ZERO, extent);
-        Some([min.x, min.y, max.x, max.y])
-    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]

@@ -9,7 +9,7 @@
 | 文档与变换 | 实例身份、来源、父子关系、世界变换、共享网格、材质和修订号 | 判定哪条边应描粗 |
 | 裁剪求值 | 从绑定、有效面、包含/排除筛选和作用域解析出不可变可见范围及受影响实例 | 查询当前选区、画线、改动源网格 |
 | 渲染几何接口 | 对同一帧的颜色、选中面和遮挡面提供相同的几何、透明测试、裁剪条件和深度约定 | 读取面板、推断裁剪意图 |
-| 选中描边 | 按实例槽划分选中和其余两层，根据可见深度、斜率和样式解出符号线；只合成到编辑视口 | 解析裁剪实体、生成截面、修改光照 |
+| 选中描边 | 按实例槽划分选中和其余两层，从选中层深度和斜率提线，按遮挡层和提示类型决定强度；只合成到编辑视口 | 解析裁剪实体、生成截面、修改光照 |
 | 截面表达 | 消费带来源和面标识的截交轮廓，在截面局部坐标生成 PAT 排线、图片平铺及线型，供显示或矢量输出 | 从屏幕选中轮廓猜测截线、默认产生不透明实体盖板 |
 
 选区不是过滤器。若命令以当前选择创建过滤器，应冻结当时的稳定实例引用，之后改变选择不能改变剖切。共享同一网格的两个实例可以有不同结果；不要用名称、网格指针或跨文档复用的运行时编号作为持久标识。
@@ -314,7 +314,7 @@ cargo test --locked --release --test formats physical_clips_saved_emission -- --
 
 - `cargo test --locked --release --test formats -- clip_archive --nocapture`：分别从 USDA、USD、USDC、USDZ 启动独立进程另存，核对重开后的实例、拾取、停用和撤销；另测列表编辑、删除后空集、追加隔离和失效路径。
 - `cargo test --locked --release --lib -- clipping picking camera preview::outline::`：检查非均匀缩放、镜像、大偏移、平行射线、过滤、书签与投影等价性。
-- `cargo test --locked --release --lib outline_clip_pixels -- --ignored --nocapture`：用共享网格的前后两个实例，逐像素比较只裁墙、部分和完全裁去选中物、恢复和静止四帧；同时断言选中、遮挡、求线三个录制计数。
+- `cargo test --locked --release --lib outline_clip_pixels -- --ignored --nocapture`：用共享网格的前后两个实例，逐像素比较整墙遮挡（普通选区淡线、名单提示不显示）、只裁墙、部分和完全裁去选中物、恢复和静止四帧；同时断言选中、遮挡、求线三个录制计数。
 - `cargo test --locked --release --lib outline_gpu_cost -- --ignored --nocapture`：十万实例，预热后取五组、每组八帧的中位数，包含 CPU 编码、变化同步、提交和队列排空。仅计选择层，不等同整帧或光追耗时。
 - `cargo test --locked --release --lib near_plane_keeps_emitter -- --ignored --nocapture`：检查光追首段裁剪后灯板的间接可见性和历史重置。`python tools/check_camera_bookmarks.py` 在发布构建后检查窗口命令、非法参数、另存和重开像素。
 

@@ -1,7 +1,6 @@
 use super::*;
 use crate::scene::{Geometry, Primitive};
-use glam::{Mat4, Vec2, Vec3};
-use rayweft_outline::Box3;
+use glam::{Mat4, Vec3};
 
 fn node(parent: Option<Entity>, source_index: usize, global: Mat4) -> Node {
     Node {
@@ -84,7 +83,7 @@ fn entering_a_group_frames_only_its_descendants() -> anyhow::Result<()> {
     assert!(!scope.members.contains(&other));
     // 同一路径不重建，也不在每帧遍历层级。
     assert!(!scope.sync(1, &Trees, &mut w, &[]));
-    assert!(!scope.footprint.stale());
+    assert!(!scope.bounds_dirty);
     // 再进一层只保留最内层组合的后代。
     assert!(Trees.enter(&mut w, inner)?);
     assert!(scope.sync(1, &Trees, &mut w, &[]));
@@ -142,15 +141,15 @@ fn structure_and_document_changes_rebuild_while_poses_only_refresh() -> anyhow::
     let first = scope.project(camera, size).expect("范围框");
     // 范围外移动不影响范围框，也不重建实例集。
     scope.moved(other);
-    assert!(!scope.footprint.stale());
+    assert!(!scope.bounds_dirty);
     assert!(!scope.sync(1, &Trees, &mut w, &[]));
     // 范围内移动只刷新包围盒，不重建实例集。
     w.get_mut::<Node>(a).unwrap().global = Mat4::from_translation(Vec3::X * 2.);
     scope.moved(a);
-    assert!(scope.footprint.stale());
+    assert!(scope.bounds_dirty);
     assert!(scope.project(camera, size).is_none());
     assert!(!scope.sync(1, &Trees, &mut w, &[]));
-    assert!(!scope.footprint.stale());
+    assert!(!scope.bounds_dirty);
     let second = scope.project(camera, size).expect("刷新后的范围框");
     assert_ne!(second, first, "范围框应跟随移动后的几何");
     // 结构版本变化：新成员进入范围，需要重建。
@@ -162,7 +161,7 @@ fn structure_and_document_changes_rebuild_while_poses_only_refresh() -> anyhow::
     assert_eq!(scope.members, HashSet::from([a, c]));
     // 换文档同样重建。
     assert!(scope.sync(2, &Trees, &mut w, &[]));
-    // 清空后不再保留范围或屏幕框。
+    // 清空后不再保留范围或三维框。
     scope.clear();
     assert!(scope.members.is_empty());
     assert!(scope.project(camera, size).is_none());
@@ -170,100 +169,88 @@ fn structure_and_document_changes_rebuild_while_poses_only_refresh() -> anyhow::
 }
 
 #[test]
-fn footprint_frame_is_tight_clamped_and_never_guesses() {
-    let size = [513, 309];
-    let vp =
-        Mat4::perspective_rh(1., 513. / 309., 100., 0.01) * Mat4::from_translation(-Vec3::Z * 4.);
-    let min = Vec3::new(-0.5, -0.4, -0.3);
-    let max = Vec3::new(0.5, 0.4, 0.3);
-    let mut footprint = Footprint::default();
-    assert!(footprint.frame(vp, size).is_none(), "空包围盒不猜范围");
-    // 与 Scope::sync 相同，刷新前先通知结构或位姿改变。
-    footprint.invalidate();
-    footprint.refresh(1, |boxes| {
-        boxes.push((Box3 { min, max }, Mat4::IDENTITY));
-    });
-    let frame = footprint.frame(vp, size).expect("范围框");
-    let mut lo = Vec2::splat(f32::INFINITY);
-    let mut hi = -lo;
-    for x in [min.x, max.x] {
-        for y in [min.y, max.y] {
-            for z in [min.z, max.z] {
-                let p = vp * Vec3::new(x, y, z).extend(1.);
-                let px = (Vec2::new(p.x, -p.y) / p.w + Vec2::ONE)
-                    * Vec2::new(size[0] as f32, size[1] as f32)
-                    * 0.5;
-                lo = lo.min(px);
-                hi = hi.max(px);
-            }
-        }
+fn perspective_box_uses_the_entered_groups_axes_for_all_eight_corners() -> anyhow::Result<()> {
+    let mut w = World::new();
+    // 组自身旋转、镜像、非均匀缩放。两个平面沿局部 Z 分层，其中一个挂在旋转子组下。
+    let model = Mat4::from_scale_rotation_translation(
+        Vec3::new(-2., 0.75, 1.5),
+        glam::Quat::from_rotation_y(0.65),
+        Vec3::new(2., 1., -3.),
+    );
+    let root = w.spawn(node(None, 0, model)).id();
+    let add = |w: &mut World, parent, index, local| {
+        let global = w.get::<Node>(parent).unwrap().global * local;
+        w.spawn(Node {
+            local,
+            ..node(Some(parent), index, global)
+        })
+        .id()
+    };
+    let a = add(&mut w, root, 1, Mat4::IDENTITY);
+    let child = add(
+        &mut w,
+        root,
+        2,
+        Mat4::from_translation(Vec3::new(-1., -2., 3.))
+            * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2),
+    );
+    let b = add(&mut w, child, 3, Mat4::from_scale(Vec3::new(2., 1., 1.)));
+    let mesh = triangle();
+    w.entity_mut(a).insert(mesh.clone());
+    w.entity_mut(b).insert(mesh);
+    let mut scope = Scope::default();
+    Trees.set_mode(&mut w, SelectionMode::Hierarchical);
+    assert!(Trees.enter(&mut w, root)?);
+    assert!(scope.sync(1, &Trees, &mut w, &[]));
+    assert_eq!(scope.members, HashSet::from([a, b]));
+    let mut camera = Orbit::fit(Vec3::splat(-10.), Vec3::splat(10.), 1.);
+    let first = scope.project(camera, [800, 800]).unwrap();
+    for (i, corner) in first.iter().enumerate() {
+        let p = Vec3::new([-2., 1.][i & 1], [-2., 1.][(i >> 1) & 1], [0., 3.][i >> 2]);
+        let expected = camera.matrix(1.) * model.transform_point3(p).extend(1.);
+        assert!(
+            glam::Vec4::from(*corner).abs_diff_eq(expected, 2e-5),
+            "角 {i}: {corner:?} != {expected:?}"
+        );
     }
-    assert!(
-        frame[0] <= lo.x && frame[1] <= lo.y && frame[2] >= hi.x && frame[3] >= hi.y,
-        "框必须包住投影：{frame:?} 不包住 {lo:?}..{hi:?}"
-    );
-    assert!(
-        frame[0] >= lo.x - 1.
-            && frame[1] >= lo.y - 1.
-            && frame[2] <= hi.x + 1.
-            && frame[3] <= hi.y + 1.,
-        "框不能松到超过 1 px：{frame:?} 对 {lo:?}..{hi:?}"
-    );
-    // 超出视口的部分夹到边界。
-    footprint.invalidate();
-    footprint.refresh(1, |boxes| {
-        boxes.push((
-            Box3 { min, max },
-            Mat4::from_translation(Vec3::new(-3.6, 0., 0.)),
-        ));
-    });
-    let edge = footprint.frame(vp, size).expect("贴边范围框");
-    assert_eq!(edge[0], 0., "左侧越界应夹到视口");
-    assert!(edge[2] > edge[0] && edge[3] > edge[1]);
-    assert!(edge[2] <= size[0] as f32 && edge[3] <= size[1] as f32);
-    // 未刷新、跨眼平面、超上限或数量不符都不猜。
-    footprint.invalidate();
-    assert!(footprint.frame(vp, size).is_none());
-    footprint.refresh(1, |boxes| {
-        boxes.push((Box3 { min, max }, Mat4::from_translation(Vec3::Z * 4.)));
-    });
-    assert!(footprint.frame(vp, size).is_none());
-    footprint.invalidate();
-    footprint.refresh(300, |boxes| {
-        boxes.push((Box3 { min, max }, Mat4::IDENTITY));
-    });
-    assert!(footprint.frame(vp, size).is_none());
-    footprint.invalidate();
-    footprint.refresh(2, |boxes| {
-        boxes.push((Box3 { min, max }, Mat4::IDENTITY));
-    });
-    assert!(footprint.frame(vp, size).is_none());
+    assert_ne!(first[0][3], first[4][3], "前后棱保留不同的透视深度");
+    assert_eq!(scope.project(camera, [800, 800]), Some(first));
+    assert_ne!(scope.project(camera, [1200, 800]), Some(first));
+    camera.rotate(0.17, -0.12);
+    assert_ne!(scope.project(camera, [800, 800]), Some(first));
+    assert!(scope.project(camera, [0, 800]).is_none());
+    Ok(())
 }
 
 #[test]
-fn frame_style_packs_one_uniform_and_skips_empty_draws() {
-    let style = rayweft_outline::FrameStyle {
-        rect: [10., 20., 110., 80.],
-        ink: [0.2, 0.4, 0.6],
-        width: 1.5,
-        dash: 9.,
-        duty: 0.55,
-    };
-    assert!(style.visible());
-    let u = style.uniform();
-    assert_eq!(u.len(), 12);
-    assert_eq!(&u[0..4], &[10., 20., 110., 80.]);
-    assert_eq!(&u[4..8], &[0.2, 0.4, 0.6, 1.5]);
-    assert_eq!(&u[8..10], &[9., 0.55]);
-    // 线宽为 0 或框退化时整次绘制可省。
-    let hidden = rayweft_outline::FrameStyle { width: 0., ..style };
-    assert!(!hidden.visible());
-    let flat = rayweft_outline::FrameStyle {
-        rect: [10., 20., 10., 80.],
-        ..style
-    };
-    assert!(!flat.visible());
-    // 没有虚线周期就是实线。
-    let solid = rayweft_outline::FrameStyle { dash: 0., ..style };
-    assert_eq!(&solid.uniform()[8..10], &[1., 1.]);
+fn flat_large_group_shares_mesh_bounds_and_never_invents_missing_extents() -> anyhow::Result<()> {
+    let mut w = World::new();
+    let root = w.spawn(node(None, 0, Mat4::IDENTITY)).id();
+    let mesh = triangle();
+    let count = rayweft_outline::MAX_BOXES + 1;
+    for i in 0..count {
+        let pose = Mat4::from_translation(Vec3::X * i as f32);
+        w.spawn((node(Some(root), i + 1, pose), mesh.clone()));
+    }
+    let mut scope = Scope::default();
+    Trees.set_mode(&mut w, SelectionMode::Hierarchical);
+    assert!(Trees.enter(&mut w, root)?);
+    assert!(scope.sync(1, &Trees, &mut w, &[]));
+    assert_eq!(w.resource::<Bounds>().len(), 1);
+    let bounds = scope.bounds.as_ref().unwrap();
+    assert_eq!(bounds.local.min, Vec3::ZERO);
+    assert_eq!(bounds.local.max, Vec3::new(count as f32, 1., 0.));
+    let corners = bounds.project(Mat4::IDENTITY);
+    assert_eq!(corners[..4], corners[4..]);
+    let id = *scope.members.iter().next().unwrap();
+    w.get_mut::<Node>(id).unwrap().global = Mat4::NAN;
+    scope.moved(id);
+    assert!(!scope.sync(1, &Trees, &mut w, &[]));
+    assert!(scope.bounds.is_none(), "不画缺失成员的残框");
+    w.get_mut::<Node>(id).unwrap().global = Mat4::IDENTITY;
+    w.get_mut::<Node>(root).unwrap().global = Mat4::from_scale(Vec3::new(1., 0., 1.));
+    scope.moved(root);
+    assert!(!scope.sync(1, &Trees, &mut w, &[]));
+    assert!(scope.bounds.is_none(), "组坐标奇异时不能沿用之前的盒");
+    Ok(())
 }

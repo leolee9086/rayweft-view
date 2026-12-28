@@ -37,7 +37,7 @@ impl Outlines {
     }
 }
 
-/// 仅在视口最终合成时换墨色，编辑提示不影响工程或所选项导图。
+/// 视口墨色与遮挡策略。只有普通选区可透出淡线，编辑提示仍仅显示可见部分。
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ink {
     #[default]

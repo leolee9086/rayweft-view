@@ -12,7 +12,7 @@
     let ordinary = select(vec3f(1.0, 0.38, 0.032), vec3f(1.0, 0.26, 0.012), a.x >= a.y);
     let ink = select(ordinary, tint.rgb, tint.w > 0.0);
     // 部分覆盖的像素加少量深色衬底，使浅色和暖色模型仍有对比。
-    // 不向邻域取色或扩张；覆盖率为零的被遮挡区域绝不着色。
+    // 不向邻域取色或扩张；覆盖率为零的区域绝不着色。
     let backing = 0.74 * stroke * (1.0 - stroke);
     let alpha = backing + stroke;
     return vec4f((stroke*ink + backing*vec3f(0.012,0.016,0.024))/alpha, alpha);
