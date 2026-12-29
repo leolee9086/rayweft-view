@@ -104,6 +104,27 @@ impl Mesh {
             .collect();
         Ok(mesh)
     }
+    /// 复用不可变 GPU 顶点、索引与贴图。实例缓冲从首份初始矩阵重建，
+    /// 不从显存读回，不受首份副本后续位姿和删除影响。
+    pub fn replica(&self, device: &w::Device) -> Self {
+        let mut transforms = vec![[[0.; 4]; 4]; self.slots.len()];
+        for &(slot, pose) in self.slots.values() {
+            transforms[slot] = pose;
+        }
+        Self {
+            vertices: self.vertices.clone(),
+            indices: self.indices.clone(),
+            instances: device.create_buffer_init(&w::util::BufferInitDescriptor {
+                label: Some("pasted instances"),
+                contents: bytemuck::cast_slice(&transforms),
+                usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
+            }),
+            slots: self.slots.clone(),
+            batches: self.batches.clone(),
+            textures: self.textures.clone(),
+            visibility: Default::default(),
+        }
+    }
     /// 新批次仍使用本地贴图表，只把实例槽关联到目标文档。
     pub fn rekey(
         &mut self,

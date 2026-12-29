@@ -7,8 +7,9 @@ mod faces;
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use skpwright::{Entities, LayerId, METERS_PER_INCH, MaterialId, Model, Transform};
+use skpwright::{Diagnostic, Entities, LayerId, METERS_PER_INCH, MaterialId, Model, Transform};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::Path,
 };
@@ -75,7 +76,7 @@ struct Material {
 /// 把模型转换成 RWAS0001 字节；`notify` 收到旧读取器的三个阶段标签。
 pub fn encode(path: &Path, notify: &(dyn Fn(&'static str) + Sync)) -> Result<Vec<u8>> {
     notify("读取 SketchUp 模型");
-    let model = Model::read(path).with_context(|| format!("无法读取 SKP：{}", path.display()))?;
+    let model = read_model(path)?;
     notify("提取组件、材质与贴图");
     let mut encoder = Encoder::new(&model);
     encoder.scene(&root_name(path))?;
@@ -85,6 +86,46 @@ pub fn encode(path: &Path, notify: &(dyn Fn(&'static str) + Sync)) -> Result<Vec
     );
     notify("传输网格与贴图");
     encoder.finish()
+}
+
+/// 读取 SKP。个别第三方导出的旧文件（如 SketchUp 6）在最后一条记录之后还跟着几个字节：
+/// skpwright 的整文件语法读完全部记录后仍以“N bytes follow the last record, at 0x…”拒绝
+/// 整份文件，退回的字节扫描又读不出几何。这里只认这一种诊断：截到最后一条记录的末尾重新
+/// 解析，且重试必须由整文件语法读完整份（带 `WholeFile`）才采用；其它拒绝原因原样返回，
+/// 不在这里放宽。
+fn read_model(path: &Path) -> Result<Model> {
+    let bytes = std::fs::read(path).with_context(|| format!("无法读取 SKP：{}", path.display()))?;
+    let model =
+        Model::parse(&bytes).with_context(|| format!("无法读取 SKP：{}", path.display()))?;
+    let Some(tail) = trailing_after_last_record(model.diagnostics(), bytes.len()) else {
+        return Ok(model);
+    };
+    match Model::parse(&bytes[..bytes.len() - tail]) {
+        Ok(trimmed)
+            if trimmed
+                .diagnostics()
+                .iter()
+                .any(|d| matches!(d, Diagnostic::WholeFile)) =>
+        {
+            Ok(trimmed)
+        }
+        _ => Ok(model),
+    }
+}
+
+/// 整文件语法报告“最后一条记录之后还有 N 字节”时返回 N。诊断文本由 skpwright 给出
+/// （“{N} bytes follow the last record, at {:#x}”）；只接受记录末尾正好落在文件尾的情形，
+/// 别的拒绝原因一概不碰。
+fn trailing_after_last_record(diagnostics: &[Diagnostic], len: usize) -> Option<usize> {
+    diagnostics.iter().find_map(|d| match d {
+        Diagnostic::WholeFileRefused { detail } => {
+            let (count, at) = detail.split_once(" bytes follow the last record, at ")?;
+            let count: usize = count.parse().ok()?;
+            let at = usize::from_str_radix(at.strip_prefix("0x")?, 16).ok()?;
+            (count > 0 && at.checked_add(count) == Some(len)).then_some(count)
+        }
+        _ => None,
+    })
 }
 
 /// 文件根散面那片叶子的名字用文件名：模型本身没有可读的名称，与 Rhino 读取器一致。
@@ -144,6 +185,51 @@ fn alpha_channel(image: &[u8]) -> bool {
     matches!(image.get(25).copied(), Some(4 | 6)) || image.windows(4).any(|w| w == b"tRNS")
 }
 
+/// 宿主内置纹理解码器（PNG/JPEG/WebP/DDS）按签名认领的字节，与它们的 accepts 一致。
+fn host_readable(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[255, 216, 255])
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+        || bytes.starts_with(b"DDS ")
+}
+
+/// 贴图是不是 TGA：文件名带 .tga 扩展名，或没有扩展名而 TGA 头校验通过（只读头，不解码
+/// 像素）。扩展名说是别的格式、头也不像 TGA 的字节不会被当成 TGA。
+fn looks_like_tga(bytes: &[u8], file_name: &str) -> bool {
+    match Path::new(file_name).extension().and_then(|e| e.to_str()) {
+        Some(ext) => ext.eq_ignore_ascii_case("tga"),
+        None => image::codecs::tga::TgaDecoder::new(std::io::Cursor::new(bytes)).is_ok(),
+    }
+}
+
+/// 变成宿主解码器认识的贴图字节：已有宿主签名的原样传递；SketchUp 7 以前的 TGA 贴图
+/// （宿主没有 TGA 解码器）用 image 解码后重新编码成无损 PNG。其它读不懂的字节也原样
+/// 保留，由宿主照常报“无解码器接受这份纹理”，不在这里吞掉。
+fn embeddable<'a>(bytes: &'a [u8], file_name: &str) -> Result<Cow<'a, [u8]>> {
+    if host_readable(bytes) || !looks_like_tga(bytes, file_name) {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    use image::{ImageDecoder as _, ImageEncoder as _};
+    let decoder = image::codecs::tga::TgaDecoder::new(std::io::Cursor::new(bytes))
+        .context("TGA 贴图解码失败")?;
+    // 先按头部尺寸核对宿主支持的范围，再分配像素，别让错误的头引发巨大分配。
+    let (width, height) = decoder.dimensions();
+    crate::texture::validate_size(width, height)?;
+    let rgba = image::DynamicImage::from_decoder(decoder)
+        .context("TGA 贴图解码失败")?
+        .to_rgba8();
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .context("TGA 贴图转 PNG 失败")?;
+    Ok(Cow::Owned(png))
+}
+
 struct Encoder<'a> {
     model: &'a Model,
     nodes: Vec<Node>,
@@ -152,8 +238,9 @@ struct Encoder<'a> {
     /// 每个网格只存一份，节点用下标引用；实例再多也不复制顶点。
     meshes: Vec<Vec<Part>>,
     materials: Vec<Material>,
-    /// 贴图字节借用自模型，不复制。
-    images: Vec<&'a [u8]>,
+    /// 贴图字节：宿主认识的借用自模型，TGA 转换出的 PNG 自己持有。
+    images: Vec<Cow<'a, [u8]>>,
+    /// 按原始贴图字节去重；转码后的 PNG 不再当键，避免复制整份像素。
     image_at: HashMap<&'a [u8], usize>,
     /// (材质, 双面) → 材质槽。
     slots: HashMap<(Option<MaterialId>, bool), usize>,
@@ -311,14 +398,14 @@ impl<'a> Encoder<'a> {
         if let Some(&slot) = self.slots.get(&(material, double)) {
             return Ok(slot);
         }
-        let entry = self.material(material, double);
+        let entry = self.material(material, double)?;
         let slot = self.materials.len();
         self.materials.push(entry);
         self.slots.insert((material, double), slot);
         Ok(slot)
     }
 
-    fn material(&mut self, id: Option<MaterialId>, double: bool) -> Material {
+    fn material(&mut self, id: Option<MaterialId>, double: bool) -> Result<Material> {
         let grey = linear(230);
         let mut out = Material {
             name: "Default".to_owned(),
@@ -329,7 +416,7 @@ impl<'a> Encoder<'a> {
         };
         let model = self.model;
         let Some(view) = id.and_then(|id| model.material(id)) else {
-            return out;
+            return Ok(out);
         };
         if !view.name().is_empty() {
             out.name = view.name().to_owned();
@@ -338,30 +425,33 @@ impl<'a> Encoder<'a> {
         let opacity = view.opacity() as f32;
         let color = view.color();
         out.color = [linear(color.r), linear(color.g), linear(color.b), opacity];
-        let image = view
-            .texture()
-            .map(|texture| texture.image())
-            .unwrap_or_default();
+        let texture = view.texture();
+        let image = texture.as_ref().map(|t| t.image()).unwrap_or_default();
         if !image.is_empty() {
-            out.image = Some(self.image(image));
-            // 贴图自带颜色，材质色只留不透明度。
-            out.color = [1.0, 1.0, 1.0, opacity];
-            if opacity >= 1.0 && alpha_channel(image) {
+            let file_name = texture.as_ref().map(|t| t.file_name()).unwrap_or_default();
+            let slot = self
+                .image(image, file_name)
+                .with_context(|| format!("材质 {} 的贴图", out.name))?;
+            if opacity >= 1.0 && alpha_channel(&self.images[slot]) {
                 out.cutoff = Some(0.5);
             }
+            // 贴图自带颜色，材质色只留不透明度。
+            out.color = [1.0, 1.0, 1.0, opacity];
+            out.image = Some(slot);
         }
-        out
+        Ok(out)
     }
 
-    /// 相同内容的贴图只存一份。
-    fn image(&mut self, bytes: &'a [u8]) -> usize {
+    /// 相同原始字节的贴图只存一份，TGA 只在第一次出现时转码。
+    fn image(&mut self, bytes: &'a [u8], file_name: &str) -> Result<usize> {
         if let Some(&at) = self.image_at.get(bytes) {
-            return at;
+            return Ok(at);
         }
+        let stored = embeddable(bytes, file_name)?;
         let at = self.images.len();
-        self.images.push(bytes);
         self.image_at.insert(bytes, at);
-        at
+        self.images.push(stored);
+        Ok(at)
     }
 
     /// 写成 RWAS0001：头部 JSON、网格表、贴图；写之前按宿主解码器的要求校验。
@@ -429,3 +519,7 @@ fn count(n: usize, what: &str) -> Result<u32> {
 #[cfg(test)]
 #[path = "../../tests/unit/skp_graph.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/skp_compat.rs"]
+mod compat;

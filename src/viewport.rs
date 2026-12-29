@@ -746,6 +746,36 @@ impl Viewport {
     pub fn prepare_mesh(&self, data: &RasterData) -> Result<Mesh> {
         Mesh::from_snapshot(&self.device, data)
     }
+    #[cfg(windows)]
+    pub fn prepare_paste(
+        &self,
+        data: &RasterData,
+        doc: &rayweft_view::scene::Document,
+    ) -> Result<Mesh> {
+        let mut mesh = self.prepare_mesh(data)?;
+        for id in data.batches.iter().filter_map(|b| b.image) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = mesh.textures.entry(id) {
+                let img = &doc.images[&id];
+                let (w, h) = img.dimensions();
+                if w.max(h) <= self.device.limits().max_texture_dimension_2d {
+                    slot.insert(self.preview.albedo(&self.device, &self.queue, img)?);
+                }
+            }
+        }
+        Ok(mesh)
+    }
+    #[cfg(windows)]
+    pub fn pasted_mesh(&self, index: usize) -> Result<Mesh> {
+        Ok(self
+            .meshes
+            .get(index)
+            .context("粘贴预览已释放")?
+            .replica(&self.device))
+    }
+    #[cfg(windows)]
+    pub fn mesh_count(&self) -> usize {
+        self.meshes.len()
+    }
     pub fn install_mesh(&mut self, mesh: Mesh, append: bool) {
         if !append {
             self.meshes.clear();

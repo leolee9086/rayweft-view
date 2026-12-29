@@ -99,22 +99,23 @@ impl Contributions {
     }
 }
 
+fn delete(app: &mut App, selection: Selection) -> Result<()> {
+    let api = app.transforms.clone();
+    crate::automation::execute_transform(
+        app,
+        selection.stamp.document,
+        &api,
+        crate::transform_panel::Action::DeleteSelection(selection.roots),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn delete_menu(ctx: &cordis::Context, bus: &Arc<Commands>, _: &()) -> Result<()> {
     Item {
         group: 90,
         order: 10,
         state: |_, target| target.on_selection(),
-        run: |app, target| {
-            let api = app.transforms.clone();
-            let selection = target.selection;
-            crate::automation::execute_transform(
-                app,
-                selection.stamp.document,
-                &api,
-                crate::transform_panel::Action::DeleteSelection(selection.roots),
-            )?;
-            Ok(())
-        },
+        run: |app, target| delete(app, target.selection),
     }
     .mount(ctx, bus, "viewport.delete", "删除选中")
 }
@@ -123,6 +124,27 @@ pub(crate) fn register(
     ctx: &cordis::Context,
     bus: &std::sync::Arc<cordis_commands::Commands>,
 ) -> Result<()> {
+    // 与编辑框的本机按键分开注册；窗口路由先交给 egui 和模态面板。
+    Binding::on(
+        "删除选中",
+        crate::automation::navigation::SCENE,
+        Trigger::Press,
+        [crate::input::key(winit::keyboard::KeyCode::Delete)],
+        |app: &mut App, _| {
+            if app
+                .active
+                .as_ref()
+                .is_none_or(|m| app.trees.selected(&m._document.world).is_none())
+            {
+                return Ok(());
+            }
+            let selection = app.selection_target(crate::selection_save::Target::Current, false)?;
+            delete(app, selection)
+        },
+    )
+    .mount_local_only(ctx, bus, "selection_delete", "删除选中分支，整批可撤销")?;
+    #[cfg(windows)]
+    crate::scene_clipboard::register(ctx, bus)?;
     Binding::on(
         "视口右键菜单",
         crate::automation::navigation::SCENE,

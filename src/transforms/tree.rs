@@ -37,7 +37,7 @@ fn forest(w: &mut World, roots: impl IntoIterator<Item = Entity>) -> Result<Vec<
 
 /// 整批删除的实体集合：合并重复根，忽略已被其它根包含的嵌套根，再一次遍历全部子树。
 /// 结果以有效根开头（其余按广度优先），`presence` 依赖这个次序核对结构。
-fn batch_ids(w: &mut World, roots: &[Entity]) -> Result<Vec<Entity>> {
+pub(crate) fn batch_ids(w: &mut World, roots: &[Entity]) -> Result<Vec<Entity>> {
     ensure!(!roots.is_empty(), "需要选择实体");
     // 整批预检：任何根失效都拒绝，不先删除其它根。
     for &id in roots {
@@ -179,6 +179,12 @@ pub(super) fn publish_branch<T>(
         |w| presence(w, &ids, !present),
         |w| sync(w, SceneChange::Branch(ids.clone(), present)),
     )
+}
+
+/// 追加已经为这批节点分配了独立句柄，重放沿用删除分支的停放机制。
+pub(crate) fn remember_paste(w: &mut World, ids: Vec<Entity>) {
+    w.init_resource::<History>();
+    History::push(w, Entry::Branch(ids.into(), true, Arc::from([])));
 }
 
 impl Transforms {

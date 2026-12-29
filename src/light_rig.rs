@@ -1,10 +1,11 @@
 //! 静态灯组或独立全景天空。显式光源取代影棚主灯，不偷偷补光。
 mod distribution;
+pub(crate) mod transfer;
 use crate::ies::Profile;
 use anyhow::{Context, Result, bail, ensure};
 pub use distribution::Distribution;
 use glam::{Quat, Vec3};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::{
     collections::HashMap,
@@ -15,6 +16,79 @@ use threert_render::{
     photometry::Web,
     world::{Kind, World},
 };
+/// 原始 LM-63 实测角表与宿主遮罩。配光网 Web 由它重建，不依赖源进程的 IES 文件。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct PhotometrySource {
+    kind: u32,
+    vertical: Vec<f32>,
+    horizontal: Vec<f32>,
+    cd: Vec<f32>,
+    /// 宿主遮罩：内角、外角（弧度）。原始实测角表保持不变。
+    #[serde(default)]
+    cone: Option<[f32; 2]>,
+}
+impl PhotometrySource {
+    fn from_profile(p: &Profile, cone: Option<[f32; 2]>) -> Self {
+        Self {
+            kind: p.kind,
+            vertical: p.vertical.clone(),
+            horizontal: p.horizontal.clone(),
+            cd: p.cd.clone(),
+            cone,
+        }
+    }
+    /// 与 Web::new 相同的校验，不分配配光网。
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=3).contains(&self.kind),
+            "配光坐标类型无效：{}",
+            self.kind
+        );
+        ensure!(self.vertical.len() >= 2, "配光垂直角不足");
+        ensure!(!self.horizontal.is_empty(), "配光水平角为空");
+        ensure!(
+            self.vertical
+                .iter()
+                .chain(&self.horizontal)
+                .all(|x| x.is_finite()),
+            "配光角表存在非有限值"
+        );
+        ensure!(
+            self.vertical.windows(2).all(|w| w[0] < w[1])
+                && self.horizontal.windows(2).all(|w| w[0] < w[1]),
+            "配光测量角必须递增"
+        );
+        ensure!(
+            self.vertical.len().checked_mul(self.horizontal.len()) == Some(self.cd.len()),
+            "配光角表与光强数量不符"
+        );
+        ensure!(
+            self.cd.iter().all(|x| x.is_finite() && *x >= 0.),
+            "配光光强存在非有限或负值"
+        );
+        if let Some([inner, outer]) = self.cone {
+            ensure!(
+                outer.is_finite()
+                    && (0.0..=std::f32::consts::PI).contains(&outer)
+                    && inner.is_finite()
+                    && (0.0..=outer).contains(&inner),
+                "配光遮罩角无效"
+            );
+        }
+        Ok(())
+    }
+    /// 从原始角表重建渲染器配光网；跨进程粘贴不读取源进程的 IES 文件。
+    pub(crate) fn web(&self) -> Result<Web> {
+        self.validate()?;
+        let web = Web::new(self.kind, &self.vertical, &self.horizontal, &self.cd)?;
+        match self.cone {
+            Some([inner, outer]) => web.with_cone(inner, outer),
+            None => Ok(web),
+        }
+    }
+}
+/// 灯组安装结果：渲染编号、配光图标与原始角表（仅 IES）。
+pub(crate) type InstalledLight = (u32, Distribution, Option<Arc<PhotometrySource>>);
 #[derive(Clone)]
 struct Fixture {
     name: String,
@@ -22,6 +96,7 @@ struct Fixture {
     rotation: Quat,
     light: Light,
     distribution: Distribution,
+    source: Option<Arc<PhotometrySource>>,
 }
 #[derive(Clone)]
 enum SkySource {
@@ -141,6 +216,7 @@ impl Builder {
                 _ => bail!("缺少外角"),
             };
             let mut distribution = Distribution::default();
+            let mut table = None;
             let light = if let Some(profile) = n.profile {
                 ensure!(
                     matches!(
@@ -163,9 +239,10 @@ impl Builder {
                     self.webs
                         .insert(key.clone(), (web, Arc::new(p), Distribution::default()));
                 }
-                let (source, p, standard) = self.webs.get_mut(&key).unwrap();
-                let mut web = source.clone();
+                let (cached, p, standard) = self.webs.get_mut(&key).unwrap();
+                let mut web = cached.clone();
                 let peak = p.peak();
+                table = Some(Arc::new(PhotometrySource::from_profile(p.as_ref(), cone)));
                 distribution = if cone.is_some() {
                     Distribution::sample(p, cone)
                 } else {
@@ -235,6 +312,7 @@ impl Builder {
                 rotation,
                 light,
                 distribution,
+                source: table,
             });
         }
         for child in n.children {
@@ -244,10 +322,14 @@ impl Builder {
     }
 }
 /// 光度表属于文档；渲染对象编号由每次挂接分配，不充当实体身份。
+/// 粘贴进来的灯组灯具也走这条动态挂接路径：任意 Light 都可挂在这里，
+/// 只有 IES 光度灯携带原始角表用于重建 Web。
 #[derive(bevy_ecs::component::Component)]
 pub struct Photometry {
     pub(crate) light: Light,
     distribution: Distribution,
+    /// 原始 LM-63 角表与遮罩；仅 IES 光度灯有。
+    source: Option<Arc<PhotometrySource>>,
 }
 pub struct PhotometricLights;
 impl cordis::Service for PhotometricLights {
@@ -277,7 +359,8 @@ impl PhotometricLights {
             "需要 IES 配光文件"
         );
         let p = Profile::open(path, 0.)?;
-        let web = Web::new(p.kind, &p.vertical, &p.horizontal, &p.cd)?;
+        let source = PhotometrySource::from_profile(&p, None);
+        let web = source.web()?;
         Ok(Photometry {
             distribution: Distribution::sample(&p, None),
             light: Light::Photometric {
@@ -288,6 +371,7 @@ impl PhotometricLights {
                 cast_shadow: true,
                 web,
             },
+            source: Some(Arc::new(source)),
         })
     }
     /// 局部 -Z 出光，默认朝向世界 -Y。解析和光度校验先于任何文档写入。
@@ -321,7 +405,8 @@ impl PhotometricLights {
                 global: local,
             },
             crate::native::Label(name.into()),
-            crate::transforms::lights::Lamp::new(&profile.light),
+            crate::transforms::lights::Lamp::new(&profile.light)
+                .with_profile(profile.source.clone()),
             profile.distribution.clone(),
             profile,
         ))
@@ -422,13 +507,13 @@ impl Rig {
     pub fn install(&self, w: &mut World) -> Result<()> {
         self.install_with_ids(w).map(drop)
     }
-    pub(crate) fn install_with_ids(&self, w: &mut World) -> Result<Vec<(u32, Distribution)>> {
+    pub(crate) fn install_with_ids(&self, w: &mut World) -> Result<Vec<InstalledLight>> {
         if let Some(sky) = self.environment() {
             sky.apply(w)?;
         }
         self.install_fixtures(w)
     }
-    pub(crate) fn install_fixtures(&self, w: &mut World) -> Result<Vec<(u32, Distribution)>> {
+    pub(crate) fn install_fixtures(&self, w: &mut World) -> Result<Vec<InstalledLight>> {
         let mut ids = Vec::with_capacity(self.count());
         let mut id = w.objects.keys().next_back().copied().unwrap_or(0).max(3);
         for f in &self.fixtures {
@@ -442,7 +527,7 @@ impl Rig {
                 false,
             )?;
             w.set_transform(id, f.position, f.rotation, Vec3::ONE)?;
-            ids.push((id, f.distribution.clone()));
+            ids.push((id, f.distribution.clone(), f.source.clone()));
         }
         Ok(ids)
     }

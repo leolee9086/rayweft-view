@@ -26,6 +26,7 @@ pub fn is_camera(w: &World, id: Entity) -> bool {
 pub(crate) use camera::{camera_frame, camera_snapshot};
 mod tree;
 pub(crate) use history::Parked;
+pub(crate) use tree::{batch_ids, remember_paste};
 mod history;
 use history::Entry;
 pub use history::SceneChange;

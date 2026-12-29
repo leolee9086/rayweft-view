@@ -5,6 +5,33 @@ use rayweft_view::binding::{Binding, Pulse, Scope, Trigger, key};
 use std::sync::{Arc, Mutex};
 use winit::keyboard::KeyCode;
 type Log = Arc<Mutex<Vec<&'static str>>>;
+
+#[test]
+fn scene_shortcuts_only_run_in_the_viewport() -> anyhow::Result<()> {
+    let ctx = Context::new();
+    let bus = Arc::new(Commands::default());
+    crate::viewport_context::register(&ctx, &bus)?;
+    let tmp = tempfile::tempdir()?;
+    let mut input = super::Input::with_settings(
+        bus.clone(),
+        super::Settings::open(tmp.path().join("keys.json")),
+    );
+    assert!(bus.list(Source::Automation).is_empty());
+    for (chord, command) in [
+        (key(KeyCode::Delete), "selection_delete"),
+        #[cfg(windows)]
+        (key(KeyCode::KeyC).with(super::CTRL), "selection_copy"),
+        #[cfg(windows)]
+        (key(KeyCode::KeyV).with(super::CTRL), "selection_paste"),
+    ] {
+        for mode in ["orbit", "walk", "fly"] {
+            assert_eq!(input.press(chord, mode, None).unwrap().name, command);
+        }
+        assert!(input.press(chord, "ui", None).is_none());
+        assert!(input.press(chord, "material", None).is_none());
+    }
+    Ok(())
+}
 struct Probe;
 impl Plugin for Probe {
     type Config = (Arc<Commands>, Log);

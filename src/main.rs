@@ -20,6 +20,8 @@ mod result_audit;
 mod sample_film;
 #[cfg(windows)]
 mod save_dialog;
+#[cfg(windows)]
+mod scene_clipboard;
 mod section_drop;
 mod selection_save;
 mod selection_scope;
@@ -245,6 +247,8 @@ struct App {
     view: Option<Viewport>,
     pending: Option<Loaded>,
     active: Option<ActiveModel>,
+    #[cfg(windows)]
+    clipboard: scene_clipboard::Clipboard,
     generation: u64,
     load_started: Instant,
     import_task: Option<status::Task>,
@@ -293,6 +297,8 @@ struct App {
 }
 impl App {
     fn start_import(&mut self, path: PathBuf) {
+        #[cfg(windows)]
+        self.clipboard.clear_cache();
         self.generation += 1;
         #[cfg(windows)]
         self.files.dialogs.revoke();
@@ -606,55 +612,82 @@ impl App {
                 m.triangles
             );
         } else {
-            let (min, max) = (raster.min, raster.max);
-            let fit = Orbit::fit(min, max, viewport_aspect(&view.window));
-            let camera = document.views().initial(fit, None)?;
-            let title = format!(
-                "{} · {} triangles — Rayweft View",
-                path.file_name().unwrap_or_default().to_string_lossy(),
-                raster.triangles
-            );
-            self.selection_scope
-                .activate(&self.trees, &mut document.world);
-            if let Some(panel) = &mut view.panel {
-                panel.material = Default::default();
-                panel.photo = Default::default();
-                panel.transform = Default::default();
-                panel.section = Default::default();
-            }
-            if let Some(b) = &self.materials.bridge {
-                b.clear();
-            }
-            self.transforms.attach_camera(&mut document.world, camera);
-            if self.active.is_some() {
-                self.browser.replace_document();
-                if let Some(panel) = &mut view.panel {
-                    panel.pending = None;
-                }
-            } else if let Some(sky) = self.startup_lighting.take() {
-                document.world.insert_resource(sky);
-            }
-            self.windows.refresh("environment");
-            self.windows.refresh("browser");
-            self.active = Some(ActiveModel {
-                render: self.generation,
-                files: 1,
-                triangles: raster.triangles,
-                id: self.generation,
-                path: path.clone(),
-                title,
-                _document: document,
+            self.open_document(
+                document,
                 native,
-                camera,
-                min,
-                max,
-            });
-            self.imports.remembered = false;
+                path,
+                raster.min,
+                raster.max,
+                raster.triangles,
+            )?;
         }
+        let view = self.view.as_mut().context("等待视口")?;
         view.install_mesh(mesh, append);
         for (key, img) in self.textures.drain(..) {
             view.texture(key, &img)?;
         }
+        self.restart_trace();
+        Ok(())
+    }
+
+    fn open_document(
+        &mut self,
+        mut document: Document,
+        native: Option<rayweft_view::native::Snapshot>,
+        path: PathBuf,
+        min: glam::Vec3,
+        max: glam::Vec3,
+        triangles: u64,
+    ) -> Result<()> {
+        let view = self.view.as_mut().context("等待视口")?;
+        let fit = Orbit::fit(min, max, viewport_aspect(&view.window));
+        let camera = document.views().initial(fit, None)?;
+        let title = format!(
+            "{} · {} triangles — Rayweft View",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            triangles
+        );
+        self.selection_scope
+            .activate(&self.trees, &mut document.world);
+        if let Some(panel) = &mut view.panel {
+            panel.material = Default::default();
+            panel.photo = Default::default();
+            panel.transform = Default::default();
+            panel.section = Default::default();
+        }
+        if let Some(b) = &self.materials.bridge {
+            b.clear();
+        }
+        self.transforms.attach_camera(&mut document.world, camera);
+        if self.active.is_some() {
+            self.browser.replace_document();
+            if let Some(panel) = &mut view.panel {
+                panel.pending = None;
+            }
+        } else if let Some(sky) = self.startup_lighting.take() {
+            document.world.insert_resource(sky);
+        }
+        self.windows.refresh("environment");
+        self.windows.refresh("browser");
+        self.active = Some(ActiveModel {
+            render: self.generation,
+            files: 1,
+            triangles,
+            id: self.generation,
+            path,
+            title,
+            _document: document,
+            native,
+            camera,
+            min,
+            max,
+        });
+        self.imports.remembered = false;
+        Ok(())
+    }
+
+    fn restart_trace(&mut self) {
+        let Some(view) = &mut self.view else { return };
         self.first = true;
         self.rt_frames = 0;
         view.cancel_shot("模型已切换");
@@ -666,7 +699,6 @@ impl App {
             view.window
                 .set_instance_title(&format!("{} · Preview", m.title));
         }
-        Ok(())
     }
 }
 impl ApplicationHandler<Message> for App {
@@ -2129,6 +2161,8 @@ fn run(
         view: None,
         pending: None,
         active: None,
+        #[cfg(windows)]
+        clipboard: Default::default(),
         generation: 0,
         load_started: start,
         import_task: None,

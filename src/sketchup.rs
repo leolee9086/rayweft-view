@@ -32,7 +32,8 @@ impl ModelFormat for SketchUp {
     ) -> Result<Document> {
         let cache = if std::env::var_os("RAYWEFT_NO_SKP_CACHE").is_none() {
             cache_root(&self.0, || {
-                crate::cache::directory("AssetCache/skpwright-v1")
+                // 目录名随转换输出变化：v1 的条目可能仍带着宿主不认识的 TGA 贴图字节。
+                crate::cache::directory("AssetCache/skpwright-v2")
             })
             .and_then(|dir| match crate::cache::key(path) {
                 Ok(key) => Some((dir, key)),

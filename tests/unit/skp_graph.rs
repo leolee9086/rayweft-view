@@ -231,7 +231,8 @@ fn materials_are_linear_with_opacity_textures_and_cutoff() -> Result<()> {
     let photo_slot = encoder.slot(Some(photo), true)?;
     assert_eq!(encoder.materials[photo_slot].image, Some(1));
     assert_eq!(encoder.materials[photo_slot].cutoff, None);
-    assert_eq!(encoder.images, vec![png.as_slice(), jpeg.as_slice()]);
+    let stored: Vec<&[u8]> = encoder.images.iter().map(|image| image.as_ref()).collect();
+    assert_eq!(stored, vec![png.as_slice(), jpeg.as_slice()]);
     Ok(())
 }
 

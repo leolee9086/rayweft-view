@@ -97,6 +97,9 @@ impl Spec {
 #[derive(Component, Clone, Default, Debug, PartialEq)]
 pub struct Stack(Arc<[Layer]>);
 impl Stack {
+    pub(crate) fn from_layers(layers: Vec<Layer>) -> Self {
+        Self(layers.into())
+    }
     pub fn layers(&self) -> &[Layer] {
         &self.0
     }

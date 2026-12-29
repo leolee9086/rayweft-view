@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use threert_render::desc::Light;
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Photometric,
@@ -31,7 +31,7 @@ impl Kind {
 #[path = "../../tests/unit/transforms/lights.rs"]
 mod tests;
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Values {
     pub enabled: bool,
     pub intensity: f32,
@@ -153,6 +153,11 @@ pub struct Lamp {
     kind: Kind,
     initial: Values,
     values: Values,
+    /// 未应用面板编辑的原始灯具。配光表、光锥、矩形尺寸与体积散射等面板不编辑的
+    /// 属性由它保留；编辑只改 values。
+    source: Light,
+    /// 原始 IES 角表，仅用于跨进程重建 Web，不参与渲染。
+    profile: Option<Arc<crate::light_rig::PhotometrySource>>,
 }
 
 impl Lamp {
@@ -251,7 +256,39 @@ impl Lamp {
             kind,
             initial: values,
             values,
+            source: source.clone(),
+            profile: None,
         }
+    }
+    /// 绑定原始 IES 角表；非 IES 灯具保持 None。
+    pub(crate) fn with_profile(
+        mut self,
+        profile: Option<Arc<crate::light_rig::PhotometrySource>>,
+    ) -> Self {
+        self.profile = profile;
+        self
+    }
+    /// 从跨进程快照恢复：类型、初值与编辑值原样保留，不重新推导。
+    pub(crate) fn restore(
+        kind: Kind,
+        initial: Values,
+        values: Values,
+        source: Light,
+        profile: Option<Arc<crate::light_rig::PhotometrySource>>,
+    ) -> Self {
+        Self {
+            kind,
+            initial,
+            values,
+            source,
+            profile,
+        }
+    }
+    pub(crate) fn source(&self) -> &Light {
+        &self.source
+    }
+    pub(crate) fn profile(&self) -> Option<&Arc<crate::light_rig::PhotometrySource>> {
+        self.profile.as_ref()
     }
     pub fn kind(&self) -> Kind {
         self.kind

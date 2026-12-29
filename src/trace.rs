@@ -1,6 +1,5 @@
 //! Native ThreeRT scene with a studio sky and the same orbit as the preview.
 use crate::camera::{Exposure, ExposureMode, Orbit};
-use crate::light_rig::Distribution;
 use crate::transforms::camera_frame;
 use crate::transforms::lights::Lamp;
 use anyhow::{Context, Result, ensure};
@@ -31,7 +30,7 @@ pub struct RigLight {
 fn bind_lights(
     ecs: &mut bevy_ecs::world::World,
     render: &World,
-    ids: &[(u32, Distribution)],
+    ids: &[crate::light_rig::InstalledLight],
 ) -> Result<Vec<bevy_ecs::entity::Entity>> {
     use crate::scene::Node;
     let mut restore = Vec::new();
@@ -44,11 +43,11 @@ fn bind_lights(
             existing.insert(slot, e);
         }
     }
-    for (index, &(id, ref distribution)) in ids.iter().enumerate() {
-        let o = render.objects.get(&id).context("灯具未安装")?;
+    for (index, (id, distribution, profile)) in ids.iter().enumerate() {
+        let o = render.objects.get(id).context("灯具未安装")?;
         let local = glam::Mat4::from_rotation_translation(o.rotation, o.position);
         if let Some(&entity) = existing.get(&index) {
-            ecs.get_mut::<RigLight>(entity).unwrap().object = id;
+            ecs.get_mut::<RigLight>(entity).unwrap().object = *id;
             if ecs.get::<crate::transforms::Parked>(entity).is_some() {
                 continue;
             }
@@ -63,7 +62,7 @@ fn bind_lights(
             anyhow::bail!("灯组中包含非灯光对象")
         };
         ecs.spawn((
-            Lamp::new(source),
+            Lamp::new(source).with_profile(profile.clone()),
             distribution.clone(),
             Node {
                 source_index: index,
@@ -72,7 +71,7 @@ fn bind_lights(
                 global: local,
             },
             RigLight {
-                object: id,
+                object: *id,
                 slot: Some(index),
             },
             crate::native::Label(o.name.as_str().into()),
@@ -185,7 +184,7 @@ impl crate::transforms::Transforms {
     }
 }
 pub struct Trace {
-    lights: Vec<(u32, Distribution)>,
+    lights: Vec<crate::light_rig::InstalledLight>,
     bindings: Option<crate::native::InstanceBindings>,
     // 相片求值快照会在建场后立即释放；保活私有模型注册，供后续重建与材质提交使用。
     libraries: crate::mesh_library::Libraries,
@@ -469,7 +468,7 @@ fn studio(
     camera: Orbit,
     native: Option<&Snapshot>,
     light: Illumination,
-) -> Result<(World, Vec<(u32, Distribution)>)> {
+) -> Result<(World, Vec<crate::light_rig::InstalledLight>)> {
     let mut world = World::default();
     let mut lights = Vec::new();
     // 主射线采用与光栅、选区一致的前向近面。描述符要求有限 far，
@@ -839,7 +838,7 @@ impl Trace {
         }
         Ok(rebuilt)
     }
-    /// 仅移除运行时创建的光度灯。新场景和绑定在提交成功后一起发布，
+    /// 仅移除运行时创建的动态灯具（IES 配光灯或粘贴进来的灯组灯具）。新场景和绑定在提交成功后一起发布，
     /// 撤销失败时旧槽位仍归原实体，重做时由 attach_photometry 重新分配。
     pub fn detach_photometry(
         &mut self,
@@ -857,12 +856,9 @@ impl Trace {
             .world
             .objects
             .get(&object)
-            .context("光度灯渲染对象已移除")?;
+            .context("动态灯具渲染对象已移除")?;
         ensure!(
-            matches!(
-                light.kind,
-                Kind::Light(threert_render::desc::Light::Photometric { .. })
-            ),
+            matches!(light.kind, Kind::Light(_)),
             "灯具绑定与渲染对象不匹配"
         );
         let mut next = self.world.clone();

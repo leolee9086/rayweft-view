@@ -102,7 +102,7 @@ impl App {
         })
     }
 
-    fn selection_target(&mut self, target: Target, viewport: bool) -> Result<Selection> {
+    pub(crate) fn selection_target(&mut self, target: Target, viewport: bool) -> Result<Selection> {
         let model = self.active.as_mut().context("等待文档")?;
         ensure!(!self.loading, "请等待模型载入");
         let w = &mut model._document.world;

@@ -160,6 +160,14 @@ impl Document {
             if let Some(mesh) = mesh {
                 e.insert(mesh);
             }
+            if let Some(stack) = src
+                .world
+                .entity_mut(id)
+                .take::<crate::transforms::modifiers::Stack>()
+            {
+                e.insert(stack);
+            }
+            crate::light_rig::transfer::move_components(&mut src.world, id, world, ids[&id]);
         }
         if let Err(err) = crate::transforms::clips::restore(world, clips, &added) {
             for id in added {
