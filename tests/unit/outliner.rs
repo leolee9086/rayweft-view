@@ -2,6 +2,8 @@ use super::*;
 use bevy_ecs::world::World;
 use glam::Mat4;
 use rayweft_view::{hierarchy::Trees, scene::Node};
+#[path = "outliner_edit.rs"]
+mod edit_tests;
 #[test]
 fn chinese_input_and_rename_history() -> anyhow::Result<()> {
     use egui::{Event::Ime, ImeEvent};

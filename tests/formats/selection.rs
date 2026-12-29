@@ -129,6 +129,46 @@ fn pose(doc: &Document, id: Entity) -> Mat4 {
 }
 
 #[test]
+fn reordered_siblings_survive_full_and_selection_usd_roundtrips() -> Result<()> {
+    use rayweft_view::transforms::organize::{DropAt, relocate};
+    let Fixture {
+        mut doc,
+        assembly,
+        second,
+        ..
+    } = fixture()?;
+    let w = &mut doc.world;
+    let outer = w.get::<Node>(assembly).unwrap().parent.unwrap();
+    Transforms.rename(w, second, "改到最前")?;
+    let index = w.get::<Node>(second).unwrap().source_index;
+    relocate(w, &[second], DropAt::Before(assembly))
+        .run(&Transforms, w, &mut |_, _| Ok((0, false)))?;
+    assert_eq!(w.get::<Node>(second).unwrap().source_index, index);
+    assert_eq!(Trees.get(w).nodes[&outer].children[0], second);
+    let dir = super::dir();
+    for (name, snapshot) in [
+        ("树顺序.usdz", doc.export_snapshot(None)?),
+        ("选区顺序.usda", doc.export_selection(&[assembly, second])?),
+    ] {
+        let path = dir.path().join(name);
+        snapshot.save(&path)?;
+        let mut copy = Usd.open(&path)?;
+        let tree = Trees.get(&mut copy.world);
+        let id = tree
+            .nodes
+            .values()
+            .find(|n| n.name.as_ref() == "改到最前")
+            .expect("重开的节点")
+            .id;
+        let parent = tree.nodes[&id].parent.expect("共同父级");
+        let children = &tree.nodes[&parent].children;
+        assert_eq!(children[0], id, "{name}");
+        assert_eq!(tree.nodes[&children[1]].name.as_ref(), "组合", "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn selection_snapshot_preserves_hierarchy_world_basis_and_shared_mesh() -> Result<()> {
     let Fixture {
         mut doc,

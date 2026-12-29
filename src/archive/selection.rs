@@ -21,7 +21,12 @@ fn branches(
     mut roots: Vec<Entity>,
     selected: &[Entity],
 ) -> Result<Vec<(Entity, Option<usize>)>> {
-    roots.sort_unstable_by_key(|id| id.index());
+    // 只对选中的根排序，不为两个跨层节点再次遍历整棵树。
+    ensure!(
+        roots.iter().all(|&id| tree.rank(id).is_some()),
+        "选中分支已变化"
+    );
+    roots.sort_by_cached_key(|&id| tree.rank(id));
     let mut pending = roots
         .into_iter()
         .rev()

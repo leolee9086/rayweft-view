@@ -123,3 +123,91 @@ fn plugin_sampling_history_and_reload() -> Result<()> {
     assert!(!w.get::<Stack>(child).unwrap().layers()[0].enabled);
     Ok(())
 }
+
+#[test]
+fn relocate_rebases_reset_without_authoring_untouched_objects() -> Result<()> {
+    use crate::transforms::organize::{DropAt, relocate};
+    let mut w = World::new();
+    let old = Transforms.group(&mut w, None, "楼层")?;
+    let new = Transforms.group(&mut w, None, "镜像层")?;
+    let edited = Transforms.group(&mut w, Some(old), "已编辑")?;
+    let untouched = Transforms.group(&mut w, Some(old), "未编辑")?;
+    let original = Mat4::from_translation(Vec3::X * 3.);
+    let mut basis = Mat4::from_scale(Vec3::new(-2., 1., 0.5));
+    basis.y_axis.x = 0.25;
+    let delta = Mat4::from_translation(Vec3::Y);
+    for (id, change) in [(old, original), (new, basis), (edited, delta)] {
+        Transforms.world_batch(&mut w, &[id], change, |_, _| Ok(()))?;
+    }
+    let before = *w.get::<TransformModifier>(edited).unwrap();
+    let action = || DropAt::Inside(new);
+    // 即便发布失败，原始重置基也必须和父边一起恢复。
+    let result =
+        relocate(&w, &[edited, untouched], action())
+            .run(&Transforms, &mut w, &mut |_, _| anyhow::bail!("拒绝发布"));
+    assert!(result.is_err());
+    assert_eq!(w.get::<Node>(edited).unwrap().parent, Some(old));
+    assert_eq!(w.get::<TransformModifier>(edited), Some(&before));
+    relocate(&w, &[edited, untouched], action())
+        .run(&Transforms, &mut w, &mut |_, _| Ok((0, false)))?;
+    let rebased = *w.get::<TransformModifier>(edited).unwrap();
+    assert_eq!(basis * rebased.input(), original);
+    assert_eq!(basis * rebased.output(), delta * original);
+    assert!(w.get::<TransformModifier>(untouched).is_none());
+    Modifiers::default().reset(&mut w, edited, |_, _| Ok(()))?;
+    assert_eq!(w.get::<Node>(edited).unwrap().global, original);
+    assert!(w.get::<TransformModifier>(edited).is_none());
+    Transforms.undo(&mut w)?;
+    assert_eq!(w.get::<TransformModifier>(edited), Some(&rebased));
+    Transforms.undo(&mut w)?;
+    assert_eq!(w.get::<TransformModifier>(edited), Some(&before));
+    Transforms.redo(&mut w)?;
+    assert_eq!(w.get::<TransformModifier>(edited), Some(&rebased));
+    assert!(w.get::<TransformModifier>(untouched).is_none());
+    Ok(())
+}
+
+#[test]
+fn structure_rejects_changed_animation_space_but_allows_same_chain() -> Result<()> {
+    use crate::transforms::organize::{DropAt, group, relocate};
+    let mut w = World::new();
+    let outside = Transforms.group(&mut w, None, "外部")?;
+    let rig = Transforms.group(&mut w, None, "运动平台")?;
+    let a = Transforms.group(&mut w, Some(rig), "支柱")?;
+    let b = Transforms.group(&mut w, Some(rig), "屋顶")?;
+    Transforms.world_batch(
+        &mut w,
+        &[outside],
+        Mat4::from_translation(Vec3::X),
+        |_, _| Ok(()),
+    )?;
+    // 即便求值插件暂时未装载，也必须保护动画依赖。
+    let stack = Stack::from_layers(vec![Layer {
+        kind: "motion".into(),
+        enabled: true,
+        values: vec![1.],
+    }]);
+    w.entity_mut(rig).insert(stack.clone());
+    // 首次计算几何中心会懒建树缓存；不能把资源实体当作临时组。
+    let _ = crate::hierarchy::Trees.get(&mut w);
+    let count = w.entity_count();
+    for op in [
+        group(&w, &[a, outside], "跨动画组"),
+        relocate(&w, &[rig], DropAt::Inside(outside)),
+        relocate(&w, &[outside, a], DropAt::Root),
+    ] {
+        let err = op
+            .run(&Transforms, &mut w, &mut |_, _| panic!("预检失败不能发布"))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("运动平台"), "{err:#}");
+        assert_eq!(w.entity_count(), count);
+        assert_eq!(w.get::<Node>(a).unwrap().parent, Some(rig));
+        assert_eq!(w.get::<Node>(rig).unwrap().parent, None);
+    }
+    for (id, at) in [(a, DropAt::Inside(b)), (rig, DropAt::Before(outside))] {
+        relocate(&w, &[id], at).run(&Transforms, &mut w, &mut |_, _| Ok((0, false)))?;
+    }
+    assert_eq!(w.get::<Node>(a).unwrap().parent, Some(b));
+    assert_eq!(w.get::<Stack>(rig), Some(&stack));
+    Ok(())
+}

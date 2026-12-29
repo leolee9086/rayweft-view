@@ -74,6 +74,34 @@ fn roots(doc: &mut Document) -> Vec<Entity> {
 }
 
 #[test]
+fn copied_subtree_preserves_reordered_siblings_and_root_order() -> Result<()> {
+    use crate::transforms::organize::{DropAt, relocate};
+    let mut doc = fixture()?;
+    let w = &mut doc.world;
+    let tree = Trees.get(w);
+    let [group, light] = tree.roots[..] else {
+        panic!("组和日光")
+    };
+    let [a, b] = tree.nodes[&group].children[..] else {
+        panic!("两个实例")
+    };
+    Transforms.rename(w, b, "先显示")?;
+    for (id, target) in [(b, a), (light, group)] {
+        relocate(w, &[id], DropAt::Before(target))
+            .run(&Transforms, w, &mut |_, _| Ok((0, false)))?;
+    }
+    let bytes = Selection::capture(&mut doc, &[group, light, a])?.encode()?;
+    let (mut copy, _) = Prepared::decode(&bytes)?.into_document()?;
+    let tree = Trees.get(&mut copy.world);
+    let names: Vec<_> = tree
+        .preorder()
+        .map(|id| tree.nodes[&id].name.as_ref())
+        .collect();
+    assert_eq!(names, ["日光", "组", "先显示", "实例"]);
+    Ok(())
+}
+
+#[test]
 fn selection_round_trip_and_history() -> Result<()> {
     let mut doc = fixture()?;
     let mut ids = roots(&mut doc);

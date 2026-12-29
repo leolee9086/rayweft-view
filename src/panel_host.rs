@@ -212,7 +212,12 @@ fn specs() -> Vec<Spec> {
             key: "tree",
             title: "实体树",
             visible: |a| a.outliner.open,
-            toggle: |a, b| a.outliner.open = b,
+            toggle: |a, b| {
+                a.outliner.open = b;
+                if !b {
+                    a.outliner.model.cancel_edit();
+                }
+            },
             show: |a, ui| {
                 let Some(m) = &mut a.active else {
                     ui.label("等待场景");
@@ -222,6 +227,10 @@ fn specs() -> Vec<Spec> {
                 let camera = rayweft_view::transforms::active_camera(&m._document.world);
                 let w = &mut m._document.world;
                 let panel = a.view.as_mut().and_then(|v| v.panel.as_mut());
+                // 窗口互相独立。主视口正在确认时仍显示树，但不让结构动作穿过对话框。
+                if panel.as_ref().is_some_and(|p| p.selection_edit.modal()) {
+                    ui.disable();
+                }
                 let click =
                     a.outliner
                         .model
@@ -255,15 +264,14 @@ fn specs() -> Vec<Spec> {
                     let operation = matches!(&action, crate::transform_panel::Action::Operation(_));
                     let api = a.transforms.clone();
                     let result = crate::automation::execute_transform(a, document, &api, action);
-                    // 只有 Operation 的成功回执实际返回新实体时才自动打开属性窗；
-                    // 配置已有实体没有 entity，组合创建也不走此分支。
-                    let created = operation
-                        && matches!(
-                            &result,
-                            Ok(cordis_commands::Output::Json(value))
-                                if value.get("entity").is_some()
-                        );
-                    if created && let Some(p) = a.view.as_mut().and_then(|v| v.panel.as_mut()) {
+                    // 新建裁剪框后打开属性便于调整范围；批量建组和拖动不应打断树窗操作。
+                    let created_clip = operation
+                        && matches!(&result, Ok(cordis_commands::Output::Json(value))
+                        if value.get("entity").is_some() && a.active.as_ref().is_some_and(|m| {
+                            a.trees.editing_filter(&m._document.world)
+                        }));
+                    if created_clip && let Some(p) = a.view.as_mut().and_then(|v| v.panel.as_mut())
+                    {
                         p.transform.open = true;
                         p.transform.refresh = true;
                         a.windows.refresh("properties");

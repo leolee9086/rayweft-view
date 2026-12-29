@@ -35,43 +35,72 @@ fn forest(w: &mut World, roots: impl IntoIterator<Item = Entity>) -> Result<Vec<
     Ok(ids)
 }
 
-/// 整批删除的实体集合：合并重复根，忽略已被其它根包含的嵌套根，再一次遍历全部子树。
-/// 结果以有效根开头（其余按广度优先），`presence` 依赖这个次序核对结构。
+/// 与变换共用祖先覆盖判定。回到输入顺序取根，保证同一批指令的发布次序稳定。
+pub(super) fn effective_roots(w: &World, roots: &[Entity]) -> Result<Vec<Entity>> {
+    let mut keep = std::collections::HashSet::new();
+    super::for_each_root(w, roots, |id, _| {
+        keep.insert(id);
+        Ok(())
+    })?;
+    ensure!(
+        roots.iter().all(|&id| w.get::<Parked>(id).is_none()),
+        "节点已删除"
+    );
+    Ok(roots.iter().copied().filter(|id| keep.remove(id)).collect())
+}
+
+/// 粘贴协议和 `presence` 都要求有效根连续位于最前面。只给根按树序排序，
+/// 然后顺着已排好的 children 广度优先写包；不能把整份多根森林直接按前序打平。
 pub(crate) fn batch_ids(w: &mut World, roots: &[Entity]) -> Result<Vec<Entity>> {
-    ensure!(!roots.is_empty(), "需要选择实体");
-    // 整批预检：任何根失效都拒绝，不先删除其它根。
-    for &id in roots {
+    let mut ids = effective_roots(w, roots)?;
+    let tree = crate::hierarchy::Trees.get(w);
+    ensure!(
+        ids.iter().all(|&id| tree.rank(id).is_some()),
+        "复制的分支已变化"
+    );
+    ids.sort_by_cached_key(|&id| tree.rank(id));
+    let mut i = 0;
+    while i < ids.len() {
+        let children = &tree.nodes[&ids[i]].children;
+        ids.extend_from_slice(children);
+        i += 1;
+    }
+    Ok(ids)
+}
+
+/// 确认框和执行器消费同一批身份，不在确认时按新选区重算或降级成主项。
+/// 结构版本包含重挂、插入、停放和恢复。发布前仍核对实际分支和相机保护。
+pub struct Deletion {
+    world: bevy_ecs::world::WorldId,
+    tree: u64,
+    selection: u64,
+    branches: usize,
+    ids: Arc<[Entity]>,
+}
+
+impl Deletion {
+    pub fn roots(&self) -> &[Entity] {
+        &self.ids[..self.branches]
+    }
+
+    pub fn affected(&self) -> &[Entity] {
+        &self.ids
+    }
+
+    pub fn validate(&self, w: &World) -> Result<()> {
+        let trees = crate::hierarchy::Trees;
+        ensure!(self.world == w.id(), "文档已切换，请重新确认删除");
         ensure!(
-            w.get::<Node>(id).is_some() && w.get::<Parked>(id).is_none(),
-            "节点已删除"
+            self.tree == trees.revision(w) && self.selection == trees.selection_revision(w),
+            "选区或层级已变化，请重新确认删除"
         );
+        ensure!(
+            super::active_camera(w).is_none_or(|id| !self.ids.contains(&id)),
+            "选中分支包含活动相机，请先将相机移出分支"
+        );
+        ensure!(Transforms.editing_idle(w), "请先结束拖动或播放");
+        Ok(())
     }
-    let wanted: std::collections::HashSet<Entity> = roots.iter().copied().collect();
-    let mut effective = Vec::with_capacity(wanted.len());
-    let mut kept = std::collections::HashSet::with_capacity(wanted.len());
-    let mut ancestors = std::collections::HashSet::new();
-    for &id in roots {
-        if !kept.insert(id) {
-            continue;
-        }
-        // 祖先里已有本批的根：它会被随祖先一起删除，不再单独作为根。
-        ancestors.clear();
-        let mut nested = false;
-        let mut cursor = w.get::<Node>(id).unwrap().parent;
-        while let Some(parent) = cursor {
-            if wanted.contains(&parent) {
-                nested = true;
-                break;
-            }
-            ensure!(ancestors.insert(parent), "层级存在循环");
-            cursor = w.get::<Node>(parent).context("父节点已删除")?.parent;
-        }
-        if !nested {
-            effective.push(id);
-        }
-    }
-    ensure!(!effective.is_empty(), "层级存在循环");
-    forest(w, effective)
 }
 
 pub(super) fn name(value: &str) -> Result<Arc<str>> {
@@ -184,10 +213,37 @@ pub(super) fn publish_branch<T>(
 /// 追加已经为这批节点分配了独立句柄，重放沿用删除分支的停放机制。
 pub(crate) fn remember_paste(w: &mut World, ids: Vec<Entity>) {
     w.init_resource::<History>();
-    History::push(w, Entry::Branch(ids.into(), true, Arc::from([])));
+    History::push(w, Entry::Branch(ids.into(), true, Arc::from([]), None));
 }
 
 impl Transforms {
+    /// 拖动开始时只归并根，不扫描后代；提交时仍由文档按树序校验和排列。
+    pub fn branch_roots(&self, w: &World, roots: &[Entity]) -> Result<Vec<Entity>> {
+        effective_roots(w, roots)
+    }
+
+    pub fn prepare_deletion(&self, w: &mut World, roots: &[Entity]) -> Result<Deletion> {
+        let effective = effective_roots(w, roots)?;
+        let branches = effective.len();
+        let ids = forest(w, effective)?;
+        let trees = crate::hierarchy::Trees;
+        let plan = Deletion {
+            world: w.id(),
+            tree: trees.revision(w),
+            selection: trees.selection_revision(w),
+            branches,
+            ids: ids.into(),
+        };
+        plan.validate(w)?;
+        ensure!(
+            plan.ids
+                .iter()
+                .all(|&id| w.get::<Disabled>(id).is_none() && w.get::<Parked>(id).is_none()),
+            "分支包含已停用或被接管的节点"
+        );
+        Ok(plan)
+    }
+
     pub fn group(&self, w: &mut World, parent: Option<Entity>, value: &str) -> Result<Entity> {
         idle(w)?;
         let label = Label(name(value)?);
@@ -210,7 +266,7 @@ impl Transforms {
                 label,
             ))
             .id();
-        History::push(w, Entry::Branch(Arc::from([id]), true, Arc::from([])));
+        History::push(w, Entry::Branch(Arc::from([id]), true, Arc::from([]), None));
         Ok(id)
     }
     pub fn rename(&self, w: &mut World, id: Entity, value: &str) -> Result<()> {
@@ -239,18 +295,38 @@ impl Transforms {
         roots: &[Entity],
         sync: impl FnMut(&mut World, SceneChange) -> Result<T>,
     ) -> Result<T> {
+        let plan = self.prepare_deletion(w, roots)?;
+        self.apply_deletion(w, plan, false, sync)
+    }
+
+    pub fn commit_deletion<T>(
+        &self,
+        w: &mut World,
+        plan: Deletion,
+        sync: impl FnMut(&mut World, SceneChange) -> Result<T>,
+    ) -> Result<T> {
+        self.apply_deletion(w, plan, true, sync)
+    }
+
+    fn apply_deletion<T>(
+        &self,
+        w: &mut World,
+        plan: Deletion,
+        selected: bool,
+        sync: impl FnMut(&mut World, SceneChange) -> Result<T>,
+    ) -> Result<T> {
+        plan.validate(w)?;
         idle(w)?;
-        let ids = batch_ids(w, roots)?;
-        let camera = super::active_camera(w);
-        ensure!(
-            camera.is_none_or(|active| !ids.contains(&active)),
-            "请先将活动相机移出此分支"
-        );
-        let ids: Arc<[Entity]> = ids.into();
+        let ids = plan.ids;
         let removed: std::collections::HashSet<_> = ids.iter().copied().collect();
+        // 按句柄删单项不能把人拉回旧选择。只在整份选择随本次删除消失时恢复。
+        let selection = selected
+            .then(|| crate::hierarchy::Trees.selection_snapshot(w))
+            .filter(|s| s.primary.is_some() && s.members.iter().all(|id| removed.contains(id)))
+            .map(Arc::new);
         let changes: Arc<[super::clips::Change]> = super::clips::detach_plan(w, &removed).into();
         let status = publish_branch(w, ids.clone(), false, &changes, sync)?;
-        History::push(w, Entry::Branch(ids, false, changes));
+        History::push(w, Entry::Branch(ids, false, changes, selection));
         Ok(status)
     }
 }

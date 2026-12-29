@@ -116,7 +116,7 @@ struct Orbit {
 // 各贡献点只依赖本机命令表，各自装入独立的 Fiber；不持有窗口代理。
 pub(crate) const VIEWPORT_MENUS: &[Provider<()>] = &[
     Provider(crate::selection_scope::navigation_menu),
-    Provider(crate::viewport_context::delete_menu),
+    Provider(crate::viewport_context::edit_menu),
     Provider(crate::selection_save::origin_menu),
     #[cfg(windows)]
     Provider(crate::selection_save::save_menu),
@@ -926,6 +926,7 @@ pub(super) fn execute_transform(
         Ok(())
     };
     match &action {
+        Action::DeleteSelection(plan) => plan.validate(world)?,
         Action::World(ids, edit, mode) if changing_base() => {
             check_selection(ids, edit.pivot, *mode)?;
             edit.matrix()?;
@@ -1101,7 +1102,7 @@ pub(super) fn execute_transform(
                     let id = api.resolve(w, &entity)?;
                     api.delete_branch(w, id, publish)?
                 }
-                Action::DeleteSelection(roots) => api.delete_branches(w, &roots, publish)?,
+                Action::DeleteSelection(plan) => api.commit_deletion(w, plan, publish)?,
                 Action::History(redo) => api.replay_with(w, redo, publish)?,
                 Action::Operation(operation) => {
                     let outcome = operation.execute(api, w, &mut publish)?;

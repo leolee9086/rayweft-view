@@ -45,7 +45,13 @@ pub struct Branch {
     pub name: Arc<str>,
     pub mesh: bool,
     pub children: Vec<Entity>,
+    // 每版森林建好后只排一次。未从根到达的异常节点没有位次。
+    position: usize,
 }
+/// 同父子项的显式先后，与导入顺序 `source_index` 相互独立。值小的在前；
+/// 没有该组件的节点排在有显式值的兄弟之后，按导入顺序（`source_index`、实体序号）。
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sibling(pub(crate) u64);
 #[derive(Resource, Default)]
 pub struct Forest {
     pub revision: u64,
@@ -53,6 +59,22 @@ pub struct Forest {
     pub nodes: HashMap<Entity, Branch>,
 }
 impl Forest {
+    /// 树显示顺序的前序迭代；实体树、归档与粘贴共用同一份子项顺序。
+    pub fn preorder(&self) -> impl Iterator<Item = Entity> + '_ {
+        let mut todo: Vec<Entity> = self.roots.iter().rev().copied().collect();
+        std::iter::from_fn(move || {
+            let id = todo.pop()?;
+            todo.extend(self.nodes[&id].children.iter().rev().copied());
+            Some(id)
+        })
+    }
+
+    /// 前序位置。结构无环时每个节点只出现一次；不在树中的实体返回 None。
+    pub fn rank(&self, id: Entity) -> Option<usize> {
+        let position = self.nodes.get(&id)?.position;
+        (position != usize::MAX).then_some(position)
+    }
+
     /// 深度优先，保留显示顺序。只在搜索词或树版本变化后重建匹配列表。
     pub fn search(&self, parent: Option<Entity>, text: &str) -> Vec<Entity> {
         let key = text.trim().to_lowercase();
@@ -75,6 +97,7 @@ impl Forest {
 mod scope;
 mod selection;
 pub use selection::Marks;
+pub(crate) use selection::SelectionSnapshot;
 
 impl Trees {
     pub fn revision(&self, w: &World) -> u64 {
@@ -91,11 +114,17 @@ impl Trees {
                 ..Default::default()
             };
             let mut order = Vec::new();
-            for (id, n, label, mesh) in w
-                .query::<(Entity, &Node, Option<&Label>, Has<Geometry>)>()
+            for (id, n, label, mesh, sibling) in w
+                .query::<(
+                    Entity,
+                    &Node,
+                    Option<&Label>,
+                    Has<Geometry>,
+                    Option<&Sibling>,
+                )>()
                 .iter(w)
             {
-                order.push((n.source_index, id, n.parent));
+                order.push((sibling.map(|s| s.0), n.source_index, id, n.parent));
                 let name = label
                     .map(|l| l.0.clone())
                     .filter(|s| !s.is_empty())
@@ -108,16 +137,29 @@ impl Trees {
                         name,
                         mesh,
                         children: vec![],
+                        position: usize::MAX,
                     },
                 );
             }
-            order.sort_unstable_by_key(|&(n, e, _)| (n, e.index()));
-            for (_, id, parent) in order {
+            // 有显式排序值的兄弟在前，按其值；其余保持导入顺序。
+            order.sort_unstable_by_key(|&(rank, n, e, _)| {
+                (rank.is_none(), rank.unwrap_or(0), n, e.index())
+            });
+            for (_, _, id, parent) in order {
                 if let Some(p) = parent.and_then(|p| tree.nodes.get_mut(&p)) {
                     p.children.push(id);
                 } else {
                     tree.roots.push(id);
                 }
+            }
+            // 迭代而非递归；不要在大选区里为每个成员从根开始查找。
+            let mut stack: Vec<_> = tree.roots.iter().rev().copied().collect();
+            let mut position = 0;
+            while let Some(id) = stack.pop() {
+                let branch = tree.nodes.get_mut(&id).expect("刚构建的树节点");
+                branch.position = position;
+                position += 1;
+                stack.extend(branch.children.iter().rev().copied());
             }
             w.insert_resource(tree);
         }

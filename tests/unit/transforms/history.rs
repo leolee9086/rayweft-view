@@ -280,7 +280,6 @@ fn live_pose_merge_matches_roots_by_entity_not_iteration_order() -> Result<()> {
     let edit = |id, before, after| Edit {
         id,
         parent: None,
-        next_parent: None,
         before,
         after,
     };

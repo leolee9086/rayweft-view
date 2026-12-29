@@ -86,7 +86,7 @@ pub enum Action {
     Group(String, Option<String>),
     Rename(String, String),
     Delete(String),
-    DeleteSelection(Vec<bevy_ecs::entity::Entity>),
+    DeleteSelection(rayweft_view::transforms::Deletion),
 }
 /// 右键另存时明确的导出目标；固定面板用冻结成员，属性面板用当前显示行。
 #[derive(Clone, Debug)]

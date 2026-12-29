@@ -19,6 +19,7 @@ fn scene_shortcuts_only_run_in_the_viewport() -> anyhow::Result<()> {
     assert!(bus.list(Source::Automation).is_empty());
     for (chord, command) in [
         (key(KeyCode::Delete), "selection_delete"),
+        (key(KeyCode::KeyG).with(super::CTRL), "selection_group"),
         #[cfg(windows)]
         (key(KeyCode::KeyC).with(super::CTRL), "selection_copy"),
         #[cfg(windows)]

@@ -155,7 +155,60 @@ impl Active {
     }
 }
 
+/// 结构操作共用同一份选区快照，避免保存停放的旧实体或把裁剪框候选并进成员。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SelectionSnapshot {
+    pub(crate) primary: Option<Entity>,
+    pub(crate) members: Vec<Entity>,
+    pub(crate) candidates: Option<Vec<Entity>>,
+}
+
 impl Trees {
+    pub(crate) fn selection_snapshot(&self, w: &World) -> SelectionSnapshot {
+        SelectionSnapshot {
+            primary: self.selected(w),
+            members: self.members(w).collect(),
+            candidates: self.editing_filter(w).then(|| self.candidates(w).collect()),
+        }
+    }
+
+    /// 只在结构和渲染发布均成功后调用。按现在的模式重新定位主项所在层，
+    /// 不倒退选择代次，也不改写后来切换的选择模式。
+    pub(crate) fn restore_selection(&self, w: &mut World, snapshot: &SelectionSnapshot) {
+        let Some(primary) = snapshot.primary.filter(|&id| w.get::<Node>(id).is_some()) else {
+            self.clear_selection(w);
+            return;
+        };
+        let members = &snapshot.members;
+        let candidates = snapshot.candidates.as_deref();
+        let mode = self.mode(w);
+        let path = if mode == SelectionMode::Hierarchical {
+            super::scope::parent_path(w, primary)
+        } else {
+            Vec::new()
+        };
+        let level = (mode == SelectionMode::Hierarchical).then(|| path.last().copied());
+        w.insert_resource(Active {
+            primary: Some(primary),
+            members: members
+                .iter()
+                .copied()
+                .filter(|&id| admits(w, level, id))
+                .collect(),
+            filter_candidates: candidates
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .filter(|&id| w.get::<Node>(id).is_some())
+                .collect(),
+            candidate_mode: candidates.is_some() && clip(w, primary).is_some(),
+            mode,
+            path,
+            structure: self.revision(w),
+            revision: self.selection_revision(w).wrapping_add(1),
+        });
+    }
+
     /// 撤销创建时实体会停放，重做用原标识恢复。读时排除停放项；
     /// 只有下一次主动改选才丢弃它们，不在渲染同步可能回滚时改写选集。
     pub fn members<'a>(&self, w: &'a World) -> impl Iterator<Item = Entity> + 'a {

@@ -17,6 +17,7 @@ pub(crate) mod drawings;
 pub mod lights;
 pub mod modifiers;
 pub mod operation;
+pub mod organize;
 pub use camera::{CameraEdit, active_camera};
 
 /// 活动相机与已记机位都只能作为叶节点。
@@ -26,6 +27,7 @@ pub fn is_camera(w: &World, id: Entity) -> bool {
 pub(crate) use camera::{camera_frame, camera_snapshot};
 mod tree;
 pub(crate) use history::Parked;
+pub use tree::Deletion;
 pub(crate) use tree::{batch_ids, remember_paste};
 mod history;
 use history::Entry;
@@ -172,7 +174,6 @@ impl Plugin for TransformPlugin {
 struct Edit {
     id: Entity,
     parent: Option<Entity>,
-    next_parent: Option<Entity>,
     before: Mat4,
     after: Mat4,
 }
@@ -480,7 +481,6 @@ impl WorldDrag {
             edits.push(Edit {
                 id,
                 parent: n.parent,
-                next_parent: n.parent,
                 before: n.local,
                 after: n.local,
             });
@@ -715,68 +715,14 @@ impl Transforms {
         }
         Ok(())
     }
-    /// 改挂只改变局部基与父边，世界矩阵以及子树保持原值，避免无意义的 GPU 更新。
+    /// 单项属性窗和按句柄重挂也走同一套局部基、兄弟顺序和历史；
+    /// 原接口不指定插位，所以重复指定当前父级仍为空操作。
     pub fn reparent(&self, w: &mut World, id: Entity, parent: Option<Entity>) -> Result<()> {
-        w.init_resource::<History>();
-        ensure!(w.resource::<History>().idle(), "请先结束拖动");
-        let n = w.get::<Node>(id).context("节点已删除")?;
+        ensure!(self.editing_idle(w), "请先结束拖动或播放");
         ensure!(!parent.is_some_and(|p| is_camera(w, p)), "相机是叶节点");
-        if n.parent == parent {
-            return Ok(());
+        if w.get::<Node>(id).context("节点已删除")?.parent != parent {
+            organize::reparent_one(w, id, parent)?;
         }
-        let basis = parent
-            .map(|p| w.get::<Node>(p).map(|n| n.global).context("父节点已删除"))
-            .transpose()?
-            .unwrap_or(Mat4::IDENTITY);
-        let local = Mat4::from(
-            glam::Affine3A::from_mat4(basis).inverse() * glam::Affine3A::from_mat4(n.global),
-        );
-        let edit = Edit {
-            id,
-            parent: n.parent,
-            next_parent: parent,
-            before: n.local,
-            after: local,
-        };
-        Self::link(w, edit, true)?;
-        History::push(w, Entry::Pose(Arc::from([edit]), None));
-        Ok(())
-    }
-    fn link(w: &mut World, e: Edit, forward: bool) -> Result<()> {
-        let (from, parent, old, local) = if forward {
-            (e.parent, e.next_parent, e.before, e.after)
-        } else {
-            (e.next_parent, e.parent, e.after, e.before)
-        };
-        let n = w.get::<Node>(e.id).context("节点已删除")?;
-        ensure!(n.parent == from && n.local == old, "重挂时节点已被修改");
-        let mut seen = HashSet::from([e.id]);
-        let mut cursor = parent;
-        while let Some(p) = cursor {
-            ensure!(seen.insert(p), "不能挂到自身或后代");
-            cursor = w.get::<Node>(p).context("父节点已删除")?.parent;
-        }
-        let basis = parent
-            .map(|p| w.get::<Node>(p).unwrap().global)
-            .unwrap_or(Mat4::IDENTITY);
-        ensure!(
-            local.is_finite() && local.inverse().is_finite() && basis.inverse().is_finite(),
-            "重挂需要可逆变换"
-        );
-        let composed = basis * local;
-        ensure!(
-            composed
-                .to_cols_array()
-                .into_iter()
-                .zip(n.global.to_cols_array())
-                .all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs().max(1.)),
-            "父级已变化或重挂精度不足"
-        );
-        modifiers::author(w, e.id, local, n.global);
-        w.get_mut::<Node>(e.id).unwrap().parent = parent;
-        w.init_resource::<HierarchyRevision>();
-        let mut revision = w.resource_mut::<HierarchyRevision>();
-        revision.0 = revision.0.wrapping_add(1);
         Ok(())
     }
     pub fn begin(&self, w: &mut World, id: Entity) -> Result<()> {
@@ -786,7 +732,6 @@ impl Transforms {
         let edit = Edit {
             id,
             parent: n.parent,
-            next_parent: n.parent,
             before: n.local,
             after: n.local,
         };
@@ -846,7 +791,6 @@ impl Transforms {
         let edit = Edit {
             id,
             parent: n.parent,
-            next_parent: n.parent,
             before: n.local,
             after: n.local,
         };

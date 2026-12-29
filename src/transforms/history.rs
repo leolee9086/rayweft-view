@@ -14,7 +14,12 @@ pub(super) enum Entry {
     Camera(Arc<super::camera::Change>),
     // 保存创建时的根位姿，用于拒绝外部未登记的覆盖。普通位姿记录无需为矩阵留空间。
     Created(Arc<(Entity, Mat4)>),
-    Branch(Arc<[Entity]>, bool, Arc<[super::clips::Change]>),
+    Branch(
+        Arc<[Entity]>,
+        bool,
+        Arc<[super::clips::Change]>,
+        Option<Arc<crate::hierarchy::SelectionSnapshot>>,
+    ),
     Label(Entity, Option<Arc<str>>, Arc<str>),
     Modifier(Arc<super::modifiers::StackEdit>, Option<super::LiveGesture>),
     Light(Arc<super::lights::Change>),
@@ -22,6 +27,8 @@ pub(super) enum Entry {
     /// 面板连续调节的裁剪配置；相邻同手势记录合并为一步撤销。
     ClipLive(Arc<super::clips::Change>, super::LiveGesture),
     Drawing(Arc<super::drawings::Change>),
+    /// 建组与拖放：父边、局部矩阵、兄弟顺序与新建组的停放。
+    Organize(Arc<super::organize::Edit>),
 }
 
 /// 渲染桥按变更类型消费，不把移除节点误交给仍需读取 Node 的位姿更新。
@@ -73,7 +80,7 @@ impl History {
     // 可能刚被新分支再次删除，此时它由新分支持有，必须保留供撤销。
     fn discard(w: &mut World, entries: Vec<Entry>, redo: bool) {
         for entry in entries {
-            if let Entry::Branch(ids, created, _) = &entry
+            if let Entry::Branch(ids, created, _, _) = &entry
                 && *created == redo
             {
                 for &id in ids.iter() {
@@ -81,6 +88,9 @@ impl History {
                         w.despawn(id);
                     }
                 }
+            }
+            if redo && let Entry::Organize(edit) = &entry {
+                edit.discard(w);
             }
             if redo
                 && let Entry::Created(item) = entry
@@ -131,10 +141,7 @@ fn merge(last: &mut Entry, next: &Entry) -> Option<bool> {
             // 先验证整组连续性，再更新栈顶；未移动的根保持上次的 after。
             for new in after.iter() {
                 let old = &before[*indices.get(&new.id)?];
-                if old.parent != new.parent
-                    || old.next_parent != new.next_parent
-                    || old.after != new.before
-                {
+                if old.parent != new.parent || old.after != new.before {
                     return None;
                 }
             }
@@ -239,8 +246,19 @@ impl Transforms {
                     }
                 }
             }
-            Entry::Branch(ids, created, changes) => {
-                super::tree::publish_branch(w, ids.clone(), *created == redo, changes, &mut sync)?
+            Entry::Organize(edit) => edit.replay(w, redo, &mut sync)?,
+            Entry::Branch(ids, created, changes, selection) => {
+                let status = super::tree::publish_branch(
+                    w,
+                    ids.clone(),
+                    *created == redo,
+                    changes,
+                    &mut sync,
+                )?;
+                if !redo && let Some(selection) = selection {
+                    crate::hierarchy::Trees.restore_selection(w, selection);
+                }
+                status
             }
             Entry::Label(id, before, after) => {
                 let (from, to) = if redo {
@@ -285,12 +303,6 @@ impl Transforms {
             }
             Entry::Pose(edits, _) => {
                 let apply = |w: &mut World, forward| -> Result<SceneChange> {
-                    if let [e] = edits.as_ref()
-                        && e.parent != e.next_parent
-                    {
-                        Self::link(w, *e, forward)?;
-                        return Ok(SceneChange::Poses(Vec::new()));
-                    }
                     let order = Drag::forest(w, edits)?;
                     Ok(SceneChange::Poses(Drag::propagate(
                         w, &order, edits, forward,

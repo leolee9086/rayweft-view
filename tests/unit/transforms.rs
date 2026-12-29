@@ -9,7 +9,6 @@ fn cached_forest_follows_topology() -> Result<()> {
         let edit = Edit {
             id,
             parent: n.parent,
-            next_parent: n.parent,
             before: n.local,
             after: n.local,
         };

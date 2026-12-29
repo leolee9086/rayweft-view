@@ -190,12 +190,16 @@ impl Export {
             .cloned();
         // 活动镜头是视口的叶实体，下方按标准 Camera 单独记录。不得每次重开都多出空节点。
         let camera = crate::transforms::active_camera(world);
-        let mut q = world.query::<(Entity, &Node, Option<&Label>, Option<&Geometry>)>();
-        let ids: HashMap<_, _> = q
-            .iter(world)
-            .filter(|(id, ..)| Some(*id) != camera)
+        let tree = crate::hierarchy::Trees.get(world);
+        // USD 由节点表顺序确定兄弟先后。用文档树的前序，不依赖 ECS 的分表顺序。
+        let mut order: Vec<_> = tree.preorder().collect();
+        ensure!(order.len() == tree.nodes.len(), "场景节点成环");
+        order.retain(|id| Some(*id) != camera);
+        let ids: HashMap<_, _> = order
+            .iter()
+            .copied()
             .enumerate()
-            .map(|(i, (id, ..))| (id, i))
+            .map(|(i, id)| (id, i))
             .collect();
         out.views = crate::camera::ViewSnapshot::capture(world, &ids)?;
         if let Some(cam) = crate::transforms::camera_snapshot(world)? {
@@ -203,11 +207,10 @@ impl Export {
             out.views.set_active(cam, aspect)?;
         }
         let mut meshes = Meshes::default();
-        for (id, n, label, g) in q.iter(world) {
-            if Some(id) == camera {
-                continue;
-            }
-            let mesh = g.map(|g| meshes.intern(g));
+        for id in order {
+            let n = world.get::<Node>(id).context("场景节点已移除")?;
+            let label = world.get::<Label>(id);
+            let mesh = world.get::<Geometry>(id).map(|g| meshes.intern(g));
             let parent = n
                 .parent
                 .map(|p| ids.get(&p).copied().context("无效父节点"))

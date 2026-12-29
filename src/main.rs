@@ -23,6 +23,7 @@ mod save_dialog;
 #[cfg(windows)]
 mod scene_clipboard;
 mod section_drop;
+mod selection_edit;
 mod selection_save;
 mod selection_scope;
 mod selection_ui;
@@ -167,6 +168,9 @@ impl App {
             .is_some_and(|p| std::mem::take(&mut p.tree_request))
         {
             o.open = !o.open;
+            if !o.open {
+                o.model.cancel_edit();
+            }
         }
         let stamp = self
             .active
@@ -315,9 +319,11 @@ impl App {
             self.outliner.model.save_selection = false;
             self.outliner.model.save_status = Default::default();
         }
+        self.outliner.model.cancel_edit();
         if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
             panel.section = Default::default();
             panel.viewport_menu = None;
+            panel.selection_edit = Default::default();
             panel.selection_save = Default::default();
             #[cfg(windows)]
             {
@@ -1100,9 +1106,20 @@ impl ApplicationHandler<Message> for App {
             return;
         }
         let redraw = matches!(event, WindowEvent::RedrawRequested);
+        let editing = |app: &Self| {
+            app.view
+                .as_ref()
+                .and_then(|v| v.panel.as_ref())
+                .is_some_and(|p| p.selection_edit.modal())
+        };
+        let was_editing = redraw && editing(self);
         self.main_window_event(el, event);
         if redraw && !el.exiting() {
             self.finish_viewport_menu();
+            self.finish_selection_edit();
+            if was_editing != editing(self) {
+                self.windows.refresh("tree");
+            }
             self.finish_selection_action();
             self.finish_scope_request();
         }

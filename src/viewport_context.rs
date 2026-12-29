@@ -3,6 +3,7 @@
 mod popup;
 use crate::App;
 use crate::input::{Binding, Trigger, mouse};
+use crate::selection_edit::Intent;
 use crate::selection_save::Selection;
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::entity::Entity;
@@ -99,23 +100,25 @@ impl Contributions {
     }
 }
 
-fn delete(app: &mut App, selection: Selection) -> Result<()> {
-    let api = app.transforms.clone();
-    crate::automation::execute_transform(
-        app,
-        selection.stamp.document,
-        &api,
-        crate::transform_panel::Action::DeleteSelection(selection.roots),
-    )?;
-    Ok(())
-}
-
-pub(crate) fn delete_menu(ctx: &cordis::Context, bus: &Arc<Commands>, _: &()) -> Result<()> {
+pub(crate) fn edit_menu(ctx: &cordis::Context, bus: &Arc<Commands>, _: &()) -> Result<()> {
+    Item {
+        group: 40,
+        order: 10,
+        state: |_, target| {
+            if target.on_selection() == State::Enabled && target.selection.roots.len() < 2 {
+                State::Disabled("请至少选择两个对象")
+            } else {
+                target.on_selection()
+            }
+        },
+        run: |app, _| app.begin_selection_edit(Intent::Group("新建组合".into())),
+    }
+    .mount(ctx, bus, "viewport.group", "用所选对象建组")?;
     Item {
         group: 90,
         order: 10,
         state: |_, target| target.on_selection(),
-        run: |app, target| delete(app, target.selection),
+        run: |app, _| app.begin_selection_edit(Intent::Delete),
     }
     .mount(ctx, bus, "viewport.delete", "删除选中")
 }
@@ -130,19 +133,17 @@ pub(crate) fn register(
         crate::automation::navigation::SCENE,
         Trigger::Press,
         [crate::input::key(winit::keyboard::KeyCode::Delete)],
-        |app: &mut App, _| {
-            if app
-                .active
-                .as_ref()
-                .is_none_or(|m| app.trees.selected(&m._document.world).is_none())
-            {
-                return Ok(());
-            }
-            let selection = app.selection_target(crate::selection_save::Target::Current, false)?;
-            delete(app, selection)
-        },
+        |app: &mut App, _| app.begin_selection_edit(Intent::Delete),
     )
     .mount_local_only(ctx, bus, "selection_delete", "删除选中分支，整批可撤销")?;
+    Binding::on(
+        "用所选对象建组",
+        crate::automation::navigation::SCENE,
+        Trigger::Press,
+        [crate::input::key(winit::keyboard::KeyCode::KeyG).with(crate::input::CTRL)],
+        |app: &mut App, _| app.begin_selection_edit(Intent::Group("新建组合".into())),
+    )
+    .mount_local_only(ctx, bus, "selection_group", "按原树顺序建组并保留世界位置")?;
     #[cfg(windows)]
     crate::scene_clipboard::register(ctx, bus)?;
     Binding::on(
@@ -191,6 +192,10 @@ impl App {
         let model = self.active.as_mut().context("等待场景")?;
         let surface = model.pick_surface(&self.picking, size, pixel)?;
         let w = &mut model._document.world;
+        // 候选是过滤草稿。右键不能先把候选改选成普通对象，再允许删除或建组。
+        if self.trees.editing_filter(w) || self.outliner.model.edit_modal() {
+            return Ok(());
+        }
         self.trees.sync_scope(w);
         let depth = if self.trees.mode(w) == rayweft_view::hierarchy::SelectionMode::Hierarchical {
             self.trees.scope(w).len()

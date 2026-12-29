@@ -88,6 +88,7 @@ impl ToolPanel {
 }
 pub struct Panel {
     pub(crate) viewport_menu: Option<crate::viewport_context::Popup>,
+    pub(crate) selection_edit: crate::selection_edit::Controls,
     pub(crate) selection_save: crate::selection_save::Controls,
     pub selection_ui: crate::selection_ui::Controls,
     pub tasks: Vec<crate::status::Row>,
@@ -292,6 +293,7 @@ impl Panel {
         let state = egui_state(window);
         Self {
             viewport_menu: None,
+            selection_edit: Default::default(),
             selection_save: Default::default(),
             selection_ui: Default::default(),
             #[cfg(windows)]
@@ -335,6 +337,7 @@ impl Panel {
         self.prompt.is_some()
             || self.section.modal()
             || self.viewport_menu.is_some()
+            || self.selection_edit.modal()
             || self.selection_save.modal()
     }
     pub fn event(
@@ -440,6 +443,10 @@ impl Panel {
                     self.viewport_menu = None;
                     root.ctx().request_repaint();
                 }
+                return;
+            }
+            if self.selection_edit.modal() {
+                self.selection_edit.show(root.ctx());
                 return;
             }
             if self.selection_save.modal() {

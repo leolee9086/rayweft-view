@@ -1,7 +1,9 @@
+mod drag;
+use crate::selection_edit::{Controls, Intent};
 use crate::transform_panel::{Action, Editor, Marks};
 use bevy_ecs::entity::Entity;
 use bevy_ecs::world::World;
-use rayweft_view::hierarchy::Forest;
+use rayweft_view::hierarchy::{Forest, Trees};
 use rayweft_view::{clipping::Filter, transforms::clips::clip};
 use std::collections::HashSet;
 #[derive(Default)]
@@ -9,6 +11,11 @@ pub struct Outliner {
     pub open: bool,
     pub stamp: Option<(u64, u64)>,
     pub model: Outline,
+}
+struct Move {
+    world: bevy_ecs::world::WorldId,
+    revision: u64,
+    ids: Vec<Entity>,
 }
 #[derive(Default)]
 pub struct Outline {
@@ -22,13 +29,16 @@ pub struct Outline {
     pub save_row: Option<Entity>,
     positions: std::collections::HashMap<Entity, usize>,
     visible: Vec<(Entity, usize)>,
+    visible_revision: Option<u64>,
     dirty: bool,
     scroll: bool,
     filter: String,
     name: String,
     editing: Option<(Entity, std::sync::Arc<str>)>,
-    moving: Option<Entity>,
-    confirm: Option<Entity>,
+    moving: Option<Move>,
+    drag: drag::Drag,
+    intent: Option<Intent>,
+    edit: Controls,
     pub action: Option<Action>,
     pub error: Option<String>,
     #[cfg(windows)]
@@ -107,6 +117,10 @@ fn badge(w: &World, id: Entity, filter: Option<&Filter>) -> Option<(&'static str
     }
 }
 
+fn row_height(ui: &egui::Ui) -> f32 {
+    ui.spacing().interact_size.y.max(34.)
+}
+
 // 先给右侧状态留位置，再省略过长的名称。折叠按钮与名称的点击区域分离，
 // 徽标留在行内，选中灯具时也能看清实际驱动视口的相机。
 fn node_row(
@@ -114,18 +128,24 @@ fn node_row(
     node: &rayweft_view::hierarchy::Branch,
     current: bool,
     selected: bool,
-    height: f32,
     badge: Option<(&str, egui::Color32)>,
     checkbox: bool,
+    draggable: bool,
 ) -> egui::Response {
     let space = if checkbox {
         ui.spacing().interact_size.x.max(ui.spacing().icon_width) + ui.spacing().item_spacing.x
     } else {
         0.
     };
+    // 可拖行同时感应点击与拖动：没越过阈值仍是原来的点击、复选和右键另存。
+    let sense = if draggable {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::click()
+    };
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2((ui.available_width() - space).max(1.), height),
-        egui::Sense::click(),
+        egui::vec2((ui.available_width() - space).max(1.), row_height(ui)),
+        sense,
     );
     let v = ui.visuals();
     let mut name = rect.shrink2(egui::vec2(9., 0.));
@@ -218,9 +238,6 @@ impl Outline {
         // 选择未变时，只替换已提交的值，避免覆盖输入法正在合成的文字。
         let label = selected.map(|e| &t.nodes[&e].name);
         let changed = self.editing.as_ref().map(|(e, _)| *e) != selected;
-        if changed {
-            self.confirm = None;
-        }
         if changed || self.editing.as_ref().map(|(_, n)| n) != label {
             let clean = self
                 .editing
@@ -340,48 +357,76 @@ impl Outline {
             }
             if let Some(id) = selected {
                 if ui.button("添加子组").clicked() {
-                    self.action = Some(Action::Group(name, Some(handle(id))));
+                    self.action = Some(Action::Group(name.clone(), Some(handle(id))));
                 }
-                if ui.button("移动").clicked() {
-                    self.moving = Some(id);
-                }
+                let filtering = Trees.editing_filter(w);
+                let multiple = !filtering && Trees.members(w).nth(1).is_some();
                 if ui
-                    .button(egui::RichText::new("删除…").color(ui.visuals().error_fg_color))
+                    .add_enabled(multiple, egui::Button::new("用所选对象建组"))
+                    .on_hover_text("Ctrl+G · 以名称框草稿建组，保留世界位置和树顺序")
+                    .on_disabled_hover_text("请至少选择两个对象；跨层级请用直接选择模式")
                     .clicked()
                 {
-                    self.confirm = Some(id);
+                    self.intent = Some(Intent::Group(name));
+                }
+                if !filtering && ui.button("移动").clicked() {
+                    self.moving = Some(Move {
+                        world: w.id(),
+                        revision: t.revision,
+                        ids: Trees.members(w).collect(),
+                    });
+                }
+                let label = if filtering {
+                    "删除此框…"
+                } else {
+                    "删除…"
+                };
+                if ui
+                    .button(egui::RichText::new(label).color(ui.visuals().error_fg_color))
+                    .clicked()
+                {
+                    self.intent = Some(if filtering {
+                        Intent::DeleteClip
+                    } else {
+                        Intent::Delete
+                    });
                 }
             }
         });
-        if let Some(id) = self.moving.filter(|id| t.nodes.contains_key(id)) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("移动「{}」", t.nodes[&id].name));
-                if let Some(p) = selected.filter(|p| *p != id)
-                    && ui.button("挂到所选节点").clicked()
-                {
-                    self.action = Some(Action::Reparent(handle(id), Some(handle(p))));
+        if let Some(moving) = &self.moving {
+            // 等待挑选新父级期间允许换选，但换文档、改树或进入过滤编辑不能沿用旧来源。
+            if moving.world != w.id() || moving.revision != t.revision || Trees.editing_filter(w) {
+                self.moving = None;
+            } else {
+                use rayweft_view::transforms::organize::{DropAt, relocate};
+                let mut done = false;
+                ui.horizontal_wrapped(|ui| {
+                    if let [id] = moving.ids.as_slice() {
+                        ui.label(format!("移动「{}」", t.nodes[id].name));
+                    } else {
+                        ui.label(format!("移动 {} 项", moving.ids.len()));
+                    }
+                    if let Some(p) = selected.filter(|p| !moving.ids.contains(p))
+                        && ui.button("挂到所选节点").clicked()
+                    {
+                        self.action = Some(Action::Operation(relocate(
+                            w,
+                            &moving.ids,
+                            DropAt::Inside(p),
+                        )));
+                        done = true;
+                    }
+                    if ui.button("移到根层").clicked() {
+                        self.action =
+                            Some(Action::Operation(relocate(w, &moving.ids, DropAt::Root)));
+                        done = true;
+                    }
+                    done |= ui.button("取消移动").clicked();
+                });
+                if done {
                     self.moving = None;
                 }
-                if ui.button("移到根层").clicked() {
-                    self.action = Some(Action::Reparent(handle(id), None));
-                    self.moving = None;
-                }
-                if ui.button("取消移动").clicked() {
-                    self.moving = None;
-                }
-            });
-        }
-        if let Some(id) = self.confirm.filter(|id| Some(*id) == selected) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("删除「{}」及全部子项？", t.nodes[&id].name));
-                if ui.button("确认删除").clicked() {
-                    self.action = Some(Action::Delete(handle(id)));
-                    self.confirm = None;
-                }
-                if ui.button("保留").clicked() {
-                    self.confirm = None;
-                }
-            });
+            }
         }
         #[cfg(windows)]
         self.save_status.show(ui);
@@ -393,6 +438,7 @@ impl Outline {
         self.dirty = true;
     }
     fn rebuild(&mut self, t: &Forest) {
+        self.visible_revision = Some(t.revision);
         self.positions.clear();
         self.visible.clear();
         if !self.filter.trim().is_empty() {
@@ -444,7 +490,115 @@ impl Outline {
         self.anchor = Some(id);
         Marks::Toggle(id)
     }
+    pub(crate) fn edit_modal(&self) -> bool {
+        self.edit.modal()
+    }
+
+    pub(crate) fn cancel_edit(&mut self) {
+        self.edit = Default::default();
+        self.intent = None;
+        self.moving = None;
+        self.drag = Default::default();
+    }
+
+    pub(crate) fn hidden_count(&mut self, w: &mut World, ids: &[Entity]) -> usize {
+        if self.collapsed.is_empty() && self.filter.trim().is_empty() {
+            return 0;
+        }
+        // 主视口也可能在实体树窗口关闭后发起删除。只在请求时同步一次折叠和搜索投影。
+        if self.dirty || self.visible_revision != Some(Trees.revision(w)) {
+            self.rebuild(Trees.get(w));
+        }
+        ids.iter()
+            .filter(|&id| !self.positions.contains_key(id))
+            .count()
+    }
+
+    fn shortcut(&self, ctx: &egui::Context, w: &World) -> Option<Intent> {
+        if self.drag.active()
+            || ctx.text_edit_focused()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.dragged_id().is_some()
+            || Trees.editing_filter(w)
+            || Trees.selected(w).is_none()
+        {
+            return None;
+        }
+        ctx.input(|i| {
+            if !i.focused || i.pointer.any_down() || i.pointer.any_released() {
+                return None;
+            }
+            i.events.iter().find_map(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                match key {
+                    egui::Key::Delete if modifiers.is_none() => Some(Intent::Delete),
+                    egui::Key::G if modifiers.matches_exact(egui::Modifiers::CTRL) => {
+                        let draft = self.editing.as_ref().filter(|(id, label)| {
+                            Some(*id) == Trees.selected(w)
+                                && !self.name.trim().is_empty()
+                                && self.name != label.as_ref()
+                        });
+                        Some(Intent::Group(if draft.is_some() {
+                            self.name.clone()
+                        } else {
+                            "新建组合".into()
+                        }))
+                    }
+                    _ => None,
+                }
+            })
+        })
+    }
+
     pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut World,
+        camera: Option<Entity>,
+        editor: Option<&Editor>,
+    ) -> Option<Entity> {
+        if self.edit.modal() {
+            // 保留实体树背景和滚动位置，但不把确认点击透传到下面的树行。
+            ui.disable();
+            self.contents(ui, w, camera, editor);
+            self.edit.show(ui.ctx());
+            self.action = self.edit.take();
+            return None;
+        }
+        let shortcut = ui
+            .is_enabled()
+            .then(|| self.shortcut(ui.ctx(), w))
+            .flatten();
+        let clicked = self.contents(ui, w, camera, editor);
+        // 一帧只分发一个意图，避免行点击或改选把旧动作留给下一帧。
+        if clicked.is_some() || self.marks.is_some() || self.action.is_some() {
+            self.intent = None;
+            return clicked;
+        }
+        if let Some(intent) = self.intent.take().or(shortcut) {
+            self.moving = None;
+            let mut edit = std::mem::take(&mut self.edit);
+            self.error = edit
+                .begin(w, editor, self, intent)
+                .err()
+                .map(|e| format!("{e:#}"));
+            self.action = edit.take();
+            self.edit = edit;
+            ui.ctx().request_repaint();
+        }
+        clicked
+    }
+
+    fn contents(
         &mut self,
         ui: &mut egui::Ui,
         w: &mut World,
@@ -539,15 +693,24 @@ impl Outline {
             });
         }
         ui.separator();
-        if self.dirty {
+        if self.dirty || self.visible_revision != Some(t.revision) {
             self.rebuild(t);
         }
         if !self.filter.trim().is_empty() {
             ui.weak(format!("找到 {} 个节点", self.visible.len()));
         }
         // show_rows、真实控件和定位计算必须共用同一行距。
-        let row = ui.spacing().interact_size.y.max(34.);
+        let row = row_height(ui);
         ui.spacing_mut().item_spacing.y = 3.;
+        // 搜索把树压平成匹配行，看不到真实同级；裁剪框候选编辑期间整个拖放关闭。
+        let searching = !self.filter.trim().is_empty();
+        let draggable =
+            !filtering && self.moving.is_none() && ui.is_enabled() && ui.input(|i| i.focused);
+        if draggable {
+            self.drag.expire(w);
+        } else {
+            self.drag.cancel();
+        }
         let mut area = egui::ScrollArea::vertical()
             .min_scrolled_height(row)
             .auto_shrink([false, false]);
@@ -565,77 +728,186 @@ impl Outline {
                 );
             }
         }
-        area.show_rows(ui, row, self.visible.len(), |ui, range| {
-            for i in range {
-                let (id, depth) = self.visible[i];
-                let n = &t.nodes[&id];
-                ui.push_id((w.id(), id.to_bits()), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.set_height(row);
-                        let indent =
-                            (depth as f32 * 17.).min((ui.available_width() - 210.).max(0.));
-                        ui.add_space(indent);
-                        if n.children.is_empty() || !self.filter.trim().is_empty() {
-                            ui.add_space(26. + ui.spacing().item_spacing.x);
-                        } else if ui
-                            .add_sized(
-                                [26., row],
-                                egui::Button::new(if self.collapsed.contains(&id) {
-                                    "▶"
-                                } else {
-                                    "▼"
+        // 列表下方固定留一条根层落点带：拖动时显示落点说明或非法原因，平时留白。
+        let band = 26.;
+        let mut list = ui.available_rect_before_wrap();
+        list.max.y = (list.max.y - band - ui.spacing().item_spacing.y).max(list.min.y);
+        let rows = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+                area.show_rows(ui, row, self.visible.len(), |ui, range| {
+                    let mut rects: Vec<drag::Row> = Vec::with_capacity(range.len());
+                    for i in range {
+                        let (id, depth) = self.visible[i];
+                        let n = &t.nodes[&id];
+                        let rect = ui
+                            .push_id((w.id(), id.to_bits()), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.set_height(row);
+                                    let indent = (depth as f32 * 17.)
+                                        .min((ui.available_width() - 210.).max(0.));
+                                    ui.add_space(indent);
+                                    if n.children.is_empty() || searching {
+                                        ui.add_space(26. + ui.spacing().item_spacing.x);
+                                    } else if ui
+                                        .add_sized(
+                                            [26., row],
+                                            egui::Button::new(if self.collapsed.contains(&id) {
+                                                "▶"
+                                            } else {
+                                                "▼"
+                                            })
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        if !self.collapsed.remove(&id) {
+                                            self.collapsed.insert(id);
+                                        }
+                                        self.dirty = true;
+                                        ui.ctx().request_repaint();
+                                    }
+                                    // 行高亮与勾选框共用同一活动集：普通模式是选集，裁剪模式是候选草稿。
+                                    let selected = editor
+                                        .map_or(Some(id) == self.selected, |editor| {
+                                            editor.checked(id)
+                                        });
+                                    let response = node_row(
+                                        ui,
+                                        n,
+                                        Some(id) == camera,
+                                        selected,
+                                        badge(w, id, filter),
+                                        editor.is_some(),
+                                        draggable,
+                                    );
+                                    if draggable && let Err(e) = self.drag.observe(w, id, &response)
+                                    {
+                                        self.drag.cancel();
+                                        self.error = Some(format!("{e:#}"));
+                                    }
+                                    #[cfg(windows)]
+                                    response.context_menu(|ui| {
+                                        if ui.button("另存选中…").clicked() {
+                                            save_row = Some(id);
+                                            ui.close();
+                                        }
+                                    });
+                                    let toggle = if let Some(editor) = editor {
+                                        let mut checked = editor.checked(id);
+                                        ui.checkbox(&mut checked, "")
+                                            .on_hover_text(if filtering {
+                                                format!("切换「{}」的候选状态", n.name)
+                                            } else {
+                                                format!("切换「{}」的选择状态", n.name)
+                                            })
+                                            .changed()
+                                    } else {
+                                        false
+                                    };
+                                    let keys = ui.input(|input| input.modifiers);
+                                    if toggle
+                                        || (response.clicked()
+                                            && (keys.command || keys.ctrl || keys.shift))
+                                    {
+                                        self.marks = Some(self.mark_rows(i, keys.shift, filtering));
+                                    } else if response.clicked() {
+                                        clicked = Some(id);
+                                    }
                                 })
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            if !self.collapsed.remove(&id) {
-                                self.collapsed.insert(id);
-                            }
-                            self.dirty = true;
-                            ui.ctx().request_repaint();
-                        }
-                        let response = node_row(
-                            ui,
-                            n,
-                            Some(id) == camera,
-                            // 行高亮与勾选框共用同一活动集：普通模式是选集，裁剪模式是候选草稿。
-                            editor.map_or(Some(id) == self.selected, |editor| editor.checked(id)),
-                            row,
-                            badge(w, id, filter),
-                            editor.is_some(),
-                        );
-                        #[cfg(windows)]
-                        response.context_menu(|ui| {
-                            if ui.button("另存选中…").clicked() {
-                                save_row = Some(id);
-                                ui.close();
-                            }
-                        });
-                        let toggle = if let Some(editor) = editor {
-                            let mut checked = editor.checked(id);
-                            ui.checkbox(&mut checked, "")
-                                .on_hover_text(if filtering {
-                                    format!("切换「{}」的候选状态", n.name)
-                                } else {
-                                    format!("切换「{}」的选择状态", n.name)
-                                })
-                                .changed()
-                        } else {
-                            false
-                        };
-                        let keys = ui.input(|input| input.modifiers);
-                        if toggle
-                            || (response.clicked() && (keys.command || keys.ctrl || keys.shift))
-                        {
-                            self.marks = Some(self.mark_rows(i, keys.shift, filtering));
-                        } else if response.clicked() {
-                            clicked = Some(id);
-                        }
-                    });
-                });
+                                .response
+                                .rect
+                            })
+                            .inner;
+                        rects.push((id, rect, depth));
+                    }
+                    rects
+                })
+                .inner
+            })
+            .inner;
+        // 落点只用本帧可见行的矩形和根层带判定，不扫描整棵树。
+        let band_rect =
+            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), band));
+        let _ = ui.allocate_rect(band_rect, egui::Sense::hover());
+        let clip = list.intersect(ui.clip_rect());
+        let pointer = ui
+            .input(|i| i.pointer.interact_pos())
+            .filter(|&p| ui.clip_rect().contains(p) && (clip.contains(p) || band_rect.contains(p)));
+        let target = self.drag.target(w, pointer, &rows, band_rect, searching);
+        if self.drag.active() {
+            use rayweft_view::transforms::organize::DropAt;
+            let source = ui.visuals().selection.stroke.color.gamma_multiply(0.55);
+            let painter = ui.painter().with_clip_rect(clip);
+            for &(id, rect, _) in &rows {
+                if self.drag.carries(id) {
+                    painter.rect_stroke(
+                        rect.shrink(1.),
+                        6.,
+                        egui::Stroke::new(1., source),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
-        });
+            if let Some(target) = &target {
+                drag::paint(ui, target, &rows, clip);
+            }
+            // 根层落点带：显示当前落点说明、非法原因或操作提示。
+            let visuals = ui.visuals();
+            let root = target.as_ref().is_some_and(|t| t.at == DropAt::Root);
+            if root {
+                ui.painter()
+                    .rect_filled(band_rect, 6., visuals.selection.bg_fill);
+            } else {
+                ui.painter().rect_stroke(
+                    band_rect.shrink(0.5),
+                    6.,
+                    egui::Stroke::new(1., visuals.widgets.noninteractive.bg_stroke.color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let (text, color) = match &target {
+                Some(target) if !target.valid => (target.reason.to_owned(), visuals.error_fg_color),
+                Some(target) => {
+                    let name = |id: Entity| t.nodes.get(&id).map_or("?", |n| n.name.as_ref());
+                    let text = match target.at {
+                        DropAt::Root => "松手：移到根层".to_owned(),
+                        DropAt::Before(id) => format!("松手：插到「{}」之前", name(id)),
+                        DropAt::After(id) => format!("松手：插到「{}」之后", name(id)),
+                        DropAt::Inside(id) => format!("松手：挂入「{}」", name(id)),
+                    };
+                    (text, visuals.selection.stroke.color)
+                }
+                None => (
+                    "上/下缘同级插位 · 中央挂入 · 拖到此处移到根层".to_owned(),
+                    visuals.weak_text_color(),
+                ),
+            };
+            let feedback = format!("{} 个分支 · {text}", self.drag.count());
+            ui.put(
+                band_rect.shrink2(egui::vec2(6., 0.)),
+                egui::Label::new(egui::RichText::new(feedback).small().color(color))
+                    .selectable(false)
+                    .truncate(),
+            );
+        } else if draggable {
+            ui.painter().text(
+                band_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "拖动行：上/下缘插位 · 中央挂入 · 此处移到根层",
+                egui::TextStyle::Small.resolve(ui.style()),
+                ui.visuals().weak_text_color(),
+            );
+        }
+        // 失焦或指针捕获丢失不能推定为松手，更不能沿用上一帧的落点。
+        if !draggable || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.drag.cancel();
+        } else if ui.input(|i| i.pointer.primary_released()) {
+            if let Some(action) = self.drag.release(w, target) {
+                self.action = Some(action);
+            }
+        } else if !ui.input(|i| i.pointer.primary_down()) {
+            self.drag.cancel();
+        }
         #[cfg(windows)]
         {
             self.save_row = save_row;

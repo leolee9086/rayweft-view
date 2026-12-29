@@ -12,7 +12,7 @@ use std::{
 };
 
 /// 首次手动编辑才分配，保存完整仿射基，包括导入的剪切和镜像。
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct TransformModifier {
     input: Mat4,
     output: Mat4,
@@ -25,6 +25,99 @@ impl TransformModifier {
         self.output
     }
 }
+/// 重挂是更换局部坐标系，不是一次手动变换。没有编辑记录的节点不能凭空多出
+/// “重置变换”；有编辑记录的节点则连同重置基一起换算，并保存原矩阵供无损撤销。
+#[derive(Clone, Debug, Default)]
+pub(super) struct Rebase(Option<Box<[TransformModifier; 2]>>);
+
+impl Rebase {
+    pub(super) fn prepare(
+        w: &World,
+        id: Entity,
+        parent: Option<Entity>,
+        basis: Mat4,
+        local: Mat4,
+    ) -> Result<Self> {
+        let node = w.get::<Node>(id).context("移动节点已删除")?;
+        let tracked = |e| w.get::<Stack>(e).is_some_and(|s| !s.layers().is_empty());
+        // 最近有动画的祖先相同，则它以上的整段动态父链也相同。新组只贡献静态平移，
+        // 传入新组的公共父级即可；不必遍历所有后代，后代仍沿用原局部矩阵。
+        let nearest = |mut cursor: Option<Entity>| -> Result<Option<Entity>> {
+            for _ in 0..=w.entity_count() {
+                let Some(p) = cursor else {
+                    return Ok(None);
+                };
+                if tracked(p) {
+                    return Ok(Some(p));
+                }
+                cursor = w.get::<Node>(p).context("父级已删除")?.parent;
+            }
+            anyhow::bail!("层级存在循环")
+        };
+        let old = nearest(node.parent)?;
+        let next = nearest(parent)?;
+        if old != next || (tracked(id) && local != node.local) {
+            let animated = if old == next {
+                id
+            } else {
+                old.or(next).unwrap()
+            };
+            let name = w.get::<crate::native::Label>(animated).map_or_else(
+                || animated.to_bits().to_string(),
+                |label| label.0.to_string(),
+            );
+            anyhow::bail!("「{name}」的动画依赖原父级或局部坐标，不能保持整段动画，未移动任何节点");
+        }
+        let Some(&before) = w.get::<TransformModifier>(id) else {
+            return Ok(Self::default());
+        };
+        ensure!(before.output == node.local, "修改器与节点位姿不一致");
+        let prior = match node.parent {
+            Some(p) => w.get::<Node>(p).context("父级已删除")?.global,
+            None => Mat4::IDENTITY,
+        };
+        let world_input = prior * before.input;
+        let input = if prior == basis {
+            before.input
+        } else {
+            basis.inverse() * world_input
+        };
+        ensure!(
+            input.is_finite()
+                && input.inverse().is_finite()
+                && (basis * input)
+                    .to_cols_array()
+                    .into_iter()
+                    .zip(world_input.to_cols_array())
+                    .all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs().max(1.)),
+            "无法保留手动变换的重置位置"
+        );
+        Ok(Self(Some(Box::new([
+            before,
+            TransformModifier {
+                input,
+                output: local,
+            },
+        ]))))
+    }
+
+    pub(super) fn verify(&self, w: &World, id: Entity, forward: bool) -> Result<()> {
+        let expected = self.0.as_ref().map(|pair| &pair[usize::from(!forward)]);
+        ensure!(
+            w.get::<TransformModifier>(id) == expected,
+            "节点的手动变换已变化"
+        );
+        Ok(())
+    }
+
+    pub(super) fn install(&self, w: &mut World, id: Entity, forward: bool) {
+        if let Some(pair) = &self.0 {
+            *w.get_mut::<TransformModifier>(id)
+                .expect("已预检的手动变换") = pair[usize::from(forward)];
+        }
+    }
+}
+
 /// 只有编辑根写入修改器。被父节点带动的子项只更新世界变换。
 pub(super) fn author(w: &mut World, id: Entity, output: Mat4, global: Mat4) {
     let mut entity = w.entity_mut(id);
