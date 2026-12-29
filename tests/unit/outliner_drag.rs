@@ -245,3 +245,52 @@ fn drag_large_forest() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// 与 `drag_large_forest` 同一场景，只多看一步：提交后立刻读取一次树。
+/// 原基准只计事务本身；这里用来确认事务之后的树失效不会又把十万节点全量重建。
+#[test]
+#[ignore = "万级树拖放计时；release 下以 --ignored --nocapture 运行"]
+fn drag_large_forest_with_following_read() -> anyhow::Result<()> {
+    use rayweft_view::transforms::organize::{DropAt, relocate};
+    use std::time::Instant;
+    for count in [10_000, 100_000] {
+        let mut w = World::new();
+        let dest = Transforms.group(&mut w, None, "接收组")?;
+        let source = Transforms.group(&mut w, None, "来源组")?;
+        let mut ids = Vec::new();
+        for index in 0..count {
+            let id = w
+                .spawn(Node {
+                    source_index: index,
+                    parent: Some(source),
+                    local: Mat4::IDENTITY,
+                    global: Mat4::IDENTITY,
+                })
+                .id();
+            if index % (count / 100) == 0 {
+                ids.push(id);
+            }
+        }
+        Trees.mark(&mut w, Marks::Extend(ids.clone()))?;
+        let mut commit = Vec::new();
+        let mut read = Vec::new();
+        for _ in 0..20 {
+            let _ = Trees.get(&mut w);
+            let start = Instant::now();
+            relocate(&w, &ids, DropAt::Inside(dest))
+                .run(&Transforms, &mut w, &mut |_, _| Ok((0, false)))?;
+            let done = start.elapsed();
+            let _ = Trees.get(&mut w);
+            read.push(start.elapsed());
+            commit.push(done);
+            Transforms.replay_with(&mut w, false, |_, _| Ok(()))?;
+        }
+        commit.sort();
+        read.sort();
+        eprintln!(
+            "{count}: move 100 P50={:?} P95={:?}; 提交加随后读取 P50={:?} P95={:?}",
+            commit[9], commit[18], read[9], read[18]
+        );
+    }
+    Ok(())
+}

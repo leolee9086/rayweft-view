@@ -29,9 +29,9 @@ mod tree;
 pub(crate) use history::Parked;
 pub use tree::Deletion;
 pub(crate) use tree::{batch_ids, remember_paste};
-mod history;
+pub(crate) mod history;
 use history::Entry;
-pub use history::SceneChange;
+pub use history::{Origin, SceneChange};
 
 /// 保留原始仿射基（包括剪切、镜像），不经过有损 TRS 分解。
 /// 父空间绕自身原点按 X、Y、Z 依次旋转；缩放沿节点本地各轴。
@@ -221,6 +221,10 @@ struct History {
     drag: Option<Drag>,
     undo: Vec<Entry>,
     redo: Vec<Entry>,
+    // 共同历史的来源标记；每次成功记录后回到人工，撤销/重做保留原来源。
+    origin: Origin,
+    undo_origins: Vec<Origin>,
+    redo_origins: Vec<Origin>,
 }
 // 父先子后：只有各棵子树的根需要向外查询父节点，其余直接按下标读暂存矩阵。
 struct Step {
@@ -581,6 +585,22 @@ impl Transforms {
     /// 拖动或动画预览时，世界矩阵不代表已提交的编辑基。
     pub fn editing_idle(&self, w: &World) -> bool {
         w.get_resource::<History>().is_none_or(History::idle)
+    }
+
+    /// 标记随后写入的历史条目来源（例如协作写入为 AI）；记录入栈后自动回到人工。
+    pub fn set_origin(&self, w: &mut World, origin: Origin) {
+        w.init_resource::<History>();
+        w.resource_mut::<History>().origin = origin;
+    }
+
+    /// 栈顶记录的来源，供共同历史显示人工/AI。空栈返回 None。
+    pub fn history_origin(&self, w: &World, redo: bool) -> Option<Origin> {
+        let h = w.get_resource::<History>()?;
+        if redo {
+            h.redo_origins.last().copied()
+        } else {
+            h.undo_origins.last().copied()
+        }
     }
 
     /// 保留输入顺序。未给枢轴的手势仍使用首项，不受后续根节点去重影响。

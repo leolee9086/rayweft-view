@@ -6,6 +6,9 @@ use bevy_ecs::entity::Entity;
 
 pub(crate) type Rows = [[f32; 4]; 6];
 
+/// 顶点阶段整体剔除的槽位标记。正常区间是引用表的闭开区间 [start, end)。
+pub(crate) const HIDDEN: [u32; 2] = [u32::MAX, u32::MAX];
+
 #[derive(Default)]
 pub(crate) struct Table {
     pub(crate) spans: Vec<[u32; 2]>,
@@ -34,7 +37,46 @@ impl Table {
         slots: impl IntoIterator<Item = (Entity, usize)>,
         limit: usize,
     ) -> Result<Self> {
-        Self::try_build(snapshot, capacity, slots.into_iter().map(Ok), limit)
+        if snapshot.hidden_ids().is_empty() {
+            return Self::try_build(snapshot, capacity, slots.into_iter().map(Ok), limit);
+        }
+        // 显隐与裁剪正交：没有框的文档也可能隐藏了实例。隐藏槽不能沿用全场共享
+        // 区间，必须逐槽写入标记，由顶点阶段剔除，不改实例矩阵。
+        let boxes = snapshot.boxes();
+        let n = capacity;
+        let limit = limit.min(u32::MAX as usize);
+        ensure!(
+            n <= limit / 8 && boxes.len() <= limit / size_of::<Rows>(),
+            "裁剪数据超出显卡单缓冲上限"
+        );
+        let mut table = Self {
+            spans: vec![[0, 0]; n],
+            refs: Vec::new(),
+            rows: boxes.iter().map(|b| b.rows()).collect(),
+        };
+        for (id, slot) in slots {
+            ensure!(slot < n, "裁剪实例槽 {slot} 超出容量 {n}");
+            if snapshot.hidden(id) {
+                table.spans[slot] = HIDDEN;
+                continue;
+            }
+            let start = table.refs.len() as u32;
+            for (i, b) in boxes.iter().enumerate() {
+                if b.applies(id) {
+                    ensure!(
+                        table.refs.len() < limit / 4,
+                        "实例裁剪引用超出显卡单缓冲上限"
+                    );
+                    table.refs.push(i as u32);
+                }
+            }
+            table.spans[slot] = [start, table.refs.len() as u32];
+        }
+        if table.hides() && table.rows.is_empty() {
+            // 着色器仍按 array<Bounds> 绑定；补一行永不被引用的占位，保持元素步长。
+            table.rows.push([[0.; 4]; 6]);
+        }
+        Ok(table)
     }
 
     /// 硬件对象槽逐个解析，遇到缺失的可见实例直接返回，不额外收集一份全场映射。
@@ -84,9 +126,15 @@ impl Table {
     pub(crate) fn at(&self, slot: usize) -> impl Iterator<Item = &Rows> {
         let slot = if self.spans.len() == 1 { 0 } else { slot };
         let [a, b] = self.spans.get(slot).copied().unwrap_or_default();
+        let (a, b) = if [a, b] == HIDDEN { (0, 0) } else { (a, b) };
         self.refs[a as usize..b as usize]
             .iter()
             .map(|&i| &self.rows[i as usize])
+    }
+
+    /// 是否存在顶点阶段剔除的槽位。引用表为空时仍需保留绑定组，不能退回无限制。
+    pub(crate) fn hides(&self) -> bool {
+        self.spans.contains(&HIDDEN)
     }
 
     pub(crate) fn data(&self) -> [&[u8]; 3] {

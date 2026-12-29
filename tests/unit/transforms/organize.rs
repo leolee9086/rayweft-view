@@ -18,6 +18,167 @@ fn ok(_: &mut World, _: SceneChange) -> Result<Update> {
     Ok((0, false))
 }
 
+/// 就地修补后的缓存必须与按实体重建的森林一致：根、子项、兄弟次序与前序位次。
+fn forest_matches(w: &mut World) -> Result<()> {
+    let nodes: HashSet<Entity> = w
+        .iter_entities()
+        .filter(|entity| entity.get::<Node>().is_some())
+        .map(|entity| entity.id())
+        .collect();
+    let key = |id: Entity| {
+        let rank = w.get::<Sibling>(id).map(|s| s.0);
+        let source = w.get::<Node>(id).map_or(usize::MAX, |n| n.source_index);
+        (rank.is_none(), rank.unwrap_or(0), source, id.index())
+    };
+    let mut roots = Vec::new();
+    let mut children: HashMap<Entity, Vec<Entity>> = HashMap::new();
+    let mut parents: HashMap<Entity, Option<Entity>> = HashMap::new();
+    for &id in &nodes {
+        let raw = w.get::<Node>(id).and_then(|n| n.parent);
+        parents.insert(id, raw);
+        let parent = raw.filter(|p| nodes.contains(p));
+        match parent {
+            Some(p) => children.entry(p).or_default().push(id),
+            None => roots.push(id),
+        }
+    }
+    roots.sort_unstable_by_key(|&id| key(id));
+    for list in children.values_mut() {
+        list.sort_unstable_by_key(|&id| key(id));
+    }
+    let tree = Trees.get(w);
+    assert_eq!(tree.nodes.len(), nodes.len(), "缓存的节点集合");
+    assert_eq!(tree.roots, roots, "根层次序");
+    for &id in &nodes {
+        let want = children.get(&id).map_or(&[][..], Vec::as_slice);
+        assert_eq!(
+            tree.nodes[&id].children, want,
+            "「{}」的子项",
+            tree.nodes[&id].name
+        );
+        assert_eq!(tree.nodes[&id].parent, parents[&id]);
+    }
+    let mut position = 0;
+    for id in tree.preorder() {
+        assert_eq!(tree.rank(id), Some(position), "前序位次");
+        position += 1;
+    }
+    assert_eq!(position, nodes.len(), "前序覆盖全部节点");
+    Ok(())
+}
+
+/// 刻意不预热位次表：小批次按父链键排序；深树与大选区按完整前序排序。
+#[test]
+fn sparse_and_dense_order_follow_the_same_forest_across_group_replay() -> Result<()> {
+    let mut w = World::new();
+    let parent = node(&mut w, 0, None);
+    let ids: Vec<_> = (1..=300).map(|i| node(&mut w, i, Some(parent))).collect();
+    let mut deepest = ids[77];
+    for i in 400..520 {
+        deepest = node(&mut w, i, Some(deepest));
+    }
+    Trees.get(&mut w);
+    let created = group(&w, &[ids[201], ids[2]], "组")
+        .execute(&Transforms, &mut w, &mut ok)?
+        .created
+        .unwrap();
+    for grouped in [true, false, true] {
+        // 不调用 Trees.get，防止版本失效后的全量重建掩盖漏掉新组或父边的问题。
+        let tree = w.resource::<Forest>();
+        assert_eq!(tree.revision, Trees.revision(&w));
+        assert_eq!(tree.nodes.contains_key(&created), grouped);
+        let mut small = [ids[201], ids[64], ids[2]];
+        assert!(tree.sort_roots(&w, &mut small));
+        assert_eq!(
+            small,
+            if grouped {
+                [ids[2], ids[201], ids[64]]
+            } else {
+                [ids[2], ids[64], ids[201]]
+            }
+        );
+        let mut deep = [ids[110], deepest, ids[1]];
+        assert!(tree.sort_roots(&w, &mut deep));
+        assert_eq!(deep, [ids[1], deepest, ids[110]]);
+        let mut dense: Vec<_> = ids.iter().rev().copied().collect();
+        assert!(tree.sort_roots(&w, &mut dense));
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        assert!(
+            dense
+                .into_iter()
+                .eq(tree.preorder().filter(|id| selected.contains(id)))
+        );
+        forest_matches(&mut w)?;
+        Transforms.replay_with(&mut w, !grouped, ok)?;
+    }
+    forest_matches(&mut w)?;
+    Ok(())
+}
+
+/// 组织事务就地修补缓存的森林；重挂、同级排序、建组与撤销重做都不能让它偏离重建结果。
+#[test]
+fn cached_forest_matches_a_full_rebuild_through_organize_and_replay() -> Result<()> {
+    let mut w = World::new();
+    let left = node(&mut w, 1, None);
+    let right = node(&mut w, 2, None);
+    let [a, b, c] = [3, 4, 5].map(|i| node(&mut w, i, Some(left)));
+    let [d, e] = [6, 7].map(|i| node(&mut w, i, Some(right)));
+    Trees.mark(&mut w, Marks::Extend(vec![a, b, c, d, e]))?;
+    let _ = Trees.get(&mut w);
+    forest_matches(&mut w)?;
+    relocate(&w, &[b, d], DropAt::Inside(right)).run(&Transforms, &mut w, &mut ok)?;
+    assert_eq!(Trees.get(&mut w).nodes[&right].children, [e, b, d]);
+    forest_matches(&mut w)?;
+    relocate(&w, &[e, b], DropAt::After(d)).run(&Transforms, &mut w, &mut ok)?;
+    assert_eq!(Trees.get(&mut w).nodes[&right].children, [d, e, b]);
+    forest_matches(&mut w)?;
+    Transforms.replay_with(&mut w, false, ok)?;
+    forest_matches(&mut w)?;
+    Transforms.replay_with(&mut w, true, ok)?;
+    forest_matches(&mut w)?;
+    let group = group(&w, &[a, c, d], "组合")
+        .execute(&Transforms, &mut w, &mut ok)?
+        .created
+        .context("应创建新组")?;
+    assert_eq!(Trees.get(&mut w).roots, [group, left, right]);
+    assert_eq!(Trees.get(&mut w).nodes[&group].children, [a, c, d]);
+    assert_eq!(Trees.get(&mut w).nodes[&right].children, [e, b]);
+    forest_matches(&mut w)?;
+    Transforms.replay_with(&mut w, false, ok)?;
+    assert_eq!(Trees.get(&mut w).roots, [left, right]);
+    forest_matches(&mut w)?;
+    Transforms.replay_with(&mut w, true, ok)?;
+    assert_eq!(Trees.get(&mut w).roots, [group, left, right]);
+    forest_matches(&mut w)?;
+    Ok(())
+}
+
+#[test]
+fn ai_group_keeps_hierarchical_selection_through_replay() -> Result<()> {
+    let mut w = World::new();
+    let a = node(&mut w, 1, None);
+    let b = node(&mut w, 2, None);
+    Trees.set_mode(&mut w, crate::hierarchy::SelectionMode::Hierarchical);
+    Trees.select(&mut w, a)?;
+    Transforms.set_origin(&mut w, super::super::Origin::Ai);
+    let created = group(&w, &[a, b], "灯组")
+        .execute(&Transforms, &mut w, &mut ok)?
+        .created
+        .unwrap();
+    Trees.sync_scope(&mut w);
+    assert_eq!(Trees.selected(&w), Some(a));
+    assert_eq!(Trees.scope(&w), &[created]);
+    Transforms.replay_with(&mut w, false, ok)?;
+    Trees.sync_scope(&mut w);
+    assert_eq!(Trees.selected(&w), Some(a));
+    assert!(Trees.scope(&w).is_empty());
+    Transforms.replay_with(&mut w, true, ok)?;
+    Trees.sync_scope(&mut w);
+    assert_eq!(Trees.selected(&w), Some(a));
+    assert_eq!(Trees.scope(&w), &[created]);
+    Ok(())
+}
+
 #[test]
 fn cross_branch_group_keeps_original_slots_identity_and_selection() -> Result<()> {
     let mut w = World::new();

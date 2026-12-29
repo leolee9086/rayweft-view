@@ -484,3 +484,7 @@ impl Preview {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/preview.rs"]
+mod tests;

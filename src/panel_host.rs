@@ -228,7 +228,10 @@ fn specs() -> Vec<Spec> {
                 let w = &mut m._document.world;
                 let panel = a.view.as_mut().and_then(|v| v.panel.as_mut());
                 // 窗口互相独立。主视口正在确认时仍显示树，但不让结构动作穿过对话框。
-                if panel.as_ref().is_some_and(|p| p.selection_edit.modal()) {
+                if panel
+                    .as_ref()
+                    .is_some_and(|p| p.selection_edit.modal() || p.collaboration.modal())
+                {
                     ui.disable();
                 }
                 let click =

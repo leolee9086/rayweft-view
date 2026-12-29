@@ -6,11 +6,14 @@ mod automation;
 mod benchmark;
 mod cache_audit;
 mod camera_options;
+mod collaboration;
+mod collaboration_ui;
 mod files;
 mod final_denoise;
 mod headless;
 mod image_difference;
 mod input;
+mod local_mcp;
 mod model_io;
 mod model_queue;
 mod photography;
@@ -225,6 +228,9 @@ impl App {
     }
 }
 struct App {
+    local_mcp: local_mcp::Host,
+    collaboration: collaboration::Session,
+    collaboration_commands: Option<Arc<cordis_commands::Commands>>,
     picking: Arc<rayweft_view::picking::Picking>,
     trees: Arc<rayweft_view::hierarchy::Trees>,
     selection_scope: selection_scope::Controller,
@@ -709,6 +715,7 @@ impl App {
 }
 impl ApplicationHandler<Message> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.local_mcp.disable();
         #[cfg(windows)]
         if let Some(view) = &mut self.view {
             // 事件循环先于服务和设备退出，不让这段时间继续准备后面的机位。
@@ -726,6 +733,7 @@ impl ApplicationHandler<Message> for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.commit_import(el);
         self.advance_imports();
+        self.sync_collaboration();
         if el.exiting() {
             return;
         }
@@ -792,7 +800,8 @@ impl ApplicationHandler<Message> for App {
         }
         match el.create_window(
             window_group::attributes("Rayweft View · 拖入模型或打开文件")
-                .with_active(!self.smoke && self.motion_bench.is_none())
+                .with_visible(!cfg!(test))
+                .with_active(!cfg!(test) && !self.smoke && self.motion_bench.is_none())
                 .with_resizable(self.motion_bench.is_none())
                 .with_inner_size(if self.benchmark.is_some() || self.motion_bench.is_some() {
                     winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(1920, 1080))
@@ -1116,6 +1125,7 @@ impl ApplicationHandler<Message> for App {
         self.main_window_event(el, event);
         if redraw && !el.exiting() {
             self.finish_viewport_menu();
+            self.finish_collaboration();
             self.finish_selection_edit();
             if was_editing != editing(self) {
                 self.windows.refresh("tree");
@@ -1899,7 +1909,10 @@ fn run(
     let overlays = ctx.try_service::<rayweft_status_overlay::Overlays>()?;
     let outlines = ctx.try_service::<rayweft_outline::Outlines>()?;
     let photography = ctx.try_service::<photography::Photography>()?;
+    #[cfg(not(all(test, windows)))]
     let mut args = std::env::args_os().skip(1);
+    #[cfg(all(test, windows))]
+    let mut args = collaboration_ui::fixture::args();
     let mut first = args.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("--replay-display")) {
         let source = PathBuf::from(args.next().context("需要带显影条件的线性成片 EXR")?);
@@ -2065,7 +2078,10 @@ fn run(
             std::fs::create_dir(dir)?;
         }
     }
-    let events = EventLoop::<Message>::with_user_event().build()?;
+    let mut builder = EventLoop::<Message>::with_user_event();
+    #[cfg(all(test, windows))]
+    winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(&mut builder, true);
+    let events = builder.build()?;
     // 这两张积分表与场景和设备无关。与驱动初始化并行，避免首次 upload 才串行计算。
     // 复用 ThreeRT 原有 OnceLock，未能创建线程时仍由建场惰性求值，精度和结果不变。
     if std::env::var_os("RAYWEFT_LAZY_LUT").is_none() {
@@ -2126,12 +2142,25 @@ fn run(
         println!("engine_ready={:?}", start.elapsed());
         let _ = proxy.send_event(Message::Engine(Box::new(result)));
     });
+    // 独立 stdio 会话保留原有权限；普通窗口只装配明确允许的协作命令。
+    // 注册本身不监听端口或管道。每次启动都要用户在主窗口重新授权。
+    let collaboration_commands =
+        (cfg!(windows) && !stdio && !smoke).then(|| Arc::new(cordis_commands::Commands::default()));
+    let collaboration = collaboration::Session::default();
     let providers = runtime.block_on(automation::install(
         ctx,
         events.create_proxy(),
         stdio,
+        collaboration_commands
+            .as_ref()
+            .map(|commands| (commands, &collaboration)),
         &materials,
     ))?;
+    let events_for_mcp = events.create_proxy();
+    let wake = Arc::new(move || {
+        let _ = events_for_mcp.send_event(Message::Execute(Box::new(App::sync_collaboration)));
+    });
+    let local_mcp = local_mcp::Host::new(runtime.handle().clone(), wake, collaboration.clone());
     // 材质桥也经过事件队列；追加时文档编号不变，必须把入队时的载入代次带过去。
     let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
     if let Some(b) = &materials.bridge {
@@ -2152,6 +2181,9 @@ fn run(
     // 只有实体灯组属于会话，启动天球只交给第一份成功载入的文档。
     let (rig, startup_lighting) = rayweft_view::light_rig::Rig::split(rig);
     let mut app = App {
+        local_mcp,
+        collaboration,
+        collaboration_commands,
         picking: ctx.try_service()?,
         trees: ctx.try_service()?,
         selection_scope: Default::default(),
@@ -2253,6 +2285,8 @@ fn run(
             }
         }
     });
+    #[cfg(all(test, windows))]
+    collaboration_ui::fixture::listen(events.create_proxy());
     let result = events.run_app(&mut app);
     input_watch.abort();
     for handle in providers.into_iter().rev() {
@@ -2296,6 +2330,25 @@ fn drop_position(
 }
 
 fn main() -> Result<(), BoxError> {
+    // 桥进程不需要文档、插件或显卡。必须在驱动探测及任何 stdout 日志之前分流。
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(|v| v.to_str()) {
+        Some("--mcp-list") => {
+            if args.next().is_some() {
+                return Err("--mcp-list 不接受额外参数".into());
+            }
+            return local_mcp::cli_list().map_err(Into::into);
+        }
+        Some("--mcp-attach") => {
+            let id = args
+                .next()
+                .and_then(|v| v.into_string().ok())
+                .filter(|s| !s.is_empty() && args.next().is_none())
+                .ok_or("用法：--mcp-attach <实例标识>")?;
+            return local_mcp::cli_attach(&id).map_err(Into::into);
+        }
+        _ => {}
+    }
     let start = Instant::now();
     // 部分 Windows NVIDIA 驱动在屏蔽所有 CUDA 设备后于 vkCreateDevice 内访问冲突。
     // 不改写调用者的设备隔离。仅在命中该环境且首选 Vulkan 设备是 NVIDIA 时提前报错。

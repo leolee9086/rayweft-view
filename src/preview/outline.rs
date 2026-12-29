@@ -54,12 +54,26 @@ pub fn descendants(tree: &Forest, roots: &[Entity]) -> HashSet<Entity> {
     selected
 }
 
+/// 隐藏只影响显示：树成员和选集不变，描边、范围框只按可见实例计算。
+pub(super) fn visible(world: &World, ids: HashSet<Entity>) -> HashSet<Entity> {
+    match world.get_resource::<crate::clipping::Visibility>() {
+        Some(visibility) => ids
+            .into_iter()
+            .filter(|&id| !visibility.hidden(id))
+            .collect(),
+        None => ids,
+    }
+}
+
 #[derive(Default)]
 pub struct Outline {
     roots: Vec<Entity>,
     instances: Option<std::sync::Arc<HashSet<Entity>>>,
     revision: Option<(u64, u64)>,
     selection_revision: Option<u64>,
+    /// 上次重建时的可见性快照（内部全是 Arc）。共享快照指针相同即未变，
+    /// 本帧同步即可发现隐藏集变化，无需等下一帧或逐帧深比较隐藏集。
+    mask: Option<crate::clipping::Visibility>,
     selected: HashSet<Entity>,
     footprint: Footprint,
     layer: Layer,
@@ -82,6 +96,7 @@ impl Outline {
     pub fn reset(&mut self) {
         self.revision = None;
         self.selection_revision = None;
+        self.mask = None;
         self.instances = None;
         self.layer.release();
         self.selected.clear();
@@ -138,7 +153,13 @@ impl Outline {
     ) {
         let stamp = (document, trees.revision(world));
         let selected = trees.selection_revision(world);
-        if self.revision == Some(stamp) && self.selection_revision == Some(selected) {
+        let mask = world.get_resource::<crate::clipping::Visibility>().cloned();
+        let mask_changed = super::visibility::mask_changed(self.mask.as_ref(), mask.as_ref());
+        if !mask_changed
+            && self.revision == Some(stamp)
+            && self.selection_revision == Some(selected)
+        {
+            self.mask = mask;
             self.refresh(world);
             return;
         }
@@ -146,6 +167,7 @@ impl Outline {
         self.instances = None;
         self.roots.clear();
         self.roots.extend(trees.members(world));
+        self.mask = mask;
         self.rebuild_roots(stamp, trees, world, meshes);
     }
 
@@ -162,7 +184,11 @@ impl Outline {
         let stamp = (document, trees.revision(world));
         // 不在每次光追累积时复制选区、展开层级或扫描批次。
         let mut n = 0;
-        let mut change = self.instances.take().is_some() || self.revision != Some(stamp);
+        let mask = world.get_resource::<crate::clipping::Visibility>().cloned();
+        let mut change = self.instances.take().is_some()
+            || self.revision != Some(stamp)
+            || super::visibility::mask_changed(self.mask.as_ref(), mask.as_ref());
+        self.mask = mask;
         for id in roots {
             if self.roots.get(n) != Some(&id) {
                 self.roots.truncate(n);
@@ -187,10 +213,11 @@ impl Outline {
         meshes: &[Mesh],
     ) {
         self.revision = Some(stamp);
+        let ids = descendants(trees.get(world), &self.roots);
         self.selected = if self.roots.is_empty() {
             HashSet::new()
         } else {
-            descendants(trees.get(world), &self.roots)
+            visible(world, ids)
         };
         self.rebuild(world, meshes);
     }
@@ -206,23 +233,36 @@ impl Outline {
     ) {
         self.selection_revision = None;
         let stamp = (document, trees.revision(world));
-        if self.revision == Some(stamp)
+        let mask = world.get_resource::<crate::clipping::Visibility>().cloned();
+        let mask_changed = super::visibility::mask_changed(self.mask.as_ref(), mask.as_ref());
+        if !mask_changed
+            && self.revision == Some(stamp)
             && self
                 .instances
                 .as_ref()
                 .is_some_and(|old| std::sync::Arc::ptr_eq(old, ids))
         {
+            self.mask = mask;
             self.refresh(world);
             return;
         }
+        let selected = match &mask {
+            Some(visibility) => (**ids)
+                .iter()
+                .copied()
+                .filter(|&id| !visibility.hidden(id))
+                .collect(),
+            None => (**ids).clone(),
+        };
+        self.mask = mask;
         self.roots.clear();
         self.instances = Some(ids.clone());
-        if self.revision == Some(stamp) && self.selected == **ids {
+        if self.revision == Some(stamp) && self.selected == selected {
             self.refresh(world);
             return;
         }
         self.revision = Some(stamp);
-        self.selected.clone_from(ids);
+        self.selected = selected;
         self.rebuild(world, meshes);
     }
     fn rebuild(&mut self, world: &mut World, meshes: &[Mesh]) {

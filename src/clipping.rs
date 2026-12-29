@@ -157,16 +157,53 @@ pub struct Visibility(
     Arc<[Placed]>,
     Arc<[Entity]>,
     Arc<std::sync::Mutex<section::CapCache>>,
+    // 与裁剪框正交：没有任何框的文档也可能有隐藏分支。
+    Arc<HashSet<Entity>>,
+    // 冻结时即区分几何和辅助图标，离线任务和无逐实例绑定的渲染器都无需回查文档。
+    bool,
 );
 
 impl Visibility {
     pub fn new(boxes: Vec<Placed>) -> Self {
-        Self(boxes.into(), Arc::default(), Arc::default())
+        Self(
+            boxes.into(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            false,
+        )
     }
 
-    pub(crate) fn mounted(rows: Vec<(Entity, Placed)>) -> Self {
+    pub(crate) fn mounted(
+        rows: Vec<(Entity, Placed)>,
+        hidden: Arc<HashSet<Entity>>,
+        hides_geometry: bool,
+    ) -> Self {
         let (ids, boxes): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        Self(boxes.into(), ids.into(), Arc::default())
+        Self(
+            boxes.into(),
+            ids.into(),
+            Arc::default(),
+            hidden,
+            hides_geometry,
+        )
+    }
+
+    pub fn hides_geometry(&self) -> bool {
+        self.4
+    }
+
+    /// 冻结机位下的几何和灯具掩码。对辅助图标不可见的框仍然参与裁剪。
+    pub fn hidden(&self, id: Entity) -> bool {
+        self.3.contains(&id)
+    }
+
+    pub fn hidden_ids(&self) -> &HashSet<Entity> {
+        &self.3
+    }
+
+    pub(crate) fn same_mask(&self, hidden: &Arc<HashSet<Entity>>) -> bool {
+        Arc::ptr_eq(&self.3, hidden) || self.3 == *hidden
     }
 
     pub(crate) fn owner(&self, volume: usize) -> Option<Entity> {
@@ -174,12 +211,18 @@ impl Visibility {
     }
 
     pub fn contains(&self, id: Entity, point: Vec3) -> bool {
+        if self.hidden(id) {
+            return false;
+        }
         self.0
             .iter()
             .all(|b| !b.filter.accepts(id) || b.contains(point))
     }
 
     pub fn interval(&self, id: Entity, o: Vec3, d: Vec3, range: Interval) -> Option<Interval> {
+        if self.hidden(id) {
+            return None;
+        }
         self.0
             .iter()
             .filter(|b| b.filter.accepts(id))
@@ -190,7 +233,7 @@ impl Visibility {
 impl PartialEq for Visibility {
     fn eq(&self, other: &Self) -> bool {
         // 静帧只比较共享指针；重新求值的等价机位也不应清空累积。
-        self.same_snapshot(other) || self.0 == other.0
+        self.same_snapshot(other) || (self.0 == other.0 && self.3 == other.3 && self.4 == other.4)
     }
 }
 
@@ -204,7 +247,7 @@ impl Visibility {
     }
 
     pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.0, &other.0) && Arc::ptr_eq(&self.3, &other.3)
     }
 
     pub(crate) fn boxes(&self) -> &[Placed] {

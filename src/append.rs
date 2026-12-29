@@ -16,12 +16,28 @@ pub(crate) struct MaterialCount(pub usize);
 impl Document {
     /// 输入是导入器刚刚交付的文档。保留当前世界的资源、选择、撤销栈和所有旧句柄。
     /// 局部编号只在该来源内有效，网格引用与材质需要同时调整。
-    pub fn append(&mut self, mut src: Document) -> Result<HashMap<Entity, Entity>> {
+    /// 来源的显示状态表并入目标：每个来源状态取新编号，目标当前状态与已有绑定不变。
+    pub fn append(&mut self, src: Document) -> Result<HashMap<Entity, Entity>> {
+        self.append_inner(src, true)
+    }
+
+    /// 剪贴板粘贴：来源的显示表不整表并入（不新增状态），规则由调用方并入目标当前状态。
+    pub(crate) fn append_pasted(&mut self, src: Document) -> Result<HashMap<Entity, Entity>> {
+        self.append_inner(src, false)
+    }
+
+    fn append_inner(
+        &mut self,
+        mut src: Document,
+        keep_display: bool,
+    ) -> Result<HashMap<Entity, Entity>> {
         let world = &mut self.world;
         ensure!(
             self.render_asset.is_none() && src.render_asset.is_none(),
             "蒙皮模型暂不支持组合，请用打开新文件"
         );
+        // 冻结在来源世界被消耗之前；实体按稍后分配的映射重键。
+        let display = crate::display::snapshot(&src.world);
         let base = world
             .get_resource::<MaterialCount>()
             .context("当前模型没有独立材质表")?
@@ -207,6 +223,10 @@ impl Document {
         }
         self.images
             .extend(src.images.into_iter().map(|(id, t)| (image_ids[&id], t)));
+        // 机位与节点都已在新世界落位后再重键显示表。目标当前活动状态不在这里改写。
+        if keep_display {
+            crate::display::merge(world, &display, &ids)?;
+        }
         Ok(ids)
     }
 }

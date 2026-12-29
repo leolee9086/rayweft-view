@@ -93,8 +93,25 @@ pub(super) struct Change {
     parent: Option<Entity>,
     before: Snapshot,
     after: Snapshot,
-    // 导航和镜头拖动不持有名单；只有切换作用域时才记录两个共享引用。
-    clips: Option<(ClipSet, ClipSet)>,
+    // 取回机位切显示状态或改裁剪名单时与相机位姿共用同一条历史。
+    display: Option<Arc<crate::display::Change>>,
+    // 取回书签会改变“当前在编辑的已取回机位”上下文；撤销时一并恢复。
+    recalled: Option<(Option<Entity>, Option<Entity>)>,
+}
+
+/// 相机编辑附带的显示状态目标。位姿校验通过后才写入。
+enum Target {
+    Keep,
+    Clips(ClipSet),
+    Recall {
+        frame: Frame,
+        bookmark: Option<Entity>,
+    },
+}
+
+enum Plan {
+    Clips(ClipSet),
+    Recall { state: u64, clips: ClipSet },
 }
 
 impl Change {
@@ -124,17 +141,12 @@ impl Change {
             "相机变换已被其他系统修改"
         );
         let moved = node.global != to.world;
-        if let Some((before, after)) = &self.clips {
-            let (was, next) = if forward {
-                (before, after)
-            } else {
-                (after, before)
-            };
-            ensure!(
-                ViewState::read(w).current_clips() == was,
-                "机位引用已被其他操作修改"
-            );
-            super::clips::select(w, next.clone())?;
+        if let Some(display) = &self.display {
+            display.apply(w, forward)?;
+        }
+        if let Some((before, after)) = &self.recalled {
+            let value = if forward { *after } else { *before };
+            w.get_resource_or_init::<ViewState>().recalled = value;
         }
         Self::write(w, self.id, to);
         Ok(if moved { vec![self.id] } else { Vec::new() })
@@ -173,33 +185,27 @@ impl Transforms {
         if !self.navigation_changed(w, cam) {
             return Ok(false);
         }
-        self.commit_camera(w, cam, Some(Gesture::Navigation), false, None)
+        self.commit_camera(w, cam, Some(Gesture::Navigation), false, Target::Keep)
     }
 
     pub fn edit_camera(&self, w: &mut World, edit: CameraEdit) -> Result<bool> {
         match edit {
-            CameraEdit::Recall(cam) => self.commit_camera(w, cam, None, true, None),
+            CameraEdit::Recall(cam) => self.commit_camera(w, cam, None, true, Target::Keep),
             CameraEdit::Remember { camera, aspect } => {
                 crate::camera::ViewEdit::new(w).remember(camera, aspect)?;
                 Ok(true)
             }
             CameraEdit::FromEntity(id) => {
                 let frame = crate::camera::Bookmark::frame(w, id)?;
-                self.edit_camera(w, CameraEdit::Bookmark(frame))
+                self.recall_bookmark(w, frame, Some(id))
             }
-            CameraEdit::Bookmark(frame) => {
-                let live = w
-                    .get_resource::<ViewCamera>()
-                    .context("尚未绑定活动相机")?
-                    .last;
-                self.commit_camera(w, frame.restore(live)?, None, true, Some(frame.clips))
-            }
+            CameraEdit::Bookmark(frame) => self.recall_bookmark(w, frame, None),
             CameraEdit::Clips(clips) => {
                 let live = w
                     .get_resource::<ViewCamera>()
                     .context("尚未绑定活动相机")?
                     .last;
-                self.commit_camera(w, live, None, true, Some(clips))
+                self.commit_camera(w, live, None, true, Target::Clips(clips))
             }
             CameraEdit::Lens {
                 vertical_fov,
@@ -217,7 +223,7 @@ impl Transforms {
                     (None, Some(_)) => Some(Gesture::NearClip),
                     _ => None, // 同时修改多项的命令必须独立撤销。
                 };
-                self.commit_camera(w, cam, gesture, !continuing, None)
+                self.commit_camera(w, cam, gesture, !continuing, Target::Keep)
             }
             CameraEdit::Exposure {
                 exposure,
@@ -228,9 +234,24 @@ impl Transforms {
                     .context("尚未绑定活动相机")?
                     .last
                     .with_exposure(exposure)?;
-                self.commit_camera(w, cam, Some(Gesture::Exposure), !continuing, None)
+                self.commit_camera(w, cam, Some(Gesture::Exposure), !continuing, Target::Keep)
             }
         }
+    }
+
+    /// 取回书签：切到它绑定的显示状态并应用其裁剪选择，与位姿共用一条历史。
+    fn recall_bookmark(
+        &self,
+        w: &mut World,
+        frame: Frame,
+        bookmark: Option<Entity>,
+    ) -> Result<bool> {
+        let live = w
+            .get_resource::<ViewCamera>()
+            .context("尚未绑定活动相机")?
+            .last;
+        let cam = frame.restore(live)?;
+        self.commit_camera(w, cam, None, true, Target::Recall { frame, bookmark })
     }
 
     fn commit_camera(
@@ -239,16 +260,42 @@ impl Transforms {
         cam: Orbit,
         gesture: Option<Gesture>,
         start: bool,
-        next: Option<ClipSet>,
+        target: Target,
     ) -> Result<bool> {
         w.init_resource::<History>();
         ensure!(w.resource::<History>().idle(), "请先结束拖动");
         let c = w.get_resource::<ViewCamera>().context("尚未绑定活动相机")?;
-        let clips = next.and_then(|next| {
-            let current = ViewState::read(w).current_clips();
-            (&next != current).then(|| (current.clone(), next))
-        });
-        if c.last == cam && clips.is_none() {
+        // 先决定显示状态变化，真正写入要等相机位姿校验通过。
+        let plan = match &target {
+            Target::Keep => None,
+            Target::Clips(next) => {
+                (ViewState::read(w).current_clips() != next).then(|| Plan::Clips(next.clone()))
+            }
+            Target::Recall { frame, .. } => {
+                let current = crate::display::current(w);
+                let wanted = frame
+                    .display
+                    .filter(|id| crate::display::state_exists(w, *id))
+                    .unwrap_or(current);
+                (wanted != current || frame.clips != *ViewState::read(w).current_clips()).then(
+                    || Plan::Recall {
+                        state: wanted,
+                        clips: frame.clips.clone(),
+                    },
+                )
+            }
+        };
+        let recalled = match &target {
+            Target::Recall {
+                bookmark: Some(bookmark),
+                ..
+            } => {
+                let previous = ViewState::read(w).recalled;
+                (previous != Some(*bookmark)).then_some((previous, Some(*bookmark)))
+            }
+            _ => None,
+        };
+        if c.last == cam && plan.is_none() && recalled.is_none() {
             return Ok(false);
         }
         let id = c.entity;
@@ -282,10 +329,18 @@ impl Transforms {
                 "导航位姿或父级不可逆"
             );
         }
-        if let Some((_, next)) = &clips {
-            super::clips::select(w, next.clone())?;
-        }
+        let display: Option<Arc<crate::display::Change>> = match plan {
+            None => None,
+            Some(Plan::Clips(next)) => crate::display::set_current_clips(w, next)?.map(Arc::new),
+            Some(Plan::Recall { state, clips }) => {
+                crate::display::recall(w, Some(state), clips)?.map(Arc::new)
+            }
+        };
         Change::write(w, id, after);
+        // 提交时同步“当前在编辑的已取回机位”，撤销/重做由 Change::apply 恢复。
+        if let Some((_, next)) = &recalled {
+            w.get_resource_or_init::<ViewState>().recalled = *next;
+        }
         let mut h = w.resource_mut::<History>();
         if !start
             && gesture.is_some()
@@ -304,7 +359,8 @@ impl Transforms {
                     parent,
                     before,
                     after,
-                    clips,
+                    display,
+                    recalled,
                 })),
             );
             w.resource_mut::<History>().navigation = gesture;

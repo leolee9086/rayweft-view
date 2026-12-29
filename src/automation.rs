@@ -7,6 +7,7 @@ mod sky;
 use crate::input::{Binding, Pulse, Scope, Trigger, key, mouse};
 use winit::{event::MouseButton as M, keyboard::KeyCode as K};
 mod clips;
+mod collab;
 mod documents;
 mod lights;
 mod material;
@@ -891,6 +892,37 @@ pub(super) fn execute_transform(
     api: &rayweft_view::transforms::Transforms,
     action: Action,
 ) -> Result<Output> {
+    execute_edit(app, document, api, action, true)
+}
+
+/// 同窗写入复用窗口校验、渲染同步和撤销栈，记录来源，且不改变人的选区。
+pub(crate) fn execute_collaboration(
+    app: &mut App,
+    document: u64,
+    api: &rayweft_view::transforms::Transforms,
+    action: Action,
+) -> Result<Output> {
+    use rayweft_view::transforms::Origin;
+    let model = app.active.as_mut().context("等待文档")?;
+    ensure!(!app.loading && model.id == document, "文档已切换");
+    // 刷掉尚未记账的人工导航，再标记来源。不能把人刚刚旋转相机的历史记给 AI。
+    api.navigation(&mut model._document.world, model.camera)?;
+    api.set_origin(&mut model._document.world, Origin::Ai);
+    let outcome = execute_edit(app, document, api, action, false);
+    // 无效请求、渲染同步失败和空操作都可能没有入栈，不得污染下一次人工编辑。
+    if let Some(model) = app.active.as_mut().filter(|m| m.id == document) {
+        api.set_origin(&mut model._document.world, Origin::Human);
+    }
+    outcome
+}
+
+fn execute_edit(
+    app: &mut App,
+    document: u64,
+    api: &rayweft_view::transforms::Transforms,
+    action: Action,
+    select_created: bool,
+) -> Result<Output> {
     ensure!(!app.loading, "等待场景就绪");
     if let Action::Playback(control) = action {
         ensure!(
@@ -964,8 +996,20 @@ pub(super) fn execute_transform(
             | Action::Drag(_, None)
             | Action::RemoteSample(_, _, None)
     );
+    // 导航由相机服务独立记录。只有真正提交的操作推进协作写入版本，
+    // 拖动样本与取消不得让无关请求变成过期。
+    let committed = !preview
+        && !matches!(
+            action,
+            Action::Drag(_, Some(false)) | Action::RemoteSample(_, _, Some(false))
+        );
     let mut created = None;
     let old_revision = app.trees.revision(w);
+    let display_revision = rayweft_view::display::revision(w);
+    // 只保留共享快照。显示切换可能只有掩码变化而没有动画、位姿或框的变化。
+    let before = w
+        .get_resource::<rayweft_view::clipping::Visibility>()
+        .cloned();
     // 同一位姿的不同机位可以使用不同的独立框。比较共享名单，不扫描场景。
     let old_clips = w
         .get_resource::<rayweft_view::camera::ViewState>()
@@ -1034,7 +1078,9 @@ pub(super) fn execute_transform(
         Action::Group(name, parent) => {
             let parent = parent.map(|s| api.resolve(w, &s)).transpose()?;
             let id = api.group(w, parent, &name)?;
-            app.trees.select(w, id)?;
+            if select_created {
+                app.trees.select(w, id)?;
+            }
             created = Some(id);
             (0, false)
         }
@@ -1051,9 +1097,14 @@ pub(super) fn execute_transform(
             let mut publish = |w: &mut bevy_ecs::world::World, change| {
                 refresh_pose |= !matches!(
                     change,
-                    SceneChange::Light(_) | SceneChange::Clip(_) | SceneChange::Drawing(_)
+                    SceneChange::Light(_)
+                        | SceneChange::Clip(_)
+                        | SceneChange::Drawing(_)
+                        | SceneChange::Display
                 );
                 match change {
+                    // 显示名称、共享关系也有历史；仅实际可见集合变化时清空累积。
+                    SceneChange::Display => Ok((0, false)),
                     SceneChange::Drawing(_) => Ok((1, false)),
                     SceneChange::Renamed(_) => Ok((0, false)),
                     SceneChange::Clip(_) => {
@@ -1107,7 +1158,7 @@ pub(super) fn execute_transform(
                 Action::Operation(operation) => {
                     let outcome = operation.execute(api, w, &mut publish)?;
                     created = outcome.created;
-                    if let Some(id) = created {
+                    if select_created && let Some(id) = created {
                         app.trees.select(w, id)?;
                     }
                     outcome.update
@@ -1117,6 +1168,17 @@ pub(super) fn execute_transform(
         }
     };
     let camera_changed = api.pull_camera(w, &mut model.camera)?;
+    let display_changed = rayweft_view::display::revision(w) != display_revision;
+    let visual_change = before.as_ref() != w.get_resource::<rayweft_view::clipping::Visibility>();
+    if !native && (visual_change || app.trees.revision(w) != old_revision) {
+        view.reconcile_visibility(w, false);
+    }
+    if display_changed || visual_change {
+        app.windows.refresh("tree");
+        app.windows.refresh("photo");
+        view.window.request_redraw();
+    }
+    let updated = updated.max(usize::from(visual_change));
     if !native && updated > 0 {
         use crate::window_group::InstanceTitle;
         let mode = if view.raster_only() {
@@ -1163,6 +1225,9 @@ pub(super) fn execute_transform(
     }
     if let Some(panel) = &mut view.panel {
         panel.transform.warning = warning.clone();
+    }
+    if committed && app.collaboration_commands.is_some() {
+        crate::collaboration::committed(w);
     }
     let mut result = json!({"document":document,"updated":updated,"rebuilt":rebuilt});
     if let Some(id) = created {
@@ -1281,6 +1346,7 @@ pub(super) async fn install(
     ctx: &Context,
     proxy: EventLoopProxy<Message>,
     stdio: bool,
+    collaboration: Option<(&Arc<Commands>, &crate::collaboration::Session)>,
     materials: &crate::MaterialServices,
 ) -> Result<Vec<FiberHandle>> {
     let mut handles = vec![
@@ -1362,6 +1428,15 @@ pub(super) async fn install(
             .send_event(Message::Execute(dispatch))
             .map_err(|_| anyhow::anyhow!("窗口已关闭"))
     }));
+    if let Some((commands, session)) = collaboration {
+        handles.push(
+            ctx.spawn(PreparedPlugin::from_input(
+                Provider(collab::register),
+                (commands.clone(), (main.clone(), session.clone())),
+            ))
+            .await?,
+        );
+    }
     let providers = [
         scene as fn(&Context, &Arc<Commands>, &Main) -> Result<()>,
         sky::register,

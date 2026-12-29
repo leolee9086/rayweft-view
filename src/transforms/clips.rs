@@ -67,13 +67,19 @@ impl Clip {
 
 /// 只查询装有框的节点。结构编辑重新校验引用；位姿采样复用已校验的不可变过滤。
 fn evaluate(w: &mut World, poses: &HashMap<Entity, Mat4>) -> Result<Option<Visibility>> {
-    evaluate_for(w, poses, &ViewState::read(w).current_clips().clone())
+    evaluate_for(
+        w,
+        poses,
+        &ViewState::read(w).current_clips().clone(),
+        crate::display::hidden(w),
+    )
 }
 
 fn evaluate_for(
     w: &mut World,
     poses: &HashMap<Entity, Mat4>,
     scope: &ClipSet,
+    hidden: Arc<HashSet<Entity>>,
 ) -> Result<Option<Visibility>> {
     let mut rows = Vec::new();
     let mut mounted = false;
@@ -90,7 +96,10 @@ fn evaluate_for(
     }
     // 换父级或进出停放区会改变 ECS 迭代顺序；稳定槽序使相同过滤可复用 GPU 表。
     rows.sort_unstable_by_key(|(id, _)| *id);
-    Ok(mounted.then(|| Visibility::mounted(rows)))
+    let hides_geometry = hidden
+        .iter()
+        .any(|&id| w.get::<Node>(id).is_some() && w.get::<Geometry>(id).is_some());
+    Ok((mounted || !hidden.is_empty()).then(|| Visibility::mounted(rows, hidden, hides_geometry)))
 }
 
 /// 预检在任何 Node 写回之前。未涉及框的编辑、拖动和静帧不发布新快照。
@@ -138,20 +147,36 @@ pub fn choices(w: &mut World) -> Vec<(Entity, Arc<str>, bool)> {
     rows
 }
 
-pub(crate) fn snapshot(w: &mut World, scope: &ClipSet) -> Result<Option<Visibility>> {
+/// 离线机位可与视口共享裁剪框而不共享显隐。不可仅按框名单命中当前快照。
+pub(crate) fn snapshot_for(
+    w: &mut World,
+    scope: &ClipSet,
+    hidden: Arc<HashSet<Entity>>,
+) -> Result<Option<Visibility>> {
     scope.check_world(w)?;
-    if ViewState::read(w).current_clips() == scope {
+    if ViewState::read(w).current_clips() == scope && matches_mask(w, &hidden) {
         return Ok(w.get_resource::<Visibility>().cloned());
     }
-    evaluate_for(w, &HashMap::new(), scope)
+    evaluate_for(w, &HashMap::new(), scope, hidden)
 }
 
-/// 书签切换只更新引用和可见性。先求值，再同时发布；无关的镜头编辑不走这里。
+fn matches_mask(w: &World, hidden: &Arc<HashSet<Entity>>) -> bool {
+    match w.get_resource::<Visibility>() {
+        None => hidden.is_empty(),
+        Some(v) => v.same_mask(hidden),
+    }
+}
+
+/// 显示表和裁剪名单各自版本化。只改名称或切入等价机位不应重建掩码。
 pub(crate) fn select(w: &mut World, next: ClipSet) -> Result<()> {
     next.check_world(w)?;
-    if ViewState::read(w).current_clips() != &next {
-        let snapshot = evaluate_for(w, &HashMap::new(), &next)?;
-        w.get_resource_or_init::<ViewState>().current = next;
+    let hidden = crate::display::hidden(w);
+    let changed = ViewState::read(w).current_clips() != &next;
+    if changed || !matches_mask(w, &hidden) {
+        let snapshot = evaluate_for(w, &HashMap::new(), &next, hidden)?;
+        if changed {
+            w.get_resource_or_init::<ViewState>().current = next;
+        }
         install(w, snapshot);
     }
     Ok(())
@@ -171,7 +196,12 @@ pub(super) fn publish<T>(
     ids: &[Entity],
     sync: impl FnOnce(&mut World) -> Result<T>,
 ) -> Result<T> {
-    publish_inner(w, ids, false, sync)
+    crate::display::structure(w, |w| publish_inner(w, ids, false, sync))
+}
+
+/// 同级排序或改父不会移动框的世界姿态，但可能跨越一个隐藏的祖先。
+pub(super) fn structure<T>(w: &mut World, sync: impl FnOnce(&mut World) -> Result<T>) -> Result<T> {
+    crate::display::structure(w, |w| publish_inner(w, &[], false, sync))
 }
 
 fn publish_inner<T>(
@@ -191,7 +221,9 @@ fn publish_inner<T>(
                 config.check_targets(w)?;
             }
         }
-        return sync(w);
+        if matches_mask(w, &crate::display::hidden(w)) {
+            return sync(w);
+        }
     }
     let next = evaluate(w, &HashMap::new())?;
     let previous = w.get_resource::<Visibility>().cloned();
@@ -274,7 +306,7 @@ pub(super) fn publish_branch<T>(
             w.get_mut::<Mounted>(change.id).unwrap().0 = to.clone();
         }
     }
-    let result = publish_inner(w, ids, refresh, sync);
+    let result = crate::display::structure(w, |w| publish_inner(w, ids, refresh, sync));
     match result {
         Ok(value) => Ok(value),
         Err(err) => {
@@ -331,7 +363,7 @@ impl Change {
         let id = self.id;
         ensure!(clip(w, id) == Some(from), "裁剪框已被其他操作修改");
         w.get_mut::<Mounted>(id).unwrap().0 = to.clone();
-        let result = publish(w, &[id], |w| sync(w, SceneChange::Clip(id)));
+        let result = publish_inner(w, &[id], true, |w| sync(w, SceneChange::Clip(id)));
         if result.is_err() {
             w.get_mut::<Mounted>(id).unwrap().0 = from.clone();
         }

@@ -41,6 +41,7 @@ Copy-Item -LiteralPath 'presets/cinematic.json' -Destination $presets.FullName
 $noticesDir=New-Item -ItemType Directory -Path "$dest/third-party"
 Copy-Item -LiteralPath 'third-party/ThreeRT-LICENSE' -Destination $noticesDir.FullName
 $docs=New-Item -ItemType Directory -Path "$dest/docs"
+Copy-Item -LiteralPath 'docs/alpha-162.md' -Destination $docs.FullName
 Copy-Item -LiteralPath 'docs/texture-plugins.md','docs/transform-commands.md','docs/emission-receiver.md','docs/enhanced-tiles.md','docs/render-results.md','docs/clip-volumes.md' -Destination $docs.FullName
 
 & "$PSScriptRoot/stage-rhino.ps1" -Destination "$dest/plugins/rhino" -CacheDir $RhinoCache -ReleaseDir $releaseDir

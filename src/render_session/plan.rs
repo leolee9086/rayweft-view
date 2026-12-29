@@ -101,7 +101,8 @@ impl FrozenView {
     }
 
     fn capture(world: &World, camera: Orbit, clips: Option<Visibility>) -> Result<Self> {
-        let clips = clips.filter(|v| !v.is_empty());
+        // 无框但有显示隐藏也必须冻结；is_empty() 只表示没有裁剪框。
+        let clips = clips.filter(|v| !v.is_empty() || !v.hidden_ids().is_empty());
         let caps = clips
             .as_ref()
             .map(|v| v.caps(world))
@@ -120,10 +121,19 @@ impl FrozenView {
         self.clips.as_ref().map_or(0, Visibility::len)
     }
 
+    /// 冻结机位下按显示状态隐藏的实体数（含灯具）；与裁剪框数量正交。
+    pub fn hidden_count(&self) -> usize {
+        self.clips.as_ref().map_or(0, |v| v.hidden_ids().len())
+    }
+
     pub fn sync(&self, trace: &mut rayweft_view::trace::Trace) -> Result<bool> {
-        let rebuilt = trace.sync_caps(self.world, &self.caps, self.physical.is_some())?;
-        let camera_only = self.clips.as_ref().filter(|_| self.physical.is_none());
-        trace.sync_camera_clips(self.world, camera_only)?;
+        let mut rebuilt = trace.sync_caps(self.world, &self.caps, self.physical.is_some())?;
+        if self.physical.is_some() {
+            // 几何已在独立世界按框切好；显示隐藏仍作用于未切几何和灯具，不重复套用主光裁剪。
+            rebuilt |= trace.sync_hidden(self.world, self.clips.as_ref())?;
+        } else {
+            rebuilt |= trace.sync_camera_clips(self.world, self.clips.as_ref())?;
+        }
         Ok(rebuilt)
     }
 }
@@ -291,6 +301,7 @@ impl RenderPlan {
         let camera = self.view.camera;
         serde_json::json!({
             "camera_clip_count":self.view.clip_count(),
+            "hidden_entities":self.view.hidden_count(),
             "section_caps":self.view.caps.0.len(),"physical_clips":self.view.physical.is_some(), "physical_slice":self.view.physical,
             "scene": self.scene, "size": self.size, "profile":self.profile,
             "eye":camera.eye().to_array(), "rotation":camera.rotation().to_array(),

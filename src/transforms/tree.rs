@@ -53,12 +53,9 @@ pub(super) fn effective_roots(w: &World, roots: &[Entity]) -> Result<Vec<Entity>
 /// 然后顺着已排好的 children 广度优先写包；不能把整份多根森林直接按前序打平。
 pub(crate) fn batch_ids(w: &mut World, roots: &[Entity]) -> Result<Vec<Entity>> {
     let mut ids = effective_roots(w, roots)?;
-    let tree = crate::hierarchy::Trees.get(w);
-    ensure!(
-        ids.iter().all(|&id| tree.rank(id).is_some()),
-        "复制的分支已变化"
-    );
-    ids.sort_by_cached_key(|&id| tree.rank(id));
+    crate::hierarchy::Trees.get(w);
+    let tree = w.resource::<crate::hierarchy::Forest>();
+    ensure!(tree.sort_roots(w, &mut ids), "复制的分支已变化");
     let mut i = 0;
     while i < ids.len() {
         let children = &tree.nodes[&ids[i]].children;
@@ -266,6 +263,11 @@ impl Transforms {
                 label,
             ))
             .id();
+        // 新子组会继承隐藏祖先；不能等到用户下一次点眼睛才更新显示快照。
+        if let Err(error) = super::clips::structure(w, |_| Ok(())) {
+            w.despawn(id);
+            return Err(error);
+        }
         History::push(w, Entry::Branch(Arc::from([id]), true, Arc::from([]), None));
         Ok(id)
     }

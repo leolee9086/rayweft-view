@@ -231,7 +231,11 @@ impl Source {
             // 被过滤的实例保持休眠，重新启用后沿原局部锚点恢复。
             let mut faces = BTreeMap::new();
             for b in bindings {
-                if (if b.upper { hi } else { lo })[b.axis].is_none() || !placed.applies(b.host) {
+                // 隐藏宿主不产生封口；重新显示时同一 Visibility 之外会重新求值。
+                if (if b.upper { hi } else { lo })[b.axis].is_none()
+                    || !placed.applies(b.host)
+                    || scope.hidden(b.host)
+                {
                     continue;
                 }
                 if let Some((global, g)) = &self.hosts[&b.host] {

@@ -103,6 +103,9 @@ pub struct Viewport {
     pub trace: Option<Box<Trace>>,
     pub detached: Option<Box<Trace>>,
     dirty: std::collections::HashSet<bevy_ecs::entity::Entity>,
+    // 无独立硬件实例的整件资产不能用屏幕裁剪伪装隐藏。独立保存此闸门，
+    // 使“恢复显示”和“撤销变换”互不覆盖，所有不兼容因素解除后才恢复光追。
+    unbound_mask: bool,
     pub enabled: bool,
     last_view: Option<FrozenView>,
     // 批次切换或最小化期间封版，恢复显示时仍应先画出这份结果。
@@ -226,6 +229,7 @@ impl Viewport {
             trace: None,
             detached: None,
             dirty: Default::default(),
+            unbound_mask: false,
             presenter,
             surface,
             config,
@@ -714,8 +718,15 @@ impl Viewport {
             status.1,
         ))
     }
+    pub(crate) fn reconcile_visibility(&mut self, w: &bevy_ecs::world::World, native: bool) {
+        self.unbound_mask = !native
+            && w.get_resource::<rayweft_view::clipping::Visibility>()
+                .is_some_and(|v| v.hides_geometry());
+        self.reconcile_model();
+    }
+
     pub fn reconcile_model(&mut self) {
-        if !self.dirty.is_empty() {
+        if self.unbound_mask || !self.dirty.is_empty() {
             if self.trace.is_some() {
                 self.detached = self.trace.take();
             }
@@ -737,7 +748,7 @@ impl Viewport {
             self.dirty.clear();
         }
         self.trace = Some(t);
-        self.reconcile_model();
+        self.reconcile_visibility(w, native);
         if !self.enabled || self.window.is_minimized() == Some(true) {
             self.park_trace()?;
         }
@@ -780,6 +791,7 @@ impl Viewport {
         if !append {
             self.meshes.clear();
             self.caps = CapLayer::default();
+            self.unbound_mask = false;
         }
         self.outline.reset();
         self.scope.clear();

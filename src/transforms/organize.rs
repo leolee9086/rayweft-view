@@ -7,17 +7,20 @@ use super::{
 };
 use crate::{
     gizmos::markers::ModelBox,
-    hierarchy::{SelectionSnapshot, Sibling, Trees},
+    hierarchy::{Forest, Reorganized, SelectionSnapshot, Sibling, Trees},
     native::Label,
 };
 use anyhow::{Context as _, Result, ensure};
 use bevy_ecs::{
     entity_disabling::Disabled,
-    prelude::{Entity, World},
+    prelude::{Entity, Mut, World},
     world::WorldId,
 };
 use glam::{Affine3A, Mat4, Vec3};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// 拖放落点。`Before`/`After` 与目标同父、紧邻目标；`Inside` 追加为目标的最后一个孩子；
 /// `Root` 追加到根层末尾。多选按真实树序保持相对顺序。
@@ -36,6 +39,7 @@ pub fn group(w: &World, ids: &[Entity], name: &str) -> Operation {
     Operation::document(Group {
         world: w.id(),
         tree: trees.revision(w),
+        display: crate::display::revision(w),
         selection: trees.selection_revision(w),
         ids: ids.to_vec(),
         name: name.to_owned(),
@@ -60,6 +64,7 @@ impl Relocate {
         Self {
             world: w.id(),
             tree: Trees.revision(w),
+            display: crate::display::revision(w),
             selection: follow_selection.then(|| Trees.selection_revision(w)),
             ids: ids.to_vec(),
             at,
@@ -70,6 +75,7 @@ impl Relocate {
 struct Group {
     world: WorldId,
     tree: u64,
+    display: u64,
     selection: u64,
     ids: Vec<Entity>,
     name: String,
@@ -78,6 +84,7 @@ struct Group {
 struct Relocate {
     world: WorldId,
     tree: u64,
+    display: u64,
     selection: Option<u64>,
     ids: Vec<Entity>,
     at: DropAt,
@@ -115,12 +122,24 @@ pub(super) struct Edit {
     created: Option<Created>,
     moves: Vec<RootMove>,
     orders: Vec<OrderEdit>,
-    // 重挂前后选中身份相同；建组重做时选新组。不为大选区存两份快照。
+    // 只有人工建组在重做时选中新组。协作建组和重挂都保留人的选区。
+    select_created: bool,
     selection: Option<SelectionSnapshot>,
 }
 
-fn frozen(w: &World, world: WorldId, tree: u64, selection: Option<u64>) -> Result<()> {
+fn frozen(
+    w: &World,
+    world: WorldId,
+    tree: u64,
+    display: u64,
+    selection: Option<u64>,
+) -> Result<()> {
     ensure!(w.id() == world, "文档已切换");
+    // 建组与重挂都可能跨帧等待继承预览确认；过期的预览不能授权新规则下的移动。
+    ensure!(
+        crate::display::revision(w) == display,
+        "显示状态已变化，请重新预览"
+    );
     let trees = Trees;
     ensure!(
         trees.revision(w) == tree && selection.is_none_or(|s| trees.selection_revision(w) == s),
@@ -155,6 +174,8 @@ fn lca(w: &World, parents: &[Option<Entity>]) -> Result<Option<Entity>> {
     let mut visited = HashSet::new();
     let mut prefix = Vec::new();
     let mut path = Vec::new();
+    // 成环兜底用实体槽位总数：`World::entity_count` 每次遍历全部实体，不能按父级重复调用。
+    let slots = w.entities().len() as usize;
     for &parent in parents {
         let Some(parent) = parent else {
             return Ok(None);
@@ -165,7 +186,7 @@ fn lca(w: &World, parents: &[Option<Entity>]) -> Result<Option<Entity>> {
         path.clear();
         let mut cursor = Some(parent);
         while let Some(id) = cursor {
-            ensure!(path.len() < w.entity_count() as usize, "层级存在循环");
+            ensure!(path.len() < slots, "层级存在循环");
             path.push(id);
             cursor = w.get::<Node>(id).context("父节点已删除")?.parent;
         }
@@ -186,22 +207,30 @@ fn lca(w: &World, parents: &[Option<Entity>]) -> Result<Option<Entity>> {
     Ok(prefix.last().copied())
 }
 
+/// 建组时新组要挂到的父级：有效根原父级的最近公共祖先，`None` 为根层。
+/// 预检、执行以及建组前检查其他机位显隐影响共用这一处。
+pub fn group_parent(w: &World, roots: &[Entity]) -> Result<Option<Entity>> {
+    ensure!(!roots.is_empty(), "需要选择实体");
+    let parents: Vec<Option<Entity>> = roots
+        .iter()
+        .map(|&id| w.get::<Node>(id).map(|n| n.parent))
+        .collect::<Option<_>>()
+        .context("节点已删除")?;
+    lca(w, &parents)
+}
+
 /// 按真实树序（Forest 前序）排列的父子去重有效根。
 fn ordered_roots(w: &mut World, ids: &[Entity]) -> Result<Vec<Entity>> {
     ensure!(!ids.is_empty(), "需要选择实体");
     ensure!(ids.iter().all(|&id| active(w, id)), "节点已删除");
-    let roots = Transforms.branch_roots(w, ids)?;
+    let mut roots = Transforms.branch_roots(w, ids)?;
     ensure!(!roots.is_empty(), "需要选择实体");
-    let mut ranked = Vec::with_capacity(roots.len());
-    {
-        let tree = Trees.get(w);
-        for id in roots {
-            let at = tree.rank(id).context("节点已删除")?;
-            ranked.push((at, id));
-        }
-    }
-    ranked.sort_unstable_by_key(|&(at, _)| at);
-    Ok(ranked.into_iter().map(|(_, id)| id).collect())
+    Trees.get(w);
+    ensure!(
+        w.resource::<Forest>().sort_roots(w, &mut roots),
+        "节点已删除"
+    );
+    Ok(roots)
 }
 
 /// 从 root 沿父链向上，`parent` 的直接孩子中通往 root 的那个。
@@ -238,13 +267,6 @@ fn group_origin(w: &mut World, roots: &[Entity]) -> Result<Vec3> {
     };
     ensure!(center.is_finite(), "世界位置必须有限");
     Ok(center)
-}
-
-/// 兄弟顺序或父边变化后使 Forest 与实体树缓存失效。
-fn touch(w: &mut World) {
-    w.init_resource::<super::HierarchyRevision>();
-    let mut revision = w.resource_mut::<super::HierarchyRevision>();
-    revision.0 = revision.0.wrapping_add(1);
 }
 
 impl Edit {
@@ -329,6 +351,8 @@ impl Edit {
 
     /// 写入阶段不返回错误：调用前必须已通过同一方向的 `verify`。
     fn write(&self, w: &mut World, forward: bool) {
+        // 新组插入/停放会触发 Node 钩子。必须在写入前采集版本，才能识别仍可增量修补的森林。
+        let previous = Trees.revision(w);
         if forward && let Some(c) = &self.created {
             let mut entity = w.entity_mut(c.id);
             let (Parked(node), _) = entity.take::<(Parked, Disabled)>().expect("已核对");
@@ -341,7 +365,53 @@ impl Edit {
             entity.insert((Parked(node), Disabled));
         }
         self.write_orders(w, forward);
-        touch(w);
+        self.touch(w, forward, previous);
+    }
+
+    /// 兄弟顺序或父边变化后使 Forest 与实体树缓存失效。缓存的森林若正对应事务开始前的
+    /// 版本，就把这次改动就地同步进去，免得下一次读取为一次局部拖放重建十万节点；
+    /// 缓存缺失或已经过期时仍按版本失效，由下一次读取照常重建。
+    fn touch(&self, w: &mut World, forward: bool, previous: u64) {
+        let mut revision = w.get_resource_or_init::<super::HierarchyRevision>();
+        // 纯重挂没有触发组件钩子时，才需要在这里推进版本。
+        if revision.0 == previous {
+            revision.0 = previous.wrapping_add(1);
+        }
+        let next = revision.0;
+        if !w
+            .get_resource::<Forest>()
+            .is_some_and(|tree| tree.revision == previous)
+        {
+            return;
+        }
+        let moves: Vec<(Entity, Option<Entity>)> = self
+            .moves
+            .iter()
+            .map(|m| (m.id, if forward { m.to_parent } else { m.from_parent }))
+            .collect();
+        let ordered: Vec<Entity> = self.orders.iter().map(|e| e.id).collect();
+        let ranks: HashMap<Entity, u64> = self
+            .orders
+            .iter()
+            .filter_map(|e| (if forward { e.after } else { e.before }).map(|rank| (e.id, rank)))
+            .collect();
+        let created = self.created.as_ref().map(|c| c.id);
+        let (added, removed) = if forward {
+            (created, None)
+        } else {
+            (None, created)
+        };
+        let edit = Reorganized {
+            revision: next,
+            added,
+            removed,
+            moves: &moves,
+            ordered: &ordered,
+            ranks: &ranks,
+        };
+        w.resource_scope(|w, mut forest: Mut<Forest>| {
+            forest.reorganize(w, &edit);
+        });
     }
 
     fn write_moves(&self, w: &mut World, forward: bool) {
@@ -386,9 +456,9 @@ impl Edit {
                 return Err(err);
             }
         };
-        // 新组由命令总线根据 created 统一选中。拖动选中项跨层时，旧范围
-        // 暂时看不到它，须在下一次 sync_scope 收束成员前跟到目的层。
-        if created.is_none()
+        // 协作建组或跨层移动可能让主项不再属于旧范围；先跟到新父级，
+        // 不然 sync_scope 会把它当作越界项直接清掉。
+        if !self.select_created
             && let Some(selection) = &self.selection
             && selection.primary != Trees.selected(w)
         {
@@ -411,8 +481,9 @@ impl Edit {
             Some(c) => SceneChange::Removed(c.id),
             None => SceneChange::Poses(Vec::new()),
         };
-        // 结构发布按约定是原子的。失败只恢复文档，不再发送第二次相反的通知。
-        match sync(w, change) {
+        // 结构发布按约定是原子的：显隐求值与渲染同步同进同退，失败只恢复文档，
+        // 不再发送第二次相反的通知。
+        match super::clips::structure(w, |w| sync(w, change)) {
             Ok(value) => Ok(value),
             Err(err) => {
                 self.write(w, !forward);
@@ -428,7 +499,10 @@ impl Edit {
         sync: &mut impl FnMut(&mut World, SceneChange) -> Result<T>,
     ) -> Result<T> {
         let value = self.publish(w, redo, sync)?;
-        if redo && let Some(group) = &self.created {
+        if redo
+            && self.select_created
+            && let Some(group) = &self.created
+        {
             Trees.restore_selection(
                 w,
                 &SelectionSnapshot {
@@ -455,7 +529,7 @@ impl Edit {
 
 impl Request for Group {
     fn validate(&self, _api: &Transforms, w: &World) -> Result<()> {
-        frozen(w, self.world, self.tree, Some(self.selection))?;
+        frozen(w, self.world, self.tree, self.display, Some(self.selection))?;
         ensure!(Transforms.editing_idle(w), "请先结束拖动或播放");
         ensure!(
             self.ids.len() >= 2 && self.ids[1..].iter().any(|id| *id != self.ids[0]),
@@ -465,12 +539,7 @@ impl Request for Group {
         ensure!(self.ids.iter().all(|&id| active(w, id)), "节点已删除");
         let roots = Transforms.branch_roots(w, &self.ids)?;
         ensure!(!roots.is_empty(), "需要选择实体");
-        let parents: Vec<Option<Entity>> = roots
-            .iter()
-            .map(|&id| w.get::<Node>(id).map(|n| n.parent))
-            .collect::<Option<_>>()
-            .context("节点已删除")?;
-        let parent = lca(w, &parents)?;
+        let parent = group_parent(w, &roots)?;
         ensure!(!parent.is_some_and(|p| is_camera(w, p)), "相机是叶节点");
         if let Some(p) = parent {
             let g = w.get::<Node>(p).context("父节点已删除")?.global;
@@ -497,12 +566,7 @@ impl Request for Group {
         ensure!(w.resource::<History>().idle(), "请先结束拖动");
         let selection_before = Trees.selection_snapshot(w);
         let roots = ordered_roots(w, &self.ids)?;
-        let parents: Vec<Option<Entity>> = roots
-            .iter()
-            .map(|&id| w.get::<Node>(id).map(|n| n.parent))
-            .collect::<Option<_>>()
-            .context("节点已删除")?;
-        let parent = lca(w, &parents)?;
+        let parent = group_parent(w, &roots)?;
         let origin = group_origin(w, &roots)?;
         let label = tree::name(&self.name)?;
         let children: Vec<Entity> = {
@@ -628,6 +692,7 @@ impl Request for Group {
             }),
             moves,
             orders,
+            select_created: w.resource::<History>().origin == super::Origin::Human,
             selection: Some(selection_before),
         };
         edit.commit(w, publish)
@@ -636,7 +701,7 @@ impl Request for Group {
 
 impl Request for Relocate {
     fn validate(&self, _api: &Transforms, w: &World) -> Result<()> {
-        frozen(w, self.world, self.tree, self.selection)?;
+        frozen(w, self.world, self.tree, self.display, self.selection)?;
         ensure!(Transforms.editing_idle(w), "请先结束拖动或播放");
         ensure!(!self.ids.is_empty(), "需要选择实体");
         ensure!(self.ids.iter().all(|&id| active(w, id)), "节点已删除");
@@ -804,6 +869,7 @@ fn plan_relocate(
         created: None,
         moves,
         orders,
+        select_created: false,
         selection: follow_selection.then(|| Trees.selection_snapshot(w)),
     }))
 }

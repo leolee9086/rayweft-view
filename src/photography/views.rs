@@ -19,7 +19,9 @@ pub(crate) struct PhotoViews {
 }
 
 fn freeze(world: &World, scope: Option<Visibility>) -> Option<CapPlan> {
-    scope.filter(|v| !v.is_empty()).map(|v| v.plan_caps(world))
+    scope
+        .filter(|v| !v.is_empty() || !v.hidden_ids().is_empty())
+        .map(|v| v.plan_caps(world))
 }
 
 impl PhotoViews {
@@ -44,16 +46,30 @@ impl PhotoViews {
             scopes: Vec::new(),
             cameras: Vec::with_capacity(count),
         };
-        // 以这一批的名单而非裁剪几何分组；同形框也可能有不同的图案或材质。
+        // 同一状态只求值一次。不同状态可共享封口，但须同时匹配框身份和隐藏集；
+        // 同形异主的框可能有不同图案，不能只比较可见范围或裁剪几何。
         let mut groups = HashMap::new();
+        let mut equivalent: HashMap<_, Vec<(Option<Visibility>, usize)>> = HashMap::new();
         for frame in frames {
             let camera = frame.restore(base)?;
-            let index = match groups.entry(frame.clips().clone()) {
+            let key = (frame.clips().clone(), frame.display_id());
+            let index = match groups.entry(key) {
                 Entry::Occupied(slot) => *slot.get(),
                 Entry::Vacant(slot) => {
                     let scope = document.frame_visibility(&frame)?;
-                    let index = result.scopes.len();
-                    result.scopes.push(freeze(&document.world, scope));
+                    let hidden_count = scope.as_ref().map_or(0, |s| s.hidden_ids().len());
+                    let matches = equivalent
+                        .entry((frame.clips().clone(), hidden_count))
+                        .or_default();
+                    let index = if let Some((_, index)) = matches.iter().find(|(s, _)| *s == scope)
+                    {
+                        *index
+                    } else {
+                        let index = result.scopes.len();
+                        matches.push((scope.clone(), index));
+                        result.scopes.push(freeze(&document.world, scope));
+                        index
+                    };
                     *slot.insert(index)
                 }
             };

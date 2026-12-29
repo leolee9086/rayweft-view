@@ -357,6 +357,9 @@ token visibility = "invisible"
     ensure!(count == e.nodes.len(), "场景节点成环");
     o.push_str("}\n");
     clips::write(&mut o, e, lookup)?;
+    if let Some(table) = &e.display {
+        display::write(&mut o, table, &e.nodes)?;
+    }
     cameras::write(&mut o, e)?;
     if let Some(sky) = &e.environment {
         environment::write(&mut o, sky, folder)?;

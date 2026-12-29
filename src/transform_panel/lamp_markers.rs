@@ -96,7 +96,14 @@ pub(super) fn collect(world: &World, view: &MarkerView, out: &mut Markers) {
     let Some(mut lamps) = world.try_query::<(Entity, &Node, &Lamp)>() else {
         return;
     };
+    // 隐藏灯具只隐藏图标与配光示意；本体强度、启用值由其它模块保持原样。
+    let hidden = world
+        .get_resource::<rayweft_view::clipping::Visibility>()
+        .map(|v| v.hidden_ids());
     for (entity, node, lamp) in lamps.iter(world) {
+        if hidden.is_some_and(|ids| ids.contains(&entity)) {
+            continue;
+        }
         let editing = view.editing == Some(entity);
         let ies = lamp.kind() == Kind::Photometric;
         if !editing && !ies {

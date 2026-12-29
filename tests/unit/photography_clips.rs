@@ -93,6 +93,43 @@ fn camera_clips_batch_freezes_geometry_even_after_edit() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn same_clip_list_different_hidden_instances_freeze_separately() -> Result<()> {
+    use rayweft_view::display::{self, Edit, Rule};
+    let mut doc = Usd.open(Path::new(FIXTURE))?;
+    let base = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.);
+    Transforms.attach_camera(&mut doc.world, base);
+    let ids = doc
+        .world
+        .query_filtered::<Entity, With<Geometry>>()
+        .iter(&doc.world)
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 2);
+    let apply = |doc: &mut Document, edit| -> Result<()> {
+        display::operation(&doc.world, edit)
+            .run(&Transforms, &mut doc.world, &mut |_, _| Ok((0, false)))?;
+        Ok(())
+    };
+    // 无裁剪框，两个掩码数量也相同。切到新状态不能改写早先已保存的机位。
+    apply(&mut doc, Edit::Set(vec![ids[0]], Rule::Hide))?;
+    doc.views_mut().remember(base, 1.)?;
+    apply(&mut doc, Edit::Duplicate("另一张".into()))?;
+    apply(&mut doc, Edit::Set(vec![ids[0]], Rule::Inherit))?;
+    apply(&mut doc, Edit::Set(vec![ids[1]], Rule::Hide))?;
+    doc.views_mut().remember(base, 1.)?;
+    let batch = super::PhotoViews::batch(&mut doc, base)?;
+    apply(&mut doc, Edit::Set(vec![ids[1]], Rule::Inherit))?;
+    let frozen = batch.finish(&|| Ok(()))?;
+    assert_eq!(frozen.len(), 2);
+    for (i, shot) in frozen.iter().enumerate() {
+        let mask = shot.clips.as_ref().context("无框机位丢失显隐")?;
+        assert!(mask.is_empty());
+        assert!(mask.hidden(ids[i]));
+        assert!(!mask.hidden(ids[1 - i]));
+    }
+    Ok(())
+}
+
 const WAIT: Duration = Duration::from_secs(120);
 
 fn preview(doc: &mut Document, base: Orbit, size: [u32; 2]) -> Result<(Trace, RenderSession)> {

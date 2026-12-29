@@ -89,6 +89,7 @@ impl ToolPanel {
 pub struct Panel {
     pub(crate) viewport_menu: Option<crate::viewport_context::Popup>,
     pub(crate) selection_edit: crate::selection_edit::Controls,
+    pub(crate) collaboration: crate::collaboration_ui::Controls,
     pub(crate) selection_save: crate::selection_save::Controls,
     pub selection_ui: crate::selection_ui::Controls,
     pub tasks: Vec<crate::status::Row>,
@@ -294,6 +295,7 @@ impl Panel {
         Self {
             viewport_menu: None,
             selection_edit: Default::default(),
+            collaboration: Default::default(),
             selection_save: Default::default(),
             selection_ui: Default::default(),
             #[cfg(windows)]
@@ -334,6 +336,10 @@ impl Panel {
         self.state.egui_ctx().clone()
     }
     pub(crate) fn modal(&self) -> bool {
+        self.collaboration.modal() || self.modal_except_collaboration()
+    }
+    // AI 删除确认自己不构成外部冲突，其余模态窗口仍优先。
+    pub(crate) fn modal_except_collaboration(&self) -> bool {
         self.prompt.is_some()
             || self.section.modal()
             || self.viewport_menu.is_some()
@@ -445,6 +451,10 @@ impl Panel {
                 }
                 return;
             }
+            if self.collaboration.modal() {
+                self.collaboration.confirmation(root.ctx());
+                return;
+            }
             if self.selection_edit.modal() {
                 self.selection_edit.show(root.ctx());
                 return;
@@ -488,6 +498,7 @@ impl Panel {
                                 root.ctx().request_repaint();
                             }
                             self.selection_ui.toolbar(ui);
+                            self.collaboration.toolbar(ui);
                             if ui
                                 .selectable_label(self.shortcuts, "命令与快捷键")
                                 .clicked()

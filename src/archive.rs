@@ -105,6 +105,8 @@ pub struct Export {
     clips: Vec<crate::transforms::clips::Record>,
     // 只保留导出快照内的活动框。后台存盘不再接触文档，也不写入运行时句柄。
     clip_nodes: HashMap<Entity, usize>,
+    // 显示状态表与机位绑定。单材质导出不携带，旧语义文档在读取时迁移。
+    display: Option<standards::display::Table>,
     // 仅选区导出有摆放原点；整场和单材质保持原有回执字段。
     origin: Option<OriginReport>,
 }
@@ -162,6 +164,7 @@ impl Export {
             meshes: vec![],
             clips: vec![],
             clip_nodes: HashMap::new(),
+            display: None,
             origin: None,
         }
     }
@@ -227,6 +230,13 @@ impl Export {
         for frame in out.views.shots().iter().chain(out.views.active.iter()) {
             frame.clips().check_world(world)?;
         }
+        // 状态表随整场冻结；机位按书签顺序编号，绑定与节点一样不写运行时实体号。
+        let shots: Vec<Entity> = crate::camera::Views::read(world)
+            .shots()
+            .into_iter()
+            .map(|shot| shot.id)
+            .collect();
+        out.display = standards::display::capture(world, &ids, &shots)?;
         if !out.clips.is_empty() {
             out.clip_nodes = ids
                 .into_iter()
@@ -259,6 +269,7 @@ impl Export {
             "materials": self.contents.items.len(), "texture_bindings": bindings,
             "textures": textures.len(), "views": self.views,
             "environment": self.environment,
+            "display_states": self.display.as_ref().map_or(0, |t| t.states.len()),
         });
         if let Some(origin) = &self.origin {
             report["origin"] = serde_json::json!({

@@ -53,6 +53,10 @@ impl Editor {
         pixel: [f32; 2],
     ) -> Option<Entity> {
         let layer = &self.gizmo.markers;
+        // 批次可能在上一次隐藏之前收集；命中前再按当前隐藏集核对。
+        let hidden = w
+            .get_resource::<rayweft_view::clipping::Visibility>()
+            .map(|v| v.hidden_ids());
         let (camera, viewport, scale) = layer.painted?;
         if layer.world != Some(w.id())
             || camera != cam
@@ -84,13 +88,15 @@ impl Editor {
                     && point.center.distance_sq(p) <= icon.hit_radius.powi(2)
                     && w.get::<rayweft_view::scene::Node>(icon.entity).is_some()
                     && w.get::<bevy_ecs::entity_disabling::Disabled>(icon.entity)
-                        .is_none())
+                        .is_none()
+                    && !hidden.is_some_and(|ids| ids.contains(&icon.entity)))
                 .then_some(icon.entity)
             })
             .or_else(|| {
                 layer.boxes.at(p).filter(|&id| {
                     w.get::<rayweft_view::scene::Node>(id).is_some()
                         && w.get::<bevy_ecs::entity_disabling::Disabled>(id).is_none()
+                        && !hidden.is_some_and(|ids| ids.contains(&id))
                 })
             })
     }

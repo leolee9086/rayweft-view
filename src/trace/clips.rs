@@ -13,13 +13,15 @@ impl Trace {
         &mut self,
         world: WorldId,
         snapshot: Option<&Visibility>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        // 显示隐藏与裁剪框正交：无框文档也必须有掩码，隐藏作用于全部光线而不是主光裁剪。
+        let rebuilt = self.sync_hidden(world, snapshot)?;
         let Some(next) = snapshot.filter(|v| !v.is_empty()) else {
             if self.core.camera_clips_bound() {
                 self.core.clear_camera_clips();
             }
             self.camera_clips = None;
-            return Ok(());
+            return Ok(rebuilt);
         };
         if let Some(bindings) = &self.bindings {
             ensure!(bindings.world == world, "相机裁剪和几何来自不同文档");
@@ -28,7 +30,7 @@ impl Trace {
             && let Some(old) = &self.camera_clips
         {
             if old.same_snapshot(next) {
-                return Ok(());
+                return Ok(rebuilt);
             }
             if old.same_filters(next) {
                 let changes: Vec<_> = old
@@ -41,7 +43,7 @@ impl Trace {
                     .collect();
                 self.core.move_camera_clips(&changes)?;
                 self.camera_clips = Some(next.clone());
-                return Ok(());
+                return Ok(rebuilt);
             }
         }
 
@@ -83,6 +85,6 @@ impl Trace {
         self.core
             .set_camera_clips(shared, &table.spans, &table.refs, &table.rows)?;
         self.camera_clips = Some(next.clone());
-        Ok(())
+        Ok(rebuilt)
     }
 }

@@ -25,6 +25,8 @@ use threert_render::skin::{FaceSelection, MeshChoice, MeshViews};
 pub struct SliceStats {
     pub removed_instances: usize,
     pub changed_instances: usize,
+    /// 显示状态隐藏而剔除的实例数。与几何裁剪分开计数，隐藏不产生截面。
+    pub hidden_instances: usize,
     pub removed_triangles: usize,
     pub cut_triangles: usize,
     pub fragments: usize,
@@ -57,7 +59,7 @@ impl Snapshot {
     ) -> Result<(Self, SliceStats)> {
         ensure!(!stop.load(Ordering::Relaxed), "已取消");
         let mut stats = SliceStats::default();
-        if clips.is_empty() {
+        if clips.is_empty() && clips.hidden_ids().is_empty() {
             return Ok((self.clone(), stats));
         }
         // 配方覆盖的是建场后的表面。原生显式标定只在没有后续编辑时直接生效。
@@ -85,6 +87,11 @@ impl Snapshot {
         let mut objects = HashMap::with_capacity(ids.len());
         for (id, (mesh, matrix, name, source)) in ids.into_iter().zip(self.instances.iter()) {
             ensure!(!stop.load(Ordering::Relaxed), "已取消");
+            // 显示隐藏是整体剔除：不切、不发光、不参与遮挡和反射。
+            if clips.hidden(id) {
+                stats.hidden_instances += 1;
+                continue;
+            }
             let mut slicer = clips.slicer(id, *matrix)?;
             let reason = || format!("真实裁剪实例「{name}」");
             let mut source = *source;
@@ -144,7 +151,10 @@ impl Snapshot {
                 next.libraries.0[index] = Arc::new(self.libraries.0[index].derived(view)?);
             }
         }
-        if stats.removed_instances != 0 || stats.changed_instances != 0 {
+        if stats.removed_instances != 0
+            || stats.changed_instances != 0
+            || stats.hidden_instances != 0
+        {
             next.instances = instances.into();
             next.bindings.objects = Arc::new(objects);
         }

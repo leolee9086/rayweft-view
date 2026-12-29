@@ -113,7 +113,8 @@ impl Section {
         let mut boxes = HashMap::new();
         for (id, global, mesh, label) in rows {
             check()?;
-            if !scope.boxes()[face.volume].applies(id) {
+            // 隐藏实例不参与截面图，也不生成封口。
+            if scope.hidden(id) || !scope.boxes()[face.volume].applies(id) {
                 continue;
             }
             let Some(limits) = frame.limits(scope, id) else {

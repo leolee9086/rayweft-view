@@ -19,9 +19,16 @@ pub(super) struct Binding {
 }
 
 fn storage(device: &w::Device, contents: &[u8]) -> w::Buffer {
+    // 空表在着色器里仍需可绑定的非零长度；内容不会被引用。
+    let empty = [0u8; 4];
+    let bytes: &[u8] = if contents.is_empty() {
+        &empty
+    } else {
+        contents
+    };
     device.create_buffer_init(&w::util::BufferInitDescriptor {
         label: Some("instance visibility"),
-        contents,
+        contents: bytes,
         usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
     })
 }
@@ -72,6 +79,29 @@ pub(super) struct Cache {
     binding: Option<Binding>,
 }
 
+/// 预览只跟踪有框或有隐藏几何的快照；其余情况等同于无限制。
+pub(super) fn tracked(snapshot: Option<&Visibility>) -> Option<&Visibility> {
+    snapshot.filter(|s| !s.boxes().is_empty() || s.hides_geometry())
+}
+
+fn same_mask(a: &Visibility, b: &Visibility) -> bool {
+    // 克隆的 Visibility 内是 Arc：共享同一隐藏集时只比较地址，不做整表深比较。
+    a.hides_geometry() == b.hides_geometry()
+        && (std::ptr::eq(a.hidden_ids(), b.hidden_ids()) || a.hidden_ids() == b.hidden_ids())
+}
+
+/// 显隐变化会让整张表与遮挡关系失效，不能当作只移动框的增量更新。
+pub(super) fn mask_changed(old: Option<&Visibility>, new: Option<&Visibility>) -> bool {
+    match (old, new) {
+        // 同一份共享快照（Arc 相同）直接判定未变。
+        (Some(a), Some(b)) if a.same_snapshot(b) => false,
+        (Some(a), Some(b)) => !same_mask(a, b),
+        (None, Some(b)) => b.hides_geometry(),
+        (Some(a), None) => a.hides_geometry(),
+        (None, None) => false,
+    }
+}
+
 impl Mesh {
     /// 封口已完成几何截交，直接引用空裁剪表；不能把参数绑到可共享的贴图上。
     pub(super) fn bind_cutouts(
@@ -107,11 +137,12 @@ impl Mesh {
         snapshot: Option<&Visibility>,
         mut changed: impl FnMut(Affected),
     ) -> Result<()> {
-        let snapshot = snapshot.filter(|s| !s.boxes().is_empty());
+        let snapshot = tracked(snapshot);
+        let mask_diff = mask_changed(self.visibility.snapshot.as_ref(), snapshot);
         match (self.visibility.snapshot.as_ref(), snapshot) {
             (None, None) => return Ok(()),
             (Some(old), Some(new)) if old.same_snapshot(new) => return Ok(()),
-            (Some(old), Some(new)) if old.same_filters(new) => {
+            (Some(old), Some(new)) if !mask_diff && old.same_filters(new) => {
                 // 只移动框：沿用全部槽位和引用，按行写入，不为未命中的实例重新筛选。
                 let cache = &mut self.visibility;
                 if let Some(binding) = &cache.binding {
@@ -163,7 +194,10 @@ impl Mesh {
             None => Table::default(),
         };
         let old = &mut self.visibility;
-        if self.slots.len() > 1 && old.table.spans.len() <= 1 && table.spans.len() <= 1 {
+        if mask_diff {
+            // 隐藏集改变会改变可见槽位与遮挡关系，描边和范围遮罩按整层失效处理。
+            changed(Affected::All);
+        } else if self.slots.len() > 1 && old.table.spans.len() <= 1 && table.spans.len() <= 1 {
             if old.table.at(0).ne(table.at(0)) {
                 changed(Affected::All);
             }
@@ -175,14 +209,14 @@ impl Mesh {
             }
         }
         let data = table.data();
-        if table.refs.is_empty() {
+        if table.refs.is_empty() && !table.hides() {
             old.binding = None;
         } else if let Some(binding) = &old.binding
             && binding
                 .buffers
                 .iter()
                 .zip(data)
-                .all(|(buf, bytes)| buf.size() == bytes.len() as u64)
+                .all(|(buf, bytes)| buf.size() == bytes.len().max(4) as u64)
         {
             for ((buf, before), after) in binding.buffers.iter().zip(old.table.data()).zip(data) {
                 if before != after {

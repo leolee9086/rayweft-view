@@ -203,6 +203,47 @@ fn lights_only_never_require_geometry_and_reject_atomically() -> Result<()> {
 }
 
 #[test]
+fn clipboard_rules_bake_inherited_hide_and_join_target_current_state() -> Result<()> {
+    use crate::display::{self, Edit, Rule};
+    let mut src = fixture()?;
+    let group = Trees.get(&mut src.world).roots[0];
+    let child = Trees.get(&mut src.world).nodes[&group].children[0];
+    display::operation(&src.world, Edit::Set(vec![group], Rule::Hide)).run(
+        &Transforms,
+        &mut src.world,
+        &mut |_, _| Ok((0, false)),
+    )?;
+    // 只复制被祖先隐藏的子项：脱离父链后隐藏必须固化为它自己的规则。
+    let bytes = Selection::capture(&mut src, &[child])?.encode()?;
+    let (mut alone, _) = Prepared::decode(&bytes)?.into_document()?;
+    let only = alone.extract()?.entities[0];
+    assert!(display::hidden(&alone.world).contains(&only));
+    // 粘贴到已有状态的文档：规则并入当前状态，不新增状态、不覆盖目标当前状态。
+    let mut dst = fixture()?;
+    let other = Trees.get(&mut dst.world).roots[1];
+    display::operation(&dst.world, Edit::Set(vec![other], Rule::Hide)).run(
+        &Transforms,
+        &mut dst.world,
+        &mut |_, _| Ok((0, false)),
+    )?;
+    let states = display::list(&dst.world);
+    let current = display::current(&dst.world);
+    let batch = Prepared::decode(&bytes)?;
+    let (template, map) = batch.append_to(&mut dst, |_, _| Ok(()))?;
+    assert_eq!(display::list(&dst.world), states, "粘贴不应新增或改写状态");
+    assert_eq!(display::current(&dst.world), current);
+    let first = *map.values().next().unwrap();
+    assert!(display::hidden(&dst.world).contains(&first));
+    assert!(display::hidden(&dst.world).contains(&other));
+    // 重复粘贴的每个副本都获得同样的局部规则。
+    let second = template.repeat(&mut dst, |_, _| Ok(()))?;
+    let again = *second.values().next().unwrap();
+    assert_ne!(again, first);
+    assert!(display::hidden(&dst.world).contains(&again));
+    Ok(())
+}
+
+#[test]
 #[ignore = "通过 RAYWEFT_CLIP_SKP 指定本地文件；仅测数据路径，不含系统剪贴板和 GPU"]
 fn bench_skp_selection() -> Result<()> {
     use std::time::Instant;

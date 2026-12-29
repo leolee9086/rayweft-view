@@ -27,6 +27,9 @@ pub struct Frame {
     // 仅交换时使用：本次归档中对应的变换节点，不是跨文档的实体号。
     #[serde(skip)]
     pub(crate) node: Option<usize>,
+    // 机位/活动视图绑定的显示状态；旧档尚未迁移时为 None。
+    #[serde(skip)]
+    pub(crate) display: Option<u64>,
 }
 
 fn serialize_near<S: serde::Serializer>(
@@ -48,6 +51,11 @@ impl Frame {
         self.clip.projection_near().expect("机位预设只接受投影近面")
     }
 
+    /// 机位绑定的显示状态编号，供按 (裁剪名单, 状态) 分组求值。未迁移的旧档为 0。
+    pub fn display_id(&self) -> u64 {
+        self.display.unwrap_or(0)
+    }
+
     pub fn capture(camera: Orbit, aspect: f32) -> Result<Self> {
         ensure!(aspect.is_finite() && aspect > 0., "无效机位画幅");
         let frame = Self {
@@ -60,6 +68,7 @@ impl Frame {
             aspect_ratio: aspect,
             clips: ClipSet::default(),
             node: None,
+            display: None,
         };
         // 也拦截导航计算溢出；不把不可重开的机位写进文件。
         frame.restore(camera)?;
@@ -96,7 +105,10 @@ impl Frame {
 #[derive(Default, Resource)]
 pub struct ViewState {
     active: Option<Frame>,
+    // 当前活动状态的裁剪选择镜像；显示状态表是唯一来源。
     pub(crate) current: ClipSet,
+    // 最近一次取回、仍在编辑的已保存机位；复制状态时只让它跟随副本。
+    pub(crate) recalled: Option<Entity>,
 }
 
 impl ViewState {
@@ -104,6 +116,7 @@ impl ViewState {
         static EMPTY: ViewState = ViewState {
             active: None,
             current: ClipSet::SCENE,
+            recalled: None,
         };
         w.get_resource::<Self>().unwrap_or(&EMPTY)
     }
@@ -121,7 +134,10 @@ pub struct Bookmark {
     exposure: Exposure,
     clip: crate::clipping::ClipVolume,
     aspect_ratio: f32,
-    clips: ClipSet,
+    // 绑定状态的裁剪选择镜像，由 display 同步。
+    pub(crate) clips: ClipSet,
+    // 绑定的显示状态编号；追加导入时先清空，由 display 合并重新绑定。
+    pub(crate) state: Option<u64>,
 }
 
 impl Bookmark {
@@ -134,6 +150,7 @@ impl Bookmark {
             clip: frame.clip,
             aspect_ratio: frame.aspect_ratio,
             clips: frame.clips.clone(),
+            state: frame.display,
         }
     }
 
@@ -169,6 +186,7 @@ impl Bookmark {
     ) {
         self.order = order;
         self.clips = self.clips.remap(w.id(), ids);
+        self.state = None;
         w.entity_mut(ids[&id]).insert(self);
     }
 
@@ -187,6 +205,7 @@ impl Bookmark {
             aspect_ratio: lens.aspect_ratio,
             clips: lens.clips.clone(),
             node: None,
+            display: lens.state,
         })
     }
 
@@ -262,7 +281,11 @@ impl<'w> ViewEdit<'w> {
     }
     pub fn remember(&mut self, camera: Orbit, aspect: f32) -> Result<()> {
         let mut frame = Frame::capture(camera, aspect)?;
+        // 机位绑定需要状态表：无状态文档先物化承载活动视图裁剪选择的默认状态。
+        crate::display::materialize(self.0);
+        // 新机位默认引用当前活动视图的显示状态；改框名单时活动视图才会分离副本。
         frame.clips = ViewState::read(self.0).current.clone();
+        frame.display = Some(crate::display::current(self.0));
         let order = Bookmark::last_order(self.0) + 1;
         Transforms.create_root(self.0, Bookmark::bundle(&frame, order), |_, _| Ok(()))?;
         Ok(())
@@ -277,8 +300,10 @@ impl<'w> ViewEdit<'w> {
     }
     pub fn set_active(&mut self, camera: Orbit, aspect: f32) -> Result<()> {
         let mut frame = Frame::capture(camera, aspect)?;
+        let display = crate::display::current(self.0);
         let mut state = self.0.get_resource_or_init::<ViewState>();
         frame.clips = state.current.clone();
+        frame.display = Some(display);
         state.active = Some(frame);
         Ok(())
     }
@@ -291,6 +316,9 @@ pub struct ViewSnapshot {
     pub(crate) shots: Vec<Frame>,
     #[serde(skip)]
     current: ClipSet,
+    // 归档时的当前显示状态；活动帧与新建书签沿用它。
+    #[serde(skip)]
+    display: u64,
 }
 
 impl ViewSnapshot {
@@ -312,6 +340,7 @@ impl ViewSnapshot {
             active: views.active(),
             shots,
             current: views.current_clips().clone(),
+            display: crate::display::current(w),
         })
     }
     pub fn active(&self) -> Option<Frame> {
@@ -324,6 +353,7 @@ impl ViewSnapshot {
     pub fn remember(&mut self, camera: Orbit, aspect: f32) -> Result<()> {
         let mut frame = Frame::capture(camera, aspect)?;
         frame.clips = self.current.clone();
+        frame.display = Some(self.display);
         self.shots.push(frame);
         Ok(())
     }
@@ -339,6 +369,7 @@ impl ViewSnapshot {
     pub fn set_active(&mut self, camera: Orbit, aspect: f32) -> Result<()> {
         let mut frame = Frame::capture(camera, aspect)?;
         frame.clips = self.current.clone();
+        frame.display = Some(self.display);
         self.active = Some(frame);
         Ok(())
     }
@@ -379,8 +410,18 @@ impl ViewSnapshot {
         w.insert_resource(ViewState {
             active: self.active,
             current: ClipSet::default(),
+            recalled: None,
         });
-        crate::transforms::clips::select(w, opening)
+        crate::transforms::clips::select(w, opening)?;
+        // 旧档没有显示状态：默认状态承载活动视图的裁剪选择，旧机位各建独立状态。
+        crate::display::adopt_legacy(w);
+        let current = crate::display::current(w);
+        if let Some(mut view) = w.get_resource_mut::<ViewState>()
+            && let Some(frame) = &mut view.active
+        {
+            frame.display = Some(current);
+        }
+        Ok(())
     }
 }
 
@@ -397,18 +438,24 @@ impl Document {
         &mut self,
         frame: &Frame,
     ) -> Result<Option<crate::clipping::Visibility>> {
-        crate::transforms::clips::snapshot(&mut self.world, frame.clips())
+        // 离线机位按自己绑定的显示状态求隐藏集，不借用活动视图的掩码。
+        let hidden = crate::display::hidden_for(&self.world, frame.display);
+        crate::transforms::clips::snapshot_for(&mut self.world, frame.clips(), hidden)
     }
     /// 单独求值指定书签，供离线预览使用。无需创建活动相机或污染当前视口历史。
     pub fn shot_visibility(
         &mut self,
         shot: Option<usize>,
     ) -> Result<Option<crate::clipping::Visibility>> {
-        let scope = match shot {
-            None => self.views().current_clips().clone(),
-            Some(i) => self.views().shot(i)?.clips,
+        let (scope, state) = match shot {
+            None => (self.views().current_clips().clone(), None),
+            Some(i) => {
+                let frame = self.views().shot(i)?;
+                (frame.clips, frame.display)
+            }
         };
-        crate::transforms::clips::snapshot(&mut self.world, &scope)
+        let hidden = crate::display::hidden_for(&self.world, state);
+        crate::transforms::clips::snapshot_for(&mut self.world, &scope, hidden)
     }
     pub fn views(&self) -> Views<'_> {
         Views::read(&self.world)

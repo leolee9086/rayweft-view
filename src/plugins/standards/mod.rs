@@ -4,6 +4,7 @@ use openusd::{sdf, usda, usdc, usdz, vt::Value};
 use std::{fmt::Write as _, fs, io::Cursor};
 mod cameras;
 mod clips;
+pub(crate) mod display;
 mod drawings;
 mod environment;
 mod graph;

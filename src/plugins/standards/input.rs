@@ -243,7 +243,9 @@ fn decode(
     let roots = children(d, "/Model/Nodes")?;
     let groups = children(d, "/Model/Geometry")?.len();
     ensure!(!roots.is_empty() && groups > 0, "需要光纬静态 USD 场景");
-    let mut paths = (clips::present(d)? || cameras::present(d)?).then(HashMap::new);
+    let display_present = display::present(d)?;
+    let need_nodes = clips::present(d)? || cameras::present(d)? || display_present;
+    let mut paths = need_nodes.then(HashMap::new);
     let mut nodes: Vec<Json> = vec![];
     let parent = if roots.len() > 1 {
         nodes.push(
@@ -361,14 +363,35 @@ fn decode(
     }
     let mut doc = crate::native::from_parts(&b, albedos)?;
     let paths = paths.unwrap_or_default();
-    let nodes = if paths.is_empty() {
-        Vec::new()
-    } else {
+    let nodes = if need_nodes {
         clips::read(d, &paths, &mut doc.world, items.len())?
+    } else {
+        Vec::new()
     };
     // 框装入本次打开的 World 后再解析相机关系；只选开场镜头，不能逐张切换书签。
-    let views = cameras::read(d, &paths, &nodes, &doc.world)?;
+    let (views, bindings) = cameras::read(d, &paths, &nodes, &doc.world)?;
     views.install(&mut doc.world, &nodes)?;
+    // 新档的显示表整表恢复。旧档没有 /Model/Display，install 已按各旧机位的裁剪选择各自迁移。
+    if display_present {
+        let clip_nodes: std::collections::HashSet<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| crate::transforms::clips::clip(&doc.world, **id).is_some())
+            .map(|(i, _)| i)
+            .collect();
+        let mut table = display::read(d, &paths, &clip_nodes)?.context("缺少显示状态表")?;
+        table.bindings = bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, id)| id.map(|id| (slot, id)))
+            .collect();
+        let shots: Vec<Entity> = crate::camera::Views::read(&doc.world)
+            .shots()
+            .into_iter()
+            .map(|shot| shot.id)
+            .collect();
+        display::install(&mut doc.world, &table, &nodes, &shots)?;
+    }
     if let Some(sky) = environment::read(d, read)? {
         doc.world.insert_resource(sky);
     }

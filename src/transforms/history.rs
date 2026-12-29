@@ -8,6 +8,14 @@ use bevy_ecs::{
 use glam::Mat4;
 use std::sync::Arc;
 
+/// 一步历史的来源。协作命令提交前用 Transforms::set_origin 标记，入栈后自动回到人工。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    #[default]
+    Human,
+    Ai,
+}
+
 #[derive(Clone)]
 pub(super) enum Entry {
     Pose(Arc<[Edit]>, Option<super::LiveGesture>),
@@ -29,6 +37,8 @@ pub(super) enum Entry {
     Drawing(Arc<super::drawings::Change>),
     /// 建组与拖放：父边、局部矩阵、兄弟顺序与新建组的停放。
     Organize(Arc<super::organize::Edit>),
+    /// 显示状态：命名表、规则、裁剪选择与机位绑定的同一条记录。
+    Display(Arc<crate::display::Change>),
 }
 
 /// 渲染桥按变更类型消费，不把移除节点误交给仍需读取 Node 的位姿更新。
@@ -42,6 +52,8 @@ pub enum SceneChange {
     Clip(Entity),
     /// 只使图示层失效，不改变位姿、光照或裁剪快照。
     Drawing(Entity),
+    /// 显示状态表、显隐、共享关系或机位绑定变化；可见性快照已同步求值。
+    Display,
 }
 
 // 保留同一代次的实体和插件组件，重做不需要重新读文件，也不必改写未来记录中的句柄。
@@ -75,6 +87,19 @@ fn set_present(w: &mut World, id: Entity, initial: Mat4, present: bool) -> Resul
     Ok(SceneChange::Removed(id))
 }
 
+/// 显示模块不持有内部历史条目类型，只通过这个入口写入一步显示记录。
+pub(crate) fn push_display(w: &mut World, change: Arc<crate::display::Change>) {
+    w.init_resource::<History>();
+    History::push(w, Entry::Display(change));
+}
+
+/// 显示编辑与结构事务共用：先结束拖动或预览。
+pub(crate) fn ensure_idle(w: &mut World) -> Result<()> {
+    w.init_resource::<History>();
+    ensure!(w.resource::<History>().idle(), "请先结束拖动或播放");
+    Ok(())
+}
+
 impl History {
     // 放弃重做时，仅被撤销的创建记录拥有实体。删除记录引用的同一实体
     // 可能刚被新分支再次删除，此时它由新分支持有，必须保留供撤销。
@@ -99,11 +124,14 @@ impl History {
                 w.despawn(item.0);
             }
         }
+        // 只有彻底释放的实体才清理规则引用；停放期间撤销复活仍保留原设置。
+        crate::display::forget(w);
     }
 
     pub(super) fn push(w: &mut World, entry: Entry) {
         let mut h = w.resource_mut::<Self>();
         h.navigation = None;
+        let origin = std::mem::take(&mut h.origin);
         // 同一连续手势只占一步撤销：栈顶是同一身份、同一目标且前后连续的记录时，
         // 把新状态并入或整条撤回；其他操作、撤销/重做分支和重做栈都会自然断开。
         let merged = if h.redo.is_empty() {
@@ -114,12 +142,15 @@ impl History {
         if let Some(cancel) = merged {
             if cancel {
                 h.undo.pop();
+                h.undo_origins.pop();
             }
             return;
         }
         h.undo.push(entry);
+        h.undo_origins.push(origin);
         if !h.redo.is_empty() {
             let abandoned = std::mem::take(&mut h.redo);
+            h.redo_origins.clear();
             Self::discard(w, abandoned, true);
         }
     }
@@ -247,6 +278,17 @@ impl Transforms {
                 }
             }
             Entry::Organize(edit) => edit.replay(w, redo, &mut sync)?,
+            Entry::Display(edit) => {
+                edit.apply(w, redo)?;
+                match sync(w, SceneChange::Display) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        edit.apply(w, !redo)?;
+                        sync(w, SceneChange::Display)?;
+                        return Err(err);
+                    }
+                }
+            }
             Entry::Branch(ids, created, changes, selection) => {
                 let status = super::tree::publish_branch(
                     w,
@@ -324,9 +366,13 @@ impl Transforms {
         if redo {
             h.redo.pop();
             h.undo.push(entry);
+            let origin = h.redo_origins.pop().unwrap_or_default();
+            h.undo_origins.push(origin);
         } else {
             h.undo.pop();
             h.redo.push(entry);
+            let origin = h.undo_origins.pop().unwrap_or_default();
+            h.redo_origins.push(origin);
         }
         Ok(result)
     }

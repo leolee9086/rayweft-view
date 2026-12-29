@@ -4,6 +4,8 @@ use std::fs;
 
 #[path = "formats/clip_archive.rs"]
 mod clip_archive;
+#[path = "formats/display.rs"]
+mod display;
 #[path = "formats/environment.rs"]
 mod environment;
 #[path = "formats/material.rs"]

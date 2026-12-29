@@ -1,4 +1,5 @@
 mod drag;
+mod eyes;
 use crate::selection_edit::{Controls, Intent};
 use crate::transform_panel::{Action, Editor, Marks};
 use bevy_ecs::entity::Entity;
@@ -37,8 +38,11 @@ pub struct Outline {
     editing: Option<(Entity, std::sync::Arc<str>)>,
     moving: Option<Move>,
     drag: drag::Drag,
+    eyes: eyes::Eyes,
     intent: Option<Intent>,
     edit: Controls,
+    /// 本帧是否有文本框持有键盘焦点；供协作写入判断人是否正在编辑。
+    typing: bool,
     pub action: Option<Action>,
     pub error: Option<String>,
     #[cfg(windows)]
@@ -132,11 +136,14 @@ fn node_row(
     checkbox: bool,
     draggable: bool,
 ) -> egui::Response {
-    let space = if checkbox {
-        ui.spacing().interact_size.x.max(ui.spacing().icon_width) + ui.spacing().item_spacing.x
-    } else {
-        0.
-    };
+    // 眼睛与复选框固定在右侧，不挤占左侧缩进，也不随树深度改变横向位置。
+    let space = eyes::EYE
+        + ui.spacing().item_spacing.x
+        + if checkbox {
+            ui.spacing().interact_size.x.max(ui.spacing().icon_width) + ui.spacing().item_spacing.x
+        } else {
+            0.
+        };
     // 可拖行同时感应点击与拖动：没越过阈值仍是原来的点击、复选和右键另存。
     let sense = if draggable {
         egui::Sense::click_and_drag()
@@ -409,16 +416,18 @@ impl Outline {
                     if let Some(p) = selected.filter(|p| !moving.ids.contains(p))
                         && ui.button("挂到所选节点").clicked()
                     {
-                        self.action = Some(Action::Operation(relocate(
-                            w,
-                            &moving.ids,
-                            DropAt::Inside(p),
-                        )));
+                        let op = relocate(w, &moving.ids, DropAt::Inside(p));
+                        // 继承规则随新父级求值：会改变显示时先列出受影响项再确认。
+                        if let Some(op) = self.eyes.propose(w, t, &moving.ids, Some(p), op) {
+                            self.action = Some(Action::Operation(op));
+                        }
                         done = true;
                     }
                     if ui.button("移到根层").clicked() {
-                        self.action =
-                            Some(Action::Operation(relocate(w, &moving.ids, DropAt::Root)));
+                        let op = relocate(w, &moving.ids, DropAt::Root);
+                        if let Some(op) = self.eyes.propose(w, t, &moving.ids, None, op) {
+                            self.action = Some(Action::Operation(op));
+                        }
                         done = true;
                     }
                     done |= ui.button("取消移动").clicked();
@@ -494,6 +503,23 @@ impl Outline {
         self.edit.modal()
     }
 
+    /// 任一模态确认框打开：结构编辑或显示状态。
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.edit_modal() || self.eyes.modal()
+    }
+
+    /// 协作写入要避开的进行中状态：拖动、选父级、文本编辑、待处理意图与确认框。
+    pub(crate) fn collaboration_busy(&self) -> bool {
+        self.edit_modal()
+            || self.edit.busy()
+            || self.moving.is_some()
+            || self.drag.active()
+            || self.drag.count() > 0
+            || self.eyes.modal()
+            || self.intent.is_some()
+            || self.typing
+    }
+
     pub(crate) fn cancel_edit(&mut self) {
         self.edit = Default::default();
         self.intent = None;
@@ -566,12 +592,21 @@ impl Outline {
         camera: Option<Entity>,
         editor: Option<&Editor>,
     ) -> Option<Entity> {
-        if self.edit.modal() {
+        // 改名、查找或显示状态名称的文本框聚焦期间也算忙碌，协作写入不得打断输入。
+        self.typing = ui.ctx().text_edit_focused();
+        if self.edit.modal() || self.eyes.modal() {
             // 保留实体树背景和滚动位置，但不把确认点击透传到下面的树行。
             ui.disable();
             self.contents(ui, w, camera, editor);
-            self.edit.show(ui.ctx());
-            self.action = self.edit.take();
+            if self.edit.modal() {
+                self.edit.show(ui.ctx());
+                if let Some(action) = self.edit.take() {
+                    self.action = Some(action);
+                }
+            }
+            if self.eyes.modal() {
+                self.eyes.show_dialog(ui.ctx(), w, &mut self.action);
+            }
             return None;
         }
         let shortcut = ui
@@ -624,13 +659,26 @@ impl Outline {
         ui.horizontal_wrapped(|ui| {
             ui.heading("场景");
             ui.weak(format!("{} 个节点", t.nodes.len()));
-            if ui.button("撤销").clicked() {
+            use rayweft_view::transforms::{Origin, Transforms};
+            let from_ai = |redo| Transforms.history_origin(w, redo) == Some(Origin::Ai);
+            if ui
+                .button(if from_ai(false) {
+                    "撤销 AI"
+                } else {
+                    "撤销"
+                })
+                .clicked()
+            {
                 self.action = Some(Action::History(false));
             }
-            if ui.button("重做").clicked() {
+            if ui
+                .button(if from_ai(true) { "重做 AI" } else { "重做" })
+                .clicked()
+            {
                 self.action = Some(Action::History(true));
             }
         });
+        rayweft_ui::card(ui, |ui| self.state_header(ui, w, filtering));
         rayweft_ui::card(ui, |ui| self.toolbar(ui, w, editor));
         ui.horizontal_wrapped(|ui| {
             if let Some(id) = camera.filter(|id| t.nodes.contains_key(id))
@@ -710,6 +758,9 @@ impl Outline {
             self.drag.expire(w);
         } else {
             self.drag.cancel();
+        }
+        if self.drag.count() > 0 {
+            self.eyes.notice = None;
         }
         let mut area = egui::ScrollArea::vertical()
             .min_scrolled_height(row)
@@ -792,6 +843,8 @@ impl Outline {
                                             ui.close();
                                         }
                                     });
+                                    // 单独命中：不进入行的点击、拖动和复选逻辑。
+                                    self.eye(ui, w, id, row);
                                     let toggle = if let Some(editor) = editor {
                                         let mut checked = editor.checked(id);
                                         ui.checkbox(&mut checked, "")
@@ -834,6 +887,29 @@ impl Outline {
             .input(|i| i.pointer.interact_pos())
             .filter(|&p| ui.clip_rect().contains(p) && (clip.contains(p) || band_rect.contains(p)));
         let target = self.drag.target(w, pointer, &rows, band_rect, searching);
+        // 重挂继承预览：只在真的拖动且落点合法时按新父级计算；父级不变复用缓存，不每帧遍历。
+        if !self.drag.active() {
+            self.eyes.drag_preview = None;
+        }
+        let (preview_hidden, preview_shown) =
+            match (self.drag.active(), target.as_ref().filter(|t| t.valid)) {
+                (true, Some(drop)) => {
+                    let parent = eyes::drop_parent(w, drop.at);
+                    self.eyes.drag_changes(w, t, &self.drag, parent)
+                }
+                _ => (0, 0),
+            };
+        let other_states = self
+            .eyes
+            .drag_preview
+            .as_ref()
+            .filter(|_| target.as_ref().is_some_and(|d| d.valid))
+            .map_or(0, |(_, changes)| {
+                changes
+                    .iter()
+                    .filter(|c| c.id != rayweft_view::display::current(w))
+                    .count()
+            });
         if self.drag.active() {
             use rayweft_view::transforms::organize::DropAt;
             let source = ui.visuals().selection.stroke.color.gamma_multiply(0.55);
@@ -883,6 +959,16 @@ impl Outline {
                 ),
             };
             let feedback = format!("{} 个分支 · {text}", self.drag.count());
+            let feedback = if preview_hidden + preview_shown == 0 {
+                feedback
+            } else {
+                format!("{feedback} · 继承后 {preview_hidden} 项隐藏、{preview_shown} 项显示")
+            };
+            let feedback = if other_states == 0 {
+                feedback
+            } else {
+                format!("另影响 {other_states} 个显示状态，松手预览 · {feedback}")
+            };
             ui.put(
                 band_rect.shrink2(egui::vec2(6., 0.)),
                 egui::Label::new(egui::RichText::new(feedback).small().color(color))
@@ -902,8 +988,21 @@ impl Outline {
         if !draggable || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.drag.cancel();
         } else if ui.input(|i| i.pointer.primary_released()) {
-            if let Some(action) = self.drag.release(w, target) {
-                self.action = Some(action);
+            if let Some(Action::Operation(op)) = self.drag.release(w, target) {
+                if other_states != 0
+                    && let Some((_, change)) = self.eyes.drag_preview.take()
+                {
+                    // 行内只能预览当前机位的数量；其他机位的变化必须先列出，再允许落盘。
+                    self.eyes.dialog = Some(eyes::Dialog::Move { op, change });
+                    ui.ctx().request_repaint();
+                } else {
+                    self.action = Some(Action::Operation(op));
+                }
+                if other_states == 0 && preview_hidden + preview_shown != 0 {
+                    self.eyes.notice = Some(format!(
+                        "重挂后 {preview_hidden} 项因继承隐藏、{preview_shown} 项显示（可看行首眼睛）"
+                    ));
+                }
             }
         } else if !ui.input(|i| i.pointer.primary_down()) {
             self.drag.cancel();
@@ -911,6 +1010,9 @@ impl Outline {
         #[cfg(windows)]
         {
             self.save_row = save_row;
+        }
+        if clicked.is_some() || self.marks.is_some() {
+            self.eyes.notice = None;
         }
         clicked
     }

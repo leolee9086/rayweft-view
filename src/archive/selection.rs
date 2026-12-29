@@ -17,16 +17,13 @@ use std::{
 /// 由叶向根剔除不含网格的分支，避免夹带兄弟对象、空设施和机位。
 /// 每个保留节点只走一次；重叠的父子勾选已经和多选变换共用去重。
 fn branches(
-    tree: &Forest,
+    world: &mut World,
     mut roots: Vec<Entity>,
     selected: &[Entity],
 ) -> Result<Vec<(Entity, Option<usize>)>> {
-    // 只对选中的根排序，不为两个跨层节点再次遍历整棵树。
-    ensure!(
-        roots.iter().all(|&id| tree.rank(id).is_some()),
-        "选中分支已变化"
-    );
-    roots.sort_by_cached_key(|&id| tree.rank(id));
+    Trees.get(world);
+    let tree = world.resource::<Forest>();
+    ensure!(tree.sort_roots(world, &mut roots), "选中分支已变化");
     let mut pending = roots
         .into_iter()
         .rev()
@@ -160,9 +157,16 @@ impl Document {
             roots.push(id);
             Ok(())
         })?;
-        let order = branches(Trees.get(world), roots, ids)?;
+        let root_set: HashSet<_> = roots.iter().copied().collect();
+        let order = branches(world, roots, ids)?;
         let point = anchor(world, &order, origin)?;
         let offset = point.map(|v| -v);
+        // 节点表下标与导出节点一一对应；显示规则只引用本次导出的节点。
+        let index: HashMap<Entity, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (*id, i))
+            .collect();
         let mut meshes = Meshes::default();
         let mut nodes = Vec::with_capacity(order.len());
         for (id, parent) in order {
@@ -201,6 +205,10 @@ impl Document {
         let mut out = Export::new(contents);
         out.nodes = nodes;
         out.meshes = meshes.items;
+        // 选区另存只带当前显示状态的规则；脱离父链的根节点固化必要的继承值。
+        out.display = Some(super::standards::display::selection(
+            world, &index, &root_set,
+        )?);
         out.origin = Some(OriginReport {
             mode: origin.mode(),
             point,
@@ -222,7 +230,7 @@ impl Document {
             roots.push(id);
             Ok(())
         })?;
-        let order = branches(Trees.get(world), roots, ids)?;
+        let order = branches(world, roots, ids)?;
         anchor(world, &order, origin)
     }
 }

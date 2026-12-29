@@ -14,14 +14,18 @@ use bevy_ecs::prelude::*;
 /// 节点的祖先路径，从外到内，不含自身；父链不完整或成环即止。
 pub(super) fn parent_path(w: &World, id: Entity) -> Vec<Entity> {
     let mut path = Vec::new();
+    // 只需要防环上界。统计存活实体要扫描所有槽位，不能放进逐层拾取路径。
+    let limit = w.entities().len() as usize;
     let mut cursor = w.get::<Node>(id).and_then(|n| n.parent);
     while let Some(parent) = cursor {
-        // 不同祖先不可能多过存活实体；超过步数只可能是损坏的环。
-        if path.len() >= w.entity_count() as usize || w.get::<Node>(parent).is_none() {
+        let Some(node) = w.get::<Node>(parent) else {
+            break;
+        };
+        if path.len() >= limit {
             break;
         }
         path.push(parent);
-        cursor = w.get::<Node>(parent).and_then(|n| n.parent);
+        cursor = node.parent;
     }
     path.reverse();
     path
@@ -51,7 +55,7 @@ pub(super) fn repair(w: &World, path: &[Entity]) -> Vec<Entity> {
 fn scope_child(w: &World, hit: Entity, scope: Option<Entity>) -> Option<Entity> {
     let mut child = hit;
     let mut node = w.get::<Node>(hit)?;
-    let limit = w.entity_count() as usize;
+    let limit = w.entities().len() as usize;
     let mut steps = 0;
     loop {
         if node.parent == scope {

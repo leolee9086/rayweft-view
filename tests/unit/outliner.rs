@@ -4,6 +4,8 @@ use glam::Mat4;
 use rayweft_view::{hierarchy::Trees, scene::Node};
 #[path = "outliner_edit.rs"]
 mod edit_tests;
+#[path = "outliner_eyes.rs"]
+mod eyes_tests;
 #[test]
 fn chinese_input_and_rename_history() -> anyhow::Result<()> {
     use egui::{Event::Ime, ImeEvent};

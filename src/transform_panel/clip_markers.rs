@@ -27,7 +27,14 @@ impl Plugin for ClipMarkers {
 }
 
 pub(super) fn collect(world: &World, view: &MarkerView, out: &mut Markers) {
+    // 隐藏只藏图标，不禁用框，也不改变框的裁剪与机位引用。
+    let hidden = world
+        .get_resource::<rayweft_view::clipping::Visibility>()
+        .map(|v| v.hidden_ids());
     clips::visit(world, |entity, transform, clip, in_view| {
+        if hidden.is_some_and(|ids| ids.contains(&entity)) {
+            return;
+        }
         let selected = view.editing == Some(entity);
         let rgb = match (clip.enabled, in_view, selected) {
             (false, _, _) => [159, 166, 179],

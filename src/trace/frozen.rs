@@ -19,10 +19,21 @@ use threert_render::{
 
 /// 这里的灯已经经过父子传播、调光、配光导入及可见性提交。不能重新安装启动灯组。
 pub struct CapturedLighting {
-    lamps: Vec<(u32, Object, glam::Mat4)>,
+    lamps: Vec<CapturedLamp>,
     sky: Environment,
     map: Option<(u32, Texture)>,
     pub(super) background_ev: f32,
+}
+
+struct CapturedLamp {
+    id: u32,
+    // 只有经 ECS 挂接的灯具才有实体身份；环境主灯等固定句柄没有。
+    entity: Option<bevy_ecs::entity::Entity>,
+    object: Object,
+    matrix: glam::Mat4,
+    shown: bool,
+    // 停放/删除中的灯不属于本次任务，任何显示状态都不安装。
+    parked: bool,
 }
 
 impl CapturedLighting {
@@ -36,11 +47,25 @@ impl CapturedLighting {
         } else {
             None
         };
+        let owners: std::collections::HashMap<u32, bevy_ecs::entity::Entity> = trace
+            .light_objects
+            .iter()
+            .map(|(&entity, &object)| (object, entity))
+            .collect();
         let lamps = w
             .objects
             .iter()
-            .filter(|(id, o)| matches!(o.kind, Kind::Light(_)) && w.shown(**id))
-            .map(|(&id, o)| (id, o.clone(), w.world_matrix(id)))
+            .filter(|(_, o)| matches!(o.kind, Kind::Light(_)))
+            .map(|(&id, o)| CapturedLamp {
+                id,
+                entity: owners.get(&id).copied(),
+                object: o.clone(),
+                matrix: w.world_matrix(id),
+                shown: w.shown(id),
+                parked: owners
+                    .get(&id)
+                    .is_some_and(|entity| trace.presence_hidden.contains(entity)),
+            })
             .collect();
         Ok(Self {
             lamps,
@@ -50,6 +75,35 @@ impl CapturedLighting {
         })
     }
 
+    /// 离线机位可以绑定不同于当前视口的显示状态：只安装该状态下可见的灯具。
+    fn visible_to(&self, hidden: Option<&Visibility>) -> Self {
+        let lamps = self
+            .lamps
+            .iter()
+            .filter(|lamp| {
+                !lamp.parked
+                    && match (lamp.entity, hidden) {
+                        (Some(entity), Some(view)) => !view.hidden(entity),
+                        _ => lamp.shown,
+                    }
+            })
+            .map(|lamp| CapturedLamp {
+                id: lamp.id,
+                entity: lamp.entity,
+                object: lamp.object.clone(),
+                matrix: lamp.matrix,
+                shown: true,
+                parked: false,
+            })
+            .collect();
+        Self {
+            lamps,
+            sky: self.sky.clone(),
+            map: self.map.clone(),
+            background_ev: self.background_ev,
+        }
+    }
+
     pub(super) fn install(&self, w: &mut World) -> Result<()> {
         if let Some((id, texture)) = &self.map {
             w.set_texture(*id, texture.clone())?;
@@ -57,8 +111,8 @@ impl CapturedLighting {
         w.set_environment(self.sky.clone());
         // 槽位 3 留给环境主灯，其他灯按冻结顺序排在裁后几何后面。
         let mut last = w.objects.keys().next_back().copied().unwrap_or(0).max(3);
-        for (old, lamp, matrix) in &self.lamps {
-            let id = if *old == 3 {
+        for lamp in &self.lamps {
+            let id = if lamp.id == 3 {
                 3
             } else {
                 last = last.checked_add(1).context("灯具编号耗尽")?;
@@ -66,14 +120,14 @@ impl CapturedLighting {
             };
             w.set_object(
                 id,
-                lamp.name.clone(),
+                lamp.object.name.clone(),
                 None,
-                lamp.kind.clone(),
-                lamp.cast_shadow,
-                lamp.movable,
+                lamp.object.kind.clone(),
+                lamp.object.cast_shadow,
+                lamp.object.movable,
             )?;
-            w.set_matrix(id, *matrix)?;
-            w.set_power(id, lamp.power)?;
+            w.set_matrix(id, lamp.matrix)?;
+            w.set_power(id, lamp.object.power)?;
         }
         Ok(())
     }
@@ -94,6 +148,7 @@ pub struct EvaluatedScene<'a> {
     source: &'a FrozenScene,
     native: Option<Snapshot>,
     stats: Option<SliceStats>,
+    hidden: Option<Visibility>,
 }
 
 impl Trace {
@@ -163,13 +218,19 @@ impl FrozenScene {
         ensure!(world == self.world, "机位和冻结场景来自不同文档");
         ensure!(!stop.load(Ordering::Relaxed), "已取消");
         // 显式空名单与未启用框都是真实模式的合法整场，不能沿用上一张的几何。
-        let (native, stats) = if let Some(clips) = clips.filter(|c| physical && !c.is_empty()) {
-            let src = self
-                .native
-                .as_ref()
-                .context("该资产没有逐实例网格，不能使用真实裁剪")?;
-            let (derived, stats) = src.slice_frozen(clips, &self.recipes, stop)?;
-            (Some(derived), Some(stats))
+        // 无框但有显示隐藏也必须进入切分：隐藏几何从快照中剔除，灯具按隐藏集合过滤。
+        let requested = clips.is_some_and(|c| !c.is_empty() || !c.hidden_ids().is_empty());
+        let (native, stats) = if physical && requested {
+            let clips = clips.context("已检查存在裁剪或隐藏")?;
+            if let Some(src) = self.native.as_ref() {
+                let (derived, stats) = src.slice_frozen(clips, &self.recipes, stop)?;
+                (Some(derived), Some(stats))
+            } else if !clips.is_empty() {
+                anyhow::bail!("该资产没有逐实例网格，不能使用真实裁剪");
+            } else {
+                // 无逐实例网格时隐藏几何由 Trace 明确拒绝；灯具和辅助图标的隐藏无需切分。
+                (None, Some(SliceStats::default()))
+            }
         } else {
             (self.native.clone(), physical.then(SliceStats::default))
         };
@@ -177,6 +238,7 @@ impl FrozenScene {
             source: self,
             native,
             stats,
+            hidden: clips.cloned(),
         })
     }
 }
@@ -209,8 +271,22 @@ impl EvaluatedScene<'_> {
             .as_ref()
             .map_or(src.path.as_path(), |a| Path::new(a.uri()));
         let native = self.native.as_ref();
-        let mut trace = Trace::open_lit(gpu, path, camera, size, native, src.light.clone())?;
+        // 摄影快照按本机位的显示状态安装灯具；隐藏的灯不进入离线世界，不改文档原始参数。
+        let light = match &src.light {
+            Illumination::Captured(captured) => {
+                Illumination::Captured(Arc::new(captured.visible_to(self.hidden.as_ref())))
+            }
+            Illumination::Rig(rig, level) => Illumination::Rig(rig.clone(), *level),
+            Illumination::UniformSky(level) => Illumination::UniformSky(*level),
+            Illumination::Environment(sky, rig) => {
+                Illumination::Environment(sky.clone(), rig.clone())
+            }
+            Illumination::Studio => Illumination::Studio,
+        };
+        let mut trace = Trace::open_lit(gpu, path, camera, size, native, light)?;
         ensure!(!stop.load(Ordering::Relaxed), "已取消");
+        // 显示隐藏作用于全部光线；未切分几何在这里剔除，已切分的隐藏实例早已不在快照中。
+        trace.sync_hidden(src.world, self.hidden.as_ref())?;
         trace.sync_caps(src.world, caps, self.stats.is_some())?;
         materials::bind_frozen(&mut trace, native, src.material_count, &src.recipes)?;
         if let Some(s) = self.stats

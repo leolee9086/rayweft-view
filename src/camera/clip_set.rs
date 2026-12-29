@@ -19,6 +19,13 @@ impl ClipSet {
         Self(Some((w.id(), Arc::from([]))))
     }
 
+    /// 交换层重映射后的名单：不校验目标是否存在，由调用方负责过滤。
+    pub(crate) fn from_ids(w: &World, mut ids: Vec<Entity>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self(Some((w.id(), ids.into())))
+    }
+
     pub fn only(w: &World, mut ids: Vec<Entity>) -> Result<Self> {
         ids.sort_unstable();
         ids.dedup();

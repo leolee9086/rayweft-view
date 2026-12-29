@@ -7,6 +7,7 @@ use super::{Geometry, Input, Label, Material, Node, Palette, Primitive};
 use crate::{
     append::MaterialCount,
     archive::Contents,
+    display::Rule,
     hierarchy::{Marks, Trees},
     light_rig::transfer::{self as lamps, LightData},
     materials::{Names, Originals},
@@ -53,6 +54,30 @@ struct Manifest {
     surfaces: Vec<Surface>,
     images: Vec<(u32, u32)>,
     meshes: usize,
+    /// 当前显示状态的稀疏规则：选区节点下标与规则码。脱离父链的根已固化必要的继承值。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    display: Vec<(usize, i32)>,
+}
+
+/// 规则码 -> 运行态规则；只接受 crate::display 定义的有效取值。
+fn decode_rule(code: i32) -> Result<Rule> {
+    u8::try_from(code)
+        .ok()
+        .and_then(Rule::from_code)
+        .context("选区显示规则无效")
+}
+
+/// 选区节点下标 -> 本批实体。
+fn paste_rules(entries: &[(usize, i32)], ids: &[Entity], w: &mut World) -> Result<()> {
+    let mut rules = Vec::with_capacity(entries.len());
+    for &(node, code) in entries {
+        let id = *ids.get(node).context("选区显示规则节点越界")?;
+        rules.push((id, decode_rule(code)?));
+    }
+    if !rules.is_empty() {
+        crate::display::paste(w, &rules)?;
+    }
+    Ok(())
 }
 
 pub struct Selection {
@@ -72,7 +97,8 @@ impl Selection {
         let mut meshes = Vec::new();
         let mut shared = HashMap::new();
         let mut used = HashSet::new();
-        for id in ids {
+        let mut display = Vec::new();
+        for (index, id) in ids.iter().copied().enumerate() {
             ensure!(
                 !transforms::is_camera(w, id) && transforms::clips::clip(w, id).is_none(),
                 "请选择物体、组合或灯光，移出选区中的相机和裁剪框后再复制"
@@ -80,6 +106,16 @@ impl Selection {
             let n = w.get::<Node>(id).context("选区已变化")?;
             let parent = n.parent.and_then(|p| order.get(&p).copied());
             let pose = if parent.is_some() { n.local } else { n.global };
+            // 选区成为独立森林后根节点不再有祖先：原来靠祖先隐藏的继承值必须固化。
+            let eye = crate::display::eye(w, id);
+            let local = if parent.is_none() && eye.local == Rule::Inherit && !eye.visible {
+                Rule::Hide
+            } else {
+                eye.local
+            };
+            if local != Rule::Inherit {
+                display.push((index, i32::from(local.code())));
+            }
             let mesh = if let Some(g) = w.get::<Geometry>(id) {
                 ensure!(doc.render_asset.is_none(), "请先将骨骼模型转换为静态几何");
                 let key = Arc::as_ptr(&g.0) as *const Primitive;
@@ -137,6 +173,7 @@ impl Selection {
             surfaces,
             images: pixels.iter().map(|p| p.dimensions()).collect(),
             meshes: meshes.len(),
+            display,
         };
         Ok(Self {
             manifest,
@@ -273,6 +310,8 @@ pub struct Template {
     roots: usize,
     nodes: Arc<[Branch]>,
     geometry: Vec<Geometry>,
+    // 粘贴时的显示规则随模板保留：重复粘贴的每个副本都获得相同局部规则。
+    rules: Vec<(usize, i32)>,
 }
 
 pub struct Prepared {
@@ -280,6 +319,7 @@ pub struct Prepared {
     pub raster: Option<RasterData>,
     ids: Vec<Entity>,
     nodes: Arc<[Branch]>,
+    rules: Vec<(usize, i32)>,
 }
 
 fn instantiate(w: &mut World, nodes: &[Branch], geometry: &[Geometry]) -> Result<Vec<Entity>> {
@@ -380,8 +420,11 @@ impl Prepared {
             .map(|_| mesh(&mut input, &materials))
             .collect::<Result<Vec<_>>>()?;
         ensure!(input.0.is_empty(), "剪贴板包含多余数据");
+        let display = m.display;
         let mut world = World::new();
         let ids = instantiate(&mut world, &m.nodes, &geometry)?;
+        // 独立文档的默认显示状态承接这些规则；追加时改由 append_pasted + paste 并入目标当前状态。
+        paste_rules(&display, &ids, &mut world)?;
         world.insert_resource(MaterialCount(materials.len()));
         world.insert_resource(Palette(Arc::new(
             materials.into_iter().enumerate().collect(),
@@ -404,6 +447,7 @@ impl Prepared {
             raster,
             ids,
             nodes: m.nodes.into(),
+            rules: display,
         })
     }
 }
@@ -426,7 +470,9 @@ impl Template {
             .copied()
             .zip(ids.iter().copied())
             .collect();
-        commit(&mut doc.world, ids, self.roots, sync)?;
+        commit(&mut doc.world, ids.clone(), self.roots, sync)?;
+        // 只在提交成功后并入规则；渲染同步失败时新实体已撤回，不留下悬空覆盖。
+        paste_rules(&self.rules, &ids, &mut doc.world)?;
         Ok(keys)
     }
 }
@@ -453,7 +499,12 @@ fn commit(
 }
 
 impl Prepared {
-    fn template(nodes: Arc<[Branch]>, w: &World, ids: &[Entity]) -> Template {
+    fn template(
+        nodes: Arc<[Branch]>,
+        rules: Vec<(usize, i32)>,
+        w: &World,
+        ids: &[Entity],
+    ) -> Template {
         let roots = nodes.iter().take_while(|n| n.parent.is_none()).count();
         // 包内网格按初次出现顺序编号，在 decode 时校验。追加后才取 Arc，
         // 让 append 在唯一所有权下原地改写材质和贴图槽，不复制顶点。
@@ -469,6 +520,7 @@ impl Prepared {
             nodes,
             roots,
             geometry,
+            rules,
         }
     }
 
@@ -479,16 +531,18 @@ impl Prepared {
         sync: impl FnOnce(&mut World, &[Entity]) -> Result<()>,
     ) -> Result<(Template, HashMap<Entity, Entity>)> {
         ensure!(Transforms.editing_idle(&doc.world), "请先结束编辑");
-        let map = doc.append(self.document)?;
+        // 粘贴不新增也不覆盖目标状态：来源显示表不整表并入，规则稍后并入当前活动状态。
+        let map = doc.append_pasted(self.document)?;
         let ids: Vec<_> = self.ids.iter().map(|id| map[id]).collect();
-        let template = Self::template(self.nodes, &doc.world, &ids);
-        commit(&mut doc.world, ids, template.roots, sync)?;
+        let template = Self::template(self.nodes, self.rules.clone(), &doc.world, &ids);
+        commit(&mut doc.world, ids.clone(), template.roots, sync)?;
+        paste_rules(&self.rules, &ids, &mut doc.world)?;
         Ok((template, map))
     }
 
     /// 空窗口直接接管已解码文档，不做二次提取或追加。
     pub fn into_document(mut self) -> Result<(Document, Template)> {
-        let t = Self::template(self.nodes, &self.document.world, &self.ids);
+        let t = Self::template(self.nodes, self.rules, &self.document.world, &self.ids);
         commit(&mut self.document.world, self.ids, t.roots, |_, _| Ok(()))?;
         Ok((self.document, t))
     }

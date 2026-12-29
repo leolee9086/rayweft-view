@@ -42,8 +42,11 @@ impl Rebase {
         let tracked = |e| w.get::<Stack>(e).is_some_and(|s| !s.layers().is_empty());
         // 最近有动画的祖先相同，则它以上的整段动态父链也相同。新组只贡献静态平移，
         // 传入新组的公共父级即可；不必遍历所有后代，后代仍沿用原局部矩阵。
+        // 成环兜底只取实体槽位总数的上界：`World::entity_count` 每次都要遍历全部实体元数据，
+        // 每个根调用两次会把一次局部拖放变成十万节点全表扫描。
+        let slots = w.entities().len();
         let nearest = |mut cursor: Option<Entity>| -> Result<Option<Entity>> {
-            for _ in 0..=w.entity_count() {
+            for _ in 0..=slots {
                 let Some(p) = cursor else {
                     return Ok(None);
                 };

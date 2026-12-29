@@ -3,8 +3,10 @@ use crate::camera::{Exposure, ExposureMode, Orbit};
 use crate::transforms::camera_frame;
 use crate::transforms::lights::Lamp;
 use anyhow::{Context, Result, ensure};
+use bevy_ecs::entity::Entity;
 use glam::{Quat, Vec3};
 use serde_json::{from_value, json};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use threert_render::{
     desc::{Camera as Lens, Exposure as Meter},
@@ -196,6 +198,11 @@ pub struct Trace {
     size: [u32; 2],
     parked: bool,
     pose: (Vec3, Quat),
+    // 灯具实体到渲染对象的映射由 ECS 挂接维护；快照只携带实体号，不持有文档。
+    light_objects: HashMap<Entity, u32>,
+    // 最近一次应用的显示隐藏快照。与停放/删除的存在性状态正交，框可以为空。
+    display_hidden: Option<crate::clipping::Visibility>,
+    presence_hidden: HashSet<Entity>,
 }
 
 use crate::native::Snapshot;
@@ -589,6 +596,52 @@ fn commit_light(
     }
 }
 
+/// 比较上次与本次显示隐藏集合、停放状态和渲染对象表，列出需要切换可见性的对象。
+/// 实体先按逐实例网格、再按灯具映射；无关实体、已移除对象和可见性未变的对象不产生提交。
+fn hidden_changes(
+    bindings: Option<&crate::native::InstanceBindings>,
+    light_objects: &HashMap<Entity, u32>,
+    objects: &std::collections::BTreeMap<u32, threert_render::world::Object>,
+    old: Option<&crate::clipping::Visibility>,
+    new: Option<&crate::clipping::Visibility>,
+    presence_hidden: &HashSet<Entity>,
+) -> Vec<(u32, bool)> {
+    let lookup = |entity: Entity| -> Option<u32> {
+        if let Some(&index) = bindings.and_then(|b| b.objects.get(&entity)) {
+            return crate::native::InstanceBindings::object_id(index).ok();
+        }
+        light_objects.get(&entity).copied()
+    };
+    let hidden = new.map(crate::clipping::Visibility::hidden_ids);
+    let mut seen = HashSet::new();
+    let mut changes = Vec::new();
+    for entity in old
+        .iter()
+        .flat_map(|view| view.hidden_ids().iter())
+        .chain(hidden.into_iter().flatten())
+        .copied()
+    {
+        if !seen.insert(entity) {
+            continue;
+        }
+        let Some(object) = lookup(entity) else {
+            continue;
+        };
+        let Some(current) = objects.get(&object) else {
+            continue;
+        };
+        // 停放/删除的存在性与显示隐藏正交：任一隐藏来源都不可见。
+        let shown =
+            !hidden.is_some_and(|ids| ids.contains(&entity)) && !presence_hidden.contains(&entity);
+        if current.visible != shown {
+            changes.push((object, shown));
+        }
+    }
+    // 集合遍历无序；按对象号排序使提交和测试可复现。
+    changes.sort_unstable_by_key(|&(object, _)| object);
+    changes
+}
+
 impl Trace {
     /// 调用前由 Document 验证自包含 GLB；上游从同一资产路径读取材质。
     pub fn open(gpu: Gpu, path: &Path, camera: Orbit, size: [u32; 2]) -> Result<Self> {
@@ -648,6 +701,9 @@ impl Trace {
             size,
             parked: false,
             pose: (camera.eye(), camera.rotation()),
+            light_objects: HashMap::new(),
+            display_hidden: None,
+            presence_hidden: HashSet::new(),
         })
     }
     pub fn reopen(&mut self, path: &Path, camera: Orbit, size: [u32; 2]) -> Result<()> {
@@ -686,6 +742,10 @@ impl Trace {
         self.camera_clips = None;
         self.caps = caps::Pool::default();
         self.surface_overrides = native.map(|s| s.surfaces.clone()).unwrap_or_default();
+        // 新渲染世界的对象默认可见；显示隐藏集合和存在性由随后的挂接与视图同步重新应用。
+        self.light_objects.clear();
+        self.display_hidden = None;
+        self.presence_hidden.clear();
         self.pose = (camera.eye(), camera.rotation());
         self.update(camera, size)
     }
@@ -712,6 +772,71 @@ impl Trace {
     pub fn pull_camera(&self, w: &mut bevy_ecs::world::World, cam: &mut Orbit) -> Result<bool> {
         crate::transforms::Transforms.pull_camera(w, cam)
     }
+    /// 显示状态隐藏集合：与裁剪框正交，作用于全部光线（主光、阴影、反射、遮挡、发光）和灯具照明。
+    /// 只切换渲染对象可见性，不改文档灯具、材质或实体；隐藏是整体剔除，不是只裁主光线。
+    pub fn sync_hidden(
+        &mut self,
+        world: bevy_ecs::world::WorldId,
+        snapshot: Option<&crate::clipping::Visibility>,
+    ) -> Result<bool> {
+        if let Some(bindings) = &self.bindings {
+            ensure!(bindings.world == world, "显示隐藏和光追场景来自不同文档");
+        }
+        // 整件资产只有一个渲染对象：只隐藏灯和辅助图标仍可精确处理，几何隐藏必须明确拒绝。
+        if snapshot.is_some_and(crate::clipping::Visibility::hides_geometry)
+            && (self.bindings.is_none() || self.world.objects.contains_key(&WHOLE_ASSET))
+        {
+            anyhow::bail!("该资产缺少逐实例绑定，不能按实体隐藏几何");
+        }
+        // 同一隐藏集合（共享分配）无需重复提交；新绑定的对象在挂接处按当前集合设置。
+        let same = match (&self.display_hidden, snapshot) {
+            (None, None) => true,
+            (Some(old), Some(next)) => std::ptr::eq(old.hidden_ids(), next.hidden_ids()),
+            _ => false,
+        };
+        if same {
+            self.display_hidden = snapshot.cloned();
+            return Ok(false);
+        }
+        self.apply_hidden(snapshot)
+    }
+
+    fn apply_hidden(&mut self, snapshot: Option<&crate::clipping::Visibility>) -> Result<bool> {
+        let old = self.display_hidden.take();
+        let restore = old.clone();
+        let changes = hidden_changes(
+            self.bindings.as_ref(),
+            &self.light_objects,
+            &self.world.objects,
+            old.as_ref(),
+            snapshot,
+            &self.presence_hidden,
+        );
+        if changes.is_empty() {
+            self.display_hidden = snapshot.cloned();
+            return Ok(false);
+        }
+        let mut world = self.world.clone();
+        for (object, shown) in changes {
+            if let Err(err) = world.set_visible(object, shown) {
+                self.display_hidden = restore;
+                return Err(err);
+            }
+        }
+        match self.core.commit(&mut world) {
+            Ok(rebuilt) => {
+                self.world = world;
+                self.display_hidden = snapshot.cloned();
+                // 隐藏改变遮挡、阴影、反射和发光，旧累积不再代表当前场景。
+                self.core.reset_history();
+                Ok(rebuilt)
+            }
+            Err(err) => {
+                self.display_hidden = restore;
+                Err(err)
+            }
+        }
+    }
     /// 单灯修改只替换光源表项。避免为调光复制整个场景或重新读取 IES。
     pub fn sync_light(
         &mut self,
@@ -725,6 +850,7 @@ impl Trace {
         let object = ecs.get::<RigLight>(entity).context("灯具尚未绑定")?.object;
         let lamp = ecs.get::<Lamp>(entity).context("缺少灯光参数")?;
         let rebuilt = commit_light(&mut self.world, object, lamp, |w| self.core.commit(w))?;
+        self.light_objects.insert(entity, object);
         self.core.reset_history();
         Ok(rebuilt)
     }
@@ -742,7 +868,8 @@ impl Trace {
         if lights.peek().is_none() {
             return Ok(false);
         }
-        self.commit_presence(ecs, self.world.clone(), false)
+        let presence = self.presence_hidden.clone();
+        self.commit_presence(ecs, self.world.clone(), false, &presence)
     }
     /// 子树的可见性和本次恢复时需要重绑的配光灯共用一次提交。
     pub fn sync_presence(
@@ -763,7 +890,18 @@ impl Trace {
         ensure!(b.world == ecs.id(), "渲染绑定来自其他文档");
         let mut next = self.world.clone();
         let mut changed = false;
+        let mut presence = self.presence_hidden.clone();
         for &entity in ids {
+            if ecs.get::<RigLight>(entity).is_some()
+                || ecs.get::<Photometry>(entity).is_some()
+                || ecs.get::<crate::scene::Geometry>(entity).is_some()
+            {
+                if present {
+                    presence.remove(&entity);
+                } else {
+                    presence.insert(entity);
+                }
+            }
             let object = if let Some(light) = ecs.get::<RigLight>(entity) {
                 light.object
             } else if let Some(index) = b.objects.get(&entity) {
@@ -775,7 +913,13 @@ impl Trace {
                 );
                 continue;
             };
-            next.set_visible(object, present)?;
+            // 停放/删除与显示隐藏正交：恢复存在也不得显示仍被隐藏的分支。
+            let shown = present
+                && !self
+                    .display_hidden
+                    .as_ref()
+                    .is_some_and(|view| view.hidden(entity));
+            next.set_visible(object, shown)?;
             changed = true;
             // 跨追加的恢复可能带回已移动的灯具，灯组快照只包含导入时的位姿。
             if present {
@@ -787,14 +931,22 @@ impl Trace {
                 };
                 next.set_matrix(object, matrix)?;
             }
+            if let Some(light) = ecs.get::<RigLight>(entity) {
+                self.light_objects.insert(entity, light.object);
+            }
         }
-        self.commit_presence(ecs, next, changed)
+        let result = self.commit_presence(ecs, next, changed, &presence);
+        if result.is_ok() {
+            self.presence_hidden = presence;
+        }
+        result
     }
     fn commit_presence(
         &mut self,
         ecs: &mut bevy_ecs::world::World,
         mut next: World,
         changed: bool,
+        presence: &HashSet<Entity>,
     ) -> Result<bool> {
         use crate::{light_rig::Photometry, native::Label, scene::Node};
         use bevy_ecs::prelude::{Entity, Without};
@@ -818,6 +970,15 @@ impl Trace {
                 true,
                 false,
             )?;
+            // 新灯具按当前显示状态与存在性决定可见性；直接写字段，避免把新增项标成已存在对象的显隐变更。
+            let shown = !self
+                .display_hidden
+                .as_ref()
+                .is_some_and(|view| view.hidden(entity))
+                && !presence.contains(&entity);
+            if !shown {
+                next.objects.get_mut(&id).context("新灯具对象丢失")?.visible = false;
+            }
             next.set_transform(
                 id,
                 pose.w_axis.truncate(),
@@ -835,6 +996,7 @@ impl Trace {
         for (entity, object) in added {
             ecs.entity_mut(entity)
                 .insert(RigLight { object, slot: None });
+            self.light_objects.insert(entity, object);
         }
         Ok(rebuilt)
     }
@@ -867,6 +1029,7 @@ impl Trace {
         self.world = next;
         self.core.reset_history();
         ecs.entity_mut(id).remove::<RigLight>();
+        self.light_objects.remove(&id);
         Ok(rebuilt)
     }
     pub fn attach_lights(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
@@ -882,8 +1045,11 @@ impl Trace {
         for e in dynamic {
             ecs.entity_mut(e).remove::<RigLight>();
         }
+        // 启动灯具的实体绑定可能因换模、重建而重排；在挂接后按 ECS 当前绑定刷新映射。
+        self.light_objects.clear();
         if self.lights.is_empty() {
-            return self.restore_visibility(ecs);
+            self.restore_visibility(ecs)?;
+            return self.reapply_hidden();
         }
         let bindings = self
             .bindings
@@ -893,6 +1059,14 @@ impl Trace {
             });
         ensure!(bindings.world == ecs.id(), "灯组与文档不匹配");
         let restore = bind_lights(ecs, &self.world, &self.lights)?;
+        {
+            use bevy_ecs::{entity_disabling::Disabled, prelude::Entity};
+            self.light_objects = ecs
+                .query_filtered::<(Entity, &RigLight), bevy_ecs::query::Allow<Disabled>>()
+                .iter(ecs)
+                .map(|(entity, light)| (entity, light.object))
+                .collect();
+        }
         if !restore.is_empty() {
             self.sync_transforms(ecs, &restore)?;
         }
@@ -907,7 +1081,33 @@ impl Trace {
         if edited {
             self.core.commit(&mut self.world)?;
         }
-        self.restore_visibility(ecs)
+        self.restore_visibility(ecs)?;
+        self.reapply_hidden()
+    }
+    /// 重新挂接灯具后，把当前显示隐藏集合再次落到渲染对象上（新绑定默认可见）。
+    fn reapply_hidden(&mut self) -> Result<()> {
+        let Some(view) = self.display_hidden.clone() else {
+            return Ok(());
+        };
+        let changes = hidden_changes(
+            self.bindings.as_ref(),
+            &self.light_objects,
+            &self.world.objects,
+            Some(&view),
+            Some(&view),
+            &self.presence_hidden,
+        );
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut world = self.world.clone();
+        for (object, shown) in changes {
+            world.set_visible(object, shown)?;
+        }
+        self.core.commit(&mut world)?;
+        self.world = world;
+        self.core.reset_history();
+        Ok(())
     }
     fn restore_visibility(&mut self, ecs: &mut bevy_ecs::world::World) -> Result<()> {
         use bevy_ecs::{

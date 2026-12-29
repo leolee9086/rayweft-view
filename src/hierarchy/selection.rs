@@ -240,7 +240,8 @@ impl Trees {
             return false;
         };
         let level = active.level(w);
-        for _ in 0..w.entity_count() {
+        // 父链最多经过全部实体槽位一次；`World::entity_count` 本身是 O(全表)，只取一次上界。
+        for _ in 0..w.entities().len() {
             let Some(node) = w.get::<Node>(hit) else {
                 break;
             };

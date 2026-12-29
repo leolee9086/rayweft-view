@@ -31,6 +31,7 @@ enum Prompt {
         plan: rayweft_view::transforms::Deletion,
     },
     Wrap {
+        changes: Vec<rayweft_view::display_impact::Impact>,
         selected: usize,
         op: rayweft_view::transforms::operation::Operation,
     },
@@ -40,6 +41,11 @@ enum Prompt {
 impl Controls {
     pub fn modal(&self) -> bool {
         self.prompt.is_some()
+    }
+
+    /// 确认框未决或已有待派发动作时，协作写入不得插队。
+    pub fn busy(&self) -> bool {
+        self.modal() || self.ready.is_some()
     }
 
     pub fn take(&mut self) -> Option<Action> {
@@ -84,11 +90,20 @@ impl Controls {
             Intent::Group(name) => {
                 ensure!(selected >= 2, "请至少选择两个对象再建组");
                 let op = organize::group(w, &ids, &name);
-                if Transforms.branch_roots(w, &ids)?.len() > 1 {
+                let roots = Transforms.branch_roots(w, &ids)?;
+                let parent = organize::group_parent(w, &roots)?;
+                Trees.get(w);
+                let forest = w.resource::<rayweft_view::hierarchy::Forest>();
+                let changes = rayweft_view::display_impact::changes(w, forest, &roots, parent);
+                if roots.len() > 1 && changes.is_empty() {
                     self.ready = Some(Action::Operation(op));
                     return Ok(());
                 }
-                Prompt::Wrap { selected, op }
+                Prompt::Wrap {
+                    selected,
+                    op,
+                    changes,
+                }
             }
         });
         Ok(())
@@ -130,11 +145,18 @@ impl Controls {
                     });
                     Some("确认删除")
                 }
-                Prompt::Wrap { selected, .. } => {
-                    ui.heading("在外面再包一层组合？");
-                    ui.label(format!(
-                        "选中的 {selected} 项属于同一条已选分支。子项将留在原位，不会被重复移动。"
-                    ));
+                Prompt::Wrap { selected, changes, .. } => {
+                    if changes.is_empty() {
+                        ui.heading("在外面再包一层组合？");
+                        ui.label(format!(
+                            "选中的 {selected} 项属于同一条已选分支。子项将留在原位，不会被重复移动。"
+                        ));
+                    } else {
+                        ui.heading("建组会改变继承显示");
+                        egui::ScrollArea::vertical().max_height(200.).show(ui, |ui| {
+                            for state in changes { ui.label(state.summary()); }
+                        });
+                    }
                     Some("确认建组")
                 }
                 Prompt::Error(message) => {
@@ -175,7 +197,7 @@ impl App {
         let view = self.view.as_mut().context("等待视口")?;
         let panel = view.panel.as_mut().context("等待主视口")?;
         ensure!(
-            !panel.modal() && !self.outliner.model.edit_modal(),
+            !panel.modal() && !self.outliner.model.dialog_open(),
             "请先关闭对话框"
         );
         let w = &mut model._document.world;

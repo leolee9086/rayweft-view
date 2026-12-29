@@ -23,16 +23,23 @@ pub(super) fn write(out: &mut String, export: &Export) -> Result<()> {
     }
     writeln!(out, r#"def Scope "Cameras" {{"#)?;
     if let Some(frame) = views.active() {
-        write_one(out, "Active", &frame, export)?;
+        write_one(out, "Active", &frame, export, 0)?;
     }
     for (i, frame) in views.shots().iter().enumerate() {
-        write_one(out, &format!("Shot{}", i + 1), frame, export)?;
+        write_one(out, &format!("Shot{}", i + 1), frame, export, i + 1)?;
     }
     writeln!(out, "}}")?;
     Ok(())
 }
 
-fn write_one(out: &mut String, name: &str, frame: &Frame, export: &Export) -> Result<()> {
+/// `slot`：0 是活动视图，1.. 是已保存机位。绑定与状态表使用同一套机位序号。
+fn write_one(
+    out: &mut String,
+    name: &str,
+    frame: &Frame,
+    export: &Export,
+    slot: usize,
+) -> Result<()> {
     let matrix = frame
         .matrix()
         .to_cols_array_2d()
@@ -76,32 +83,50 @@ fn write_one(out: &mut String, name: &str, frame: &Frame, export: &Export) -> Re
     if let Some(index) = frame.node {
         clips::relation(out, "node", &[index], &export.nodes)?;
     }
-    if let Some(ids) = frame.clips().ids() {
-        // 已删除的框在当前文档可撤销；落盘只保存活目标，即使最后一个消失也写 0。
-        let mut indices: Vec<_> = ids
-            .iter()
-            .filter_map(|id| export.clip_nodes.get(id).copied())
-            .collect();
-        indices.sort_unstable();
-        writeln!(
-            out,
-            " custom int rayweft:clipCount = {}",
-            i32::try_from(indices.len())?
-        )?;
-        clips::relation(out, "clips", &indices, &export.nodes)?;
+    match &export.display {
+        Some(table) => {
+            if let Some(&(_, id)) = table.bindings.iter().find(|(s, _)| *s == slot) {
+                display::binding(out, id)?;
+            }
+            display::camera_clips(out, table, slot, &export.nodes)?;
+        }
+        None => {
+            if let Some(ids) = frame.clips().ids() {
+                // 已删除的框在当前文档可撤销；落盘只保存活目标，即使最后一个消失也写 0。
+                let mut indices: Vec<_> = ids
+                    .iter()
+                    .filter_map(|id| export.clip_nodes.get(id).copied())
+                    .collect();
+                indices.sort_unstable();
+                writeln!(
+                    out,
+                    " custom int rayweft:clipCount = {}",
+                    i32::try_from(indices.len())?
+                )?;
+                clips::relation(out, "clips", &indices, &export.nodes)?;
+            }
+        }
     }
     writeln!(out, "}}")?;
     Ok(())
 }
 
+/// 返回机位快照与显示状态绑定。绑定按机位序号排列：0 是活动视图，1.. 是已保存机位；
+/// 旧档没有绑定属性，也没有 /Model/Display，读取方按旧机位各自的裁剪选择迁移。
 pub(super) fn read(
     d: &dyn AbstractData,
     paths: &HashMap<String, usize>,
     nodes: &[Entity],
     world: &World,
-) -> Result<ViewSnapshot> {
+) -> Result<(ViewSnapshot, Vec<Option<u64>>)> {
+    // 新档的裁剪选择属于显示状态；机位 prim 上的计数只是给旧读取器的派生副本，不再读回。
+    let legacy = !display::present(d)?;
     let camera = |path: &str| -> Result<Frame> {
         let mut frame = read_one(d, path)?;
+        frame.display = display::read_binding(d, path)?;
+        if !legacy {
+            return Ok(frame);
+        }
         match attr(d, path, "rayweft:clipCount")? {
             None => ensure!(
                 !d.has_spec(&sdf::Path::new(&format!("{path}.rayweft:clips"))?),
@@ -125,10 +150,13 @@ pub(super) fn read(
         Ok(frame)
     };
     let mut views = ViewSnapshot::default();
+    let mut bindings: Vec<Option<u64>> = vec![None];
     let mut n = 0;
     for name in children(d, ROOT)? {
         if name == "Active" {
-            views.active = Some(camera(&format!("{ROOT}/Active"))?);
+            let path = format!("{ROOT}/Active");
+            views.active = Some(camera(&path)?);
+            bindings[0] = display::read_binding(d, &path)?;
         } else if name.starts_with("Shot") {
             n += 1;
         }
@@ -141,8 +169,9 @@ pub(super) fn read(
             shot.node = Some(clips::read_targets(d, paths, &path, "node", 1)?[0]);
         }
         views.shots.push(shot);
+        bindings.push(display::read_binding(d, &path)?);
     }
-    Ok(views)
+    Ok((views, bindings))
 }
 
 fn read_one(d: &dyn AbstractData, path: &str) -> Result<Frame> {

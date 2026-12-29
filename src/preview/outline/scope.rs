@@ -106,6 +106,9 @@ pub struct Scope {
     stamp: Option<(u64, u64)>,
     root: Option<Entity>,
     members: HashSet<Entity>,
+    /// 上次重建时的可见性快照（内部全是 Arc）。共享快照指针相同即未变，
+    /// 本帧同步即可发现隐藏集变化，无需等下一帧或逐帧深比较隐藏集。
+    mask: Option<crate::clipping::Visibility>,
     bounds_dirty: bool,
     bounds: Option<ScopeBox>,
     key: Option<(Orbit, [u32; 2])>,
@@ -135,12 +138,21 @@ impl Scope {
         } else {
             None
         };
-        let rebuilt = self.stamp != Some(stamp) || self.root != root;
+        let mask = world.get_resource::<crate::clipping::Visibility>().cloned();
+        let rebuilt = self.stamp != Some(stamp)
+            || self.root != root
+            || crate::preview::visibility::mask_changed(self.mask.as_ref(), mask.as_ref());
         if rebuilt {
             self.stamp = Some(stamp);
             self.root = root;
             self.members = match root {
-                Some(root) => descendants(trees.get(world), &[root]),
+                Some(root) => {
+                    let mut members = descendants(trees.get(world), &[root]);
+                    if let Some(visibility) = &mask {
+                        members.retain(|id| !visibility.hidden(*id));
+                    }
+                    members
+                }
                 None => HashSet::new(),
             };
             self.invalidate_bounds();
@@ -151,6 +163,7 @@ impl Scope {
                 self.veil.replace(super::partitions(meshes, &self.members));
             }
         }
+        self.mask = mask;
         if self.bounds_dirty {
             self.bounds = root.and_then(|id| ScopeBox::collect(world, id, &self.members));
             self.bounds_dirty = false;
@@ -178,6 +191,7 @@ impl Scope {
         self.stamp = None;
         self.root = None;
         self.members.clear();
+        self.mask = None;
         self.invalidate_bounds();
         self.frame.release();
         self.veil.clear();

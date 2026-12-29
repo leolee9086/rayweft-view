@@ -58,9 +58,12 @@ pub struct Target {
 struct Session {
     world: WorldId,
     tree: u64,
+    display: u64,
     selection: u64,
     source: Entity,
     ids: Vec<Entity>,
+    /// 有效根（父子同选只留父级），按下时冻结；重挂继承预览直接复用，不在拖动帧重算。
+    roots: Vec<Entity>,
     set: HashSet<Entity>,
     branches: usize,
     /// 不可逆的有效根只能在原层排序。记录它们共同允许的目标，避免悬停时重扫选区。
@@ -91,6 +94,14 @@ impl Drag {
     /// 这次拖动搬几棵分支：有效根数，父子同选只计父级。
     pub fn count(&self) -> usize {
         self.session.as_ref().map_or(0, |s| s.branches)
+    }
+
+    /// 这次拖动搬运的有效根；没有会话时为空。供继承预览按新父级求值。
+    pub fn roots(&self) -> &[Entity] {
+        match &self.session {
+            Some(s) => s.roots.as_slice(),
+            None => &[],
+        }
     }
 
     /// 每帧观察行响应：主键按下即冻结起始版本和集合，越过阈值后才算拖动。
@@ -147,11 +158,13 @@ impl Drag {
         self.session = Some(Session {
             world: w.id(),
             tree: Trees.revision(w),
+            display: rayweft_view::display::revision(w),
             selection: Trees.selection_revision(w),
             source: row,
             set,
             ids,
             branches: roots.len(),
+            roots,
             fixed_parent,
             incompatible,
             same_parent,
@@ -165,6 +178,7 @@ impl Drag {
         let stale = self.session.as_ref().is_some_and(|s| {
             s.world != w.id()
                 || s.tree != Trees.revision(w)
+                || s.display != rayweft_view::display::revision(w)
                 || s.selection != Trees.selection_revision(w)
         });
         if stale {
@@ -278,9 +292,9 @@ fn judge(w: &World, session: &Session, at: DropAt, zone: Zone, searching: bool) 
 
 impl Session {
     /// 目标就是拖动成员之一，或目标在某个成员的分支里（沿父链上溯）。
-    /// 上溯以实体总数为界，异常拓扑（循环父链）按非法处理，不能卡住每帧判定。
+    /// 防环只需槽位上界；逐帧统计存活实体会让一次悬停也扫完整个文档。
     fn covers(&self, w: &World, mut row: Entity) -> bool {
-        for _ in 0..=w.entity_count() {
+        for _ in 0..=w.entities().len() {
             if self.set.contains(&row) {
                 return true;
             }

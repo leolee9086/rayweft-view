@@ -23,6 +23,9 @@ struct Out {
     if c3.w == 0.0 { return Out(vec4f(0.,0.,2.,1.),vec3f(0.),color,uv,vec2u(0u),vec2f(0.)); }
     let world = mat4x4f(c0,c1,c2,c3) * vec4f(position,1.0);
     let span = spans[min(slot, arrayLength(&spans) - 1u)];
+    // 显示状态隐藏的槽位由顶点阶段整体移出裁剪体：不写颜色和深度，
+    // 描边、范围遮罩与封口共用这份深度，也看不到隐藏几何。
+    if span.x == 0xffffffffu { return Out(vec4f(0.,0.,2.,1.),vec3f(0.),color,uv,vec2u(0u),vec2f(0.)); }
     let cutout = cutouts[min(slot, arrayLength(&cutouts) - 1u)];
     return Out(clip_from_world * world, world.xyz, color, uv, span, cutout);
 }

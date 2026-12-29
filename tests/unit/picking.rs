@@ -135,3 +135,57 @@ fn offset_camera_preserves_off_axis_pixel_and_bounds() -> anyhow::Result<()> {
     assert!(Picking.pixel(&mut w, cam, [0, 720], [0., 0.]).is_err());
     Ok(())
 }
+
+#[test]
+fn hidden_geometry_is_skipped_and_restored_without_boxes() -> anyhow::Result<()> {
+    use crate::clipping::Visibility;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    let mut w = World::new();
+    let g = Geometry(
+        vec![Primitive {
+            positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+            indices: vec![0, 1, 2],
+            material: Some(3),
+            color: [1.; 4],
+            image: None,
+            normals: vec![],
+            uv: vec![],
+        }]
+        .into(),
+    );
+    let mut spawn = |z| {
+        let m = Mat4::from_translation(Vec3::Z * z);
+        w.spawn((
+            Node {
+                source_index: 0,
+                parent: None,
+                local: m,
+                global: m,
+            },
+            g.clone(),
+        ))
+        .id()
+    };
+    let near = spawn(-2.);
+    let far = spawn(-4.);
+    let cam = Orbit::fit(-Vec3::ONE, Vec3::ONE, 1.).look_at(Vec3::ZERO, Vec3::NEG_Z)?;
+    let center = |w: &mut World| Picking.pixel(w, cam, [800, 600], [400., 300.]).unwrap();
+    assert_eq!(center(&mut w).unwrap().entity, near);
+    let mask = |ids: &[Entity]| Arc::new(ids.iter().copied().collect::<HashSet<_>>());
+    // 隐藏集没有任何裁剪框：is_empty 只表达无框，几何拾取仍须跳过隐藏实例。
+    w.insert_resource(Visibility::mounted(Vec::new(), mask(&[near]), true));
+    assert!(w.resource::<Visibility>().is_empty());
+    let hit = center(&mut w).unwrap();
+    assert_eq!(hit.entity, far);
+    assert!(hit.distance > 3.);
+    let ray = Picking.ray(&mut w, cam.eye(), Vec3::NEG_Z).unwrap();
+    assert_eq!(ray.entity, far);
+    // 只隐藏非几何实体不影响几何拾取。
+    w.insert_resource(Visibility::mounted(Vec::new(), mask(&[]), false));
+    assert_eq!(center(&mut w).unwrap().entity, near);
+    // 恢复显示后回到最近实例。
+    w.remove_resource::<Visibility>();
+    assert_eq!(center(&mut w).unwrap().entity, near);
+    Ok(())
+}
