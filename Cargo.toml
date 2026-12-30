@@ -1,6 +1,6 @@
 [package]
 name = "rayweft-view"
-version = "0.1.0-alpha.162"
+version = "0.1.0-alpha.163"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
@@ -89,15 +89,15 @@ roxmltree = "0.21"
 png = "0.18"
 exr = { version = "1.74", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "exr", "webp", "tga"] }
-threert-render = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "125eaffb4ad2fe07650b11fa3ce7ea3ff11f5eb8", default-features = false }
+threert-render = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "1b39660cccb2bae9008f82074e2c066bd8433f84", default-features = false }
 wgpu = "30"
 
 # Cargo 只采用根清单的补丁。保持与 renderer/Cargo.toml 一致，
 # 包括增量 TLAS 与定时呈现所需的 wgpu 扩展。
 [patch.crates-io]
 
-glamx = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "125eaffb4ad2fe07650b11fa3ce7ea3ff11f5eb8" }
-parry3d = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "125eaffb4ad2fe07650b11fa3ce7ea3ff11f5eb8" }
-wgpu = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "125eaffb4ad2fe07650b11fa3ce7ea3ff11f5eb8" }
-wgpu-core = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "125eaffb4ad2fe07650b11fa3ce7ea3ff11f5eb8" }
-wgpu-hal = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "125eaffb4ad2fe07650b11fa3ce7ea3ff11f5eb8" }
+glamx = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "1b39660cccb2bae9008f82074e2c066bd8433f84" }
+parry3d = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "1b39660cccb2bae9008f82074e2c066bd8433f84" }
+wgpu = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "1b39660cccb2bae9008f82074e2c066bd8433f84" }
+wgpu-core = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "1b39660cccb2bae9008f82074e2c066bd8433f84" }
+wgpu-hal = { git = "https://github.com/leolee9086/ThreeRT.git", rev = "1b39660cccb2bae9008f82074e2c066bd8433f84" }

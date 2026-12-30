@@ -6,6 +6,8 @@
 
 [下载 Windows x64 预发行版](https://github.com/leolee9086/rayweft-view/releases) · [源代码](https://github.com/leolee9086/rayweft-view)
 
+**Alpha 163 · 室内光追**：修正非透射 glTF 金属粗糙度材质的镜面权重与颜色、贴图自发光的采样和反弹亮度。原生分辨率下停稳相机，让画面继续累积，可减少地砖反光碎点、天花和墙面的色斑。运动时继续使用交互重建。
+
 ## 快速上手
 
 Alpha 154 起，同一版本提供两种 Windows x64 包，任选一种即可。
