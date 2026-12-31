@@ -6,7 +6,8 @@ param(
     # 允许独立构建目录复用已下载的 OIDN、已编译的 NR 与许可原文。
     [string]$RuntimeDir="target",
     [string]$RhinoCache="target/rhino3dm",
-    [string]$LicenseDir
+    [string]$LicenseDir,
+    [string]$ReaderTargetDir="target/d5-pack"
 )
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
@@ -108,6 +109,24 @@ foreach($repo in 'dshbox/cordis-rs','DelSkayn/rquickjs','sourcefrog/cargo-mutant
     }
     if (!(Get-Item -LiteralPath $output).Length) { throw "许可文件为空：$leaf" }
 }
+# 两个读取器随正式包提供，仍由通用清单发现。只从本次锁定构建产生的新目录取包，
+# 不扫描开发机上的插件目录；独立 ZIP、源码和素材留在发布目录之外。
+$readers = "${dest}-readers"
+$hostTarget = $env:CARGO_TARGET_DIR
+try {
+    $env:CARGO_TARGET_DIR = $ReaderTargetDir
+    & "$PSScriptRoot/../plugins/d5/package.ps1" -OutputDir $readers -LicenseDir $noticesDir.FullName
+} finally {
+    $env:CARGO_TARGET_DIR = $hostTarget
+}
+foreach ($kind in 'd5a','d5m') {
+    Copy-Item -LiteralPath "$readers/$kind/plugins/$kind" -Destination "$dest/plugins" -Recurse
+}
+$registry = & (Join-Path $dest "rayweft-view.exe") --asset-plugins | ConvertFrom-Json
+if ('d5a' -notin $registry.models -or 'd5m' -notin $registry.materials -or '3dm' -notin $registry.models) {
+    throw '发行目录未能注册 D5A、D5M 或 3DM 读取能力'
+}
+
 # 阻止旧插件缓存或辅助脚本重新混入成品。
 $unexpected = Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object Name -Match '^(pythonw?[0-9.]*|libpython.*)\.(exe|dll|zip|pyd|lib)$|\.(py|pyc|pyo|pyw|pyd|whl|pyz)$'
 if ($unexpected) { throw "发行包包含解释器或脚本：$($unexpected.FullName)" }
@@ -115,7 +134,7 @@ Compress-Archive -LiteralPath $dest -DestinationPath "$dest.zip"
 # 只读 ZIP 目录，不解压或重算文件摘要。防止测试资产或演示目录重新进入主包。
 $archive=[IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "$dest.zip").Path)
 try {
-    $examples=@($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -match '(^|/)(examples?|samples?|demos?|fixtures?|示例|样例)(/|$)|(^|/)section-demo[.]|[.](pat|usda?|usdc|usdz|skp|3dm|glb|gltf|fbx|obj|ply|stl|png|jpeg|jpg|webp|bmp|exr|hdr|tiff?)$' })
+    $examples=@($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -match '(^|/)(examples?|samples?|demos?|fixtures?|示例|样例)(/|$)|(^|/)section-demo[.]|[.](d5a|d5m|d5mesh|pat|usda?|usdc|usdz|skp|3dm|glb|gltf|fbx|obj|ply|stl|png|jpeg|jpg|webp|bmp|exr|hdr|tiff?)$' })
     if ($examples.Count) { throw "发行包不应包含示例或场景文件：$($examples.FullName -join '，')" }
 } finally { $archive.Dispose() }
 Get-FileHash -LiteralPath "$dest.zip" | Format-List

@@ -1,0 +1,10 @@
+[package]
+name = "rayweft-d5m"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+d5-core.workspace = true
+anyhow.workspace = true

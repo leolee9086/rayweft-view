@@ -1,7 +1,7 @@
 //! 材质文件从面板和拖放进入同一个事件线程提交点。
 use crate::{App, MaterialEdit, files::Lane, window_group::InstanceTitle};
 use anyhow::{Context, Result, ensure};
-use rayweft_view::materials::FileIntent;
+use rayweft_view::{import::Importers, materials::FileIntent};
 
 impl App {
     pub(crate) fn file_error(&mut self, message: String) {
@@ -74,28 +74,34 @@ impl App {
         let input = if channel.is_some() {
             Input {
                 label: "贴图",
-                extensions: catalog.suffixes(),
+                extensions: catalog.suffixes().into_iter().map(str::to_owned).collect(),
             }
         } else {
+            // 材质格式由可插拔导入器声明，内置 USDZ / MaterialX 只是其中两项。
             Input {
-                label: "材质（USDZ 或 MaterialX）",
-                extensions: vec!["usdz", "mtlx"],
+                label: "材质文件",
+                extensions: self.importer.material_extensions(),
             }
         };
         let intent = self.material_intent(index)?;
+        let importer = self.importer.clone();
         self.choose_input(input, move |app, result| {
             let result = result.and_then(|choice| {
                 let Some(path) = choice else { return Ok(()) };
                 app.decode_material(intent, move || {
-                    let textures = catalog.snapshot()?;
-                    Ok(if let Some(k) = channel {
-                        MaterialEdit::Map(index, k, textures.load(&path)?.pixels().clone())
-                    } else {
-                        MaterialEdit::Replace(
+                    if let Some(k) = channel {
+                        let textures = catalog.snapshot()?;
+                        Ok(MaterialEdit::Map(
                             index,
-                            Box::new(rayweft_view::archive::load_material_with(&path, &textures)?),
-                        )
-                    })
+                            k,
+                            textures.load(&path)?.pixels().clone(),
+                        ))
+                    } else {
+                        Ok(MaterialEdit::Replace(
+                            index,
+                            Box::new(importer.load_material(&path)?),
+                        ))
+                    }
                 })
             });
             if let Err(e) = result {
@@ -139,6 +145,66 @@ impl App {
         })
     }
 
+    /// 视口拖入材质文件：落点命中的表面决定目标材质行，和图片拖放一样按落点而不是选区。
+    pub(crate) fn drop_material_file(&mut self, path: std::path::PathBuf) -> Result<()> {
+        let (size, pixel) = {
+            let view = self.view.as_ref().context("等待视口")?;
+            ensure!(
+                view.trace.is_some() && !self.loading,
+                "请等待光追材质就绪再拖放材质"
+            );
+            (
+                view.window.inner_size(),
+                crate::drop_position(&view.window, self.pointer.last)
+                    .context("无法获取拖放位置")?,
+            )
+        };
+        let model = self.active.as_mut().context("请先打开模型")?;
+        let hit = model
+            .pick_surface(&self.picking, size, pixel.into())?
+            .context("请将材质拖到模型表面")?;
+        let index = hit.material_row.context("目标表面的材质槽尚未就绪")?;
+        self.drop_material(index, path)
+    }
+
+    /// 材质面板内拖入：面板在绘制时判定落点所在行；这里只接受材质格式。
+    pub(crate) fn material_panel_drop(&mut self) {
+        let Some((index, path)) = self
+            .view
+            .as_mut()
+            .and_then(|v| v.panel.as_mut())
+            .and_then(|p| p.material.take_dropped())
+        else {
+            return;
+        };
+        if !is_material_file(&self.importer, &path) {
+            let formats = self.importer.material_extensions().join("、");
+            if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+                panel.material.error = Some(format!("只能拖入材质文件（{formats}）"));
+            }
+            self.windows.refresh("material");
+            return;
+        }
+        if let Err(e) = self.drop_material(index, path) {
+            self.material_error(e);
+        }
+    }
+
+    /// 拖放和选择器共用同一条读取事务：行版本、文档代次与撤销由文件意图和材质桥裁决。
+    pub(crate) fn drop_material(&mut self, index: usize, path: std::path::PathBuf) -> Result<()> {
+        let intent = self.material_intent(index)?;
+        if let Some(panel) = self.view.as_mut().and_then(|v| v.panel.as_mut()) {
+            panel.material.select(Some(index));
+        }
+        let importer = self.importer.clone();
+        self.decode_material(intent, move || {
+            Ok(MaterialEdit::Replace(
+                index,
+                Box::new(importer.load_material(&path)?),
+            ))
+        })
+    }
+
     fn decode_material(
         &mut self,
         intent: FileIntent,
@@ -177,3 +243,20 @@ impl App {
         })
     }
 }
+
+/// 材质面板是明确的材质入口，可与模型共用的 USDZ 也按材质读取；
+/// 视口拖放仍用导入器的 `accepts_material_drop`，不抢模型拖放。
+pub(crate) fn is_material_file(importer: &Importers, path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            importer
+                .material_extensions()
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(ext))
+        })
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/material_drop.rs"]
+mod tests;

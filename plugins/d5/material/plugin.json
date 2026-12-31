@@ -1,0 +1,14 @@
+{
+  "id": "rayweft.d5m",
+  "protocol": 1,
+  "version": "0.1.0",
+  "executable": "rayweft-d5m.exe",
+  "capabilities": [
+    {
+      "type": "material.import",
+      "extensions": [
+        "d5m"
+      ]
+    }
+  ]
+}

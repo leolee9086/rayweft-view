@@ -219,3 +219,104 @@ fn photography_exposure_preserves_path_means_and_locks_the_whole_sensor() -> Res
     );
     Ok(())
 }
+
+/// 色温必须真的进入成片：太阳和环境各自独立，6500 K 白点与旧版原色逐像素相同。
+#[test]
+#[ignore = "需要硬件光追；无窗口跨进程比较全部线性通道"]
+fn kelvin_temperature_changes_the_render_and_the_white_point_matches_the_original() -> Result<()> {
+    let d = super::dir();
+    let root = d.path();
+    let source = root.join("中性.exr");
+    image::Rgb32FImage::from_fn(32, 16, |_, _| image::Rgb([1., 1., 1.])).save(&source)?;
+    let archive = root.join("色温.usdz");
+    let saved = Command::new(EXE)
+        .arg("--panorama")
+        .arg(&source)
+        .arg("--save-model")
+        .arg(MODEL)
+        .arg(&archive)
+        .output()?;
+    ensure!(
+        saved.status.success(),
+        "另存：{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let render = |model: &Path, name: &str| -> Result<(Vec<f32>, serde_json::Value)> {
+        let out = Command::new(EXE)
+            .env("THREERT_CACHE", "0")
+            .env("THREERT_SEED", "24301")
+            .arg("--render")
+            .arg(model)
+            .arg(root)
+            .arg(name)
+            .args(["--width", "160", "--height", "96", "--frames", "4"])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result = root.join(name);
+        let report = serde_json::from_slice(&fs::read(result.join("result.json"))?)?;
+        let linear = image::open(result.join("linear.exr"))?
+            .into_rgb32f()
+            .into_raw();
+        assert_eq!(linear.len(), 160 * 96 * 3);
+        Ok((linear, report))
+    };
+    let edit = |name: &str, sun: Option<f32>, environment: Option<f32>| {
+        let mut doc = Usd.open(&archive)?;
+        {
+            let mut sky = doc.world.resource_mut::<Lighting>();
+            // 导入 HDR 时主光默认关闭。四组保持同样的非零功率，只改变色温。
+            sky.key = 1.;
+            sky.sun_kelvin = sun;
+            sky.environment_kelvin = environment;
+        }
+        let path = root.join(format!("{name}.usdz"));
+        doc.export_snapshot(None)?.save(&path)?;
+        render(&path, name)
+    };
+    let max_error = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0_f32, f32::max)
+    };
+    let mean =
+        |p: &[f32], c: usize| p.iter().skip(c).step_by(3).sum::<f32>() / (p.len() / 3) as f32;
+    let (base, report) = edit("base", None, None)?;
+    assert_eq!(report["environment"]["key"], 1.0);
+    assert!(report["environment"]["sun_kelvin"].is_null());
+    assert!(report["environment"]["environment_kelvin"].is_null());
+    // 6500 K 是白点：与旧版原色逐像素相同。
+    let (white, report) = edit("white", Some(6500.), Some(6500.))?;
+    assert_eq!(report["environment"]["sun_kelvin"], 6500.0);
+    assert_eq!(report["environment"]["environment_kelvin"], 6500.0);
+    assert_eq!(max_error(&base, &white), 0., "6500 K 必须与旧版原色相同");
+    // 太阳与环境各自独立地改变成片。
+    let (sun, report) = edit("sun", Some(3000.), None)?;
+    assert_eq!(report["environment"]["sun_kelvin"], 3000.0);
+    assert!(report["environment"]["environment_kelvin"].is_null());
+    let (sky, report) = edit("sky", None, Some(3000.))?;
+    assert!(report["environment"]["sun_kelvin"].is_null());
+    assert_eq!(report["environment"]["environment_kelvin"], 3000.0);
+    assert!(max_error(&base, &sun) > 0.01, "太阳色温没有进入成片");
+    assert!(max_error(&base, &sky) > 0.01, "环境色温没有进入成片");
+    assert!(max_error(&sun, &sky) > 0.01, "太阳与环境色温应各自独立");
+    // 3000 K 更暖：整体红色升、蓝色降。
+    println!(
+        "平均 RGB：原色 ({:.3}, {:.3}, {:.3})，3000 K 天球 ({:.3}, {:.3}, {:.3})",
+        mean(&base, 0),
+        mean(&base, 1),
+        mean(&base, 2),
+        mean(&sky, 0),
+        mean(&sky, 1),
+        mean(&sky, 2)
+    );
+    assert!(
+        mean(&sky, 0) > mean(&base, 0) && mean(&sky, 2) < mean(&base, 2),
+        "3000 K 天球应更暖"
+    );
+    Ok(())
+}

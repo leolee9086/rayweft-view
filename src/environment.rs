@@ -1,7 +1,7 @@
 //! Environment assets stay linear: a clipped sun cannot light a scene correctly.
 use anyhow::{Context, Result, ensure};
 use image::{ImageFormat, ImageReader};
-use std::{path::Path, sync::Arc};
+use std::{ops::RangeInclusive, path::Path, sync::Arc};
 use threert_render::{
     desc::Sky,
     world::{Texture, TextureSource, World},
@@ -15,6 +15,33 @@ const ZENITH: [f32; 3] = [0.8, 0.88, 1.];
 const HORIZON: [f32; 3] = [1., 0.97, 0.94];
 const GROUND: [f32; 3] = [0.25, 0.22, 0.2];
 const STUDIO_SCALE: f32 = 0.8;
+/// 色温取值范围（K）。面板、浏览器命令、USD 读写与校验共用同一域。
+pub const KELVIN_MIN: f32 = 1000.;
+pub const KELVIN_MAX: f32 = 15000.;
+pub const KELVIN_RANGE: RangeInclusive<f32> = KELVIN_MIN..=KELVIN_MAX;
+/// 白点：6500 K 的增益恰为 1，环境色温 6500 K 与旧版天球逐像素相同（无偏色）。
+pub const NEUTRAL_KELVIN: f32 = 6500.;
+/// 开启色温时的建议预设：太阳 5500 K，环境 6500 K。
+pub const SUN_KELVIN_PRESET: f32 = 5500.;
+pub const ENVIRONMENT_KELVIN_PRESET: f32 = NEUTRAL_KELVIN;
+/// 旧版主光（太阳）的原色。开启太阳色温时在它之上乘色温增益，6500 K 时保持不变。
+pub const SUN_COLOR: [f32; 3] = [1., 0.96, 0.9];
+/// 半精度浮点的最大有限值。解码和色温副本都停在这里，乘色温不会溢出成无穷高光。
+const HDR_MAX: f32 = 65504.;
+
+/// 色温相对 6500 K 白点的线性 sRGB 增益，6500 K 恰为 [1, 1, 1]。
+/// 与灯具色温共用 Krystek (1985) 的 CIE 1960 uv 普朗克轨迹
+/// （`transforms::lights::blackbody`），只是按 6500 K 归一，与 UsdLux
+/// `inputs:colorTemperature` 以 6500 K 为白点的约定一致；低色温越出 sRGB 的负通道已裁掉。
+pub fn kelvin_tint(kelvin: f32) -> [f32; 3] {
+    let white = crate::transforms::lights::blackbody(NEUTRAL_KELVIN);
+    let color = crate::transforms::lights::blackbody(kelvin);
+    [
+        color[0] / white[0],
+        color[1] / white[1],
+        color[2] / white[2],
+    ]
+}
 
 pub(crate) fn studio_sky(ev: f32) -> Sky {
     Sky::Gradient {
@@ -59,6 +86,10 @@ pub struct Lighting {
     pub elevation: f32,
     pub diameter: f32,
     pub linked: bool,
+    /// 太阳（主光）色温（K）。None 保留旧版主光原色；Some 时主光颜色为旧版原色乘色温增益。
+    pub sun_kelvin: Option<f32>,
+    /// 环境（天球）色温（K）。None 保留旧版天球原色；6500 K 无偏色，与旧版逐像素相同。
+    pub environment_kelvin: Option<f32>,
 }
 impl Panorama {
     /// RTXDI FullSample 环境参考（Donut 52efbe37）。这是兼容预设，不是物理日光模型。
@@ -159,7 +190,7 @@ impl Panorama {
         for p in &mut rgba {
             for v in &mut p[..3] {
                 ensure!(v.is_finite(), "non-finite HDR radiance");
-                *v = v.clamp(0., 65504.);
+                *v = v.clamp(0., HDR_MAX);
                 lit |= *v > 0.;
             }
             p[3] = 1.;
@@ -234,6 +265,8 @@ impl Lighting {
             elevation: 45.,
             diameter: 1.,
             linked: true,
+            sun_kelvin: None,
+            environment_kelvin: None,
         }
     }
     /// 环境面板、命令和存档共享同一取值域。拒绝错误参数而非悄悄裁成另一种光照。
@@ -252,7 +285,37 @@ impl Lighting {
                 "{label}超出范围：{value}（{range:?}）"
             );
         }
+        for (label, value) in [
+            ("太阳色温", self.sun_kelvin),
+            ("环境色温", self.environment_kelvin),
+        ] {
+            if let Some(kelvin) = value {
+                ensure!(
+                    kelvin.is_finite() && KELVIN_RANGE.contains(&kelvin),
+                    "{label}超出范围：{kelvin}（{KELVIN_RANGE:?}）"
+                );
+            }
+        }
         Ok(())
+    }
+    /// 天球色温增益。None 和 6500 K 白点都返回 None：不产生副本，不碰任何像素。
+    fn environment_tint(&self) -> Option<[f32; 3]> {
+        let tint = kelvin_tint(self.environment_kelvin?);
+        (tint != [1.; 3]).then_some(tint)
+    }
+    /// 主光颜色：None 是旧版原色；Some 时在旧版原色上乘色温增益（6500 K 恰为旧版原色）。
+    pub fn sun_color(&self) -> [f32; 3] {
+        match self.sun_kelvin {
+            None => SUN_COLOR,
+            Some(kelvin) => {
+                let tint = kelvin_tint(kelvin);
+                [
+                    SUN_COLOR[0] * tint[0],
+                    SUN_COLOR[1] * tint[1],
+                    SUN_COLOR[2] * tint[2],
+                ]
+            }
+        }
     }
     /// 天球旋转带给太阳的方位偏移：只有勾选“方位跟随天球旋转”时才生效。
     /// 天球绕 Y 轴按 yaw 旋转，主光（对象 3）在 `apply` 里也绕 Y 轴转同样的角度。
@@ -284,10 +347,16 @@ impl Lighting {
     }
     pub(crate) fn apply(&self, world: &mut World) -> Result<()> {
         let mut environment = world.environment.clone();
+        let tint = self.environment_tint();
         environment.sky = if self.is_studio() {
-            studio_sky(self.ev)
+            tint_gradient(studio_sky(self.ev), tint)
         } else {
             let map = &self.map;
+            // 色温只换副本，原始 Panorama 的像素永远不变；None 和 6500 K 走原来的缓冲。
+            let rgba = match (self.environment_kelvin, tint) {
+                (Some(kelvin), Some(tint)) => tinted_pixels(&map.rgba, kelvin, tint),
+                _ => map.rgba.clone(),
+            };
             world.set_texture(
                 MAP,
                 Texture {
@@ -295,7 +364,7 @@ impl Lighting {
                         width: map.width,
                         height: map.height,
                         flip_y: false,
-                        rgba: map.rgba.clone(),
+                        rgba,
                     },
                     srgb: false,
                     wrap: true,
@@ -316,7 +385,7 @@ impl Lighting {
         world.set_light(
             3,
             threert_render::desc::Light::Directional {
-                color: [1., 0.96, 0.9],
+                color: self.sun_color(),
                 intensity: 2.5,
                 angular_diameter: self.diameter,
                 cast_shadow: true,
@@ -328,6 +397,72 @@ impl Lighting {
         world.set_power(3, self.key.max(0.))?;
         Ok(())
     }
+}
+
+/// 解析渐变天球（内置影棚的 zenith/horizon/ground）乘色温增益。没有色温时原样返回。
+fn tint_gradient(sky: Sky, tint: Option<[f32; 3]>) -> Sky {
+    let Some(tint) = tint else { return sky };
+    let mut sky = sky;
+    if let Sky::Gradient {
+        zenith,
+        horizon,
+        ground,
+        ..
+    } = &mut sky
+    {
+        for channel in [zenith, horizon, ground] {
+            for (value, gain) in channel.iter_mut().zip(tint) {
+                *value = (*value * gain).min(HDR_MAX);
+            }
+        }
+    }
+    sky
+}
+
+/// 测试用：色温副本实际重新计算的次数。
+#[cfg(test)]
+static TINT_COMPUTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 天球像素的色温副本：原始像素永不改动，副本始终由原始像素乘一次增益得到，
+/// 所以反复设置同一色温不会累积。副本按（原始像素身份, 色温）弱引用缓存，
+/// 拖动亮度、旋转、太阳等无关控件不重算大图，缓存也不额外持有任何像素。
+fn tinted_pixels(source: &Arc<Vec<[f32; 4]>>, kelvin: f32, tint: [f32; 3]) -> Arc<Vec<[f32; 4]>> {
+    struct Cached {
+        source: std::sync::Weak<Vec<[f32; 4]>>,
+        kelvin: f32,
+        pixels: std::sync::Weak<Vec<[f32; 4]>>,
+    }
+    static CACHE: std::sync::Mutex<Option<Cached>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = cache.as_ref()
+        && hit.kelvin.to_bits() == kelvin.to_bits()
+        && let Some(old) = hit.source.upgrade()
+        && Arc::ptr_eq(&old, source)
+        && let Some(pixels) = hit.pixels.upgrade()
+    {
+        return pixels;
+    }
+    let pixels: Arc<Vec<[f32; 4]>> = Arc::new(
+        source
+            .iter()
+            .map(|p| {
+                [
+                    (p[0] * tint[0]).min(HDR_MAX),
+                    (p[1] * tint[1]).min(HDR_MAX),
+                    (p[2] * tint[2]).min(HDR_MAX),
+                    p[3],
+                ]
+            })
+            .collect(),
+    );
+    #[cfg(test)]
+    TINT_COMPUTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *cache = Some(Cached {
+        source: Arc::downgrade(source),
+        kelvin,
+        pixels: Arc::downgrade(&pixels),
+    });
+    pixels
 }
 
 /// 未加载天球时，`trace.rs` 的内置影棚主光固定为

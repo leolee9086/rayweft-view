@@ -1,6 +1,7 @@
 //! 中文环境面板；场景截图仅含模型和天空，UI 在呈现前独立叠加。
 use egui::{FontData, FontDefinitions, FontFamily, Slider};
 mod sun;
+mod temperature;
 mod theme;
 use egui_wgpu::{Renderer, ScreenDescriptor};
 use rayweft_ui::{Ramp, card, parameter};
@@ -259,99 +260,11 @@ impl Panel {
             });
             card(ui, |ui| {
                 ui.strong("太阳与阴影");
-                if l.key == 0. {
-                    ui.small("主光已关。拖动日照盘将开启主光；天球自带太阳时可能出现双影。");
-                }
-                dirty |= sun::dial(ui, &mut l);
-                // 实时数值报的是世界里的实际方向，不是存盘的相对方位角。
-                let actual = l.sun_azimuth();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!(
-                        "实际方位 {:.1}°（{}）",
-                        actual,
-                        sun::compass(actual)
-                    ));
-                    ui.label(format!("高度 {:.1}°", l.elevation));
-                });
-                if l.linked {
-                    ui.small(format!("跟随天球 · 北向偏移 {:.1}°", l.sun_offset()));
-                }
-                ui.small("绕中心转动调方位，向中心拖到天顶，向外拖到地平线。");
-                // 精调：直接输入实际方位与高度，或按 1° 步进。
-                ui.horizontal(|ui| {
-                    ui.label("方位");
-                    if ui.button("−1°").on_hover_text("实际方位减 1°").clicked() {
-                        l.set_sun_azimuth(actual - 1.);
-                        dirty = true;
-                    }
-                    let mut value = actual;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut value)
-                                .speed(0.1)
-                                .range(0.0..=360.0)
-                                .fixed_decimals(1)
-                                .suffix("°"),
-                        )
-                        .on_hover_text("实际方位，可拖动或直接输入")
-                        .changed()
-                    {
-                        l.set_sun_azimuth(value);
-                        dirty = true;
-                    }
-                    if ui.button("+1°").on_hover_text("实际方位加 1°").clicked() {
-                        l.set_sun_azimuth(actual + 1.);
-                        dirty = true;
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("高度");
-                    if ui.button("−1°").on_hover_text("高度减 1°").clicked() {
-                        l.elevation = (l.elevation - 1.).max(0.);
-                        dirty = true;
-                    }
-                    let mut value = l.elevation;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut value)
-                                .speed(0.1)
-                                .range(0.0..=90.0)
-                                .fixed_decimals(1)
-                                .suffix("°"),
-                        )
-                        .on_hover_text("高度角，0° 地平、90° 天顶")
-                        .changed()
-                    {
-                        l.elevation = value;
-                        dirty = true;
-                    }
-                    if ui.button("+1°").on_hover_text("高度加 1°").clicked() {
-                        l.elevation = (l.elevation + 1.).min(90.);
-                        dirty = true;
-                    }
-                });
-                if !l.is_studio() {
-                    let bearing = l.sun_azimuth();
-                    if ui.checkbox(&mut l.linked, "方位跟随天球旋转").changed() {
-                        l.set_sun_azimuth(bearing);
-                        dirty = true;
-                    }
-                }
-                dirty |= ui
-                    .add(parameter(
-                        "主光倍率",
-                        Slider::new(&mut l.key, 0.0..=8.),
-                        Ramp::Light,
-                    ))
-                    .changed();
-                dirty |= ui
-                    .add(parameter(
-                        "太阳角直径",
-                        Slider::new(&mut l.diameter, 0.1..=30.).suffix("°"),
-                        Ramp::Amount,
-                    ))
-                    .changed();
-                ui.weak("角直径越大，阴影边缘越柔和");
+                dirty |= sun::card(ui, &mut l);
+            });
+            card(ui, |ui| {
+                ui.strong("色温");
+                dirty |= temperature::card(ui, &mut l);
             });
             if ui.button("重置光照").clicked() {
                 l = l.reset();
@@ -793,3 +706,7 @@ pub(crate) fn submit(
 #[cfg(test)]
 #[path = "../tests/unit/panel.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/sun_panel.rs"]
+mod sun_panel_tests;

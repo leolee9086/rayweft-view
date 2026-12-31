@@ -1,0 +1,20 @@
+[package]
+name = "rayweft-d5a"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+d5-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+image.workspace = true
+roxmltree = "0.21"
+ufbx = "0.11.7"
+
+[dev-dependencies]
+tempfile = "3"
+zip = { version = "9.9", default-features = false }

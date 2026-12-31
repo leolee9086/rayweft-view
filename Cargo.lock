@@ -3611,7 +3611,7 @@ dependencies = [
 
 [[package]]
 name = "rayweft-view"
-version = "0.1.0-alpha.166"
+version = "0.1.0-alpha.167"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

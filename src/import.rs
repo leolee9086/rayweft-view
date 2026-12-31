@@ -1,7 +1,9 @@
 //! 模型导入插件。每个格式仅负责把文件转换为场景和渲染资产，窗口不感知格式。
+mod packages;
 use crate::{scene::Document, texture_plugins::Snapshot};
 use anyhow::{Context as _, Result, ensure};
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
+use packages::{Kind, Reader};
 use std::{convert::Infallible, path::Path, sync::Arc};
 
 pub trait ModelFormat: Send + Sync + 'static {
@@ -93,6 +95,7 @@ format_plugin!(Stl, "stl", crate::formats::stl);
 format_plugin!(Ply, "ply", crate::formats::ply);
 pub struct Importers {
     formats: Vec<Arc<dyn ModelFormat>>,
+    readers: Vec<Reader>,
     pub textures: Arc<crate::texture_plugins::Catalog>,
 }
 impl Default for Importers {
@@ -107,6 +110,7 @@ impl Importers {
     pub fn with_textures(textures: Arc<crate::texture_plugins::Catalog>) -> Self {
         Self {
             formats: Vec::new(),
+            readers: Vec::new(),
             textures,
         }
     }
@@ -120,10 +124,52 @@ impl Importers {
         self.formats.push(Arc::new(plugin));
         Ok(())
     }
-    pub fn extensions(&self) -> impl Iterator<Item = &'static str> + '_ {
+    pub fn extensions(&self) -> impl Iterator<Item = &str> + '_ {
         self.formats
             .iter()
             .flat_map(|p| p.extensions().iter().copied())
+            .chain(self.readers.iter().flat_map(|r| r.extensions(Kind::Model)))
+    }
+    pub fn material_extensions(&self) -> Vec<String> {
+        crate::archive::MATERIAL_INPUTS
+            .iter()
+            .copied()
+            .chain(
+                self.readers
+                    .iter()
+                    .flat_map(|r| r.extensions(Kind::Material)),
+            )
+            .map(str::to_owned)
+            .collect()
+    }
+    /// 模型与材质共用的格式（例如 USDZ）拖到视口仍作为模型打开。
+    pub fn accepts_material_drop(&self, path: &Path) -> bool {
+        let Some(ext) = path.extension().and_then(|x| x.to_str()) else {
+            return false;
+        };
+        !self.extensions().any(|e| e.eq_ignore_ascii_case(ext))
+            && self
+                .material_extensions()
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(ext))
+    }
+    pub fn load_material(&self, path: &Path) -> Result<rayweft_material_api::Recipe> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .context("缺少材质扩展名")?;
+        let textures = self.textures.snapshot()?;
+        if let Some(reader) = self.readers.iter().find(|p| p.has(Kind::Material, ext)) {
+            let bytes = reader.read(Kind::Material, path, &|| false)?;
+            return crate::native::decode_material_packet(&bytes, &textures);
+        }
+        ensure!(
+            crate::archive::MATERIAL_INPUTS
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(ext)),
+            "不支持的材质格式：{ext}"
+        );
+        crate::archive::load_material_with(path, &textures)
     }
     pub fn open(&self, path: &Path) -> Result<Document> {
         self.open_reporting(path, &|_| {})
@@ -141,10 +187,26 @@ impl Importers {
         notify: &(dyn Fn(&'static str) + Sync),
         bounds: Option<&(dyn Fn(glam::Vec3) + Sync)>,
     ) -> Result<Document> {
+        self.open_cancellable(path, notify, bounds, &|| false)
+    }
+    pub fn open_cancellable(
+        &self,
+        path: &Path,
+        notify: &(dyn Fn(&'static str) + Sync),
+        bounds: Option<&(dyn Fn(glam::Vec3) + Sync)>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Document> {
         let ext = path
             .extension()
             .and_then(|x| x.to_str())
             .context("缺少模型扩展名")?;
+        if let Some(reader) = self.readers.iter().find(|p| p.has(Kind::Model, ext)) {
+            let textures = self.textures.snapshot()?;
+            notify("读取模型与共享资产");
+            let bytes = reader.read(Kind::Model, path, cancel)?;
+            notify("校验几何、材质与实例");
+            return crate::native::decode_model_packet(&bytes, &textures);
+        }
         let plugin = self
             .formats
             .iter()
@@ -182,6 +244,9 @@ impl Plugin for ImportPlugin {
         formats
             .register(crate::sketchup::SketchUp::default())
             .expect("SKP 插件冲突");
+        if let Err(e) = formats.discover_installed() {
+            eprintln!("读取插件目录失败：{e:#}");
+        }
         let _publication = ctx.provide(Arc::new(formats))?;
         Ok(())
     }

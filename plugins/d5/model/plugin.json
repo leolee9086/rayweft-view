@@ -1,0 +1,14 @@
+{
+  "id": "rayweft.d5a",
+  "protocol": 1,
+  "version": "0.1.0",
+  "executable": "rayweft-d5a.exe",
+  "capabilities": [
+    {
+      "type": "model.import",
+      "extensions": [
+        "d5a"
+      ]
+    }
+  ]
+}

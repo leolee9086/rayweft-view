@@ -202,7 +202,7 @@ pub fn stitch_row<T: Copy + Into<f32>>(
     }
     let v = (y as f32 + 0.5) / h as f32;
     let mut px = [0f32; 4];
-    for (x, cell) in row.chunks_exact_mut(4).enumerate() {
+    for (x, cell) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let u = (x as f32 + 0.5) / w as f32;
         let (face, sx, sy) = project(equirect_direction(u, v));
         sample(faces[face], side, sx, sy, &mut px);
@@ -404,8 +404,7 @@ mod tests {
 
     #[test]
     fn face_axes_are_orthonormal_right_handed() {
-        for face in 0..FACE_COUNT {
-            let (r, u, f) = FACES[face];
+        for (face, &(r, u, f)) in FACES.iter().enumerate() {
             assert!(close(dot(r, r), 1.0, 1e-6));
             assert!(close(dot(u, u), 1.0, 1e-6));
             assert!(close(dot(f, f), 1.0, 1e-6));
@@ -435,11 +434,7 @@ mod tests {
 
     fn solid(face: usize, side: u32) -> Vec<f32> {
         let c = [(face as f32 + 1.0) / 10.0, 0.25, 0.5, 1.0];
-        let mut v = vec![0f32; (side * side * 4) as usize];
-        for px in v.chunks_exact_mut(4) {
-            px.copy_from_slice(&c);
-        }
-        v
+        c.repeat((side * side) as usize)
     }
 
     #[test]

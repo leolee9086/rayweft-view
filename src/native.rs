@@ -1,10 +1,12 @@
 //! 原生资产通路：只有元数据使用 JSON，数值数组一次读入 ECS；不依赖渲染后端。
+mod packet;
 mod slice;
 pub mod transfer;
 use crate::scene::{Document, Geometry, Node, Primitive};
 use anyhow::{Context, Result, ensure};
 use bevy_ecs::prelude::{Component, Resource, World};
 use glam::Mat4;
+pub(crate) use packet::{decode_material_packet, decode_model_packet};
 use serde::Deserialize;
 pub use slice::SliceStats;
 use std::{collections::HashMap, sync::Arc};
@@ -87,14 +89,10 @@ pub(crate) fn decode(
     bytes: &[u8],
     textures: &crate::texture_plugins::Snapshot<'_>,
 ) -> Result<Document> {
-    decode_with(bytes, |input, count| {
-        let mut images = Vec::new();
-        for i in 0..count {
-            let blob = input.blob()?;
-            images.push(textures.resolve(None, blob).context(TextureError(i))?);
-        }
-        Ok(images)
-    })
+    if bytes.starts_with(packet::MODEL_MAGIC) {
+        return packet::model(bytes, textures);
+    }
+    decode_with(bytes, |input, count| read_textures(input, count, textures))
 }
 
 /// USD 的材质图与文档共享同一批像素，几何仍使用相同的原生校验。
@@ -122,14 +120,62 @@ fn decode_with(
             "材质引用无效"
         );
     }
-    let mut meshes = Vec::new();
-    for _ in 0..h.meshes {
+    let meshes = read_meshes(&mut input, h.meshes, &h.materials)?;
+    let images = read_images(&mut input, h.images)?;
+    ensure!(images.len() == h.images, "原生资产图像数量不符");
+    let images: HashMap<_, _> = images.into_iter().enumerate().collect();
+    ensure!(input.0.is_empty(), "资产尾部包含意外数据");
+    // 原生和 glTF 材质在 ECS 中都保留未覆盖的配方；图像沿用导入器的 Arc。
+    let mut originals = crate::materials::Originals::default();
+    for (id, m) in h.materials.iter().enumerate() {
+        let mut r = rayweft_material_api::Recipe {
+            settings: m.settings(),
+            ..Default::default()
+        };
+        if let Some(i) = m.image {
+            r.maps[0] = Some(images[&i].pixels().clone());
+        }
+        originals.0.insert(id, r);
+    }
+    build_model(
+        h.nodes,
+        h.roots.as_deref(),
+        h.materials,
+        originals,
+        None,
+        meshes,
+        images,
+    )
+}
+
+/// 图像按消息顺序编号；解码失败必须指出对应槽位。
+fn read_textures(
+    input: &mut Input<'_>,
+    count: usize,
+    textures: &crate::texture_plugins::Snapshot<'_>,
+) -> Result<Vec<crate::texture::Texture>> {
+    let mut images = Vec::new();
+    for i in 0..count {
+        let blob = input.blob()?;
+        images.push(textures.resolve(None, blob).context(TextureError(i))?);
+    }
+    Ok(images)
+}
+
+/// 两种协议共用同一套批次、顶点属性和索引校验。材质只提供底色与贴图槽。
+fn read_meshes(
+    input: &mut Input<'_>,
+    count: usize,
+    materials: &[Material],
+) -> Result<Vec<Geometry>> {
+    let mut meshes = Vec::with_capacity(count);
+    for _ in 0..count {
         let mut parts = Vec::new();
-        let count = input.count()?;
-        ensure!(count > 0, "空网格");
-        for _ in 0..count {
+        let batches = input.count()?;
+        ensure!(batches > 0, "空网格");
+        for _ in 0..batches {
             let id = input.count()?;
-            let mat = h.materials.get(id).context("材质越界")?;
+            let mat = materials.get(id).context("材质越界")?;
             let n = input.count()?;
             let ni = input.count()?;
             ensure!(n > 0 && ni > 0 && ni.is_multiple_of(3), "非法三角形批次");
@@ -159,43 +205,43 @@ fn decode_with(
         }
         meshes.push(Geometry(parts.into()));
     }
-    let images = read_images(&mut input, h.images)?;
-    ensure!(images.len() == h.images, "原生资产图像数量不符");
-    let images: HashMap<_, _> = images.into_iter().enumerate().collect();
-    ensure!(input.0.is_empty(), "资产尾部包含意外数据");
+    Ok(meshes)
+}
+
+/// 两种协议共用的文档装配：名称、配方、材质表与节点层级。
+/// 写入端按父节点优先排列。前向引用与唯一父节点约束同时排除环和重复挂载。
+fn build_model(
+    nodes: Vec<Record>,
+    roots: Option<&[usize]>,
+    materials: Vec<Material>,
+    originals: crate::materials::Originals,
+    contents: Option<crate::archive::Contents>,
+    meshes: Vec<Geometry>,
+    images: HashMap<usize, crate::texture::Texture>,
+) -> Result<Document> {
     let mut world = World::new();
     world.insert_resource(crate::materials::Names(
-        h.materials
+        materials
             .iter()
             .enumerate()
             .map(|(i, m)| (i, m.name.clone()))
             .collect(),
     ));
-    // 原生和 glTF 材质在 ECS 中都保留未覆盖的配方；图像沿用导入器的 Arc。
-    let mut originals = crate::materials::Originals::default();
-    for (id, m) in h.materials.iter().enumerate() {
-        let mut r = rayweft_material_api::Recipe {
-            settings: m.settings(),
-            ..Default::default()
-        };
-        if let Some(i) = m.image {
-            r.maps[0] = Some(images[&i].pixels().clone());
-        }
-        originals.0.insert(id, r);
-    }
     world.insert_resource(originals);
-    world.insert_resource(crate::append::MaterialCount(h.materials.len()));
+    if let Some(contents) = contents {
+        world.insert_resource(contents);
+    }
+    world.insert_resource(crate::append::MaterialCount(materials.len()));
     world.insert_resource(Palette(Arc::new(
-        h.materials.into_iter().enumerate().collect(),
+        materials.into_iter().enumerate().collect(),
     )));
-    // 写入端按父节点优先排列。前向引用与唯一父节点约束同时排除环和重复挂载。
-    let mut parents = vec![None; h.nodes.len()];
-    for &root in h.roots.as_deref().unwrap_or(&[0]) {
+    let mut parents = vec![None; nodes.len()];
+    for &root in roots.unwrap_or(&[0]) {
         let slot = parents.get_mut(root).context("根节点越界")?;
         ensure!(slot.is_none(), "重复的根节点");
         *slot = Some((None, Mat4::IDENTITY));
     }
-    for (source_index, r) in h.nodes.into_iter().enumerate() {
+    for (source_index, r) in nodes.into_iter().enumerate() {
         let (parent, base) = parents[source_index].take().context("孤立节点")?;
         let local = Mat4::from_cols_array(&r.matrix);
         let global = base * local;

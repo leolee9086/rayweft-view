@@ -39,7 +39,10 @@ pub struct Panel {
 /// 每次只缓存 Sobel 核用到的三行。查表解码 sRGB，不为每个像素计算三次幂。
 fn luma_row(base: &RgbaImage, row: u32, linear: &[f32; 256], out: &mut [f32]) {
     let offset = row as usize * out.len() * 4;
-    for (v, p) in out.iter_mut().zip(base.as_raw()[offset..].chunks_exact(4)) {
+    for (v, p) in out
+        .iter_mut()
+        .zip(base.as_raw()[offset..].as_chunks::<4>().0)
+    {
         *v = 0.2126 * linear[p[0] as usize]
             + 0.7152 * linear[p[1] as usize]
             + 0.0722 * linear[p[2] as usize];

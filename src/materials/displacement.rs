@@ -195,7 +195,10 @@ pub fn shape(
         return Ok(None);
     }
     let vcount = g.positions.len() / 3;
-    if g.normals.len() != vcount * 3 || g.uvs.len() != vcount * 2 || g.indices.len() % 3 != 0 {
+    if g.normals.len() != vcount * 3
+        || g.uvs.len() != vcount * 2
+        || !g.indices.len().is_multiple_of(3)
+    {
         bail!("几何缺少法线或 UV，无法置换");
     }
     // 预算：先数置换后的三角面，超限直接拒绝而不是截断。
@@ -375,8 +378,8 @@ pub fn place(shape: &Shape, amplitudes: &[(u32, f32)]) -> Geometry {
     // 顶点只在同一原三角形内部共享，累加相邻子面后再归一化。
     use glam::{Quat, Vec3};
     let mut slopes = vec![Vec3::ZERO; shape.delta.len()];
-    for tri in g.indices.chunks_exact(3) {
-        let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| i as usize);
+    for tri in g.indices.as_chunks::<3>().0 {
+        let [a, b, c] = tri.map(|i| i as usize);
         if shape.material[a] == u32::MAX {
             continue;
         }
@@ -395,7 +398,7 @@ pub fn place(shape: &Shape, amplitudes: &[(u32, f32)]) -> Geometry {
             slopes[i] += rot * Vec3::from_slice(&g.normals[3 * i..]);
         }
     }
-    for (n, dst) in slopes.into_iter().zip(g.normals.chunks_exact_mut(3)) {
+    for (n, dst) in slopes.into_iter().zip(g.normals.as_chunks_mut::<3>().0) {
         if let Some(normal) = n.try_normalize() {
             dst.copy_from_slice(&normal.to_array());
         }
@@ -536,7 +539,13 @@ mod tests {
             image::Rgba([if y == 0 { 255 } else { 0 }, 0, 0, 255])
         })));
         let out = build(&plane(1), &[(7, h)], &[7], 0).unwrap();
-        for (pos, uv) in out.positions.chunks_exact(3).zip(out.uvs.chunks_exact(2)) {
+        for (pos, uv) in out
+            .positions
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(out.uvs.as_chunks::<2>().0)
+        {
             if uv[1] == 0.25 {
                 assert!(pos[1] < -0.14);
             }
@@ -544,7 +553,13 @@ mod tests {
                 assert!(pos[1] > 0.14);
             }
         }
-        assert!(out.normals.chunks_exact(3).any(|n| n[2].abs() > 0.1));
+        assert!(
+            out.normals
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|n| n[2].abs() > 0.1)
+        );
     }
 
     #[test]

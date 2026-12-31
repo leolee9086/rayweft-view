@@ -27,6 +27,13 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
       - name: 格式检查
         run: cargo +1.100.0 fmt --all --check
+      - name: 独立检查模型与材质读取工作区
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo +1.100.0 fmt --manifest-path plugins/d5/Cargo.toml --all --check
+          cargo +1.100.0 clippy --locked --release --manifest-path plugins/d5/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo +1.100.0 test --locked --release --manifest-path plugins/d5/Cargo.toml --workspace
       - name: 检查所有目标
         run: cargo +1.100.0 clippy --locked --release --all-targets -- -D warnings
       # 托管机器没有专用光追显卡。窗口和 GPU 质量回归在实体机器运行。

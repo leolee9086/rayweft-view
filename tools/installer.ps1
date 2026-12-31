@@ -21,8 +21,13 @@ $build = [IO.Directory]::CreateTempSubdirectory("RayweftMSI-").FullName
 Write-Verbose "WiX 构建目录：$build"
 
 # 页面布局、功能、完成时打开设置的条件都由同一份格式清单生成。
-$formats = @('SKP','3DM','FBX','OBJ','GLB','GLTF','STL','PLY','USD','USDA','USDC','USDZ')
-foreach ($entry in @('rayweft-view.exe','plugins/rhino/rayweft-3dm.exe','presets/cinematic.json')) {
+$formats = @('SKP','3DM','FBX','OBJ','GLB','GLTF','STL','PLY','USD','USDA','USDC','USDZ','D5A')
+$approvedConfigs = @('presets\cinematic.json','plugins\d5a\plugin.json','plugins\d5m\plugin.json')
+$required = $approvedConfigs + @(
+    'rayweft-view.exe','plugins/rhino/rayweft-3dm.exe',
+    'plugins/d5a/rayweft-d5a.exe','plugins/d5m/rayweft-d5m.exe'
+)
+foreach ($entry in $required) {
     if (!(Test-Path -LiteralPath (Join-Path $root.FullName $entry) -PathType Leaf)) { throw "发布目录缺少 $entry" }
 }
 $checks = @(
@@ -30,7 +35,7 @@ $checks = @(
     for ($n = 0; $n -lt $formats.Count; $n++) {
         $ext = $formats[$n]
         $x = 18 + 83 * ($n % 4)
-        $y = 70 + 28 * [math]::Floor($n / 4)
+        $y = 70 + 22 * [math]::Floor($n / 4)
         "<Control Id=`"Box$ext`" Type=`"CheckBox`" X=`"$x`" Y=`"$y`" Width=`"79`" Height=`"18`" Property=`"OPEN_$ext`" CheckBoxValue=`"1`" Text=`".$ext`" />"
     }
     '</Include>'
@@ -47,10 +52,10 @@ $components = [Collections.Generic.List[string]]::new()
 function PayloadTree([IO.DirectoryInfo]$directory) {
     foreach ($item in (Get-ChildItem -LiteralPath $directory.FullName | Sort-Object Name)) {
         $relative = [IO.Path]::GetRelativePath($root.FullName, $item.FullName)
-        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Name -match 'example|sample|demo|fixture|示例|样例|[.](pat|usda?|usdc|usdz|skp|3dm|glb|gltf|fbx|obj|stl|ply|bmp|png|jpe?g|webp|exr|hdr|tiff?)$') {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Name -match 'example|sample|demo|fixture|示例|样例|[.](d5a|d5m|d5mesh|pat|usda?|usdc|usdz|skp|3dm|glb|gltf|fbx|obj|stl|ply|bmp|png|jpe?g|webp|exr|hdr|tiff?)$') {
             throw "禁止将示例、场景或重解析点放进安装包：$relative"
         }
-        if ($item.Extension -eq '.json' -and $relative -ne 'presets\cinematic.json') { throw "未批准的配置：$relative" }
+        if ($item.Extension -eq '.json' -and $relative -notin $approvedConfigs) { throw "未批准的配置：$relative" }
         $id = PathId $relative
         $name = [Security.SecurityElement]::Escape($item.Name)
         if ($item.PSIsContainer) {

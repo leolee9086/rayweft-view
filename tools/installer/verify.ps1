@@ -14,10 +14,15 @@ $menu = Join-Path ([Environment]::GetFolderPath('Programs')) '光纬看模.lnk'
 if ((Test-Path $install) -or (Test-Path $state)) { throw "运行器上已有安装，不能用作测试环境" }
 
 # 用带相同入口名的少量占位文件单测安装器。不依赖 GPU、商业读取环境或发行目录。
+$readers = @(
+    'plugins/d5a/plugin.json','plugins/d5a/rayweft-d5a.exe',
+    'plugins/d5m/plugin.json','plugins/d5m/rayweft-d5m.exe'
+)
 function New-Package([int]$serial) {
     $name = "rayweft-view-v0.1.0-alpha.$serial-windows-x64"
     $pkg = Join-Path $build $name
-    foreach ($file in 'rayweft-view.exe','plugins/rhino/rayweft-3dm.exe','presets/cinematic.json') {
+    $files = @('rayweft-view.exe','plugins/rhino/rayweft-3dm.exe','presets/cinematic.json') + $readers
+    foreach ($file in $files) {
         $path = Join-Path $pkg $file
         [void][IO.Directory]::CreateDirectory((Split-Path $path))
         [IO.File]::WriteAllText($path, "Installer test build $serial")
@@ -44,12 +49,17 @@ function Assert-Installed([string]$version) {
     }
     if (Test-Path "$install/plugins/sketchup") { throw 'SKP 已内置，不应安装旧桥' }
     if ([IO.File]::ReadAllText($exe) -ne "Installer test build $version") { throw "安装内容版本不符" }
+    foreach ($reader in $readers) {
+        if ([IO.File]::ReadAllText((Join-Path $install $reader)) -ne "Installer test build $version") {
+            throw "读取器缺失或未随主程序升级：$reader"
+        }
+    }
 }
 function Assert-Associations([string[]]$selected) {
     $capabilities = (Get-Item $apps).GetValue("RayweftView")
     if ($selected.Count -eq 0 -and $capabilities) { throw "无选择时不应注册默认应用" }
     if ($selected.Count -and $capabilities -ne 'Software\Rayweft\View\Capabilities') { throw '未注册当前用户能力表' }
-    foreach ($ext in 'glb','usdz','obj') {
+    foreach ($ext in 'glb','usdz','obj','d5a','d5m') {
         $id = "RayweftView.$ext"
         $key = "$types\$id"
         $open = "$types\.$ext\OpenWithProgids"
@@ -72,15 +82,18 @@ Invoke-Setup 'default' ('/i "'+$one+'"')
 Assert-Installed 1
 Assert-Associations @()
 Invoke-Setup 'remove-default' ('/x "'+$one+'"')
-Invoke-Setup 'selected' ('/i "'+$one+'" OPEN_GLB=1 OPEN_USDZ=1')
-Assert-Associations @('glb','usdz')
+Invoke-Setup 'selected' ('/i "'+$one+'" OPEN_GLB=1 OPEN_USDZ=1 OPEN_D5A=1')
+Assert-Associations @('glb','usdz','d5a')
 $userFile = Join-Path $install '用户自存.txt'
 [IO.File]::WriteAllText($userFile, 'must survive')
 Invoke-Setup 'upgrade' ('/i "'+$two+'"')
 Assert-Installed 2
-Assert-Associations @('glb','usdz')
+Assert-Associations @('glb','usdz','d5a')
 Invoke-Setup 'remove-upgraded' ('/x "'+$two+'"')
 Assert-Associations @()
+foreach ($reader in $readers) {
+    if (Test-Path -LiteralPath (Join-Path $install $reader)) { throw "卸载残留读取器：$reader" }
+}
 if ((Test-Path "$install/rayweft-view.exe") -or (Test-Path $menu) -or !(Test-Path $userFile)) {
     throw '卸载残留启动项或误删用户文件'
 }

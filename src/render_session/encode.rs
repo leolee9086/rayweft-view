@@ -179,7 +179,7 @@ pub(crate) fn equirect_png(
             crate::photography::panorama::stitch_row(equirect, side, faces, y, &mut row)
                 .map_err(anyhow::Error::msg)?;
             bytes.clear();
-            for px in row.chunks_exact(4) {
+            for px in row.as_chunks::<4>().0 {
                 // 已显影的 BGRA8 保持通道顺序；png() 统一转换成 RGB。
                 bytes.extend_from_slice(&[
                     px[0].round() as u8,
@@ -210,9 +210,7 @@ pub(crate) fn equirect_exr(
             crate::photography::panorama::stitch_row(equirect, side, faces, y + i as u32, &mut row)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             let dst = &mut strip[i * w..(i + 1) * w];
-            for (cell, src) in dst.iter_mut().zip(row.chunks_exact(4)) {
-                *cell = [src[0], src[1], src[2], src[3]];
-            }
+            dst.copy_from_slice(row.as_chunks::<4>().0);
         }
         Ok(())
     })

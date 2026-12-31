@@ -27,6 +27,10 @@ $mode=if($HardwareRT){'--smoke-rt'}else{'--smoke'}
 $output=Join-Path $root.FullName '验收.png'
 Push-Location -LiteralPath $empty.FullName
 try {
+    $registry = & $exe.FullName --asset-plugins | ConvertFrom-Json
+    if ('d5a' -notin $registry.models -or 'd5m' -notin $registry.materials -or '3dm' -notin $registry.models) {
+        throw '空工作目录下未发现完整的模型和材质读取能力'
+    }
     # 窗口可接收拖放。若中途换模，不能把另一个模型的截图计入本次验收。
     $log=@(& $exe.FullName $mode $asset $output)
     $log | Write-Output

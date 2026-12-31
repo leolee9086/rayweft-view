@@ -49,22 +49,16 @@ pub(super) fn open(input: Input, live: &dyn Fn() -> bool) -> Result<Option<PathB
             dialog.GetOptions()? | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
         )?
     };
-    filter(&dialog, input.label, &input.extensions)?;
+    filter(&dialog, input.label, &input.spec())?;
     if !live() {
         return Ok(None);
     }
     Native(dialog).pick()
 }
 
-fn filter(dialog: &IFileDialog, label: &str, extensions: &[&str]) -> Result<()> {
+fn filter(dialog: &IFileDialog, label: &str, spec: &str) -> Result<()> {
     let title = HSTRING::from(label);
-    let spec = HSTRING::from(
-        extensions
-            .iter()
-            .map(|ext| format!("*.{ext}"))
-            .collect::<Vec<_>>()
-            .join(";"),
-    );
+    let spec = HSTRING::from(spec);
     // 两段宽字符串的所有者在调用期间都存活。
     unsafe {
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {

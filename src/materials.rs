@@ -661,6 +661,8 @@ impl Bridge {
         Ok(())
     }
 }
+type RefinedShape = (Vec<(u32, displacement::Topology)>, Arc<displacement::Shape>);
+
 /// 真实几何置换的缓存：原始几何、已细分的形状、已应用的参数键与未能置换的原因。
 /// 拓扑（细分级别、高度源、UV 映射）不变时复用已细分的形状，只改幅度不重新细分；
 /// 参数键完全不变则连顶点位置也不重算。
@@ -668,10 +670,7 @@ impl Bridge {
 pub(crate) struct Displacement {
     originals: std::collections::HashMap<u32, Arc<threert_render::world::Geometry>>,
     applied: std::collections::HashMap<u32, Vec<(u32, displacement::Key)>>,
-    shapes: std::collections::HashMap<
-        u32,
-        (Vec<(u32, displacement::Topology)>, Arc<displacement::Shape>),
-    >,
+    shapes: std::collections::HashMap<u32, RefinedShape>,
     /// 外链静态模型（glTF/GLB）的置换状态。
     models: model_height::State,
     /// 未能置换的几何及原因（预算、缺少法线、实例化几何、导入模型）。
@@ -803,7 +802,7 @@ fn sync_displacement(
             .iter()
             .filter_map(|m| heights.get(m).map(|h| (*m, h.key())))
             .collect();
-        if key.is_empty() && state.applied.get(&gid).is_none() {
+        if key.is_empty() && !state.applied.contains_key(&gid) {
             continue;
         }
         if state.applied.get(&gid) == Some(&key) {

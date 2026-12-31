@@ -51,6 +51,10 @@ pub struct MaterialPanel {
     height_drag: Option<(usize, u64, f32, u32)>,
     /// 宿主最近一次置换失败的原因。
     height_note: Option<String>,
+    /// 本帧指针所在的材质行：拖入的文件落到这一行，而不是总是当前行。
+    hover_row: Option<usize>,
+    /// 拖入面板的文件与目标行。面板不读文件，由宿主在绘制后取走并走材质读取事务。
+    dropped: Option<(usize, std::path::PathBuf)>,
 }
 use egui::{Color32 as C, Pos2, RichText as Text, Stroke, Ui, vec2};
 use rayweft_ui::{Ramp, card, material_parameter as parameter};
@@ -269,8 +273,23 @@ impl MaterialPanel {
         if ctx.input(|i| i.pointer.any_pressed()) {
             self.gesture = self.gesture.wrapping_add(1);
         }
+        self.hover_row = None;
         self.contents(ui, &layer, rt);
+        // 拖入面板的文件落到本帧指针所在的材质行；否则落到当前行。
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(file) = dropped.first() {
+            let path = file.path().to_path_buf();
+            if !path.as_os_str().is_empty() {
+                let row = self.hover_row.unwrap_or(self.selected);
+                self.dropped = Some((row, path));
+            }
+        }
         self.pending.take().map(|edit| (layer.document, edit))
+    }
+
+    /// 宿主在面板绘制后取走拖入的文件与目标行。面板不读取文件，也不判断格式。
+    pub fn take_dropped(&mut self) -> Option<(usize, std::path::PathBuf)> {
+        self.dropped.take()
     }
 
     pub fn submit(&mut self, client: &PanelClient, document: u64, edit: Edit) {
@@ -315,12 +334,28 @@ impl MaterialPanel {
                 ui.menu_button("保存与导入", |ui| {
                     ui.set_min_width(175.);
                     title(ui, "保存模型及材质");
-                    for (label, cmd) in [
-                        ("USDC  ·  二进制工程", Edit::SaveModel),
-                        ("USDZ  ·  单文件交付", Edit::ExportBundle),
-                        ("USDA  ·  文本场景", Edit::ExportText),
-                        ("保存材质…  ·  USDZ / MaterialX", Edit::SaveMaterial(self.selected)),
-                        ("载入材质  ·  USDZ / MaterialX", Edit::LoadMaterial(self.selected)),
+                    for (label, hint, cmd) in [
+                        (
+                            "USDC  ·  二进制工程",
+                            "保存可继续编辑的二进制 USD 工程",
+                            Edit::SaveModel,
+                        ),
+                        (
+                            "USDZ  ·  单文件交付",
+                            "导出 USDZ 单文件交付",
+                            Edit::ExportBundle,
+                        ),
+                        ("USDA  ·  文本场景", "导出 USDA 文本场景", Edit::ExportText),
+                        (
+                            "保存材质…",
+                            "把当前行另存为 USDZ 或 MaterialX 单材质文件",
+                            Edit::SaveMaterial(self.selected),
+                        ),
+                        (
+                            "载入材质…",
+                            "把 USDZ、MaterialX 或已安装材质插件的文件载入当前行",
+                            Edit::LoadMaterial(self.selected),
+                        ),
                     ] {
                         let needs_row =
                             matches!(cmd, Edit::SaveMaterial(_) | Edit::LoadMaterial(_));
@@ -329,6 +364,7 @@ impl MaterialPanel {
                                 !needs_row || !layer.entries.is_empty(),
                                 egui::Button::new(label),
                             )
+                            .on_hover_text(hint)
                             .clicked()
                         {
                             self.pending = Some(cmd);
@@ -383,7 +419,7 @@ impl MaterialPanel {
             let (rect, _) = ui.allocate_exact_size(vec2(30., 30.), egui::Sense::hover());
             ui.painter().rect_filled(rect, 6., color);
             let mark = if e.changed { "•  " } else { "" };
-            if ui
+            let name = ui
                 .add_sized(
                     [ui.available_width(), 36.],
                     egui::Button::new(format!("{mark}{}", e.name))
@@ -391,9 +427,15 @@ impl MaterialPanel {
                         .selected(self.browse)
                         .truncate(),
                 )
-                .on_hover_text(format!("#{}  {} · 切换材质", i + 1, e.name))
-                .clicked()
-            {
+                .on_hover_text(format!(
+                    "#{}  {} · 切换材质，或把材质文件拖到此行",
+                    i + 1,
+                    e.name
+                ));
+            if name.hovered() {
+                self.hover_row = Some(i);
+            }
+            if name.clicked() {
                 self.browse = !self.browse;
                 self.cancel();
             }
@@ -450,7 +492,7 @@ impl MaterialPanel {
                                 4.,
                                 C::from(egui::Rgba::from_rgb(r, g, b)),
                             );
-                            if ui
+                            let row_button = ui
                                 .add_sized(
                                     [ui.available_width(), row],
                                     egui::Button::new(format!(
@@ -462,9 +504,11 @@ impl MaterialPanel {
                                     .selected(self.selected == j)
                                     .truncate(),
                                 )
-                                .on_hover_text(&v.name)
-                                .clicked()
-                            {
+                                .on_hover_text(&v.name);
+                            if row_button.hovered() {
+                                self.hover_row = Some(j);
+                            }
+                            if row_button.clicked() {
                                 self.select(Some(j));
                             }
                         });

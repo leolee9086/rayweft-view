@@ -157,6 +157,12 @@ impl Document {
 }
 
 impl Export {
+    pub fn single_material(name: String, recipe: Recipe) -> Self {
+        Self::new(Contents {
+            enabled: true,
+            items: vec![(0, name, recipe)],
+        })
+    }
     fn new(contents: Contents) -> Self {
         Self {
             contents,
@@ -348,6 +354,8 @@ impl Export {
         standards::publish(self, &looks, &lookup, dir.path(), target, &ext)
     }
 }
+pub(crate) const MATERIAL_INPUTS: &[&str] = &["usdz", "mtlx"];
+
 /// 读取单材质 USDZ 单文件（贴图随包）或 MaterialX 文本，供「载入材质」复用。
 pub fn load_material(path: &Path) -> Result<Recipe> {
     load_material_with(

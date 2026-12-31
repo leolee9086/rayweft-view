@@ -576,3 +576,21 @@ fn changed_model_type_prompts_only_for_the_final_destination() -> Result<()> {
     assert_eq!(fs::read(other)?, b"keep text");
     Ok(())
 }
+
+#[test]
+fn input_owns_extension_names_for_the_system_filter() -> Result<()> {
+    // 导入器只借出扩展名；选择器持有自己的副本，直到系统对话框结束。
+    let importer = rayweft_view::import::Importers::default();
+    let material = Input {
+        label: "材质文件",
+        extensions: importer.material_extensions(),
+    };
+    assert!(material.spec().contains("*.usdz"));
+    assert!(material.spec().contains("*.mtlx"));
+    let borrowed = Input {
+        label: "模型或全景",
+        extensions: ["hdr", "exr"].into_iter().map(str::to_owned).collect(),
+    };
+    assert_eq!(borrowed.spec(), "*.hdr;*.exr");
+    Ok(())
+}

@@ -47,7 +47,8 @@ pub struct Values {
 /// Krystek (1985) 的 CIE 1960 uv 普朗克轨迹近似，适用 1000–15000 K。
 /// 与 ThreeRT post 中同一条轨迹一致，但这里算发射色，不能给镜头套反向白平衡。
 /// uv → XYZ (Y=1) → 线性 sRGB。低色温超出色域时裁负并重新归一到单位亮度。
-fn blackbody(k: f32) -> [f32; 3] {
+/// 灯具色温直接用它当发射色；太阳与环境色温（`environment::kelvin_tint`）再用它按 6500 K 白点归一。
+pub(crate) fn blackbody(k: f32) -> [f32; 3] {
     let t = f64::from(k);
     let u = (0.860117757 + 1.54118254e-4 * t + 1.28641212e-7 * t * t)
         / (1.0 + 8.42420235e-4 * t + 7.08145163e-7 * t * t);

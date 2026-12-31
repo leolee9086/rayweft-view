@@ -15,7 +15,19 @@ mod tests;
 
 pub(crate) struct Input {
     pub label: &'static str,
-    pub extensions: Vec<&'static str>,
+    /// 扩展名来自可插拔的导入器，选择器在系统对话框结束前持有这些字符串。
+    pub extensions: Vec<String>,
+}
+
+impl Input {
+    /// 系统筛选器的扩展名串：`*.usdz;*.mtlx`。扩展名由 `Input` 拥有，不借用导入器。
+    pub(crate) fn spec(&self) -> String {
+        self.extensions
+            .iter()
+            .map(|ext| format!("*.{ext}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
 }
 
 pub(crate) enum Request {
@@ -213,9 +225,9 @@ impl App {
     }
 
     pub(crate) fn open_dialog(&self, sky_only: bool) -> Result<()> {
-        let mut extensions = vec!["hdr", "exr"];
+        let mut extensions = vec!["hdr".to_owned(), "exr".to_owned()];
         if !sky_only {
-            extensions.extend(self.importer.extensions());
+            extensions.extend(self.importer.extensions().map(str::to_owned));
         }
         let label = if sky_only {
             "全景天球"

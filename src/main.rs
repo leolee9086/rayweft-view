@@ -369,6 +369,8 @@ impl App {
         let proxy = self.proxy.clone();
         let importer = self.importer.clone();
         let latest = self.latest.clone();
+        // 换档后外部读取器立即看到取消，而不是等整份模型读完再丢弃。
+        let generation_guard = latest.clone();
         if let Some(window) = &self.window {
             window.set_instance_title("Rayweft View · Loading…");
         }
@@ -377,12 +379,15 @@ impl App {
                 let bounds = |size| {
                     let _ = proxy.send_event(Message::ImportBounds(generation, size));
                 };
-                let mut document = importer.open_progressive(
+                let mut document = importer.open_cancellable(
                     &path,
                     &|label| {
                         let _ = proxy.send_event(Message::ImportStage(generation, label));
                     },
                     placement.then_some(&bounds),
+                    &|| {
+                        generation_guard.load(std::sync::atomic::Ordering::Acquire) != generation
+                    },
                 )?;
                 let extraction = Instant::now();
                 let raster = document.extract()?;
@@ -1112,6 +1117,8 @@ impl ApplicationHandler<Message> for App {
             if let Err(e) = self.tool_event(id, event) {
                 eprintln!("工具窗: {e}");
             }
+            // 材质窗在绘制时记下拖入文件与目标行；窗口归还后立即走材质读取事务。
+            self.material_panel_drop();
             return;
         }
         let redraw = matches!(event, WindowEvent::RedrawRequested);
@@ -1230,6 +1237,13 @@ impl App {
                         if let Err(e) = self.drop_albedo(plugin, index, path) {
                             self.material_error(e);
                         }
+                    }
+                    return;
+                }
+                // 只接管不与模型拖放冲突的材质文件；USDZ 仍按模型打开。
+                if self.importer.accepts_material_drop(&path) {
+                    if let Err(e) = self.drop_material_file(path) {
+                        self.material_error(e);
                     }
                     return;
                 }
@@ -1988,7 +2002,8 @@ fn run(
         return headless::once(importer, device_provider, args, rig);
     }
     if let Some(
-        mode @ ("--save-model" | "--inspect-model" | "--export-section" | "--save-section"),
+        mode @ ("--save-model" | "--inspect-model" | "--export-section" | "--save-section"
+        | "--save-material" | "--inspect-material" | "--asset-plugins"),
     ) = first.as_deref().and_then(|s| s.to_str())
     {
         let sky = rig.as_ref().and_then(|r| r.environment());

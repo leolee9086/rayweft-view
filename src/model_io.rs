@@ -238,6 +238,35 @@ pub fn cli(
     sky: Option<Lighting>,
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<()> {
+    if mode == "--asset-plugins" {
+        ensure!(args.next().is_none(), "多余参数");
+        println!("{}", importer.asset_plugins());
+        return Ok(());
+    }
+    if matches!(mode, "--save-material" | "--inspect-material") {
+        let path = PathBuf::from(args.next().context("需要输入材质")?);
+        let output = if mode == "--save-material" {
+            Some(std::path::absolute(PathBuf::from(
+                args.next().context("需要新输出文件")?,
+            ))?)
+        } else {
+            None
+        };
+        ensure!(args.next().is_none(), "多余的材质参数");
+        let recipe = importer.load_material(&path)?;
+        rayweft_view::materials::validate(&recipe.settings)?;
+        let name = path.file_stem().context("缺少材质名称")?.to_string_lossy();
+        let report = json!({"settings":recipe.settings,
+            "textures":recipe.maps.each_ref().map(|t|t.as_ref().map(|pixels|pixels.dimensions())),
+            "height_map":recipe.height_map.as_ref().map(|pixels|pixels.dimensions()),"path":output});
+        if let Some(target) = output {
+            let snapshot =
+                rayweft_view::archive::Export::single_material(name.into_owned(), recipe);
+            snapshot.save(&target)?;
+        }
+        println!("{report}");
+        return Ok(());
+    }
     let input = PathBuf::from(args.next().context("需要输入模型")?).canonicalize()?;
     let input = Input {
         importer,
