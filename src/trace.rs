@@ -664,6 +664,9 @@ impl Trace {
         native: Option<&Snapshot>,
         light: Illumination,
     ) -> Result<Self> {
+        // 视口、冻结摄影场景及无窗口出图共用此入口。硬件可用不代表管线契约成立；
+        // 外部传入预览或场景特化设备时必须拒绝，不能借此绕过光纬的统一光追管线。
+        crate::device::require_trace(&gpu)?;
         ensure!(
             gpu.hwrt
                 && gpu

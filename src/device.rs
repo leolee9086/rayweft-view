@@ -1,5 +1,8 @@
 //! 桌面、无头、快速导出和工具共用的设备入口。调用方只声明工作内容。
-use anyhow::Result;
+//! 光纬只有一套统一光追渲染管线。场景一直可编辑，不根据猜测或统计的材质、
+//! 灯光等特性选择或编译变体；所有性能优化和改进都必须在这个前提下成立。
+//! Trace 包含视口、摄影、全景和无窗口出图。Raster 只做预览，不是光追回退。
+use anyhow::{Result, ensure};
 use rayweft_render_device_api::{Factory, PipelineBatch, Pipelines};
 use std::sync::Arc;
 use threert_render::gpu::{Gpu, PipelineMode};
@@ -8,6 +11,15 @@ use threert_render::gpu::{Gpu, PipelineMode};
 pub enum Workload {
     Trace,
     Raster,
+}
+
+/// 外部传入的设备和直接使用 LiveCore 的诊断工具都不能绕过光纬的设备契约。
+pub(crate) fn require_trace(gpu: &Gpu) -> Result<()> {
+    ensure!(
+        gpu.has_scene_independent_pipelines(),
+        "光纬光追必须使用统一管线设备"
+    );
+    Ok(())
 }
 
 /// 最终设备与持久缓存都已就绪时通知宿主。预览可在光追管线准备期间并行绘制。
@@ -24,7 +36,13 @@ pub fn open(work: Workload, factory: Option<Factory>, ready: impl FnOnce(&Gpu)) 
     let result = pollster::block_on(Gpu::new_async_with_factory(options, Some(factory), |gpu| {
         ready(gpu);
         prepared = Some(std::time::Instant::now());
-    }));
+    }))
+    .and_then(|gpu| {
+        if work == Workload::Trace {
+            require_trace(&gpu)?;
+        }
+        Ok(gpu)
+    });
     if let Some(then) = prepared {
         crate::diagnostic!(
             "device_work={work:?} device_ready_ms={:.3} pipeline_prepare_ms={:.3} success={}",

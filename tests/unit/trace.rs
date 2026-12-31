@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+#[ignore = "需要可创建设备的显卡"]
+fn trace_rejects_non_unified_device_before_loading_assets() -> Result<()> {
+    let gpu = crate::device::open(crate::device::Workload::Raster, None, |_| {})?;
+    let camera = Orbit::fit(Vec3::splat(-1.), Vec3::ONE, 1.);
+    let err = Trace::open(gpu, Path::new("unexpected.glb"), camera, [96, 54])
+        .err()
+        .context("光栅预览设备不应被用于光追")?;
+    assert!(err.to_string().contains("必须使用统一管线设备"), "{err:#}");
+    Ok(())
+}
+
+#[test]
 fn exposure_uses_the_same_descriptor_for_open_and_live_updates() {
     let physical = Exposure {
         mode: ExposureMode::Physical,
