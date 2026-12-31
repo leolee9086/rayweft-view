@@ -9,7 +9,7 @@ pub(super) fn publish(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) 
 }
 
 /// 显示成片只做 BGRA → RGB 的布局转换。输入可以是整帧，也可以按完整行分带。
-pub(super) fn png(
+pub(crate) fn png(
     file: &mut File,
     [w, h]: [u32; 2],
     metadata: String,
@@ -49,7 +49,7 @@ pub(super) fn png(
 }
 
 /// 所有尺寸用同一组无损 RGB32F 扫描线；逐 16 行取数。读取失败时不允许填黑或发布残缺文件。
-pub(super) fn exr(
+pub(crate) fn exr(
     file: &mut File,
     [w, h]: [u32; 2],
     metadata: String,
@@ -161,4 +161,59 @@ impl RenderResult {
             })
         })
     }
+}
+/// 全景显示成片：逐行重投影六个面，再按 BGRA 交给同一条 PNG 编码路径。
+/// 只有一行在内存里复用，2:1 大画幅也不必整幅驻留。
+pub(crate) fn equirect_png(
+    file: &mut File,
+    equirect: [u32; 2],
+    side: u32,
+    faces: &[&[u8]],
+    metadata: String,
+) -> Result<()> {
+    let [w, _] = equirect;
+    let mut row = vec![0f32; w as usize * 4];
+    let mut bytes = Vec::with_capacity(w as usize * 4);
+    png(file, equirect, metadata, |write| {
+        for y in 0..equirect[1] {
+            crate::photography::panorama::stitch_row(equirect, side, faces, y, &mut row)
+                .map_err(anyhow::Error::msg)?;
+            bytes.clear();
+            for px in row.chunks_exact(4) {
+                // 已显影的 BGRA8 保持通道顺序；png() 统一转换成 RGB。
+                bytes.extend_from_slice(&[
+                    px[0].round() as u8,
+                    px[1].round() as u8,
+                    px[2].round() as u8,
+                    255,
+                ]);
+            }
+            write(y, &bytes)?;
+        }
+        Ok(())
+    })
+}
+
+/// 全景线性成片：同一条逐行重投影写入无损 RGB32F 扫描线。
+pub(crate) fn equirect_exr(
+    file: &mut File,
+    equirect: [u32; 2],
+    side: u32,
+    faces: &[&[f32]],
+    metadata: String,
+) -> Result<()> {
+    let w = equirect[0] as usize;
+    let mut row = vec![0f32; w * 4];
+    exr(file, equirect, metadata, |y, strip| {
+        let rows = strip.len() / w;
+        for i in 0..rows {
+            crate::photography::panorama::stitch_row(equirect, side, faces, y + i as u32, &mut row)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let dst = &mut strip[i * w..(i + 1) * w];
+            for (cell, src) in dst.iter_mut().zip(row.chunks_exact(4)) {
+                *cell = [src[0], src[1], src[2], src[3]];
+            }
+        }
+        Ok(())
+    })
 }

@@ -431,6 +431,9 @@ impl Viewport {
             return;
         };
         eprintln!("photo_cancel={reason} progress={:?}", active.job.progress());
+        if active.job.panorama.is_some() {
+            self.writer.clear_panorama();
+        }
         active.cancel(
             &self.scene_builder,
             &mut self.session,
@@ -1279,6 +1282,9 @@ impl Viewport {
                 let mut finished = self.shot.take().expect("当前出图任务");
                 let gate = self.audit.as_mut().map(|a| a.delay());
                 let saved = self.writer.photo(document, &finished.job, result, gate);
+                if saved.is_err() && finished.job.panorama.is_some() {
+                    self.writer.clear_panorama();
+                }
                 let more = saved.is_ok() && finished.advance();
                 let job = &finished.job;
                 let failed = saved.is_err();

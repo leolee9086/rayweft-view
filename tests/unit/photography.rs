@@ -129,6 +129,36 @@ fn enter() -> Event {
 }
 
 #[test]
+fn panorama_presets_keep_the_flat_frame_and_show_per_face_budget() {
+    let ctx = crate::panel::ui_context();
+    let mut photo = Controls::default();
+    photo.settings.resolution = Some([1920, 1080]);
+    let mut world = bevy_ecs::world::World::new();
+    let camera = Orbit::fit(-glam::Vec3::ONE, glam::Vec3::ONE, 1.);
+    let mut draw = |events| {
+        let out = frame(&ctx, [460., 2200., 1.], events, |ui| {
+            photo.show(ui, Some((camera, [960, 540])), &mut world, false);
+        });
+        (out, photo.panorama, photo.settings.resolution)
+    };
+    draw(vec![]);
+    let (page, _, _) = draw(vec![]);
+    draw(click(label(&page, "全景 360").center()));
+    let (page, on, size) = draw(vec![]);
+    assert!(on);
+    assert_eq!(size, Some([8192, 4096]));
+    label(&page, "每面采样帧数");
+    assert!(!texts(&page).iter().any(|(s, _)| s.contains("全幅分块")));
+    draw(click(label(&page, "4K 全景").center()));
+    let (page, _, size) = draw(vec![]);
+    assert_eq!(size, Some([4096, 2048]));
+    draw(click(label(&page, "全景 360").center()));
+    let (_, on, size) = draw(vec![]);
+    assert!(!on);
+    assert_eq!(size, Some([1920, 1080]));
+}
+
+#[test]
 fn exposure_fields_only_touch_their_own_value() {
     let physical = Exposure {
         mode: ExposureMode::Physical,

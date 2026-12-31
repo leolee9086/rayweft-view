@@ -55,6 +55,13 @@ fn show(
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_min_width(168.);
+                // 层级导航和对象命令同时出现时，给小视口保留末行操作。
+                if rows.len() as f32 * 46. > ctx.content_rect().height() {
+                    let spacing = ui.spacing_mut();
+                    spacing.item_spacing.y = 2.;
+                    spacing.interact_size.y = 28.;
+                    spacing.button_padding.y = 2.;
+                }
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                     let mut group = None;
                     for (route, state) in rows {

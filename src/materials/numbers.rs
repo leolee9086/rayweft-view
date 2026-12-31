@@ -19,7 +19,8 @@ pub(crate) fn non_finite(s: &mut Settings, mut visit: impl FnMut(&str, &mut f32,
         cutoff,
         coat,
         coat_rough,
-        degrees
+        degrees,
+        height
     );
     for (name, values, defaults) in [
         ("base", s.base.as_mut_slice(), d.base.as_slice()),
@@ -42,5 +43,12 @@ pub fn validate(s: &Settings) -> Result<()> {
             error = Some(anyhow::anyhow!("材质 {key} = {v} 不是有限数值"));
         }
     });
-    error.map_or(Ok(()), Err)
+    error.map_or(Ok(()), Err)?;
+    anyhow::ensure!(s.height >= 0., "材质置换幅度不能为负");
+    anyhow::ensure!(
+        s.height_refine <= rayweft_material_api::MAX_REFINE,
+        "材质置换细分超过上限 {}",
+        rayweft_material_api::MAX_REFINE
+    );
+    Ok(())
 }

@@ -538,10 +538,10 @@ fn studio(
             world.set_environment(from_value(json!({"sky":{"type":"color","color":[1.,1.,1.],"intensity":l,"skyLightIntensity":1.}}))?);
         }
         Illumination::Studio | Illumination::Environment(..) => {
-            world.set_environment(from_value(json!({
-        "sky":{"type":"gradient","zenith":[0.8,0.88,1.0],"horizon":[1.0,0.97,0.94],"ground":[0.25,0.22,0.2],"intensity":0.8,"skyLightIntensity":1.0},
-        "background":[0.055,0.066,0.086]
-    }))?);
+            let mut environment = world.environment.clone();
+            environment.sky = crate::environment::studio_sky(0.);
+            environment.background = Some([0.055, 0.066, 0.086]);
+            world.set_environment(environment);
             let key = from_value(
                 json!({"type":"directional","color":[1.0,0.96,0.9],"intensity":2.5,"angularDiameter":12.,"castShadow":true}),
             )?;

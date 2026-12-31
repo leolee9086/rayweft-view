@@ -45,7 +45,7 @@ pub(crate) fn apply_surfaces(
     Ok(())
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[derive(serde::Serialize)]
 pub(crate) struct SurfaceBinding {
@@ -132,6 +132,9 @@ struct Request {
     pilot_frames: u32,
     /// 世界中心 xyz、两条正交半轴 xyz、采样概率。不是光源。
     aperture: Option<[f32; 10]>,
+    /// 全景成片：六面同源（各 90°）合成 2:1 等距柱状，中心正对当前相机水平朝向。
+    #[serde(default)]
+    panorama: bool,
 }
 /// 仅记录相邻时间点之间的非重叠区间。渲染是 CPU 提交到 GPU 完成的墙钟时间，
 /// 不是 GPU 时间戳；加载、缓存训练、输出均不能计入采样预算。
@@ -185,6 +188,60 @@ impl Request {
 
     fn comparing(&self) -> bool {
         self.verify_order || self.compare_tile.is_some()
+    }
+
+    /// 校验实际交给 GPU 的单次画幅。全景成片在 CPU 逐行写出，不能拿整幅去套单面预算。
+    fn render_layout(&self, cap: u32) -> Result<([u32; 2], Option<Paging>)> {
+        let full = if self.panorama {
+            use crate::photography::panorama;
+            ensure!(
+                !self.sample_stats
+                    && !self.comparing()
+                    && self.tile.is_none()
+                    && !self.signals
+                    && !self.reverse_tiles,
+                "全景不支持原始样本、分块对照、诊断分量或显式工作窗"
+            );
+            panorama::validate_size([self.width, self.height]).map_err(anyhow::Error::msg)?;
+            ensure!(self.width <= 8192, "全景最大画幅为 8192×4096");
+            [panorama::face_size([self.width, self.height]); 2]
+        } else {
+            [self.width, self.height]
+        };
+        let paging = if self.sample_stats {
+            None
+        } else {
+            Paging::select(
+                full,
+                self.tile,
+                self.reverse_tiles,
+                cap,
+                self.budget_ms.is_some(),
+            )
+            .map(Paging::headless)
+        };
+        ensure!(
+            if paging.is_some() {
+                full.into_iter().all(|s| (64..=32768).contains(&s))
+                    && self.tile.is_none_or(|edge| (64..=2048).contains(&edge))
+            } else if let Some(t) = self.tile {
+                (64..=1024).contains(&t)
+                    && (64..=32768).contains(&full[0])
+                    && (64..=32768).contains(&full[1])
+                    && !self.signals
+                    && self.budget_ms.is_none()
+                    && self.pilot_frames == 0
+                    && self.cache_pilot <= 4096
+            } else {
+                !self.reverse_tiles
+                    && self.cache_pilot == 0
+                    && (64..=4096).contains(&full[0])
+                    && (64..=4096).contains(&full[1])
+                    && !crate::render_session::needs_tiles(full)
+            },
+            "画幅、工作窗或诊断预算无效；成片窗口边长为 64 至 2048，诊断分页仅支持固定帧数"
+        );
+        Ok((full, paging))
     }
 
     fn validate_product(&self, enhanced: bool) -> Result<()> {
@@ -454,13 +511,7 @@ impl Host {
         let provider = self.provider.as_ref().filter(|p| p.start_enabled);
         r.validate_product(provider.is_some())?;
         let cap = r.frame_limit()?;
-        let full = [r.width, r.height];
-        let paging = if r.sample_stats {
-            None
-        } else {
-            Paging::select(full, r.tile, r.reverse_tiles, cap, r.budget_ms.is_some())
-                .map(Paging::headless)
-        };
+        let (full, paging) = r.render_layout(cap)?;
         let started = Instant::now();
         let mut clock = StageClock::new(started);
         ensure!(
@@ -470,27 +521,6 @@ impl Host {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
             "任务名仅允许英数、减号和下划线"
-        );
-        ensure!(
-            if paging.is_some() {
-                full.into_iter().all(|s| (64..=32768).contains(&s))
-                    && r.tile.is_none_or(|edge| (64..=2048).contains(&edge))
-            } else if let Some(t) = r.tile {
-                (64..=1024).contains(&t)
-                    && (64..=32768).contains(&r.width)
-                    && (64..=32768).contains(&r.height)
-                    && !r.signals
-                    && r.budget_ms.is_none()
-                    && r.pilot_frames == 0
-                    && r.cache_pilot <= 4096
-            } else {
-                !r.reverse_tiles
-                    && r.cache_pilot == 0
-                    && (64..=4096).contains(&r.width)
-                    && (64..=4096).contains(&r.height)
-                    && u64::from(r.width) * u64::from(r.height) <= 4194304
-            },
-            "画幅、工作窗或诊断预算无效；成片窗口边长为 64 至 2048，诊断分页仅支持固定帧数"
         );
         ensure!(
             r.uniform_sky.is_none() || lighting.source.is_none(),
@@ -610,6 +640,120 @@ impl Host {
             .prefix(".render-")
             .tempdir_in(&self.root)?;
         let dir = stage.path();
+        if r.panorama {
+            use crate::photography::panorama;
+            // 只建场一次，六个镜头共享同一份几何、可见性、光照与设备。每个面都从零积累。
+            let mut session = RenderSession::default();
+            let mut pass = provider
+                .map(|p| prepare_pass(p, &trace.core.g, size, false, stop))
+                .transpose()?;
+            let mut display = Vec::with_capacity(panorama::FACE_COUNT);
+            let mut linear = Vec::with_capacity(panorama::FACE_COUNT);
+            let mut faces = serde_json::Map::new();
+            let mut exposure = camera.exposure();
+            let budget = r
+                .budget_ms
+                .map(|ms| std::time::Duration::from_millis(ms.into()));
+            for (name, pose) in panorama::FACE_NAMES
+                .into_iter()
+                .zip(crate::photography::panorama_cameras(camera)?)
+            {
+                ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+                view.camera = pose.with_exposure(exposure)?;
+                trace.update(view.camera, size)?;
+                trace.core.reset_history();
+                let mut plan =
+                    session.plan(&trace.core, view.clone(), size, provider.map(|p| p.label))?;
+                plan.prepare_exposure(&mut trace, false)?;
+                // 第一面按当前机位测光，后续面锁定同一个值，避免天空和地面的明暗拼缝。
+                exposure = plan.capture_camera()?.exposure();
+                if !r.display_only {
+                    plan.require_linear()?;
+                }
+                let task = RenderRequest::new(plan, None, &self.root);
+                let start = Instant::now();
+                let mut frames = 0;
+                let mut next_check = 1;
+                let mut wait = RenderWait::default();
+                while frames < cap {
+                    ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+                    let Some(next) = session.advance(
+                        &mut trace.core,
+                        &task,
+                        frames,
+                        DisplayState::Ready,
+                        pass.as_mut(),
+                    )?
+                    else {
+                        continue;
+                    };
+                    frames = next;
+                    if let Some(limit) = budget
+                        && frames >= next_check
+                    {
+                        wait.sync(&trace.core.g.device)?;
+                        let elapsed = start.elapsed();
+                        if elapsed >= limit {
+                            break;
+                        }
+                        next_check += batch_size(frames, elapsed, limit);
+                    }
+                }
+                let result = session.finish(&mut trace.core, task.id)?;
+                display.push(result.read_display_bgra()?);
+                if !r.display_only {
+                    linear.push(result.read_linear_rgba()?);
+                }
+                faces.insert(
+                    name.into(),
+                    json!({"frames":frames, "rotation":pose.rotation().to_array(), "size":size}),
+                );
+            }
+            let equirect = [r.width, r.height];
+            let side = size[0];
+            let mut summary = json!({
+                "name":r.name, "path":destination, "size":equirect, "face_size":side,
+                "product":"panorama", "projection":"equirectangular", "faces":faces,
+                "panorama":{"projection":"equirectangular", "width":r.width, "height":r.height, "face_size":side, "faces":panorama::FACE_NAMES},
+                "physical_clips":r.physical_clips, "camera_clip_count":clip_count, "display_only":r.display_only,
+                "face_exposure":exposure, "application":env!("CARGO_PKG_VERSION")
+            });
+            r.view.record(camera, &mut summary);
+            lighting.record(&mut summary, r.uniform_sky, &scene);
+            if !r.display_only {
+                ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+                let refs: Vec<_> = linear.iter().map(Vec::as_slice).collect();
+                rayweft_output::Target::new_file(dir.join("linear.exr"))?.publish(|file| {
+                    crate::render_session::equirect_exr(
+                        file,
+                        equirect,
+                        side,
+                        &refs,
+                        json!({"panorama":summary["panorama"], "face_exposure":exposure, "application":env!("CARGO_PKG_VERSION")}).to_string(),
+                    )
+                })?;
+            }
+            drop(linear);
+            ensure!(!stop.load(std::sync::atomic::Ordering::Acquire), "已取消");
+            let refs: Vec<_> = display.iter().map(Vec::as_slice).collect();
+            rayweft_output::Target::new_file(dir.join("display.png"))?.publish(|file| {
+                crate::render_session::equirect_png(
+                    file,
+                    equirect,
+                    side,
+                    &refs,
+                    summary.to_string(),
+                )
+            })?;
+            std::fs::write(
+                dir.join("result.json"),
+                serde_json::to_vec_pretty(&summary)?,
+            )?;
+            drop(session);
+            publish_directory(&stage, &destination, stop)?;
+            *self.gpu.lock().map_err(|_| anyhow::anyhow!("设备池异常"))? = Some(trace.core.g);
+            return Ok(Output::Json(summary));
+        }
         if let Some(t) = r.tile.filter(|_| r.sample_stats) {
             core.path_film = true;
             let d = core.g.device.clone();
@@ -1066,7 +1210,7 @@ fn register(ctx: &Context, bus: &Arc<Commands>, host: &Arc<Host>) -> Result<()> 
     bus.register(
         ctx,
         "render_frame",
-        "无窗口固定机位：成片为同版本线性 EXR 与显示 PNG，display_only 仅输出显示；sample_stats 仅导出原始统计；physical_clips 让独立框影响真实光路。",
+        "无窗口固定机位：成片为同版本线性 EXR 与显示 PNG，display_only 仅输出显示；sample_stats 仅导出原始统计；physical_clips 让独立框影响真实光路；panorama 从当前相机眼点拍六个 90° 面合成 2:1 等距柱状全景（宽为高的 2 倍，上限 8192×4096）。",
         move |r: Request| {
             let host = host.clone();
             async move {
@@ -1104,7 +1248,7 @@ fn parse_job(mut args: impl Iterator<Item = String>) -> Result<Request> {
         let val = match key.as_str() {
             "signals" | "sample_stats" | "sample_interfaces" | "reverse_tiles" | "verify_order"
             | "cache_audit" | "cache_queue" | "guides" | "display_only" | "fast_bounce"
-            | "physical_clips" => {
+            | "physical_clips" | "panorama" => {
                 json!(true)
             }
             "no_fast_bounce" => {

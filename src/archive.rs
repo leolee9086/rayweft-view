@@ -88,6 +88,8 @@ struct Look {
     name: String,
     settings: Settings,
     maps: [Option<usize>; 8],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<usize>,
 }
 #[derive(Serialize)]
 struct Object {
@@ -256,7 +258,7 @@ impl Export {
         let mut textures = std::collections::HashSet::new();
         let mut bindings = 0usize;
         for (_, _, recipe) in &self.contents.items {
-            for image in recipe.maps.iter().flatten() {
+            for image in recipe.maps.iter().chain([&recipe.height_map]).flatten() {
                 textures.insert(Arc::as_ptr(image));
                 bindings += 1;
             }
@@ -318,7 +320,13 @@ impl Export {
         let mut lookup = HashMap::new();
         for (id, name, r) in &self.contents.items {
             let mut maps = [None; 8];
-            for (k, img) in r.maps.iter().enumerate() {
+            let mut height = None;
+            for (img, slot_ref) in r
+                .maps
+                .iter()
+                .chain([&r.height_map])
+                .zip(maps.iter_mut().chain([&mut height]))
+            {
                 if let Some(img) = img {
                     let slot = textures.len();
                     let key = Arc::as_ptr(img);
@@ -326,7 +334,7 @@ impl Export {
                         img.save(dir.path().join(format!("t{slot}.png")))?;
                         e.insert(slot);
                     }
-                    maps[k] = Some(textures[&key]);
+                    *slot_ref = Some(textures[&key]);
                 }
             }
             lookup.insert(*id, looks.len());
@@ -334,6 +342,7 @@ impl Export {
                 name: name.clone(),
                 settings: r.settings.clone(),
                 maps,
+                height,
             });
         }
         standards::publish(self, &looks, &lookup, dir.path(), target, &ext)

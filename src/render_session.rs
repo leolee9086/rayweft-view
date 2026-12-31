@@ -3,6 +3,7 @@ mod comparison;
 mod disk;
 pub(crate) use disk::pilot_size;
 mod encode;
+pub(crate) use encode::{equirect_exr, equirect_png};
 mod enhance;
 pub(crate) use enhance::pass_size;
 mod paged;
@@ -152,6 +153,54 @@ impl RenderResult {
             "frame_index": self.frame, "history_change":self.transition,
             "linear_hdr":self.has_hdr(), "progress_unit":"rendered_frames_not_independent_spp",
             "engine":"ThreeRT", "application":env!("CARGO_PKG_VERSION"),
+        })
+    }
+
+    /// 全景合成只读同一版本已经封版的底片：线性 f32 RGBA。不重新渲染，也不改色彩。
+    pub fn read_linear_rgba(&self) -> Result<Vec<f32>> {
+        self.ensure_ready()?;
+        let [w, h] = self.size();
+        let count = w as usize * h as usize * 4;
+        if let Some(disk) = &self.pixels.disk {
+            let mut rows = disk.linear()?;
+            let mut out = vec![0f32; count];
+            let mut line = vec![[0f32; 4]; w as usize];
+            for y in 0..h {
+                disk::read_rows(&mut rows, w, y, &mut line)?;
+                let start = y as usize * w as usize * 4;
+                out[start..start + line.len() * 4].copy_from_slice(bytemuck::cast_slice(&line));
+            }
+            return Ok(out);
+        }
+        let hdr = self
+            .pixels
+            .linear
+            .as_ref()
+            .context("该成片仅有显示图，不能导出线性 HDR")?;
+        pixels::read(&self.device, &self.queue, hdr, |bytes| {
+            ensure!(bytes.len() == count * 4, "线性成片尺寸与画幅不符");
+            Ok(bytemuck::cast_slice::<u8, f32>(bytes).to_vec())
+        })
+    }
+
+    /// 全景合成只读同一版本的显示底片：BGRA8，已经是显示变换后的 sRGB 值。
+    pub fn read_display_bgra(&self) -> Result<Vec<u8>> {
+        self.ensure_ready()?;
+        let [w, h] = self.size();
+        let count = w as usize * h as usize * 4;
+        if let Some(disk) = &self.pixels.disk {
+            let mut out = Vec::with_capacity(count);
+            disk.strips(&mut |y, bytes| {
+                ensure!(y as usize * w as usize * 4 == out.len(), "显示成片行不连续");
+                out.extend_from_slice(bytes);
+                Ok(())
+            })?;
+            ensure!(out.len() == count, "显示成片尺寸与画幅不符");
+            return Ok(out);
+        }
+        pixels::read(&self.device, &self.queue, self.display(), |bytes| {
+            ensure!(bytes.len() == count, "显示成片尺寸与画幅不符");
+            Ok(bytes.to_vec())
         })
     }
 }

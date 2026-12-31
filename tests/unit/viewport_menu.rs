@@ -56,6 +56,7 @@ fn builtin_items_dispatch_the_painted_route_and_respect_cancellation() -> anyhow
             "viewport.svg",
             "viewport.origin",
             "viewport.group",
+            "viewport.clear_selection",
             "viewport.delete",
         ]
     );

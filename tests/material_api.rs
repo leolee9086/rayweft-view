@@ -30,6 +30,7 @@ impl MaterialService for Mock {
                     changed: false,
                 })
                 .collect(),
+            height_note: None,
         }))
     }
     fn submit(&self, id: u64, cmd: Edit) -> anyhow::Result<()> {

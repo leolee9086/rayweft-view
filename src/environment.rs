@@ -8,6 +8,27 @@ use threert_render::{
 };
 
 const MAP: u32 = 20;
+const STUDIO: &str = "内置影棚";
+const STUDIO_W: u32 = 512;
+const STUDIO_H: u32 = STUDIO_W / 2;
+const ZENITH: [f32; 3] = [0.8, 0.88, 1.];
+const HORIZON: [f32; 3] = [1., 0.97, 0.94];
+const GROUND: [f32; 3] = [0.25, 0.22, 0.2];
+const STUDIO_SCALE: f32 = 0.8;
+
+pub(crate) fn studio_sky(ev: f32) -> Sky {
+    Sky::Gradient {
+        zenith: ZENITH,
+        horizon: HORIZON,
+        ground: GROUND,
+        intensity: STUDIO_SCALE * ev.exp2(),
+        horizon_exponent: None,
+        glow: None,
+        clouds: None,
+        sky_light_intensity: 1.,
+    }
+}
+
 #[derive(Clone, serde::Serialize)]
 pub struct Panorama {
     pub name: String,
@@ -153,6 +174,54 @@ impl Panorama {
     }
 }
 impl Lighting {
+    /// 仅在首次编辑时提交。原生光追保留解析天空，外部 USD 阅读器可读取等价的线性天球。
+    pub fn studio() -> Self {
+        static MAP: std::sync::OnceLock<Panorama> = std::sync::OnceLock::new();
+        let map = MAP.get_or_init(|| {
+            let mut rgba = Vec::with_capacity((STUDIO_W * STUDIO_H) as usize);
+            let horizon = glam::Vec3::from(HORIZON);
+            for row in 0..STUDIO_H {
+                let elevation = 1. - 2. * (row as f32 + 0.5) / STUDIO_H as f32;
+                let value = if elevation >= 0. {
+                    horizon.lerp(ZENITH.into(), elevation.powf(0.45))
+                } else {
+                    let down = (-elevation * std::f32::consts::FRAC_PI_2).sin();
+                    horizon.lerp(GROUND.into(), (down / 0.08).min(1.))
+                };
+                let pixel = (value * STUDIO_SCALE).extend(1.).to_array();
+                rgba.extend(std::iter::repeat_n(pixel, STUDIO_W as usize));
+            }
+            Panorama {
+                name: STUDIO.into(),
+                width: STUDIO_W,
+                height: STUDIO_H,
+                rgba: Arc::new(rgba),
+            }
+        });
+        let (azimuth, elevation) = studio_sun();
+        Self {
+            visible: false,
+            key: 1.,
+            diameter: 12.,
+            azimuth,
+            elevation,
+            linked: false,
+            ..Self::new(map.clone())
+        }
+    }
+
+    pub fn is_studio(&self) -> bool {
+        self.map.name == STUDIO && (self.map.width, self.map.height) == (STUDIO_W, STUDIO_H)
+    }
+
+    pub fn reset(&self) -> Self {
+        if self.is_studio() {
+            Self::studio()
+        } else {
+            Self::new(self.map.clone())
+        }
+    }
+
     pub fn new(map: Panorama) -> Self {
         Self {
             map,
@@ -185,29 +254,61 @@ impl Lighting {
         }
         Ok(())
     }
+    /// 天球旋转带给太阳的方位偏移：只有勾选“方位跟随天球旋转”时才生效。
+    /// 天球绕 Y 轴按 yaw 旋转，主光（对象 3）在 `apply` 里也绕 Y 轴转同样的角度。
+    pub fn sun_offset(&self) -> f32 {
+        if self.linked {
+            self.yaw.rem_euclid(360.)
+        } else {
+            0.
+        }
+    }
+    /// 世界坐标里的实际太阳方位角（度）：方位角加上跟随天球时的旋转偏移，归一到 [0, 360)。
+    /// 日光盘显示和拖动的都是这个方向，而不是存盘的相对方位角。
+    pub fn sun_azimuth(&self) -> f32 {
+        (self.azimuth + self.sun_offset()).rem_euclid(360.)
+    }
+    /// 主光（对象 3）的旋转：绕 Y 转到实际方位，再绕 X 抬起高度。`apply` 与 `sun_direction` 共用。
+    pub fn sun_rotation(&self) -> glam::Quat {
+        let yaw = (self.azimuth + self.sun_offset()).to_radians();
+        glam::Quat::from_rotation_y(yaw) * glam::Quat::from_rotation_x(-self.elevation.to_radians())
+    }
+    /// 实际太阳方向：从场景指向太阳的单位向量（+Y 向上，+Z 是方位角 0，+X 是方位角 90）。
+    /// 方向直接由主光变换推出（ThreeRT 方向灯沿自身 +Z 照射），所以与 `apply` 提交的光照一致。
+    pub fn sun_direction(&self) -> glam::Vec3 {
+        self.sun_rotation() * glam::Vec3::Z
+    }
+    /// 把日光盘上拖到的实际方位写回：跟随天球时存的是相对天球的方位角。
+    pub fn set_sun_azimuth(&mut self, azimuth: f32) {
+        self.azimuth = (azimuth - self.sun_offset()).rem_euclid(360.);
+    }
     pub(crate) fn apply(&self, world: &mut World) -> Result<()> {
-        let map = &self.map;
-        world.set_texture(
-            MAP,
-            Texture {
-                source: TextureSource::HdrPixels {
-                    width: map.width,
-                    height: map.height,
-                    flip_y: false,
-                    rgba: map.rgba.clone(),
-                },
-                srgb: false,
-                wrap: true,
-                repeat: [1.; 2],
-                offset: [0.; 2],
-            },
-        )?;
         let mut environment = world.environment.clone();
-        environment.sky = Sky::Hdri {
-            texture: MAP,
-            intensity: self.ev.clamp(-12., 12.).exp2(),
-            rotation: self.yaw.to_radians(),
-            sky_light_intensity: 1.,
+        environment.sky = if self.is_studio() {
+            studio_sky(self.ev)
+        } else {
+            let map = &self.map;
+            world.set_texture(
+                MAP,
+                Texture {
+                    source: TextureSource::HdrPixels {
+                        width: map.width,
+                        height: map.height,
+                        flip_y: false,
+                        rgba: map.rgba.clone(),
+                    },
+                    srgb: false,
+                    wrap: true,
+                    repeat: [1.; 2],
+                    offset: [0.; 2],
+                },
+            )?;
+            Sky::Hdri {
+                texture: MAP,
+                intensity: self.ev.clamp(-12., 12.).exp2(),
+                rotation: self.yaw.to_radians(),
+                sky_light_intensity: 1.,
+            }
         };
         environment.background = (!self.visible).then_some([0.055, 0.066, 0.086]);
         world.set_environment(environment);
@@ -223,15 +324,105 @@ impl Lighting {
                 specular_scale: 1.,
             },
         )?;
-        let yaw = self.azimuth + if self.linked { self.yaw } else { 0. };
-        let rotation = glam::Quat::from_rotation_y(yaw.to_radians())
-            * glam::Quat::from_rotation_x(-self.elevation.to_radians());
-        world.set_transform(3, glam::Vec3::ZERO, rotation, glam::Vec3::ONE)?;
+        world.set_transform(3, glam::Vec3::ZERO, self.sun_rotation(), glam::Vec3::ONE)?;
         world.set_power(3, self.key.max(0.))?;
         Ok(())
     }
 }
 
+/// 未加载天球时，`trace.rs` 的内置影棚主光固定为
+/// `Quat::from_rotation_y(-0.6) * Quat::from_rotation_x(-0.8)`。
+/// 首次调节日照盘之前，沿用同一方向，避免打开面板就改变场景。
+pub fn studio_sun() -> (f32, f32) {
+    ((-0.6f32).to_degrees().rem_euclid(360.), 0.8f32.to_degrees())
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/environment.rs"]
 mod tests;
+
+#[cfg(test)]
+mod sun_tests {
+    use super::*;
+
+    fn lighting() -> Lighting {
+        // 日照盘的数值与方向不读像素；空贴图只用于占位。
+        Lighting::new(Panorama {
+            name: "日照盘测试".into(),
+            width: 0,
+            height: 0,
+            rgba: Arc::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    fn linked_sun_adds_sky_yaw_and_drag_writes_back_the_relative_azimuth() {
+        let mut l = lighting();
+        l.yaw = 55.;
+        l.azimuth = 315.;
+        l.elevation = 45.;
+        l.linked = true;
+        assert!((l.sun_offset() - 55.).abs() < 1e-4);
+        assert!((l.sun_azimuth() - 10.).abs() < 1e-4, "{}", l.sun_azimuth());
+        // 把太阳拖到实际方位 10°：存回的是相对天球的 315°。
+        l.set_sun_azimuth(10.);
+        assert!((l.azimuth - 315.).abs() < 1e-4, "{}", l.azimuth);
+        assert!(l.validate().is_ok());
+        // 取消跟随：实际方位就是方位角，天球旋转不再带动太阳。
+        l.linked = false;
+        assert_eq!(l.sun_offset(), 0.);
+        assert!((l.sun_azimuth() - 315.).abs() < 1e-4);
+        l.set_sun_azimuth(10.);
+        assert!((l.azimuth - 10.).abs() < 1e-4, "{}", l.azimuth);
+        // 拖到 0° 不写回 360° 之外的值。
+        l.set_sun_azimuth(-5.);
+        assert!((l.azimuth - 355.).abs() < 1e-4, "{}", l.azimuth);
+    }
+
+    #[test]
+    fn sun_direction_matches_the_rotation_applied_to_the_key_light() {
+        for (azimuth, elevation, linked, yaw) in [
+            (315., 45., false, 55.),
+            (315., 45., true, 55.),
+            (10., 0., true, 0.),
+            (90., 90., false, 0.),
+            (359., 1., true, 180.),
+        ] {
+            let mut l = lighting();
+            (l.azimuth, l.elevation, l.linked, l.yaw) = (azimuth, elevation, linked, yaw);
+            let direction = l.sun_direction();
+            let (a, e) = (l.sun_azimuth().to_radians(), elevation.to_radians());
+            let expect = glam::Vec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos());
+            assert!(
+                direction.distance(expect) < 1e-4,
+                "{direction:?} ≠ {expect:?}"
+            );
+            let rotation =
+                glam::Quat::from_rotation_y((azimuth + if linked { yaw } else { 0. }).to_radians())
+                    * glam::Quat::from_rotation_x(-e);
+            assert!((rotation * glam::Vec3::Z).distance(direction) < 1e-4);
+            assert!((direction.length() - 1.).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn editable_studio_matches_the_builtin_key_light() {
+        let mut l = Lighting::studio();
+        assert!(l.is_studio() && l.validate().is_ok() && !l.visible && !l.linked);
+        assert_eq!((l.key, l.diameter), (1., 12.));
+        let start = l.sun_direction();
+        l.set_sun_azimuth(90.);
+        assert!(start.distance(l.sun_direction()) > 0.1);
+        assert!(l.reset() == Lighting::studio());
+        assert_eq!(lighting().reset().key, 0.);
+        // 与 trace.rs studio() 的主光变换逐项一致；那边改了，这里会先报出来。
+        let (azimuth, elevation) = studio_sun();
+        let builtin =
+            glam::Quat::from_rotation_y(-0.6) * glam::Quat::from_rotation_x(-0.8) * glam::Vec3::Z;
+        let (a, e) = (azimuth.to_radians(), elevation.to_radians());
+        let expect = glam::Vec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos());
+        assert!(builtin.distance(expect) < 1e-4, "{builtin:?} ≠ {expect:?}");
+        assert!((0. ..=360.).contains(&azimuth));
+        assert!((0. ..=90.).contains(&elevation));
+    }
+}

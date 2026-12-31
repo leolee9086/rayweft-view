@@ -33,6 +33,20 @@ impl PhotoViews {
         }
     }
 
+    /// 全景六面：同一眼点、按当前相机水平朝向排布，每面 90° 垂直视角与 1:1 画幅。
+    /// 相机基与引擎一致（X 画面右、Y 上、Z 后，朝 -Z）；`heading` 给出真实右手方向，避免镜像。
+    pub fn panorama(world: &World, camera: Orbit) -> Result<Self> {
+        let cameras = super::panorama_cameras(camera)?
+            .into_iter()
+            .map(|pose| (pose, 0))
+            .collect();
+        Ok(Self {
+            world: world.id(),
+            scopes: vec![freeze(world, world.get_resource::<Visibility>().cloned())],
+            cameras,
+        })
+    }
+
     pub fn batch(document: &mut Document, base: Orbit) -> Result<Self> {
         let frames = document
             .views()

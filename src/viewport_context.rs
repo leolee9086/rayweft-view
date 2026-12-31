@@ -1,5 +1,6 @@
 //! 菜单项是 Cordis Commands 的类型化本机端点，不是可远程调用的模拟点击。
 //! 仅在命令表变更时建立索引，右键时评估可见性，绘制帧不查询场景或注册表。
+//! 根范围空白处的右键单击不弹菜单，改为取消当前选择；对象与组合内仍走菜单。
 mod popup;
 use crate::App;
 use crate::input::{Binding, Trigger, mouse};
@@ -115,6 +116,13 @@ pub(crate) fn edit_menu(ctx: &cordis::Context, bus: &Arc<Commands>, _: &()) -> R
     }
     .mount(ctx, bus, "viewport.group", "用所选对象建组")?;
     Item {
+        group: 80,
+        order: 10,
+        state: |_, target| target.on_selection(),
+        run: |app, _| app.clear_viewport_selection(),
+    }
+    .mount(ctx, bus, "viewport.clear_selection", "取消选择")?;
+    Item {
         group: 90,
         order: 10,
         state: |_, target| target.on_selection(),
@@ -163,7 +171,7 @@ pub(crate) fn register(
         ctx,
         bus,
         "viewport_context",
-        "仅真实右键点击；拖拽仍是导航，菜单与选中由主窗口处理",
+        "仅真实右键点击；拖拽仍是导航，空白处取消选择，对象菜单与选中由主窗口处理",
     )?;
     Ok(())
 }
@@ -175,13 +183,31 @@ pub(crate) fn inside(pixel: [f32; 2], size: PhysicalSize<u32>) -> bool {
         && (0.0..size.height as f32).contains(&pixel[1])
 }
 
+/// 主视口右键单击的归属：命中对象或已进入组合时仍由菜单处理；
+/// 只有根范围（未进入任何组合）的空白处才把单击当作取消选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RightClick {
+    Menu,
+    Deselect,
+}
+
+pub(crate) fn right_click(hit: bool, depth: usize) -> RightClick {
+    if hit || depth > 0 {
+        RightClick::Menu
+    } else {
+        RightClick::Deselect
+    }
+}
+
 impl App {
-    /// 按客户区物理像素拾取模型表面，命中后把实体、世界交点和像素交给主窗口。
+    /// 按客户区物理像素拾取模型表面，命中后把实体、世界交点和像素交给主窗口；
+    /// 根范围空白处没有可显示的菜单，改为取消当前选择。
     pub(crate) fn open_viewport_context_at(&mut self, pixel: [f32; 2]) -> Result<()> {
         let Some(view) = self.view.as_ref().filter(|v| v.panel.is_some()) else {
             return Ok(());
         };
-        if self.loading || self.active.is_none() {
+        // 模态对话框或已打开的菜单优先；右键只能作用于真正落在主视口的点击。
+        if self.loading || self.active.is_none() || view.panel.as_ref().is_some_and(|p| p.modal()) {
             return Ok(());
         }
         let size = view.window.inner_size();
@@ -210,7 +236,9 @@ impl App {
                 point: raw.position.to_array(),
             })
         });
-        if hit.is_none() && depth == 0 {
+        if right_click(hit.is_some(), depth) == RightClick::Deselect {
+            // 与左键点空白共用选区清理：不改模式、范围与文档，也不弹菜单。
+            self.clear_viewport_selection()?;
             return Ok(());
         }
         let selection = self.context_selection(hit.map(|h| h.target))?;
@@ -330,7 +358,17 @@ mod tests {
         assert_eq!(binding.trigger, Trigger::Click);
         assert_eq!(binding.scope, crate::automation::navigation::SCENE);
         assert_eq!(binding.defaults, vec![mouse(MouseButton::Right)]);
+        assert_eq!(binding.title, "视口右键菜单");
+        assert!(binding.trigger.editable(), "右键仍可在快捷键设置里改绑");
         Ok(())
+    }
+
+    #[test]
+    fn right_click_deselects_only_root_blank_and_keeps_object_menu() {
+        assert_eq!(right_click(false, 0), RightClick::Deselect);
+        assert_eq!(right_click(true, 0), RightClick::Menu);
+        assert_eq!(right_click(false, 1), RightClick::Menu);
+        assert_eq!(right_click(true, 3), RightClick::Menu);
     }
 
     #[test]

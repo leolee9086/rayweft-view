@@ -55,7 +55,11 @@ fn material_mtlx(path: &Path, textures: &crate::texture_plugins::Snapshot<'_>) -
         ..Default::default()
     })?;
     for p in root.descendants().filter(|x| x.has_tag_name("property")) {
-        if let Some(k @ ("double" | "cutoff" | "normal" | "ao" | "planar")) = p.attribute("name") {
+        if let Some(
+            k @ ("double" | "cutoff" | "normal" | "ao" | "planar" | "height" | "height_map"
+            | "height_refine"),
+        ) = p.attribute("name")
+        {
             s[k] = parse(
                 p.attribute("type").context("缺少属性类型")?,
                 p.attribute("value").context("缺少属性值")?,
@@ -98,7 +102,7 @@ fn material_mtlx(path: &Path, textures: &crate::texture_plugins::Snapshot<'_>) -
     };
     crate::materials::validate(&r.settings)?;
     let mut images = HashMap::new();
-    for (k, map) in r.maps.iter_mut().enumerate() {
+    for (k, map) in r.maps.iter_mut().chain([&mut r.height_map]).enumerate() {
         if let Some(n) = named(&format!("Map{k}")) {
             let file = n
                 .children()
@@ -123,6 +127,8 @@ fn recipe(d: &dyn AbstractData, p: &str) -> Result<(String, Recipe)> {
             Some(Value::Double(x)) => json!(x),
             Some(Value::DoubleVec(x)) => json!(x),
             Some(Value::Bool(x)) => json!(x),
+            // 旧版场景不带置换字段；其他必要参数仍严格检查。
+            None if matches!(k.as_str(), "height" | "height_map" | "height_refine") => continue,
             _ => anyhow::bail!("不支持的光纬材质参数 {k}"),
         };
     }
@@ -147,7 +153,7 @@ fn material_asset(
     let p = "/Model/Looks/M0";
     let (_, mut r) = recipe(d, p)?;
     let mut images = HashMap::new();
-    for (k, map) in r.maps.iter_mut().enumerate() {
+    for (k, map) in r.maps.iter_mut().chain([&mut r.height_map]).enumerate() {
         if let Some(Value::AssetPath(file)) = attr(d, p, &format!("rayweft:map{k}"))? {
             let image = match images.entry(file.as_str().to_owned()) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -219,7 +225,7 @@ fn decode(
         let p = format!("/Model/Looks/M{i}");
         let (name, mut r) = recipe(d, &p)?;
         let mut m = json!({"name":name,"color":r.settings.base,"double":r.settings.double,"cutoff":(r.settings.cutoff!=0.).then_some(r.settings.cutoff)});
-        for (k, map) in r.maps.iter_mut().enumerate() {
+        for (k, map) in r.maps.iter_mut().chain([&mut r.height_map]).enumerate() {
             if let Some(Value::AssetPath(file)) = attr(d, &p, &format!("rayweft:map{k}"))? {
                 let (image, id) = match images.entry(file.as_str().to_owned()) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),

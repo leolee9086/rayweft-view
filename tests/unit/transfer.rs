@@ -22,6 +22,9 @@ fn fixture() -> Result<Document> {
         image::Rgba([19, 51, 197, 255]),
     )));
     recipe.maps[4] = recipe.maps[0].clone();
+    recipe.height_map = recipe.maps[0].clone();
+    recipe.settings.height_map = true;
+    recipe.settings.height = 0.01;
     doc.world.insert_resource(Originals([(0, recipe)].into()));
     let mesh = Geometry(Arc::from([Primitive {
         positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
@@ -125,6 +128,12 @@ fn selection_round_trip_and_history() -> Result<()> {
     assert_eq!(mesh(a)[0].material, Some(1));
     let recipe = &w.resource::<Originals>().0[&1];
     assert_eq!(recipe.settings.rough, 0.375);
+    assert_eq!(recipe.settings.height, 0.01);
+    assert!(recipe.settings.height_map);
+    assert!(Arc::ptr_eq(
+        recipe.height_map.as_ref().unwrap(),
+        recipe.maps[0].as_ref().unwrap()
+    ));
     assert!(Arc::ptr_eq(
         recipe.maps[0].as_ref().unwrap(),
         recipe.maps[4].as_ref().unwrap()

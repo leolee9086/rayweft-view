@@ -28,6 +28,30 @@ pub struct Settings {
     pub offset: [f32; 2],
     pub degrees: f32,
     pub planar: bool,
+    /// 真实几何高度置换的峰谷幅度（米）。0 = 关闭。由宿主细分并移动顶点，不改着色器。
+    #[serde(default)]
+    pub height: f32,
+    /// 置换细分：每条边分成 2^height_refine 段（0..=3）。只在置换设置变化时重算。
+    #[serde(default = "default_refine", deserialize_with = "de_refine")]
+    pub height_refine: u32,
+    /// 高度源：false = 基础色（贴图或常数）的亮度；true = 专用高度图（红通道）。
+    #[serde(default)]
+    pub height_map: bool,
+}
+fn default_refine() -> u32 {
+    1
+}
+/// 材质文件把数值参数统一写成 double：整数也按 double 读回。
+fn de_refine<'de, D>(d: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = <f64 as serde::Deserialize>::deserialize(d)?;
+    Ok(if v.is_finite() {
+        v.round().clamp(0., MAX_REFINE as f64) as u32
+    } else {
+        1
+    })
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -51,6 +75,9 @@ impl Default for Settings {
             offset: [0.; 2],
             degrees: 0.,
             planar: false,
+            height: 0.,
+            height_refine: 1,
+            height_map: false,
         }
     }
 }
@@ -58,6 +85,8 @@ impl Default for Settings {
 pub struct Recipe {
     pub settings: Settings,
     pub maps: [Option<Arc<image::RgbaImage>>; 8],
+    /// 专用高度图，随场景和材质保存，只供几何置换取样，不占着色器贴图槽。
+    pub height_map: Option<Arc<image::RgbaImage>>,
 }
 pub const CHANNELS: [&str; 8] = [
     "基础色",
@@ -69,6 +98,10 @@ pub const CHANNELS: [&str; 8] = [
     "透射 · R",
     "高光 · R",
 ];
+/// 高度图走既有贴图选择通道的第 9 个槽（0..=7 是着色器贴图，8 只给置换取样）。
+pub const HEIGHT_SLOT: usize = 8;
+/// 置换细分的上限（每条边 2^3 = 8 段）。
+pub const MAX_REFINE: u32 = 3;
 pub struct Entry {
     pub recipe: Recipe,
     pub changed: bool,
@@ -81,6 +114,8 @@ pub struct Snapshot {
     pub document: u64,
     pub enabled: bool,
     pub entries: Vec<Entry>,
+    /// 高度置换未能生效的原因（预算、缺少法线、不支持的几何）；没有问题时为 None。
+    pub height_note: Option<String>,
 }
 impl Settings {
     /// 仅在首次点亮时提供起始能量，换图不应覆盖已经调好的值。

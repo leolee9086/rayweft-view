@@ -40,7 +40,7 @@ fn material(out: &mut String, i: usize, l: &Look, folder: &str) -> Result<()> {
         };
         writeln!(out, "custom {t} rayweft:{k} = {v}")?;
     }
-    for (k, id) in l.maps.iter().enumerate() {
+    for (k, id) in l.maps.iter().chain([&l.height]).enumerate() {
         if let Some(id) = id {
             writeln!(out, "custom asset rayweft:map{k} = @{folder}/t{id}.png@")?;
         }

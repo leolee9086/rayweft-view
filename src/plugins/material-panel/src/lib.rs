@@ -1,6 +1,7 @@
 use cordis::{Context, Plugin, Service, service::ServicePublishError};
 use rayweft_material_api::{Edit, Materials};
 use std::sync::Arc;
+mod normals;
 pub struct PanelPlugin;
 pub struct PanelClient(pub Arc<Materials>);
 impl Service for PanelClient {
@@ -43,6 +44,13 @@ pub struct MaterialPanel {
     browse: bool,
     miss: bool,
     powers: std::collections::HashMap<usize, f32>,
+    normals: normals::Panel,
+    /// 关闭置换前的幅度，重新启用时恢复。
+    heights: std::collections::HashMap<usize, f32>,
+    // 幅度和细分滑动期间仅预览数值，松开时提交一次几何。
+    height_drag: Option<(usize, u64, f32, u32)>,
+    /// 宿主最近一次置换失败的原因。
+    height_note: Option<String>,
 }
 use egui::{Color32 as C, Pos2, RichText as Text, Stroke, Ui, vec2};
 use rayweft_ui::{Ramp, card, material_parameter as parameter};
@@ -250,6 +258,8 @@ impl MaterialPanel {
                 self.selected = 0;
             }
             self.powers.clear();
+            self.heights.clear();
+            self.height_drag = None;
             self.thumbs = Default::default();
         }
         if !self.open {
@@ -395,7 +405,10 @@ impl MaterialPanel {
         egui::ScrollArea::vertical()
             .id_salt(("editor", self.tab))
             .auto_shrink([false, false])
-            .show(ui, |ui| self.editor(ui, e, layer.enabled, rt));
+            .show(ui, |ui| {
+                self.height_note = layer.height_note.clone();
+                self.editor(ui, e, layer.enabled, rt)
+            });
     }
 
     fn choices(&mut self, ui: &mut Ui, layer: &rayweft_material_api::Snapshot) {
@@ -504,22 +517,31 @@ impl MaterialPanel {
                 });
             });
         });
-        ui.horizontal(|ui| {
-            let available = ui.available_width() - ui.spacing().item_spacing.x * 2.;
-            // 中间页签有五个汉字，窄窗也为它保留完整标题。
-            let widths = [available * 0.27, available * 0.40, available * 0.33];
-            for (j, label) in ["表面", "透射与涂层", "UV 映射"].iter().enumerate() {
-                if ui
-                    .add_sized(
-                        [widths[j], 34.],
-                        egui::Button::new(*label).selected(self.tab == j),
-                    )
-                    .clicked()
-                {
-                    self.tab = j;
+        // 窄工具窗放两行，防止页签最小文字宽度撑大滚动区，挤掉下面的滑块。
+        let tabs = ["表面", "透射与涂层", "UV 映射", "高度置换"];
+        let cols = if ui.available_width() < 360. { 2 } else { 4 };
+        let available = ui.available_width() - ui.spacing().item_spacing.x * (cols - 1) as f32;
+        for (row, labels) in tabs.chunks(cols).enumerate() {
+            ui.horizontal(|ui| {
+                for (col, label) in labels.iter().enumerate() {
+                    let j = row * cols + col;
+                    let share = if cols == 2 {
+                        0.5
+                    } else {
+                        [0.18, 0.31, 0.25, 0.26][j]
+                    };
+                    if ui
+                        .add_sized(
+                            [available * share, 34.],
+                            egui::Button::new(*label).selected(self.tab == j).truncate(),
+                        )
+                        .clicked()
+                    {
+                        self.tab = j;
+                    }
                 }
-            }
-        });
+            });
+        }
         ui.add_enabled_ui(enabled && rt, |ui| {
             let mut next = e.recipe.clone();
             let s = &mut next.settings;
@@ -560,8 +582,9 @@ impl MaterialPanel {
             if self.tab == 0 {
                 card(ui, |ui| {
                     editor_title(ui, "表面属性");
+                    let base = next.maps[0].clone();
                     for k in [0, 1, 2, 3, 7, 5] {
-                        self.channel(ui, k, &mut next.maps[k], s, &mut dirty);
+                        self.channel(ui, k, &mut next.maps[k], s, &mut dirty, base.as_ref());
                     }
                 });
                 card(ui, |ui| {
@@ -587,7 +610,7 @@ impl MaterialPanel {
                             }
                         }
                     });
-                    self.channel(ui, 4, &mut next.maps[4], s, &mut dirty);
+                    self.channel(ui, 4, &mut next.maps[4], s, &mut dirty, None);
                     ui.add(parameter(
                         "强度",
                         egui::Slider::new(&mut s.intensity, 0.0..=1e6)
@@ -604,7 +627,7 @@ impl MaterialPanel {
             if self.tab == 1 {
                 card(ui, |ui| {
                     editor_title(ui, "透射与涂层");
-                    self.channel(ui, 6, &mut next.maps[6], s, &mut dirty);
+                    self.channel(ui, 6, &mut next.maps[6], s, &mut dirty, None);
                     ui.add(parameter(
                         "折射率 IOR",
                         egui::Slider::new(&mut s.ior, 1.0..=5.0),
@@ -685,6 +708,11 @@ impl MaterialPanel {
                     }
                 });
             }
+            if self.tab == 3 {
+                card(ui, |ui| {
+                    self.displacement(ui, &mut next.height_map, s, &mut dirty);
+                });
+            }
             if dirty || *s != e.recipe.settings {
                 self.pending = Some(if ui.input(|v| v.pointer.primary_down()) {
                     Edit::Drag(i, self.gesture, Box::new(next))
@@ -694,6 +722,106 @@ impl MaterialPanel {
             }
         });
     }
+    /// 高度置换：默认关闭；显式高度源（基础色亮度或专用高度图）、幅度与细分。
+    /// 只改文档配方，真正的细分与顶点移动由材质宿主在设置变化时一次性完成。
+    fn displacement(
+        &mut self,
+        ui: &mut Ui,
+        map: &mut Option<Arc<image::RgbaImage>>,
+        s: &mut rayweft_material_api::Settings,
+        dirty: &mut bool,
+    ) {
+        let i = self.selected;
+        editor_title(ui, "高度置换");
+        if let Some(note) = &self.height_note {
+            ui.colored_label(C::LIGHT_YELLOW, note);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let mut on = s.height > 0.;
+            if ui.checkbox(&mut on, "启用真实置换").changed() {
+                if on {
+                    s.height = self.heights.get(&i).copied().unwrap_or(0.02);
+                } else {
+                    self.heights.insert(i, s.height);
+                    s.height = 0.;
+                }
+                *dirty = true;
+            }
+            ui.weak("移动三角面顶点，改轮廓、阴影与反射");
+        });
+        ui.add_enabled_ui(s.height > 0., |ui| {
+            let (mut amplitude, mut refine) = self
+                .height_drag
+                .take()
+                .filter(|(row, id, _, _)| (*row, *id) == (i, self.gesture))
+                .map_or((s.height, s.height_refine), |(_, _, a, n)| (a, n));
+            ui.add(parameter(
+                "幅度",
+                egui::Slider::new(&mut amplitude, 0.001..=0.5)
+                    .clamping(egui::SliderClamping::Edits)
+                    .logarithmic(true)
+                    .suffix(" m")
+                    .fixed_decimals(3),
+                Ramp::Amount,
+            ))
+            .on_hover_text("峰谷总高度（米）：顶点沿法线位移 (高度 - 0.5) × 幅度");
+            ui.add(parameter(
+                "细分",
+                egui::Slider::new(&mut refine, 0..=rayweft_material_api::MAX_REFINE).suffix(" 级"),
+                Ramp::Amount,
+            ))
+            .on_hover_text("每条边分成 2^细分 段，松开滑块后应用到几何");
+            if s.height > 0. && (amplitude, refine) != (s.height, s.height_refine) {
+                if ui.input(|input| input.pointer.primary_down()) {
+                    self.height_drag = Some((i, self.gesture, amplitude, refine));
+                } else {
+                    s.height = amplitude;
+                    s.height_refine = refine;
+                    self.heights.insert(i, amplitude);
+                    *dirty = true;
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .radio_value(&mut s.height_map, false, "基础色亮度")
+                    .on_hover_text("取基础色贴图（或基础色常数）的亮度作为高度")
+                    .changed()
+                {
+                    *dirty = true;
+                }
+                if ui
+                    .radio_value(&mut s.height_map, true, "高度图 · 红通道")
+                    .on_hover_text("专用高度图：越亮越高；未设高度图时退回基础色亮度")
+                    .changed()
+                {
+                    *dirty = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                let label = if map.is_some() {
+                    "更换高度图…"
+                } else {
+                    "选择高度图…"
+                };
+                if ui.button(label).clicked() {
+                    self.pending = Some(Edit::PickMap(i, rayweft_material_api::HEIGHT_SLOT));
+                }
+                if let Some(img) = map.as_ref() {
+                    ui.small(format!("{} × {}", img.width(), img.height()));
+                    if ui.button("移除").clicked() {
+                        *map = None;
+                        s.height_map = false;
+                        *dirty = true;
+                    }
+                }
+            });
+            ui.small("每升一级，三角面数变为 4 倍。松开滑块后应用。");
+        });
+        ui.small(
+            "真实移动三角面：轮廓、阴影与反射随之改变。支持本机网格几何与导入的静态 GLB/glTF 模型；程序化与实例化几何、世界盒式投影不置换，UV 接缝处可能开裂。",
+        );
+    }
+
     fn channel(
         &mut self,
         ui: &mut Ui,
@@ -701,6 +829,7 @@ impl MaterialPanel {
         map: &mut Option<Arc<image::RgbaImage>>,
         s: &mut rayweft_material_api::Settings,
         dirty: &mut bool,
+        base: Option<&Arc<image::RgbaImage>>,
     ) {
         let i = self.selected;
         let ctx = ui.ctx().clone();
@@ -804,6 +933,10 @@ impl MaterialPanel {
                     }
                 }
             });
+            // 法线通道缺失时提供从基础色推断的入口；已有法线不受影响。
+            if k == 1 && self.normals.controls(ui, base, map) {
+                *dirty = true;
+            }
         });
     }
 }

@@ -46,6 +46,8 @@ struct Surface {
     name: String,
     settings: Settings,
     maps: [Option<usize>; 8],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,19 +154,21 @@ impl Selection {
             let contents = Contents::from_world(w, None, Some(&used))?;
             ensure!(contents.items.len() == used.len(), "选区中有缺失的材质");
             for (slot, name, recipe) in contents.items {
-                let maps = recipe.maps.map(|map| {
+                let mut store = |map: Option<Arc<RgbaImage>>| {
                     map.map(|image| {
                         *images.entry(Arc::as_ptr(&image)).or_insert_with(|| {
                             pixels.push(image);
                             pixels.len() - 1
                         })
                     })
-                });
+                };
+                let maps = recipe.maps.map(&mut store);
                 slots.insert(slot, surfaces.len());
                 surfaces.push(Surface {
                     name,
                     settings: recipe.settings,
                     maps,
+                    height: store(recipe.height_map),
                 });
             }
         }
@@ -399,7 +403,12 @@ impl Prepared {
                 settings: surface.settings,
                 ..Default::default()
             };
-            for (map, slot) in recipe.maps.iter_mut().zip(surface.maps) {
+            for (map, slot) in recipe
+                .maps
+                .iter_mut()
+                .chain([&mut recipe.height_map])
+                .zip(surface.maps.into_iter().chain([surface.height]))
+            {
                 if let Some(k) = slot {
                     *map = Some(images.get(&k).context("贴图越界")?.pixels().clone());
                 }

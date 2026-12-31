@@ -5,6 +5,8 @@ mod views;
 pub(crate) use physical::{ActiveShot, Built, SceneBuilder};
 #[cfg(any(windows, test))]
 pub(crate) use views::{PhotoViews, Preparation};
+/// 全景：六面同源成片合成 2:1 等距柱状。
+pub(crate) mod panorama;
 mod writer;
 use crate::render_session::{FrozenView, RenderResult, RenderSession, Request, Stamp};
 use anyhow::{Context as _, Result, ensure};
@@ -152,6 +154,9 @@ pub struct Controls {
     pub batch: bool,
     /// 默认仅裁主射线；勾选后单张和机位批次都使用独立几何。
     pub physical_clips: bool,
+    /// 全景：六面同源成片合成 2:1 等距柱状；此时 `settings.resolution` 是成片画幅而不是每面画幅。
+    pub panorama: bool,
+    flat_resolution: Option<[u32; 2]>,
     pub preparing: bool,
     pub open_cuts: usize,
     pub sequence: (usize, usize),
@@ -545,22 +550,44 @@ impl Controls {
                 ui.small("机位随 USD 模型保存，包含位姿、镜头、曝光与框名单。切换时保持垂直视角，批量使用下方统一画幅。");
                 ui.separator();
                 ui.strong("输出画幅");
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("跟随视口").clicked() {
-                        self.settings.resolution = None;
+                if ui.checkbox(&mut self.panorama, "全景 360°×180° · 等距柱状 2:1")
+                    .on_hover_text("从镜头眼点拍六个 90° 方形面，合成一张完整球面。画面中心正对镜头的水平朝向，天顶在上。")
+                    .changed()
+                {
+                    if self.panorama {
+                        self.flat_resolution = self.settings.resolution;
+                        self.settings.resolution = Some([8192, 4096]);
+                    } else {
+                        self.settings.resolution = self.flat_resolution;
                     }
-                    for (label, dim) in [
-                        ("720p", [1280, 720]),
-                        ("1080p", [1920, 1080]),
-                        ("1440p", [2560, 1440]),
-                        ("4K",[3840,2160]),("8K",[7680,4320]),("16K",[15360,8640]),("20K",[20480,11520]),
-                        ("方图", [1536, 1536]),
-                    ] {
-                        if ui.button(label).clicked() {
-                            self.settings.resolution = Some(dim);
+                }
+                if self.panorama {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, preset) in [("4K 全景 4096×2048", [4096, 2048]), ("8K 全景 8192×4096", [8192, 4096])] {
+                            if ui.button(label).clicked() {
+                                self.settings.resolution = Some(preset);
+                            }
                         }
-                    }
-                });
+                    });
+                    ui.small("六个方向依次采样，共用第一面曝光。帧数或时间按每面计算，最后合成一张全景图。");
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("跟随视口").clicked() {
+                            self.settings.resolution = None;
+                        }
+                        for (label, dim) in [
+                            ("720p", [1280, 720]),
+                            ("1080p", [1920, 1080]),
+                            ("1440p", [2560, 1440]),
+                            ("4K",[3840,2160]),("8K",[7680,4320]),("16K",[15360,8640]),("20K",[20480,11520]),
+                            ("方图", [1536, 1536]),
+                        ] {
+                            if ui.button(label).clicked() {
+                                self.settings.resolution = Some(dim);
+                            }
+                        }
+                    });
+                }
                 let mut dim = self.settings.resolution.unwrap_or([w, h]);
                 ui.horizontal(|ui| {
                     let x = ui
@@ -578,13 +605,19 @@ impl Controls {
                         self.settings.resolution = Some(dim);
                     }
                 });
-                let tiled = crate::render_session::needs_tiles(dim);
-                let valid=dim.iter().all(|n|*n>0 && *n<=32768) && !(self.settings.exr && self.display_only);
+                let dim = self.settings.resolution.unwrap_or([w, h]);
+                let panorama_ok = !self.panorama
+                    || (panorama::validate_size(dim).is_ok() && dim[0] <= 8192);
+                if self.panorama && !panorama_ok {
+                    ui.colored_label(egui::Color32::YELLOW, "全景画幅须为 2:1，范围从 64×32 到 8192×4096");
+                }
+                let tiled = !self.panorama && crate::render_session::needs_tiles(dim);
+                let valid=dim.iter().all(|n|*n>0 && *n<=32768) && !(self.settings.exr && self.display_only) && panorama_ok;
                 if tiled {
                     if self.display_only { ui.label("全幅采样后分窗增强 · 输出 PNG，增强进度按工作窗显示。"); }
                     ui.small("全幅分块 · 仅展示覆盖全图的版本。按时间出图至少完成一轮，可能超过预算。请预留临时磁盘空间。");
                 }
-                if dim[0] as u64 * h as u64 != dim[1] as u64 * w as u64 {
+                if !self.panorama && dim[0] as u64 * h as u64 != dim[1] as u64 * w as u64 {
                     ui.small("画幅比例已改变，保持垂直视角，左右取景范围会变化。");
                 }
                 ui.horizontal(|ui| {
@@ -593,7 +626,7 @@ impl Controls {
                 });
                 if self.settings.timed {
                     ui.horizontal(|ui| {
-                        ui.label("每个机位采样");
+                        ui.label(if self.panorama { "每面采样" } else { "每个机位采样" });
                         ui.add(egui::DragValue::new(&mut self.settings.seconds).range(1..=u32::MAX).suffix(" 秒"));
                     });
                     ui.small("不含暂停与保存。到时停止提交，已提交的工作仍需完成。");
@@ -612,7 +645,7 @@ impl Controls {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("采样帧数");
+                    ui.label(if self.panorama { "每面采样帧数" } else { "采样帧数" });
                     ui.add(egui::DragValue::new(&mut self.settings.frames).range(1..=16777216));
                 });
                 }
@@ -643,7 +676,7 @@ impl Controls {
                 }
                 if ui
                     .add_enabled(
-                        ready && valid && !shots.is_empty() && self.recall.is_none(),
+                        ready && valid && !shots.is_empty() && self.recall.is_none() && !self.panorama,
                         egui::Button::new(format!("批量渲染已记住的 {} 个机位…", shots.len())),
                     )
                     .clicked()
@@ -659,6 +692,44 @@ impl Controls {
     }
 }
 
+/// 两种出图入口使用同一眼点、水平前向与 90° 方形画幅。
+pub(crate) fn panorama_cameras(
+    camera: rayweft_view::camera::Orbit,
+) -> Result<Vec<rayweft_view::camera::Orbit>> {
+    use panorama as pano;
+    let q = camera.rotation();
+    // 与无窗口共用同一个六面构造；相机正对天顶或天底时也能给出完整球面。
+    let poses = pano::face_poses(
+        (q * glam::Vec3::NEG_Z).to_array(),
+        (q * glam::Vec3::Y).to_array(),
+        [0., 1., 0.],
+        camera.eye().to_array(),
+        camera.distance(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let mut cameras = Vec::with_capacity(poses.len());
+    for pose in poses {
+        let posed = camera
+            .with_pose(
+                glam::Vec3::from_array(pose.eye),
+                glam::Quat::from_array(pose.orientation),
+                pose.distance,
+            )?
+            .with_vertical_fov(pano::FACE_FOV_DEGREES)?;
+        cameras.push(posed);
+    }
+    Ok(cameras)
+}
+
+/// 全景任务：六个同源面先各自积分，写入线程在第六面到达后合成 2:1 等距柱状成片。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Panorama {
+    /// 成片画幅（2:1）。
+    pub equirect: [u32; 2],
+    /// 每面边长。
+    pub side: u32,
+}
+
 /// 摄影仅持有冻结的请求、额外预算及目的地。它不能读写渲染内核。
 pub struct Shot {
     clock: ShotClock,
@@ -668,6 +739,7 @@ pub struct Shot {
     pending: std::collections::VecDeque<(FrozenView, Target)>,
     settings: Settings,
     target: Target,
+    pub panorama: Option<Panorama>,
 }
 
 impl Photography {
@@ -704,6 +776,57 @@ impl Photography {
         )
     }
 
+    /// 全景：六面共用一个眼点与同一份照明；画幅由等距柱状成片反推，只写一份成片。
+    /// 默认平面摄影仍走 `schedule`，两条路径互不改变对方语义。
+    pub fn panorama_schedule(
+        &self,
+        session: &RenderSession,
+        settings: Settings,
+        views: Vec<FrozenView>,
+        targets: Vec<Target>,
+    ) -> Result<Shot> {
+        let equirect = settings
+            .resolution
+            .context("全景需要明确的 2:1 等距柱状画幅")?;
+        panorama::validate_size(equirect).map_err(anyhow::Error::msg)?;
+        ensure!(
+            equirect[0] <= 8192,
+            "全景宽度上限 8192：六面底片同时驻留内存，每面最多 2048"
+        );
+        ensure!(views.len() == panorama::FACE_COUNT, "全景需要六个同源面");
+        ensure!(targets.len() == 1, "全景只写一份成片");
+        ensure!(
+            (1..=1 << 24).contains(&settings.frames) && (!settings.timed || settings.seconds > 0),
+            "采样帧数或时间超出范围"
+        );
+        let side = panorama::face_size(equirect);
+        let target = targets.into_iter().next().context("没有保存位置")?;
+        let mut views = views.into_iter();
+        let view = views.next().context("没有机位")?;
+        // 其余五面与第一面共用同一份成片位置：面本身不落盘，由写入线程在第六面到达后合成。
+        let pending: std::collections::VecDeque<_> =
+            views.map(|view| (view, target.clone())).collect();
+        let plan = session.output_plan(view, [side, side], settings.exr)?;
+        let limit = if settings.timed {
+            1 << 24
+        } else {
+            settings.frames
+        };
+        let paging =
+            crate::render_session::Paging::select([side, side], None, false, limit, settings.timed);
+        let request = Request::new(plan, paging, target.directory());
+        Ok(Shot {
+            request,
+            index: 1,
+            pending,
+            clock: ShotClock::default(),
+            done: 0,
+            settings,
+            target,
+            panorama: Some(Panorama { equirect, side }),
+        })
+    }
+
     /// 机位与已确认目标按同一顺序进入队列；提交时不再根据扩展名推测或改名。
     pub fn schedule(
         &self,
@@ -738,6 +861,7 @@ impl Photography {
             done: 0,
             settings,
             target,
+            panorama: None,
         })
     }
 }
@@ -817,11 +941,15 @@ impl Shot {
             return false;
         };
         // 批次创建时已确保所有相机共用目标目录和预算。
-        self.request = Request::new(
-            self.request.plan.retarget(view, self.request.plan.size),
-            self.request.mode(),
-            target.directory(),
-        );
+        let plan = if self.panorama.is_some() {
+            // 同一张全景的后续面继承首面曝光锁，不逐面重新测光。
+            let mut plan = self.request.plan.clone();
+            plan.view = view;
+            plan
+        } else {
+            self.request.plan.retarget(view, self.request.plan.size)
+        };
+        self.request = Request::new(plan, self.request.mode(), target.directory());
         self.index += 1;
         self.done = 0;
         self.clock = ShotClock::default();

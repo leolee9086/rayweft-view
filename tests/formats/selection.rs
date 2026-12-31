@@ -49,6 +49,9 @@ fn recipe(color: u8) -> Recipe {
         2,
         image::Rgba([color, 0, 0, 255]),
     )));
+    r.height_map = r.maps[0].clone();
+    r.settings.height_map = true;
+    r.settings.height = 0.015;
     r
 }
 
@@ -250,6 +253,8 @@ fn selection_snapshot_preserves_hierarchy_world_basis_and_shared_mesh() -> Resul
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].1, "选区材质");
         assert_eq!(items[0].2.maps, recipe(204).maps);
+        assert_eq!(items[0].2.height_map, recipe(204).height_map);
+        assert_eq!(items[0].2.settings, recipe(204).settings);
         assert_eq!(copy.extract()?.triangles, 2);
         // 单文件包始终只有一个文件。外置格式则保留两套各含一张贴图的目录。
         let entries = fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
@@ -266,6 +271,8 @@ fn selection_snapshot_preserves_hierarchy_world_basis_and_shared_mesh() -> Resul
         let old_items = &original.world.resource::<Contents>().items;
         assert_eq!(old_items.len(), 1);
         assert_eq!(old_items[0].2.maps, recipe(51).maps);
+        assert_eq!(old_items[0].2.height_map, recipe(51).height_map);
+        assert_eq!(old_items[0].2.settings, recipe(51).settings);
     }
     Ok(())
 }

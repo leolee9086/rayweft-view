@@ -190,6 +190,32 @@ fn cache_audit_requires_explicit_tiled_pilot() -> Result<()> {
 }
 
 #[test]
+fn panorama_checks_one_face_not_the_stitched_frame() -> Result<()> {
+    let layout = |args: &str| {
+        let request = parse_job(args.split_whitespace().map(str::to_owned))?;
+        request.validate_product(false)?;
+        request.render_layout(request.frame_limit()?)
+    };
+    for (w, side) in [(64, 64), (4096, 1024), (8192, 2048)] {
+        let (size, paging) = layout(&format!("p --width {w} --height {} --panorama", w / 2))?;
+        assert_eq!(size, [side; 2]);
+        assert!(paging.is_none());
+    }
+    for bad in [
+        "p --width 8194 --height 4097 --panorama",
+        "p --width 4096 --height 2049 --panorama",
+        "p --width 4096 --height 2048 --panorama --tile 512",
+        "p --width 4096 --height 2048 --panorama --sample-stats",
+    ] {
+        assert!(layout(bad).is_err(), "{bad}");
+    }
+    let (size, paging) = layout("flat --width 4096 --height 2048")?;
+    assert_eq!(size, [4096, 2048]);
+    assert!(paging.is_some());
+    Ok(())
+}
+
+#[test]
 fn visual_and_raw_are_distinct_contracts() -> Result<()> {
     let job = |s: &str| parse_job(s.split_whitespace().map(str::to_owned));
     assert!(job("normal")?.validate_product(false).is_ok());

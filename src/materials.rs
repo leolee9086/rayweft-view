@@ -48,6 +48,9 @@ use threert_render::live::{Coating, SurfaceState};
 mod numbers;
 pub(crate) use numbers::non_finite;
 pub use numbers::validate;
+mod displacement;
+pub use displacement::{MAX_GEOMETRY_TRIANGLES, MAX_SCENE_TRIANGLES};
+mod model_height;
 
 fn recipe(c: &Coating) -> Recipe {
     // 负辐射也可能是刻意输入。只有能无损复原的分解才使用颜色 × 亮度。
@@ -85,8 +88,13 @@ fn recipe(c: &Coating) -> Recipe {
             offset: [c.uv[2], c.uv[3]],
             degrees: c.rotation.to_degrees(),
             planar: c.planar,
+            // 渲染器的 Coating 不含置换；高度置换由文档配方驱动，见本文件的 `sync_displacement`。
+            height: 0.,
+            height_refine: 1,
+            height_map: false,
         },
         maps: c.maps.clone(),
+        height_map: None,
     }
 }
 pub(crate) fn coating(r: &Recipe) -> Coating {
@@ -113,6 +121,11 @@ pub(crate) fn same(a: &Recipe, b: &Recipe) -> bool {
             (None, None) => true,
             _ => false,
         })
+        && match (&a.height_map, &b.height_map) {
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            (None, None) => true,
+            _ => false,
+        }
 }
 /// 选择器只观察行版本，用户点取消或读队列拒绝时不能废掉原来那次读取。
 /// 每一行独立。常规编辑只递增本行版本；整本重建后按新书的身份隔离。
@@ -313,6 +326,26 @@ pub(crate) fn bind_frozen(
     for (id, _) in trace.document_surfaces() {
         ensure!(slots.insert(ids.index(&id), id).is_none(), "材质映射冲突");
     }
+    // 派生世界（成片、后台）没有材质书，也必须同样置换：先动几何，再逐个套材质覆盖，
+    // 免得随后的整场重建冲掉刚设置的覆盖。
+    let entries: Vec<(&SurfaceId, &Recipe)> = recipes
+        .iter()
+        .filter_map(|(index, r)| slots.get(index).map(|id| (id, r)))
+        .collect();
+    let mut heights = std::collections::HashMap::new();
+    for (id, r) in &entries {
+        let h = displacement::Height::of(r);
+        if let SurfaceId::World(i) = id
+            && !h.off()
+        {
+            heights.insert(*i, h);
+        }
+    }
+    let mut state = Displacement::seed(trace);
+    sync_displacement(trace, &heights, &entries, &mut state)?;
+    if let Some(note) = state.note() {
+        eprintln!("高度置换未生效：{note}");
+    }
     // ThreeRT 只注册真正被外部网格引用的材质。整删最后一个实例时槽位消失是合法的，
     // 仍在使用的材质丢槽、错误文档号则不能静默跳过。只在确有缺行时扫描一次。
     let mut referenced = None;
@@ -413,6 +446,11 @@ fn bind_document(world: &mut World, trace: &mut Trace) -> Result<()> {
     world.insert_resource(layer);
     world.insert_resource(book);
     world.remove_resource::<Contents>();
+    // 绑定完成时世界里的几何还是原始几何：先存副本，再把文档里的置换设置应用上去。
+    world.insert_resource(Displacement::seed(trace));
+    if sync(world, trace)? {
+        rebind_document(world, trace)?;
+    }
     Ok(())
 }
 
@@ -451,6 +489,7 @@ impl Bridge {
             document,
             enabled: layer.enabled,
             entries,
+            height_note: world.get_resource::<Displacement>().and_then(|d| d.note()),
         }));
     }
     pub fn start(&self, document: u64, world: &mut World, trace: &mut Trace) -> Result<()> {
@@ -502,14 +541,19 @@ impl Bridge {
                     }
                     api::Edit::Map(i, k, pixels) => {
                         let mut r = current(i)?;
-                        *r.maps.get_mut(k).context("通道不存在")? = Some(pixels);
-                        match k {
-                            0 => r.settings.base[..3].fill(1.),
-                            2 => r.settings.rough = 1.,
-                            3 => r.settings.metal = 1.,
-                            4 => r.settings.light_up(1.),
-                            6 => r.settings.transmission = 1.,
-                            _ => {}
+                        if k == api::HEIGHT_SLOT {
+                            r.height_map = Some(pixels);
+                            r.settings.height_map = true;
+                        } else {
+                            *r.maps.get_mut(k).context("通道不存在")? = Some(pixels);
+                            match k {
+                                0 => r.settings.base[..3].fill(1.),
+                                2 => r.settings.rough = 1.,
+                                3 => r.settings.metal = 1.,
+                                4 => r.settings.light_up(1.),
+                                6 => r.settings.transmission = 1.,
+                                _ => {}
+                            }
                         }
                         vec![(i, r)]
                     }
@@ -608,10 +652,269 @@ impl Bridge {
                 Ok(())
             },
         )?;
+        // 几何置换只在文档配方的置换参数或高度图变化时重算；没有置换时不触碰几何、不提交。
+        if sync(world, trace)? {
+            rebind_document(world, trace)?;
+        }
+        // 置换同步完成后发布快照。
         self.publish(document, world);
         Ok(())
     }
 }
+/// 真实几何置换的缓存：原始几何、已细分的形状、已应用的参数键与未能置换的原因。
+/// 拓扑（细分级别、高度源、UV 映射）不变时复用已细分的形状，只改幅度不重新细分；
+/// 参数键完全不变则连顶点位置也不重算。
+#[derive(Resource, Default)]
+pub(crate) struct Displacement {
+    originals: std::collections::HashMap<u32, Arc<threert_render::world::Geometry>>,
+    applied: std::collections::HashMap<u32, Vec<(u32, displacement::Key)>>,
+    shapes: std::collections::HashMap<
+        u32,
+        (Vec<(u32, displacement::Topology)>, Arc<displacement::Shape>),
+    >,
+    /// 外链静态模型（glTF/GLB）的置换状态。
+    models: model_height::State,
+    /// 未能置换的几何及原因（预算、缺少法线、实例化几何、导入模型）。
+    pub(crate) messages: Vec<String>,
+}
+
+impl Displacement {
+    /// 文档重新绑定前，世界里的几何就是原始几何；之后只读这里的副本。
+    fn seed(trace: &Trace) -> Self {
+        Self {
+            originals: trace
+                .world
+                .geometries
+                .iter()
+                .map(|(&id, g)| (id, g.clone()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+    /// 面板与快照展示的原因：没有问题时为空。
+    pub(crate) fn note(&self) -> Option<String> {
+        (!self.messages.is_empty()).then(|| self.messages.join("；"))
+    }
+}
+
+/// 从材质书取开启置换的世界材质；导入模型（SurfaceId::Model）明确不支持并给出原因。
+fn heights_of(layer: &Layer, book: &Book) -> std::collections::HashMap<u32, displacement::Height> {
+    let mut heights = std::collections::HashMap::new();
+    if !layer.enabled {
+        return heights;
+    }
+    for (i, e) in layer.entries.iter().enumerate() {
+        let Some(row) = book.rows.get(i) else {
+            continue;
+        };
+        let h = displacement::Height::of(&row.current);
+        if h.off() {
+            continue;
+        }
+        match &e.id {
+            SurfaceId::World(id) => {
+                heights.insert(*id, h);
+            }
+            // 外链静态模型由 model_height 按配方直接处理，不在这里报不支持。
+            SurfaceId::Model(..) => {}
+        }
+    }
+    heights
+}
+
+/// 把一组材质的置换设置应用到光追几何。只重算参数键变化的几何；没有置换时不遍历场景、不提交几何。
+/// 返回是否触发了整场重建（调用方需要重新绑定材质表）。
+fn sync_displacement(
+    trace: &mut Trace,
+    heights: &std::collections::HashMap<u32, displacement::Height>,
+    entries: &[(&SurfaceId, &Recipe)],
+    state: &mut Displacement,
+) -> Result<bool> {
+    use std::collections::HashMap;
+    use threert_render::world::Kind;
+    // 没有任何置换、之前也没有置换过：不扫描对象、不提交，保持无置换时的性能。
+    if heights.is_empty() && state.applied.is_empty() {
+        // 外链静态模型自己缓存，仍要同步：没有置换时不提交。
+        if state.models.sync(
+            &mut trace.world,
+            entries.iter().copied(),
+            MAX_SCENE_TRIANGLES,
+        )? {
+            return trace.core.commit(&mut trace.world);
+        }
+        return Ok(false);
+    }
+    // 每个几何用到的槽位表（槽号 -> 材质编号）与主材质；实例化几何不支持置换。
+    let mut used: HashMap<u32, (Vec<u32>, u32, bool)> = HashMap::new();
+    for o in trace.world.objects.values() {
+        match &o.kind {
+            Kind::Mesh {
+                geometry,
+                material,
+                materials,
+                ..
+            } => {
+                let e = used
+                    .entry(*geometry)
+                    .or_insert_with(|| (vec![], *material, false));
+                e.1 = *material;
+                if materials.is_empty() {
+                    if e.0.is_empty() {
+                        e.0.push(*material);
+                    }
+                } else {
+                    for (k, m) in materials.iter().enumerate() {
+                        if e.0.len() <= k {
+                            e.0.resize(k + 1, *material);
+                        }
+                        e.0[k] = *m;
+                    }
+                }
+            }
+            Kind::Instanced {
+                geometry,
+                procedural: false,
+                ..
+            } => {
+                used.entry(*geometry).or_insert_with(|| (vec![], 0, true)).2 = true;
+            }
+            _ => {}
+        }
+    }
+    // 合计预算只数已置换的几何，不遍历整场。
+    let mut total: usize = state
+        .applied
+        .iter()
+        .filter(|(_, key)| !key.is_empty())
+        .filter_map(|(gid, _)| trace.world.geometries.get(gid))
+        .map(|g| g.indices.len() / 3)
+        .sum();
+    let mut changed = false;
+    let mut keys: Vec<u32> = used.keys().copied().collect();
+    keys.sort_unstable();
+    for gid in keys {
+        let (slots, primary, instanced) = &used[&gid];
+        // 分组写的是对象 materials 数组的槽号，材质编号要经 slots 换算。
+        let mut ids: Vec<u32> = slots.clone();
+        ids.push(*primary);
+        ids.sort_unstable();
+        ids.dedup();
+        let key: Vec<(u32, displacement::Key)> = ids
+            .iter()
+            .filter_map(|m| heights.get(m).map(|h| (*m, h.key())))
+            .collect();
+        if key.is_empty() && state.applied.get(&gid).is_none() {
+            continue;
+        }
+        if state.applied.get(&gid) == Some(&key) {
+            continue;
+        }
+        let Some(original) = state.originals.get(&gid).cloned() else {
+            continue;
+        };
+        let was = state.applied.get(&gid).is_some_and(|k| !k.is_empty());
+        // 替换、关闭或失败都先归还旧占用，不重复累计被编辑的几何。
+        if was && let Some(g) = trace.world.geometries.get(&gid) {
+            total = total.saturating_sub(g.indices.len() / 3);
+        }
+        let result: Result<Option<threert_render::world::Geometry>> = if *instanced {
+            Err(anyhow::anyhow!(
+                "几何 {gid} 被实例化对象使用，不支持高度置换"
+            ))
+        } else if key.is_empty() {
+            Ok(None)
+        } else {
+            let hs: Vec<(u32, displacement::Height)> =
+                key.iter().map(|(m, _)| (*m, heights[m].clone())).collect();
+            let budget = MAX_GEOMETRY_TRIANGLES.min(MAX_SCENE_TRIANGLES.saturating_sub(total));
+            let topology: Vec<(u32, displacement::Topology)> =
+                hs.iter().map(|(m, h)| (*m, h.topology())).collect();
+            // 拓扑没变就复用已细分的形状：只改幅度时这里不重新细分。
+            let shape = match state.shapes.get(&gid).filter(|(t, _)| *t == topology) {
+                Some((_, s)) => Ok(Some(s.clone())),
+                None => match displacement::shape(&original, &hs, slots, *primary, budget) {
+                    Ok(Some(s)) => {
+                        let s = Arc::new(s);
+                        state.shapes.insert(gid, (topology, s.clone()));
+                        Ok(Some(s))
+                    }
+                    Ok(None) => {
+                        state.shapes.remove(&gid);
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            shape.map(|shape| {
+                shape.map(|s| {
+                    let amps: Vec<(u32, f32)> = hs.iter().map(|(m, h)| (*m, h.amplitude)).collect();
+                    displacement::place(&s, &amps)
+                })
+            })
+        };
+        match result {
+            Ok(Some(g)) => {
+                total += g.indices.len() / 3;
+                trace.world.set_geometry(gid, g)?;
+                changed = true;
+                state.applied.insert(gid, key);
+            }
+            Ok(None) => {
+                if was {
+                    trace.world.set_geometry(gid, (*original).clone())?;
+                    changed = true;
+                }
+                // 没有置换的几何不占预算，也不记键：保持与原始几何一致。
+                state.applied.remove(&gid);
+                state.shapes.remove(&gid);
+            }
+            Err(e) => {
+                state.messages.push(format!("{e:#}"));
+                // 失败时回到原始几何，不留半置换的表面；下次改动会重试。
+                if was {
+                    trace.world.set_geometry(gid, (*original).clone())?;
+                    changed = true;
+                }
+                state.applied.remove(&gid);
+                state.shapes.remove(&gid);
+            }
+        }
+    }
+    // 外链静态模型（glTF/GLB）的置换由 model_height 负责，与原生几何共用合计预算。
+    let remaining = MAX_SCENE_TRIANGLES.saturating_sub(total);
+    changed |= state
+        .models
+        .sync(&mut trace.world, entries.iter().copied(), remaining)?;
+    if changed {
+        return trace.core.commit(&mut trace.world);
+    }
+    Ok(false)
+}
+
+fn sync(world: &mut World, trace: &mut Trace) -> Result<bool> {
+    world.resource_scope(|world, book: bevy_ecs::world::Mut<Book>| -> Result<bool> {
+        world.resource_scope(
+            |world, mut state: bevy_ecs::world::Mut<Displacement>| -> Result<bool> {
+                let layer = world.resource::<Layer>();
+                // 启用时把当前全部配方交给置换（含外链静态模型）；关闭时传空，恢复原几何。
+                let entries: Vec<(&SurfaceId, &Recipe)> = if layer.enabled {
+                    layer
+                        .entries
+                        .iter()
+                        .zip(&book.rows)
+                        .map(|(e, r)| (&e.id, &r.current))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                state.messages.clear();
+                let heights = heights_of(layer, &book);
+                sync_displacement(trace, &heights, &entries, &mut state)
+            },
+        )
+    })
+}
+
 pub fn rebind(world: &mut World, trace: &mut Trace) -> Result<()> {
     trace.rebind_caps()?;
     rebind_document(world, trace)

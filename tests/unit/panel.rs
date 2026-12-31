@@ -46,6 +46,7 @@ fn material() -> (MaterialPanel, PanelClient) {
         document: 1,
         enabled: true,
         entries,
+        height_note: None,
     }));
     let mut panel = MaterialPanel::default();
     panel.open = true;
@@ -324,6 +325,7 @@ fn material_uses_window_width_and_keeps_large_controls() {
         for (tab, field) in [
             ("透射与涂层", "折射率"),
             ("UV 映射", "锁定比例"),
+            ("高度置换", "启用真实置换"),
             ("表面", "粗糙度"),
         ] {
             let page = paint(vec![]);

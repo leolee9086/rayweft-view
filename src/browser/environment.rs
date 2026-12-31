@@ -54,7 +54,7 @@ impl Edit {
             "请指定环境参数，或单独使用 reset"
         );
         if reset {
-            return Ok(Lighting::new(current.map.clone()));
+            return Ok(current.reset());
         }
         let next = Lighting {
             map: current.map.clone(),

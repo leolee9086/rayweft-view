@@ -20,6 +20,14 @@ fn recipe(seed: u8) -> Recipe {
     r.settings.repeat = [2., 3.];
     r.settings.offset = [0.25, 0.5];
     r.settings.degrees = 30.;
+    r.settings.height = 0.012;
+    r.settings.height_refine = 2;
+    r.settings.height_map = true;
+    r.height_map = Some(Arc::new(image::RgbaImage::from_pixel(
+        3,
+        1,
+        image::Rgba([seed, 37, 0, 255]),
+    )));
     r.maps[0] = Some(Arc::new(image::RgbaImage::from_pixel(
         3,
         2,
@@ -87,7 +95,8 @@ fn single_material_usdz_packs_textures_and_survives_relocation() -> Result<()> {
             "material.usdc",
             "textures/t0.png",
             "textures/t1.png",
-            "textures/t2.png"
+            "textures/t2.png",
+            "textures/t3.png"
         ]
     );
     // 根层只有材质，没有混入模型、裁剪、机位或环境。
@@ -119,6 +128,7 @@ fn single_material_usdz_packs_textures_and_survives_relocation() -> Result<()> {
     let loaded = load_material(&moved)?;
     assert_eq!(loaded.settings, expected.settings);
     assert_eq!(loaded.maps, expected.maps);
+    assert_eq!(loaded.height_map, expected.height_map);
     Ok(())
 }
 
@@ -138,6 +148,7 @@ fn material_save_keeps_explicit_mtlx_rejects_wrong_types_and_guards_overwrite() 
     let loaded = load_material(&mtlx)?;
     assert_eq!(loaded.settings, expected.settings);
     assert_eq!(loaded.maps, expected.maps);
+    assert_eq!(loaded.height_map, expected.height_map);
     // 已有文件仅在明确确认覆盖后替换。
     let existing = dir.path().join("已有材质.usdz");
     fs::write(&existing, b"keep")?;
@@ -148,6 +159,7 @@ fn material_save_keeps_explicit_mtlx_rejects_wrong_types_and_guards_overwrite() 
     let loaded = load_material(&existing)?;
     assert_eq!(loaded.settings, expected.settings);
     assert_eq!(loaded.maps, expected.maps);
+    assert_eq!(loaded.height_map, expected.height_map);
     Ok(())
 }
 

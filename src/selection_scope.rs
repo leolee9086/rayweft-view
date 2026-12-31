@@ -199,6 +199,20 @@ impl App {
         Ok(())
     }
 
+    /// 右击空白与对象菜单的“取消选择”共用左键点空白的清理路径，
+    /// 不改选择模式、已进入的组合范围或文档；没有选区时不触碰文档。
+    pub(crate) fn clear_viewport_selection(&mut self) -> Result<()> {
+        let Some(model) = self.active.as_ref() else {
+            return Ok(());
+        };
+        let w = &model._document.world;
+        if self.trees.selected(w).is_none() && self.trees.members(w).next().is_none() {
+            return Ok(());
+        }
+        self.scope_edit(Edit::Clear)?;
+        Ok(())
+    }
+
     /// 本地点击用真实时间配对；结构化自动化显式指定单击/双击，不混入下一次人手操作。
     fn interactive_pick(
         &mut self,
@@ -299,5 +313,35 @@ mod tests {
         b.stamp = a.stamp;
         b.at += Duration::from_secs(1);
         assert!(!a.pairs(&b, 2.));
+    }
+
+    #[test]
+    fn clear_keeps_mode_and_entered_scope() -> anyhow::Result<()> {
+        use glam::Mat4;
+        use rayweft_view::scene::Node;
+        let mut w = World::new();
+        let node = |parent| Node {
+            source_index: 0,
+            parent,
+            local: Mat4::IDENTITY,
+            global: Mat4::IDENTITY,
+        };
+        let group = w.spawn(node(None)).id();
+        let a = w.spawn(node(Some(group))).id();
+        let b = w.spawn(node(Some(group))).id();
+        Trees.set_mode(&mut w, SelectionMode::Hierarchical);
+        Trees.enter(&mut w, group)?;
+        Trees.select(&mut w, a)?;
+        Trees.mark(&mut w, Marks::Toggle(b))?;
+        assert_eq!(Trees.members(&w).count(), 2);
+        let mut controller = Controller::default();
+        assert!(controller.apply(&Trees, &mut w, Edit::Clear)?);
+        assert!(Trees.selected(&w).is_none());
+        assert_eq!(Trees.members(&w).count(), 0);
+        assert_eq!(Trees.mode(&w), SelectionMode::Hierarchical);
+        assert_eq!(Trees.scope(&w).len(), 1);
+        assert_eq!(Trees.scope(&w)[0], group);
+        assert!(!controller.apply(&Trees, &mut w, Edit::Clear)?);
+        Ok(())
     }
 }

@@ -79,7 +79,7 @@ pub fn nodes(l: &Look, folder: &str) -> Result<Vec<Node>> {
     values.insert("base_color", ("color3", vec(&s.base[..3])));
     values.insert("geometry_opacity", ("float", s.base[3].to_string()));
     values.insert("emission_color", ("color3", vec(&s.emission)));
-    for (k, id) in l.maps.iter().enumerate() {
+    for (k, id) in l.maps.iter().chain([&l.height]).enumerate() {
         let Some(id) = id else { continue };
         let ty = if k == 1 { "vector3" } else { "color3" };
         let file = format!("{folder}/t{id}.png");
@@ -105,6 +105,10 @@ pub fn nodes(l: &Look, folder: &str) -> Result<Vec<Node>> {
             ty,
             args,
         ));
+        // 第九张图仅供光纬细分几何，不是 OpenPBR 的着色输入。
+        if k == rayweft_material_api::HEIGHT_SLOT {
+            continue;
+        }
         if k == 1 {
             g.push(Node(
                 "normalmap",
@@ -218,7 +222,16 @@ pub fn xml(l: &Look, folder: &str) -> Result<String> {
         escape(&l.name)
     )?;
     let s = serde_json::to_value(&l.settings)?;
-    for n in ["double", "cutoff", "normal", "ao", "planar"] {
+    for n in [
+        "double",
+        "cutoff",
+        "normal",
+        "ao",
+        "planar",
+        "height",
+        "height_map",
+        "height_refine",
+    ] {
         writeln!(
             x,
             r#"<property name="{n}" type="{}" value="{}"/>"#,

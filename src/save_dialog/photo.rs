@@ -5,6 +5,8 @@ use crate::{files::Lane, photography::PhotoViews, render_session::FrozenView};
 struct Plan {
     scene: u64,
     physical: bool,
+    /// 全景：六面同源成片合成 2:1 等距柱状。
+    panorama: bool,
     settings: Settings,
     size: [u32; 2],
 }
@@ -47,9 +49,13 @@ impl Plan {
         let view = app.view.as_mut().context("等待视口")?;
         self.check(view)?;
         let panel = view.panel.as_mut().context("摄影控制器已关闭")?;
-        let job =
+        let job = if self.panorama {
             app.photography
-                .schedule(&view.session, self.size, self.settings, views, targets)?;
+                .panorama_schedule(&view.session, self.settings, views, targets)?
+        } else {
+            app.photography
+                .schedule(&view.session, self.size, self.settings, views, targets)?
+        };
         let active = model.activate_shot(job, self.physical, view.trace.as_deref())?;
         panel.photo.paused = false;
         panel.photo.cancel = false;
@@ -116,7 +122,14 @@ impl App {
         );
         let settings = panel.photo.settings;
         let ext = settings.extension();
-        let (request, views) = if panel.photo.batch {
+        let panorama = panel.photo.panorama;
+        let (request, views) = if panorama {
+            // 全景只选一份成片位置；六面由同一次任务依次积分，写入线程在最后一面合成。
+            (
+                Request::file(ext, ext, format!("panorama.{ext}")),
+                PhotoViews::panorama(&model._document.world, model.camera)?,
+            )
+        } else if panel.photo.batch {
             let views = PhotoViews::batch(&mut model._document, model.camera)?;
             ensure!(views.len() > 0, "没有机位");
             (
@@ -137,6 +150,7 @@ impl App {
             size,
             scene: view.session.scene_version(),
             physical: panel.photo.physical_clips,
+            panorama,
         };
         output.choose_output(self, request, move |app, reply| {
             if let Err(e) = reply.and_then(|choice| match choice {
