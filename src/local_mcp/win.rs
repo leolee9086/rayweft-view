@@ -125,15 +125,19 @@ pub(crate) fn create_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer
     unsafe { options.create_with_security_attributes_raw(name, security.as_mut_ptr()) }
 }
 
-/// 读取管道实际生效的 DACL（SDDL），测试用它核对没有放给其他用户或组。
+/// 读取测试管道唯一显式授权的完整 SID。SDDL 可能把同一个账户缩写为 LA 等别名。
 #[cfg(test)]
-pub(crate) fn pipe_dacl_sddl(handle: HANDLE) -> Result<String> {
-    use anyhow::anyhow;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+pub(crate) fn pipe_grantee_sid(handle: HANDLE) -> Result<String> {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce,
+        GetSecurityDescriptorControl, SE_DACL_PROTECTED,
     };
-    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
-    let mut sd: *mut c_void = ptr::null_mut();
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+
+    let mut dacl = ptr::null_mut();
+    let mut sd = ptr::null_mut();
     let status = unsafe {
         GetSecurityInfo(
             handle,
@@ -141,7 +145,7 @@ pub(crate) fn pipe_dacl_sddl(handle: HANDLE) -> Result<String> {
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
-            ptr::null_mut(),
+            &mut dacl,
             ptr::null_mut(),
             &mut sd,
         )
@@ -151,27 +155,38 @@ pub(crate) fn pipe_dacl_sddl(handle: HANDLE) -> Result<String> {
         "读取管道安全描述符失败：{}",
         io::Error::from_raw_os_error(status as i32)
     );
-    let mut text: *mut u16 = ptr::null_mut();
-    let ok = unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            sd,
-            SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
-            &mut text,
-            ptr::null_mut(),
-        )
-    };
-    let result = if ok == 0 {
-        Err(anyhow!(
-            "无法把管道 DACL 转成 SDDL：{}",
+    // DACL、ACE 和 SID 都借用系统返回的描述符，复制 SID 后统一释放。
+    let result = (|| {
+        let (mut control, mut revision) = (0, 0);
+        ensure!(
+            unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) } != 0,
+            "读取管道安全描述符标志失败：{}",
             io::Error::last_os_error()
-        ))
-    } else {
-        Ok(unsafe { wide_to_string(text) })
-    };
-    if !text.is_null() {
-        unsafe { LocalFree(text.cast()) };
-    }
+        );
+        ensure!(control & SE_DACL_PROTECTED != 0, "DACL 应受保护");
+        ensure!(
+            !dacl.is_null() && unsafe { (*dacl).AceCount } == 1,
+            "DACL 只应包含一个授权项"
+        );
+        let mut ace = ptr::null_mut();
+        ensure!(
+            unsafe { GetAce(dacl, 0, &mut ace) } != 0,
+            "读取管道授权项失败：{}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: GetAce 返回有效条目；核对头部后才按普通允许项读取变长 SID。
+        let header = unsafe { *ace.cast::<ACE_HEADER>() };
+        ensure!(
+            u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE && header.AceFlags == 0,
+            "管道应只含一条显式、不继承的允许项"
+        );
+        let allow = ace.cast::<ACCESS_ALLOWED_ACE>();
+        ensure!(
+            unsafe { (*allow).Mask } == FILE_ALL_ACCESS,
+            "管道授权范围不符"
+        );
+        sid_to_string(unsafe { (&raw mut (*allow).SidStart).cast() })
+    })();
     unsafe { LocalFree(sd) };
     result
 }

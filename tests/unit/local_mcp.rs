@@ -183,23 +183,9 @@ async fn pipe_dacl_is_protected_and_current_user_only() {
     use std::os::windows::io::AsRawHandle;
     let identity = identity_for_test();
     let pipe = win::create_pipe(&identity.pipe, true).expect("创建测试管道");
-    let sddl = win::pipe_dacl_sddl(pipe.as_raw_handle() as _).expect("读取管道 DACL");
+    let grantee = win::pipe_grantee_sid(pipe.as_raw_handle() as _).expect("核对管道 DACL");
     let sid = win::current_user_sid().expect("当前用户 SID");
-    assert!(
-        sddl.contains(&format!(";;;{sid})")),
-        "DACL 应授权当前用户 {sid}: {sddl}"
-    );
-    assert!(sddl.starts_with("D:P"), "DACL 应受保护且不继承: {sddl}");
-    assert_eq!(
-        sddl.matches("(A;").count(),
-        1,
-        "DACL 只应含当前用户这一条 ACE: {sddl}"
-    );
-    for other in [
-        ";;;WD)", ";;;BA)", ";;;BU)", ";;;AU)", ";;;SY)", ";;;OW)", ";;;AC)",
-    ] {
-        assert!(!sddl.contains(other), "DACL 不应授权 {other}: {sddl}");
-    }
+    assert_eq!(grantee, sid, "管道只能授权当前用户");
     // 同名管道不允许第二个进程抢先创建：重复 first 实例必须失败。
     assert!(
         win::create_pipe(&identity.pipe, true).is_err(),
